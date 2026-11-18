@@ -1,0 +1,19 @@
+{
+    "Label":  "v4_2_eco",
+    "Mode":  "Eco",
+    "Minimized":  false,
+    "Env":  "=",
+    "Samples":  4,
+    "LogicalCpus":  32,
+    "CpuAvg":  0.183,
+    "CpuP95":  0.282,
+    "CpuMax":  0.282,
+    "WS_First":  331.7,
+    "WS_Last":  332.4,
+    "WS_Max":  332.4,
+    "Priv_First":  359.7,
+    "Priv_Last":  360.4,
+    "Priv_Max":  360.4,
+    "Handles_First":  1183,
+    "Handles_Last":  1182
+}

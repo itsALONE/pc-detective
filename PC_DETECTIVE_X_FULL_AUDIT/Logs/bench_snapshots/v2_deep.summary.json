@@ -1,0 +1,19 @@
+{
+    "Label":  "v2_deep",
+    "Mode":  "DeepDiagnostic",
+    "Minimized":  false,
+    "Env":  "=",
+    "Samples":  9,
+    "LogicalCpus":  32,
+    "CpuAvg":  0.11,
+    "CpuP95":  0.47,
+    "CpuMax":  0.47,
+    "WS_First":  324,
+    "WS_Last":  324.3,
+    "WS_Max":  324.3,
+    "Priv_First":  351.4,
+    "Priv_Last":  351.5,
+    "Priv_Max":  351.6,
+    "Handles_First":  1161,
+    "Handles_Last":  1150
+}

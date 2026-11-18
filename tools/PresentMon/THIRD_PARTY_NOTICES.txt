@@ -1,0 +1,21 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+=============================================
+
+This portable distribution of PC DETECTIVE X includes the following unmodified
+third-party console utility:
+
+1. Intel(R) PresentMon Console (PresentMon-2.6.0-x64.exe)
+   - Upstream Project: https://github.com/GameTechDev/PresentMon
+   - Version: 2.6.0 (x64)
+   - Authenticode Signer: CN=Intel Corporation, O=Intel Corporation, S=California, C=US
+   - File Size: 980,320 bytes
+   - SHA-256: B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF
+   - License: MIT License (see LICENSE.txt in this directory)
+
+Redistribution Notes:
+- PresentMon-2.6.0-x64.exe is redistributed unmodified without custom patching,
+  kernel drivers, or automatic privilege escalation.
+- PC DETECTIVE X invokes PresentMon only with explicit user opt-in and non-Safe-Mode
+  consent using read-only stdout ETW streaming (`--process_id <PID> --output_stdout`).
+- Microsoft Visual C++ Runtime / Windows UCRT components are consumed from the host
+  Windows OS.

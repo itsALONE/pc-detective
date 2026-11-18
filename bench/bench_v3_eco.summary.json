@@ -1,0 +1,19 @@
+{
+    "Label":  "bench_v3_eco",
+    "Mode":  "Eco",
+    "Minimized":  false,
+    "Env":  "=",
+    "Samples":  6,
+    "LogicalCpus":  32,
+    "CpuAvg":  0.101,
+    "CpuP95":  0.283,
+    "CpuMax":  0.283,
+    "WS_First":  337.6,
+    "WS_Last":  337.7,
+    "WS_Max":  337.7,
+    "Priv_First":  357.3,
+    "Priv_Last":  357.4,
+    "Priv_Max":  357.5,
+    "Handles_First":  1176,
+    "Handles_Last":  1164
+}

@@ -1,0 +1,19 @@
+{
+    "Label":  "v2_balanced_minimized",
+    "Mode":  "Balanced",
+    "Minimized":  true,
+    "Env":  "=",
+    "Samples":  9,
+    "LogicalCpus":  32,
+    "CpuAvg":  0.14,
+    "CpuP95":  0.471,
+    "CpuMax":  0.471,
+    "WS_First":  324.3,
+    "WS_Last":  324.6,
+    "WS_Max":  324.6,
+    "Priv_First":  349.5,
+    "Priv_Last":  349.5,
+    "Priv_Max":  349.5,
+    "Handles_First":  1168,
+    "Handles_Last":  1159
+}

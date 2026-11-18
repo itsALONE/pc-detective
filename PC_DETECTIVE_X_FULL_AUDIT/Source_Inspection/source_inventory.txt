@@ -1,0 +1,71 @@
+Project: C:\Users\iitsa\Downloads\pc-detective-x
+Audit Timestamp: 2026-11-17 18:53:17 +03:00
+Git Repository Present: False
+Rustc: rustc 1.94.1 (e408947bf 2026-03-25)
+Cargo: cargo 1.94.1 (29ea6fb6a 2026-03-24)
+src/*.rs count: 33, total lines: 49291
+tests/*.rs count: 24, total lines: 18931
+
+
+File                                           Lines  Bytes LastWrite          
+----                                           -----  ----- ---------          
+src\app.rs                                      8467 391653 2026-11-16 23:01:27
+src\lib.rs                                        10    198 2026-11-11 20:34:30
+src\main.rs                                       96   3477 2026-11-16 17:58:51
+src\ai\mod.rs                                    117   4213 2026-11-13 11:35:17
+src\collectors\mod.rs                           1083  48194 2026-11-16 21:45:10
+src\diagnostics\crash_log.rs                     158   5197 2026-11-16 18:13:06
+src\diagnostics\deep_scan.rs                     257  10608 2026-11-13 13:40:14
+src\diagnostics\game_perf.rs                    8649 343399 2026-11-16 23:02:22
+src\diagnostics\memory_pressure.rs               316  17836 2026-11-12 17:24:07
+src\diagnostics\mod.rs                           498  30076 2026-11-16 19:27:34
+src\diagnostics\stutter.rs                        63   2292 2026-11-12 15:05:11
+src\diagnostics\stutter_evidence.rs             3193 140875 2026-11-16 22:02:14
+src\reports\mod.rs                               719  28335 2026-11-16 19:34:20
+src\settings\mod.rs                              372  14478 2026-11-15 21:36:41
+src\storage\blackbox.rs                          178   6432 2026-11-12 16:42:37
+src\storage\game_sessions.rs                    3521 147160 2026-11-16 22:07:23
+src\storage\mod.rs                               136   4714 2026-11-15 19:56:48
+src\ui\charts.rs                                 187   6812 2026-11-14 17:46:17
+src\ui\i18n.rs                                   466  14702 2026-11-13 12:27:32
+src\ui\locale_catalog.rs                         747  58742 2026-11-14 14:28:32
+src\ui\mod.rs                                    330  14645 2026-11-16 21:57:15
+src\ui\rtl.rs                                   2241  82908 2026-11-16 18:13:07
+src\ui\screens_game.rs                         10713 456413 2026-11-16 23:06:24
+src\ui\screens_game_history.rs                  2997 123997 2026-11-16 22:02:15
+src\ui\spike_explorer.rs                        1231  53397 2026-11-16 22:23:53
+src\ui\theme.rs                                  175   6767 2026-11-15 14:28:35
+src\windows\classify.rs                          692  25598 2026-11-14 11:40:48
+src\windows\credentials.rs                       114   3283 2026-11-12 15:05:11
+src\windows\disk_latency.rs                      252   8314 2026-11-16 22:02:15
+src\windows\dxgi.rs                               36   1464 2026-11-12 15:07:30
+src\windows\mod.rs                               753  27816 2026-11-16 21:44:33
+src\windows\startup_tray.rs                      181   5579 2026-11-13 11:38:28
+src\windows\storage_io.rs                        343  11668 2026-11-15 13:23:35
+tests\accuracy_consistency_v612_test.rs         1111  38719 2026-11-16 14:16:14
+tests\ai_endpoint_test.rs                         25    809 2026-11-12 15:05:11
+tests\arabic_bidi_test.rs                         25   1022 2026-11-12 16:08:50
+tests\arabic_compare_flow_v6132_test.rs          948  34636 2026-11-16 18:13:07
+tests\arabic_translation_coverage_test.rs        194   7068 2026-11-13 14:13:38
+tests\blackbox_test.rs                           255  10287 2026-11-12 18:29:58
+tests\chart_integrity_test.rs                    261  10352 2026-11-12 18:32:02
+tests\comparison_recovery_v6131_test.rs          915  31869 2026-11-16 16:44:14
+tests\cpu_normalization_test.rs                   79   2397 2026-11-12 17:22:50
+tests\diagnostics_test.rs                        336  12921 2026-11-13 11:19:29
+tests\event_classification_test.rs               299   9199 2026-11-14 11:40:37
+tests\event_parser_test.rs                        41   1664 2026-11-12 15:05:11
+tests\game_perf_v6_test.rs                      5894 221678 2026-11-16 14:51:31
+tests\game_session_history_v610_test.rs         1132  38423 2026-11-16 16:24:17
+tests\hardware_telemetry_and_benchmark_test.rs   204   8092 2026-11-12 15:17:17
+tests\localization_bidi_v6_test.rs               885  35621 2026-11-14 23:52:15
+tests\memory_pressure_test.rs                    221   7826 2026-11-13 12:06:51
+tests\safety_audit_v5_test.rs                    267   9468 2026-11-13 11:39:34
+tests\smart_auto_monitoring_v611_test.rs        1267  43980 2026-11-15 21:52:40
+tests\smart_auto_v6141_test.rs                  1037  36424 2026-11-16 23:09:32
+tests\stutter_evidence_v614_test.rs             2529  84537 2026-11-16 22:10:54
+tests\stutter_test.rs                             24    929 2026-11-12 15:05:11
+tests\tab_titles_test.rs                          13    433 2026-11-12 16:10:03
+tests\ux_intelligence_v613_test.rs               969  33723 2026-11-16 16:24:19
+
+
+

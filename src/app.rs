@@ -1,0 +1,8541 @@
+use crate::collectors::{
+    spawn_collector_worker, CollectorChannels, CollectorCommand, GpuTelemetry,
+    ProcessLeakAssessment, ProcessTelemetry, SelfResourceMetrics, TelemetryFrame,
+    TrackedGameIdentity,
+};
+use crate::diagnostics::deep_scan::DeepScanReport;
+use crate::diagnostics::game_perf::{
+    correlate_episodes_with_telemetry_and_events, correlate_spikes_with_telemetry,
+    diagnose_game_session_with_meta, summarize_frames_with_thresholds, AnalysisScope,
+    FocusTimeline, FrameCaptureStatus, FrameSample, FrameSpikeThresholds, GameFocusState,
+    GameSession, GameplaySegmentWindow, LiveCaptureState, DEFAULT_GAMEPLAY_TRANSITION_COOLDOWN_S,
+};
+use crate::diagnostics::{analyze_system_state, DiagnosticFinding};
+use crate::reports::{
+    export_csv_telemetry, export_game_performance_report_scoped, export_html_report_localized,
+    export_json_report_with_game,
+};
+use crate::settings::{AppSettings, Language, PerformanceMode, UiViewMode};
+use crate::storage::blackbox::RecoveredSample;
+use crate::storage::game_sessions::{
+    default_game_sessions_dir, CleanupTrigger, GameSessionStore, RetentionPolicy,
+    SavedGameSessionRecord, SavedSessionDetailLevel, SavedSessionStatus, SessionTriggerKind,
+};
+use crate::storage::TelemetryStore;
+use crate::ui::charts::{
+    compute_synchronized_time_bounds, detect_time_gaps, extract_segments, filter_frames_by_window,
+    format_local_datetime, format_local_timestamp,
+};
+use crate::ui::i18n::tr_logical;
+use crate::ui::locale_catalog::{
+    event_kind_label, event_summary_localized, evidence_status_badge, leak_assessment_text,
+    sensor_status_text, TextKey,
+};
+use crate::ui::rtl;
+use crate::ui::screens_game::{
+    render_game_detective_screen_with_store, EpisodeFilterMode, EpisodeSortField,
+    GameDetectiveState, GameSubPage,
+};
+use crate::ui::theme::{
+    card_frame, responsive_cols, section_spacer, sidebar_width_mode, subcard_frame, ButtonVariant,
+    Palette, SeverityTone,
+};
+use crate::ui::{ScreenTab, SidebarGroup};
+use crate::windows::classify::{group_bursts, EventKind};
+use crate::windows::{
+    HardwareInventory, SensorAvailability, SourcedMetric, SystemMemoryDetails,
+    WindowsEventQueryMetadata, WindowsSystemEvent,
+};
+use crossbeam_channel::{Receiver, Sender};
+use egui::{Align, Color32, Layout, RichText, ScrollArea, Ui};
+use egui_plot::{Line, Plot, PlotPoints, Polygon, VLine};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_IN_MEMORY_FRAMES: usize = 900; // Bounded ring buffer (30 mins at 2s interval)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RamSortCol {
+    Pid,
+    Name,
+    WorkingSet,
+    PrivateCommit,
+    GrowthRate,
+    R2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcSortCol {
+    Pid,
+    Name,
+    Cpu,
+    WorkingSet,
+    PrivateBytes,
+    DiskRead,
+    DiskWrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventSeverityFilter {
+    All,
+    CriticalError,
+    Warning,
+    Information,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveChartTimeRange {
+    OneMinute,
+    FiveMinutes,
+    FifteenMinutes,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistTimeRange {
+    FifteenMinutes,
+    OneHour,
+    SixHours,
+    TwentyFourHours,
+    All,
+}
+
+pub struct PcDetectiveApp {
+    settings: AppSettings,
+    last_saved_settings: AppSettings,
+    active_tab: ScreenTab,
+    channels: CollectorChannels,
+    store: Arc<TelemetryStore>,
+    startup_duration: Duration,
+    history: VecDeque<TelemetryFrame>,
+    events: Vec<WindowsSystemEvent>,
+    inventory: Option<HardwareInventory>,
+    findings: Vec<DiagnosticFinding>,
+    process_search: String,
+    status_banner: String,
+    ai_prompt: String,
+    api_key_editor: String,
+    ai_response: String,
+    ai_result: Option<Receiver<Result<String, String>>>,
+    ai_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    deep_scan_report: Option<DeepScanReport>,
+    recovered_blackbox: Vec<RecoveredSample>,
+    tray: Option<crate::windows::startup_tray::SystemTray>,
+    force_exit: bool,
+    pending_autostart_confirm: Option<bool>,
+
+    // V4.0 State
+    selected_incident_id: Option<String>,
+    selected_event_record_id: Option<u64>,
+
+    // Live Chart State
+    live_range: LiveChartTimeRange,
+    live_auto_scroll: bool,
+    live_show_cpu: bool,
+    live_show_ram: bool,
+    live_show_gpu: bool,
+    live_show_disk: bool,
+
+    // Historical Chart State
+    hist_range: HistTimeRange,
+    hist_show_cpu: bool,
+    hist_show_gpu: bool,
+    hist_show_ram: bool,
+    hist_show_commit: bool,
+    hist_show_storage: bool,
+
+    // Filtering & Sorting
+    event_severity_filter: EventSeverityFilter,
+    event_channel_filter: String,
+    event_search: String,
+    event_group_bursts: bool,
+
+    ram_sort_col: RamSortCol,
+    ram_sort_desc: bool,
+    proc_sort_col: ProcSortCol,
+    proc_sort_desc: bool,
+
+    // V6.0 / V6.1 State
+    game_detective: GameDetectiveState,
+    ephemeral_lang_override: bool,
+    headless_test_mode: bool,
+    crash_search: String,
+    event_sort_desc: bool,
+    event_page: usize,
+    gpu_show_util: bool,
+    gpu_show_temp: bool,
+    gpu_show_vram: bool,
+    event_query_meta: Option<WindowsEventQueryMetadata>,
+    screenshot_requested: bool,
+    live_samples_received: usize,
+    // V6.10 Persistent Game Session History & Storage Management
+    session_store: GameSessionStore,
+    settings_confirm_delete_all_unpinned: bool,
+    settings_cleanup_feedback: Option<(String, bool)>,
+    settings_recovery_warning: Option<(String, String)>,
+    last_periodic_retention_ms: i64,
+    disk_latency_history: VecDeque<crate::windows::disk_latency::DiskLatencySample>,
+}
+
+fn parse_cli_or_env_tab() -> Option<ScreenTab> {
+    let args: Vec<String> = std::env::args().collect();
+    let val = args
+        .windows(2)
+        .find(|w| w[0] == "--tab")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("PCDX_INITIAL_TAB").ok());
+    let num = val?.trim().parse::<usize>().ok()?;
+    ScreenTab::all().get(num.saturating_sub(1)).copied()
+}
+
+fn parse_cli_or_env_lang() -> Option<Language> {
+    let args: Vec<String> = std::env::args().collect();
+    let val = args
+        .windows(2)
+        .find(|w| w[0] == "--lang")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("PCDX_INITIAL_LANG").ok())?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "ar" | "arabic" => Some(Language::Arabic),
+        "en" | "english" => Some(Language::English),
+        _ => None,
+    }
+}
+
+fn parse_cli_or_env_view_mode() -> Option<UiViewMode> {
+    let args: Vec<String> = std::env::args().collect();
+    let val = args
+        .windows(2)
+        .find(|w| w[0] == "--view-mode")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("PCDX_VIEW_MODE").ok())?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "simple" | "beginner" | "basic" => Some(UiViewMode::Simple),
+        "advanced" | "expert" | "forensic" => Some(UiViewMode::Advanced),
+        _ => None,
+    }
+}
+
+fn parse_cli_or_env_game_subpage() -> Option<GameSubPage> {
+    let args: Vec<String> = std::env::args().collect();
+    let val = args
+        .windows(2)
+        .find(|w| w[0] == "--game-subpage")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("PCDX_GAME_SUBPAGE").ok())?;
+    GameSubPage::from_arg(&val)
+}
+
+fn parse_cli_or_env_sidebar_compact() -> Option<bool> {
+    if std::env::args().any(|a| a == "--compact-sidebar") {
+        return Some(true);
+    }
+    let val = std::env::var("PCDX_SIDEBAR_COMPACT").ok()?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "compact" => Some(true),
+        "0" | "false" | "no" | "expanded" => Some(false),
+        _ => None,
+    }
+}
+
+impl PcDetectiveApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        store: Arc<TelemetryStore>,
+        startup_duration: Duration,
+    ) -> Self {
+        Self::new_with_options(cc, store, startup_duration, false)
+    }
+
+    pub fn new_with_options(
+        _cc: &eframe::CreationContext<'_>,
+        store: Arc<TelemetryStore>,
+        startup_duration: Duration,
+        cli_safe_mode: bool,
+    ) -> Self {
+        let settings_report = AppSettings::load_from_disk_with_report();
+        let settings_recovery_warning = match (
+            settings_report.warning_en.clone(),
+            settings_report.warning_ar.clone(),
+        ) {
+            (Some(en), Some(ar)) => Some((en, ar)),
+            (Some(en), None) => Some((en.clone(), en)),
+            _ => None,
+        };
+        let mut settings = settings_report.settings;
+        settings.runtime_safe_mode_override = cli_safe_mode;
+        let last_saved_settings = settings.clone();
+        let lang_override = parse_cli_or_env_lang();
+        if let Some(l) = lang_override {
+            settings.language = l;
+        }
+        let view_override = parse_cli_or_env_view_mode();
+        if let Some(v) = view_override {
+            settings.view_mode = v;
+        }
+        if let Some(compact) = parse_cli_or_env_sidebar_compact() {
+            settings.sidebar_compact = compact;
+        }
+        let subpage_override = parse_cli_or_env_game_subpage();
+        let persisted = store.load_recent_frames(180);
+        let mut history = VecDeque::with_capacity(MAX_IN_MEMORY_FRAMES);
+        for f in persisted {
+            history.push_back(f);
+        }
+
+        let recovered_blackbox = crate::storage::blackbox::BlackBox::open(
+            &crate::settings::app_data_directory().join("blackbox_flight.ring"),
+        )
+        .map(|b| b.recover_unclean(600))
+        .unwrap_or_default();
+        if !recovered_blackbox.is_empty() {
+            let _ = store.append_recovered_blackbox(&recovered_blackbox);
+        }
+        let channels = spawn_collector_worker(settings.clone(), store.clone());
+        let tray = if settings.effective_safe_mode() {
+            None
+        } else {
+            crate::windows::startup_tray::create_tray().ok()
+        };
+        let status_banner = if settings.effective_safe_mode() {
+            TextKey::SafeModeBanner
+                .logical(settings.language)
+                .to_owned()
+        } else {
+            TextKey::ReadyBanner.logical(settings.language).to_owned()
+        };
+
+        let now_init_ms = chrono::Utc::now().timestamp_millis();
+        let init_policy = RetentionPolicy::from_settings(&settings);
+        let sessions_dir = default_game_sessions_dir();
+        let session_store = GameSessionStore::open(&sessions_dir, init_policy, now_init_ms)
+            .unwrap_or_else(|_| {
+                let fallback_dir =
+                    std::env::temp_dir().join("pc_detective_x_game_sessions_fallback");
+                GameSessionStore::open(fallback_dir, init_policy, now_init_ms)
+                    .expect("open fallback game session store")
+            });
+
+        let mut app = Self {
+            last_saved_settings,
+            settings,
+            active_tab: parse_cli_or_env_tab().unwrap_or(ScreenTab::CommandCenter),
+            channels,
+            store,
+            startup_duration,
+            history,
+            events: Vec::new(),
+            inventory: None,
+            findings: Vec::new(),
+            process_search: String::new(),
+            status_banner,
+            ai_prompt: String::new(),
+            api_key_editor: String::new(),
+            ai_response: String::new(),
+            ai_result: None,
+            ai_cancel: None,
+            deep_scan_report: None,
+            recovered_blackbox,
+            tray,
+            force_exit: false,
+            pending_autostart_confirm: None,
+
+            selected_incident_id: None,
+            selected_event_record_id: None,
+
+            live_range: LiveChartTimeRange::FiveMinutes,
+            live_auto_scroll: true,
+            live_show_cpu: true,
+            live_show_ram: true,
+            live_show_gpu: true,
+            live_show_disk: false,
+
+            hist_range: HistTimeRange::OneHour,
+            hist_show_cpu: true,
+            hist_show_gpu: true,
+            hist_show_ram: true,
+            hist_show_commit: true,
+            hist_show_storage: true,
+
+            event_severity_filter: EventSeverityFilter::All,
+            event_channel_filter: "All".into(),
+            event_search: String::new(),
+            event_group_bursts: false,
+
+            ram_sort_col: RamSortCol::WorkingSet,
+            ram_sort_desc: true,
+            proc_sort_col: ProcSortCol::WorkingSet,
+            proc_sort_desc: true,
+
+            game_detective: GameDetectiveState::default(),
+            ephemeral_lang_override: lang_override.is_some() || view_override.is_some(),
+            headless_test_mode: false,
+            crash_search: String::new(),
+            event_sort_desc: true,
+            event_page: 0,
+            gpu_show_util: true,
+            gpu_show_temp: true,
+            gpu_show_vram: true,
+            event_query_meta: None,
+            screenshot_requested: false,
+            live_samples_received: 0,
+            session_store,
+            settings_confirm_delete_all_unpinned: false,
+            settings_cleanup_feedback: None,
+            settings_recovery_warning,
+            last_periodic_retention_ms: now_init_ms,
+            disk_latency_history: VecDeque::with_capacity(900),
+        };
+        app.apply_tab15_demo_mode_if_requested();
+        app.apply_v610_demo_session_history_if_requested();
+        if std::env::var("PCDX_DEMO_SMART_AUTO").ok().as_deref() == Some("1") {
+            app.settings.smart_auto_capture_enabled = true;
+            app.settings.smart_auto_save_lightweight_normal = true;
+            let now_demo_ms = chrono::Utc::now().timestamp_millis();
+            if let Some(ref sess) = app.game_detective.active_session {
+                let id = sess.identity.clone();
+                app.game_detective.smart_auto.active_run_is_auto = true;
+                app.game_detective.smart_auto.anomaly_detected_current = true;
+                app.game_detective.smart_auto.detected_game =
+                    crate::diagnostics::game_perf::detect_supported_game_candidate(
+                        &[crate::collectors::ProcessTelemetry {
+                            pid: id.pid,
+                            name: id.name.clone(),
+                            start_time_secs: id.start_time_secs,
+                            exe_path: id.exe_path.clone(),
+                            cpu_pct: 42.0,
+                            working_set_mb: 6400,
+                            private_bytes_mb: SourcedMetric::available(6400, "Win32"),
+                            disk_read_kbps: 200,
+                            disk_write_kbps: 20,
+                            growth_rate_mb_per_min: 0.0,
+                            r_squared: 0.0,
+                            sample_count: 5,
+                            observation_duration_mins: 0.5,
+                            leak_assessment: ProcessLeakAssessment::Stable,
+                        }],
+                        std::process::id(),
+                        Some(id.pid),
+                    );
+                app.game_detective.smart_auto.mark_run_finalized(
+                    &id,
+                    "demo_smart_auto_saved",
+                    now_demo_ms,
+                    true,
+                    true,
+                );
+            } else {
+                app.game_detective.smart_auto.last_saved_notice =
+                    Some(crate::diagnostics::game_perf::SmartSavedNotice {
+                        session_id: "demo_smart_auto_saved".to_owned(),
+                        game_name: "Cyberpunk2077.exe".to_owned(),
+                        saved_at_unix_ms: now_demo_ms,
+                        is_full_diagnostic: false,
+                        had_anomaly_or_crash: false,
+                    });
+            }
+        }
+        if let Some(sub) = subpage_override {
+            app.game_detective.active_subpage = sub;
+        }
+        app
+    }
+
+    /// Populates synthetic deterministic V6.4 Tab 15 telemetry + PresentMon samples ONLY when
+    /// explicitly launched with `PCDX_DEMO_TAB15=en` or `ar` for UI/layout screenshot verification.
+    fn apply_tab15_demo_mode_if_requested(&mut self) {
+        let Ok(mode) = std::env::var("PCDX_DEMO_TAB15") else {
+            return;
+        };
+        let lang = match mode.trim().to_ascii_lowercase().as_str() {
+            "ar" | "arabic" => Language::Arabic,
+            "en" | "english" => Language::English,
+            _ => return,
+        };
+        if let Ok(ep_str) = std::env::var("PCDX_DEMO_EPISODES") {
+            if let Ok(ep_count) = ep_str.trim().parse::<usize>() {
+                self.apply_tab15_synthetic_episodes_for_test(lang, ep_count);
+            } else {
+                self.apply_tab15_demo_mode(lang);
+            }
+        } else {
+            self.apply_tab15_demo_mode(lang);
+        }
+        if let Some(sub) = parse_cli_or_env_game_subpage() {
+            self.game_detective.active_subpage = sub;
+        }
+        if std::env::var("PCDX_DEMO_EXPAND").ok().as_deref() == Some("1") {
+            self.game_detective.stutter_table_expanded = true;
+        }
+        if std::env::var("PCDX_DEMO_SHOW_ALL").ok().as_deref() == Some("1") {
+            self.game_detective.stutter_show_all = true;
+        }
+        if let Ok(sort_v) = std::env::var("PCDX_DEMO_SORT") {
+            self.game_detective.episode_sort = match sort_v.trim().to_ascii_lowercase().as_str() {
+                "newest" => EpisodeSortField::NewestFirst,
+                "worst" | "worst_ms" => EpisodeSortField::WorstFrameTime,
+                "drop" | "largest_drop" => EpisodeSortField::LargestFpsDrop,
+                "severity" => EpisodeSortField::Severity,
+                _ => EpisodeSortField::OldestFirst,
+            };
+        }
+        if let Ok(filter_v) = std::env::var("PCDX_DEMO_FILTER") {
+            self.game_detective.episode_filter = match filter_v.trim().to_ascii_lowercase().as_str()
+            {
+                "severe" => EpisodeFilterMode::Severe,
+                "high" => EpisodeFilterMode::High,
+                "focused" => EpisodeFilterMode::ConfirmedFocused,
+                "transition" | "bg" => EpisodeFilterMode::TransitionOrBackground,
+                _ => EpisodeFilterMode::All,
+            };
+        }
+        if let Ok(sel_str) = std::env::var("PCDX_DEMO_SELECT_IDX") {
+            if let Ok(sel_idx) = sel_str.trim().parse::<usize>() {
+                self.game_detective.selected_episode_idx = Some(sel_idx);
+                self.game_detective.selected_episode_id = None;
+            }
+        }
+    }
+
+    pub fn apply_tab15_demo_mode(&mut self, lang: Language) {
+        self.settings.language = lang;
+        self.settings.presentmon_live_capture_enabled = true;
+        self.active_tab = ScreenTab::GamePerformanceDetective;
+        self.ephemeral_lang_override = true;
+        self.live_samples_received = self.live_samples_received.max(1);
+
+        let base_ms = chrono::Utc::now().timestamp_millis() - 32_000;
+        let identity = TrackedGameIdentity {
+            pid: 18420,
+            name: "cod.exe".to_owned(),
+            start_time_secs: 1_760_000_123,
+            exe_path: r"C:\Program Files (x86)\Call of Duty\cod.exe".to_owned(),
+        };
+        self.history.clear();
+        for sec in 0..=30i64 {
+            let ts = base_ms + sec * 1000;
+            let in_stutter = (14..=16).contains(&sec);
+            let cpu = if in_stutter { 82.0 } else { 54.0 };
+            let gpu_u = if in_stutter { 97 } else { 88 };
+            let ram_in_use = if in_stutter { 27_900 } else { 22_400 };
+            let chrome_ws = if in_stutter { 3420 } else { 1450 };
+            let disk_r = if in_stutter { 185.0 } else { 12.0 };
+            self.history.push_back(TelemetryFrame {
+                timestamp_unix_ms: ts,
+                uptime_secs: 3600 + sec as u64,
+                cpu_total_pct: cpu,
+                cpu_per_core_pct: vec![cpu; 8],
+                cpu_frequency_mhz: 4850,
+                cpu_temp_c: SourcedMetric::unavailable(
+                    SensorAvailability::KernelDriverRequired,
+                    "Demo read-only",
+                ),
+                gpu: GpuTelemetry {
+                    model_name: "NVIDIA GeForce RTX 4070 Ti".to_owned(),
+                    utilization_pct: SourcedMetric::available(gpu_u, "NVML"),
+                    temperature_c: SourcedMetric::available(
+                        if in_stutter { 74 } else { 69 },
+                        "NVML",
+                    ),
+                    vram_used_mb: SourcedMetric::available(6840, "DXGI"),
+                    dxgi_process_vram_mb: SourcedMetric::available(5920, "DXGI"),
+                    vram_total_mb: SourcedMetric::available(12288, "DXGI"),
+                    power_draw_w: SourcedMetric::available(235.0, "NVML"),
+                    core_clock_mhz: SourcedMetric::available(
+                        if in_stutter { 2145 } else { 2640 },
+                        "NVML",
+                    ),
+                },
+                memory: SystemMemoryDetails {
+                    total_physical_mb: 32768,
+                    available_physical_mb: 32768_u64.saturating_sub(ram_in_use),
+                    in_use_physical_mb: ram_in_use,
+                    commit_total_mb: SourcedMetric::available(29500, "GlobalMemoryStatusEx"),
+                    commit_limit_mb: SourcedMetric::available(40960, "GlobalMemoryStatusEx"),
+                    standby_cached_mb: SourcedMetric::available(3100, "Win32"),
+                    page_faults_per_sec: SourcedMetric::unavailable(
+                        SensorAvailability::UnsupportedByHardware,
+                        "N/A",
+                    ),
+                },
+                disk_total_read_mbps: disk_r,
+                disk_total_write_mbps: 4.5,
+                top_processes: vec![
+                    ProcessTelemetry {
+                        pid: identity.pid,
+                        name: identity.name.clone(),
+                        start_time_secs: identity.start_time_secs,
+                        exe_path: identity.exe_path.clone(),
+                        cpu_pct: if in_stutter { 46.0 } else { 32.0 },
+                        working_set_mb: 9850,
+                        private_bytes_mb: SourcedMetric::available(11200, "Win32"),
+                        disk_read_kbps: if in_stutter { 90_000 } else { 1_200 },
+                        disk_write_kbps: 120,
+                        growth_rate_mb_per_min: 0.4,
+                        r_squared: 0.12,
+                        sample_count: 30,
+                        observation_duration_mins: 0.5,
+                        leak_assessment: ProcessLeakAssessment::Stable,
+                    },
+                    ProcessTelemetry {
+                        pid: 9120,
+                        name: "chrome.exe".to_owned(),
+                        start_time_secs: 1_760_000_005,
+                        exe_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+                            .to_owned(),
+                        cpu_pct: 6.5,
+                        working_set_mb: chrome_ws,
+                        private_bytes_mb: SourcedMetric::available(chrome_ws + 200, "Win32"),
+                        disk_read_kbps: 800,
+                        disk_write_kbps: 150,
+                        growth_rate_mb_per_min: 1.5,
+                        r_squared: 0.3,
+                        sample_count: 30,
+                        observation_duration_mins: 0.5,
+                        leak_assessment: ProcessLeakAssessment::Stable,
+                    },
+                ],
+                storage_health: Vec::new(),
+                self_overhead: SelfResourceMetrics {
+                    app_cpu_pct: 0.2,
+                    app_working_set_mb: 72.0,
+                    app_private_mb: 58.0,
+                    db_size_kb: 256,
+                    db_writes_total: 30,
+                    collection_duration_us: 650,
+                    blackbox_records_total: 30,
+                    blackbox_session_records: 30,
+                    blackbox_session_start_ms: base_ms,
+                    blackbox_last_sample_ms: ts,
+                },
+            });
+        }
+
+        let mut samples = Vec::new();
+        let mut t = 0.0_f64;
+        // 3s background/lobby @ ~30 FPS (33.33 ms)
+        while t < 3.0 {
+            samples.push(FrameSample {
+                time_s: t,
+                frame_time_ms: 33.33,
+                fps: 30.0,
+                display_latency_ms: Some(26.0),
+                gpu_active_ms: Some(12.0),
+                dropped: Some(false),
+                application: identity.name.clone(),
+                process_id: Some(identity.pid),
+                present_mode: Some("Hardware: Independent Flip".to_owned()),
+                swap_chain_address: Some("0x7FF9A100".to_owned()),
+                displayed_time_ms: Some(33.33),
+                focus_state: GameFocusState::Background,
+            });
+            t += 0.03333;
+        }
+        // Alt-tab transition burst inside [3.0 .. 4.5s] (excluded from Focused Gameplay!)
+        for k in 0..10 {
+            let ft = if k < 3 { 85.0 } else { 11.0 };
+            samples.push(FrameSample {
+                time_s: t,
+                frame_time_ms: ft,
+                fps: 1000.0 / ft,
+                display_latency_ms: Some(ft),
+                gpu_active_ms: Some(5.0),
+                dropped: Some(k == 0),
+                application: identity.name.clone(),
+                process_id: Some(identity.pid),
+                present_mode: Some("Hardware: Independent Flip".to_owned()),
+                swap_chain_address: Some("0x7FF9A100".to_owned()),
+                displayed_time_ms: Some(ft),
+                focus_state: GameFocusState::TransitionCooldown,
+            });
+            t += ft / 1000.0;
+        }
+        // Gameplay [4.5s .. 26.0s] @ ~155 FPS (6.45 ms) with one clustered episode at ~14.2s
+        let mut ep_done = false;
+        while t < 26.0 {
+            if !ep_done && t >= 14.2 {
+                ep_done = true;
+                for ft in [48.5, 56.2, 41.0, 29.5] {
+                    samples.push(FrameSample {
+                        time_s: t,
+                        frame_time_ms: ft,
+                        fps: 1000.0 / ft,
+                        display_latency_ms: Some(ft + 4.0),
+                        gpu_active_ms: Some(18.0),
+                        dropped: Some(false),
+                        application: identity.name.clone(),
+                        process_id: Some(identity.pid),
+                        present_mode: Some("Hardware: Independent Flip".to_owned()),
+                        swap_chain_address: Some("0x7FF9A100".to_owned()),
+                        displayed_time_ms: Some(ft),
+                        focus_state: GameFocusState::Foreground,
+                    });
+                    t += ft / 1000.0;
+                }
+            }
+            let ft = 6.45;
+            samples.push(FrameSample {
+                time_s: t,
+                frame_time_ms: ft,
+                fps: 1000.0 / ft,
+                display_latency_ms: Some(8.2),
+                gpu_active_ms: Some(4.9),
+                dropped: Some(false),
+                application: identity.name.clone(),
+                process_id: Some(identity.pid),
+                present_mode: Some("Hardware: Independent Flip".to_owned()),
+                swap_chain_address: Some("0x7FF9A100".to_owned()),
+                displayed_time_ms: Some(6.45),
+                focus_state: GameFocusState::Foreground,
+            });
+            t += ft / 1000.0;
+        }
+
+        let thresholds = FrameSpikeThresholds::from(&self.settings);
+        let full_summary = summarize_frames_with_thresholds(&samples, true, thresholds);
+        let mut focus_tl = FocusTimeline::new_for_identity(
+            identity.clone(),
+            self.settings.sanitized_focus_transition_cooldown_s(),
+        );
+        focus_tl.set_capture_anchor_unix_ms(base_ms);
+        focus_tl.record_relative_transition(0.0, GameFocusState::Background, Some(0));
+        focus_tl.record_relative_transition(3.0, GameFocusState::Foreground, Some(identity.pid));
+        focus_tl.annotate_samples(&mut samples);
+
+        self.game_detective.selected_candidate = Some(identity.clone());
+        self.game_detective.active_session = Some(GameSession::start(identity, base_ms));
+        self.game_detective.live_capture_started_unix_ms = Some(base_ms);
+        self.game_detective.live_has_dropped_column = true;
+        self.game_detective.demo_foreground_focused = Some(true);
+        self.game_detective.focus_timeline = focus_tl;
+        self.game_detective.analysis_scope = AnalysisScope::FocusedGameplay;
+        self.game_detective.gameplay_segment = Some(GameplaySegmentWindow {
+            start_time_s: 3.0,
+            end_time_s: Some(26.0),
+            transition_cooldown_s: DEFAULT_GAMEPLAY_TRANSITION_COOLDOWN_S,
+            active: true,
+        });
+        self.game_detective.frame_capture = FrameCaptureStatus::Available {
+            source_name: "PresentMon 2.6.0 — Demo Stream (cod.exe)".to_owned(),
+            samples,
+            summary: Box::new(full_summary),
+            has_dropped_column: true,
+        };
+        self.game_detective.last_applied_thresholds = Some(thresholds);
+        self.game_detective
+            .recompute_gameplay_summary(thresholds, None);
+        self.game_detective.selected_episode_idx = Some(0);
+        self.game_detective.selected_episode_id = None;
+        self.game_detective.sync_provider_state(&self.settings);
+        self.game_detective.live_capture_state = LiveCaptureState::Ready;
+    }
+
+    /// Populates realistic persisted demo sessions ONLY when `PCDX_DEMO_SESSION_HISTORY=1`
+    /// is explicitly set (used for visual screenshot verification under an isolated `PCDX_DATA_DIR`).
+    fn apply_v610_demo_session_history_if_requested(&mut self) {
+        if std::env::var("PCDX_DEMO_SESSION_HISTORY")
+            .ok()
+            .is_none_or(|v| v != "1")
+        {
+            return;
+        }
+        let open_archive = std::env::var("PCDX_OPEN_DEMO_ARCHIVE")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let keep_demo_tab15 = std::env::var("PCDX_DEMO_TAB15")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let saved_lang = self.settings.language;
+        let saved_view = self.settings.view_mode;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let policy = RetentionPolicy::from_settings(&self.settings);
+
+        let build_demo = |app: &mut Self,
+                          game_exe: &str,
+                          pid: u32,
+                          start_offset_ms: i64,
+                          ep_count: usize,
+                          fps_bias: f64,
+                          pinned: bool,
+                          status: SavedSessionStatus|
+         -> Option<SavedGameSessionRecord> {
+            app.apply_tab15_synthetic_episodes_for_test(saved_lang, ep_count);
+            if let Some(ref mut sess) = app.game_detective.active_session {
+                sess.identity.name = game_exe.to_owned();
+                sess.identity.pid = pid;
+                sess.session_start_unix_ms = now_ms - start_offset_ms;
+                sess.ended_at_unix_ms = Some((now_ms - start_offset_ms) + 210_000);
+                sess.is_active = false;
+            }
+            if let FrameCaptureStatus::Available {
+                ref mut source_name,
+                ref mut samples,
+                ref mut summary,
+                ..
+            } = app.game_detective.frame_capture
+            {
+                *source_name = format!("PresentMon 2.6.0 — {game_exe}");
+                if (fps_bias - 1.0).abs() > 1e-3 {
+                    for s in samples.iter_mut() {
+                        s.frame_time_ms = (s.frame_time_ms / fps_bias).clamp(2.5, 450.0);
+                    }
+                    let thresholds = FrameSpikeThresholds::from(&app.settings);
+                    **summary = summarize_frames_with_thresholds(samples, true, thresholds);
+                    app.game_detective
+                        .recompute_gameplay_summary(thresholds, None);
+                }
+            }
+            app.game_detective.active_persist_session_id = None;
+            let hist_vec: Vec<TelemetryFrame> = app.history.iter().cloned().collect();
+            let mut rec = app.game_detective.build_persist_record(
+                status,
+                (now_ms - start_offset_ms) + 210_000,
+                &hist_vec,
+                &[],
+                None,
+                pinned,
+                pinned.then_some(now_ms - start_offset_ms + 220_000),
+            )?;
+            if status == SavedSessionStatus::Interrupted {
+                rec.summary.capture_limitations.push(
+                    "Application exited unexpectedly while recording; recovered on startup."
+                        .to_owned(),
+                );
+            }
+            Some(rec)
+        };
+
+        let rec_latest = build_demo(
+            self,
+            "cod.exe",
+            14820,
+            2 * 3_600_000,
+            18,
+            1.14,
+            true,
+            SavedSessionStatus::Completed,
+        );
+        let rec_baseline = build_demo(
+            self,
+            "cod.exe",
+            9844,
+            9 * 3_600_000,
+            7,
+            0.94,
+            false,
+            SavedSessionStatus::Completed,
+        );
+        let rec_interrupted = build_demo(
+            self,
+            "eldenring.exe",
+            11410,
+            22 * 3_600_000,
+            4,
+            0.78,
+            false,
+            SavedSessionStatus::Interrupted,
+        );
+
+        let compare_v613_ref = std::env::var("PCDX_DEMO_COMPARE_MISMATCH")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let mut recs: Vec<SavedGameSessionRecord> = [rec_latest, rec_baseline, rec_interrupted]
+            .into_iter()
+            .flatten()
+            .collect();
+        if compare_v613_ref && recs.len() >= 2 {
+            // Shape Session B (recs[0]) vs Session A (recs[1]) into the exact V6.13 reference comparison scenario:
+            // Session A: Avg 191.3, 1% Low 63.2, 0 stutters, 59.5s, GPU 46°C
+            // Session B: Avg 200.6, 1% Low 45.1, 9 stutters, 221.2s, GPU 47°C
+            if let Some(ref mut sb) = recs[0].focused_summary {
+                sb.duration_s = 221.2;
+                sb.frame_count = 44_372;
+                sb.avg_fps = 200.6;
+                sb.low_1_pct_fps = Some(45.1);
+                sb.tail_1_pct_avg_fps = Some(45.1);
+                sb.low_0_1_pct_fps = Some(28.5);
+                sb.tail_0_1_pct_avg_fps = Some(28.5);
+                sb.p99_frame_time_ms = 1000.0 / 45.1;
+                sb.confirmed_focused_stutter_count = 9;
+                sb.stutter_episode_count = 9;
+                sb.worst_frame_time_ms = 94.5;
+            }
+            recs[0].summary.avg_fps = Some(200.6);
+            recs[0].summary.low_1_pct_fps = Some(45.1);
+            recs[0].summary.low_0_1_pct_fps = Some(28.5);
+            recs[0].summary.stutter_count = 9;
+            recs[0].summary.stutters_per_min = Some(9.0 / (221.2 / 60.0));
+            recs[0].summary.duration_ms = 221_200;
+            recs[0].summary.telemetry_agg.sample_count = recs[0].telemetry_frames.len().max(12);
+            recs[0].summary.telemetry_agg.has_gpu_util = true;
+            recs[0].summary.telemetry_agg.has_gpu_temp = true;
+            recs[0].summary.telemetry_agg.gpu_util_avg_pct = Some(98.0);
+            recs[0].summary.telemetry_agg.gpu_temp_max_c = Some(47);
+            for tf in &mut recs[0].telemetry_frames {
+                tf.gpu.utilization_pct.value = Some(98);
+                tf.gpu.temperature_c.value = Some(47);
+            }
+            if let Some(ref mut sa) = recs[1].focused_summary {
+                sa.duration_s = 59.5;
+                sa.frame_count = 11_382;
+                sa.avg_fps = 191.3;
+                sa.low_1_pct_fps = Some(63.2);
+                sa.tail_1_pct_avg_fps = Some(63.2);
+                sa.low_0_1_pct_fps = Some(48.0);
+                sa.tail_0_1_pct_avg_fps = Some(48.0);
+                sa.p99_frame_time_ms = 1000.0 / 63.2;
+                sa.confirmed_focused_stutter_count = 0;
+                sa.stutter_episode_count = 0;
+                sa.worst_frame_time_ms = 21.4;
+            }
+            recs[1].summary.avg_fps = Some(191.3);
+            recs[1].summary.low_1_pct_fps = Some(63.2);
+            recs[1].summary.low_0_1_pct_fps = Some(48.0);
+            recs[1].summary.stutter_count = 0;
+            recs[1].summary.stutters_per_min = Some(0.0);
+            recs[1].summary.duration_ms = 59_500;
+            recs[1].summary.telemetry_agg.sample_count = recs[1].telemetry_frames.len().max(12);
+            recs[1].summary.telemetry_agg.has_gpu_util = true;
+            recs[1].summary.telemetry_agg.has_gpu_temp = true;
+            recs[1].summary.telemetry_agg.gpu_util_avg_pct = Some(96.0);
+            recs[1].summary.telemetry_agg.gpu_temp_max_c = Some(46);
+            for tf in &mut recs[1].telemetry_frames {
+                tf.gpu.utilization_pct.value = Some(96);
+                tf.gpu.temperature_c.value = Some(46);
+            }
+        }
+
+        let mut persisted_ids = Vec::new();
+        for rec in recs {
+            let id = rec.summary.session_id.clone();
+            let _ = self.session_store.upsert_session(rec, policy, now_ms, None);
+            persisted_ids.push(id);
+        }
+
+        // Restore clean live state unless PCDX_DEMO_TAB15=1 requested an active demo stream
+        self.game_detective = GameDetectiveState::default();
+        self.history.clear();
+        if keep_demo_tab15 {
+            self.apply_tab15_demo_mode_if_requested();
+        }
+        self.settings.language = saved_lang;
+        self.settings.view_mode = saved_view;
+
+        if persisted_ids.len() >= 2 {
+            self.game_detective.compare_session_a_id = Some(persisted_ids[1].clone());
+            self.game_detective.compare_session_b_id = Some(persisted_ids[0].clone());
+            self.game_detective.compare_loaded_a = self
+                .session_store
+                .load_session(&persisted_ids[1])
+                .ok()
+                .map(Arc::new);
+            self.game_detective.compare_loaded_b = self
+                .session_store
+                .load_session(&persisted_ids[0])
+                .ok()
+                .map(Arc::new);
+            if let Some(ref rec_a) = self.game_detective.compare_loaded_a {
+                self.game_detective
+                    .session_async_loader
+                    .insert_cached(Arc::clone(rec_a));
+            }
+            if let Some(ref rec_b) = self.game_detective.compare_loaded_b {
+                self.game_detective
+                    .session_async_loader
+                    .insert_cached(Arc::clone(rec_b));
+            }
+            self.game_detective.history_selected_id = Some(persisted_ids[0].clone());
+        }
+        if open_archive {
+            if let Some(id) = persisted_ids.first() {
+                if let Ok(loaded) = self.session_store.load_session(id) {
+                    self.game_detective.open_saved_session_record(loaded);
+                }
+            }
+        }
+    }
+
+    /// Populates a deterministic synthetic Tab 15 dataset with `target_episodes` clustered stutter
+    /// episodes (`0`, `1`, `7`, `18`, `120+`) and aligned hardware telemetry for UI verification.
+    pub fn apply_tab15_synthetic_episodes_for_test(
+        &mut self,
+        lang: Language,
+        target_episodes: usize,
+    ) {
+        self.settings.language = lang;
+        self.settings.presentmon_live_capture_enabled = true;
+        self.active_tab = ScreenTab::GamePerformanceDetective;
+        self.ephemeral_lang_override = true;
+        self.live_samples_received = self.live_samples_received.max(1);
+
+        let stride_s = 2.0_f64;
+        let total_dur_s = if target_episodes == 0 {
+            24.0
+        } else {
+            6.0 + (target_episodes as f64) * stride_s + 6.0
+        };
+        let base_ms = chrono::Utc::now().timestamp_millis() - ((total_dur_s as i64) + 5) * 1000;
+        let identity = TrackedGameIdentity {
+            pid: 18420,
+            name: "cod.exe".to_owned(),
+            start_time_secs: 1_760_000_123,
+            exe_path: r"C:\Program Files (x86)\Call of Duty\cod.exe".to_owned(),
+        };
+
+        let mut samples = Vec::new();
+        let push_sample = |samples: &mut Vec<FrameSample>,
+                           t_s: f64,
+                           ft: f64,
+                           focus: GameFocusState,
+                           dropped: bool| {
+            samples.push(FrameSample {
+                time_s: t_s,
+                frame_time_ms: ft,
+                fps: if ft > 0.0 { 1000.0 / ft } else { 0.0 },
+                display_latency_ms: Some(ft + 2.5),
+                gpu_active_ms: Some((ft * 0.72).min(45.0)),
+                dropped: Some(dropped),
+                application: identity.name.clone(),
+                process_id: Some(identity.pid),
+                present_mode: Some("Hardware: Independent Flip".to_owned()),
+                swap_chain_address: Some("0x7FF9A100".to_owned()),
+                displayed_time_ms: Some(ft),
+                focus_state: focus,
+            });
+        };
+
+        // Initial warmup baseline frames (~0.0 .. 4.0s at ~155 FPS)
+        let mut t = 0.0_f64;
+        while t < 4.0 {
+            push_sample(&mut samples, t, 6.45, GameFocusState::Foreground, false);
+            t += 0.025;
+        }
+
+        let mut ep_centers_s = Vec::with_capacity(target_episodes);
+        for idx in 0..target_episodes {
+            let center_t = 5.0 + (idx as f64) * stride_s;
+            ep_centers_s.push(center_t);
+
+            while t + 0.05 < center_t {
+                push_sample(&mut samples, t, 6.45, GameFocusState::Foreground, false);
+                t += 0.05;
+            }
+            let pattern: &[f64] = match idx % 5 {
+                0 => &[138.0, 94.0, 62.0],
+                1 => &[38.0, 58.0, 44.0, 64.0, 40.0],
+                2 => &[58.4, 43.2, 31.0],
+                3 => &[29.5, 27.8, 26.2],
+                _ => &[175.0 + ((idx % 6) as f64) * 10.0, 76.0],
+            };
+            let mut ep_t = center_t;
+            for (k, &ft) in pattern.iter().enumerate() {
+                push_sample(
+                    &mut samples,
+                    ep_t,
+                    ft,
+                    GameFocusState::Foreground,
+                    k == 0 && idx % 3 == 0,
+                );
+                ep_t += ft / 1000.0;
+            }
+            t = ep_t + 0.02;
+            // Closing baseline frames inside cluster gap so consecutive episodes never merge
+            for _ in 0..14 {
+                push_sample(&mut samples, t, 6.45, GameFocusState::Foreground, false);
+                t += 0.02;
+            }
+        }
+        while t < total_dur_s {
+            push_sample(&mut samples, t, 6.45, GameFocusState::Foreground, false);
+            t += 0.05;
+        }
+
+        // Build bounded aligned telemetry frames matching Before / During / After slices
+        self.history.clear();
+        let total_secs = total_dur_s.ceil() as i64;
+        let step_secs = ((total_secs / 340) + 1).max(1);
+        let mut sec = 0_i64;
+        while sec <= total_secs {
+            let sec_f = sec as f64;
+            let hit_idx = ep_centers_s.iter().position(|&c| (sec_f - c).abs() <= 1.25);
+            let ts = base_ms + sec * 1000;
+            let (cpu, gpu_u, ram_in_use, chrome_ws, disk_r, gpu_clk) = match hit_idx {
+                Some(i) => match i % 4 {
+                    0 => (58.0, 99, 22_800, 1450, 14.0, 2115),
+                    1 => (94.0, 72, 23_100, 1450, 18.0, 2580),
+                    2 => (66.0, 76, 29_900, 4800, 32.0, 2520),
+                    _ => (71.0, 78, 23_400, 1600, 210.0, 2490),
+                },
+                None => (46.0, 74, 21_200, 1300, 8.0, 2640),
+            };
+            self.history.push_back(TelemetryFrame {
+                timestamp_unix_ms: ts,
+                uptime_secs: 3600 + sec as u64,
+                cpu_total_pct: cpu,
+                cpu_per_core_pct: vec![cpu; 8],
+                cpu_frequency_mhz: 4850,
+                cpu_temp_c: SourcedMetric::unavailable(
+                    SensorAvailability::KernelDriverRequired,
+                    "Demo read-only",
+                ),
+                gpu: GpuTelemetry {
+                    model_name: "NVIDIA GeForce RTX 4070 Ti".to_owned(),
+                    utilization_pct: SourcedMetric::available(gpu_u, "NVML"),
+                    temperature_c: SourcedMetric::available(
+                        if hit_idx.is_some() { 76 } else { 67 },
+                        "NVML",
+                    ),
+                    vram_used_mb: SourcedMetric::available(
+                        if hit_idx.is_some_and(|i| i % 4 == 0) {
+                            11_400
+                        } else {
+                            6840
+                        },
+                        "DXGI",
+                    ),
+                    dxgi_process_vram_mb: SourcedMetric::available(5920, "DXGI"),
+                    vram_total_mb: SourcedMetric::available(12288, "DXGI"),
+                    power_draw_w: SourcedMetric::available(
+                        if hit_idx.is_some() { 265.0 } else { 215.0 },
+                        "NVML",
+                    ),
+                    core_clock_mhz: SourcedMetric::available(gpu_clk, "NVML"),
+                },
+                memory: SystemMemoryDetails {
+                    total_physical_mb: 32768,
+                    available_physical_mb: 32768_u64.saturating_sub(ram_in_use),
+                    in_use_physical_mb: ram_in_use,
+                    commit_total_mb: SourcedMetric::available(
+                        ram_in_use + 1800,
+                        "GlobalMemoryStatusEx",
+                    ),
+                    commit_limit_mb: SourcedMetric::available(40960, "GlobalMemoryStatusEx"),
+                    standby_cached_mb: SourcedMetric::available(3100, "Win32"),
+                    page_faults_per_sec: SourcedMetric::unavailable(
+                        SensorAvailability::UnsupportedByHardware,
+                        "N/A",
+                    ),
+                },
+                disk_total_read_mbps: disk_r,
+                disk_total_write_mbps: 4.5,
+                top_processes: vec![
+                    ProcessTelemetry {
+                        pid: identity.pid,
+                        name: identity.name.clone(),
+                        start_time_secs: identity.start_time_secs,
+                        exe_path: identity.exe_path.clone(),
+                        cpu_pct: if hit_idx.is_some() { 52.0 } else { 31.0 },
+                        working_set_mb: 9850,
+                        private_bytes_mb: SourcedMetric::available(11200, "Win32"),
+                        disk_read_kbps: if hit_idx.is_some() { 95_000 } else { 1_200 },
+                        disk_write_kbps: 120,
+                        growth_rate_mb_per_min: 0.3,
+                        r_squared: 0.1,
+                        sample_count: 30,
+                        observation_duration_mins: 0.5,
+                        leak_assessment: ProcessLeakAssessment::Stable,
+                    },
+                    ProcessTelemetry {
+                        pid: 9120,
+                        name: "chrome.exe".to_owned(),
+                        start_time_secs: 1_760_000_005,
+                        exe_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+                            .to_owned(),
+                        cpu_pct: 6.5,
+                        working_set_mb: chrome_ws,
+                        private_bytes_mb: SourcedMetric::available(chrome_ws + 200, "Win32"),
+                        disk_read_kbps: 800,
+                        disk_write_kbps: 150,
+                        growth_rate_mb_per_min: 1.5,
+                        r_squared: 0.3,
+                        sample_count: 30,
+                        observation_duration_mins: 0.5,
+                        leak_assessment: ProcessLeakAssessment::Stable,
+                    },
+                ],
+                storage_health: Vec::new(),
+                self_overhead: SelfResourceMetrics {
+                    app_cpu_pct: 0.2,
+                    app_working_set_mb: 72.0,
+                    app_private_mb: 58.0,
+                    db_size_kb: 256,
+                    db_writes_total: 30,
+                    collection_duration_us: 650,
+                    blackbox_records_total: 30,
+                    blackbox_session_records: 30,
+                    blackbox_session_start_ms: base_ms,
+                    blackbox_last_sample_ms: ts,
+                },
+            });
+            sec += step_secs;
+        }
+
+        let thresholds = FrameSpikeThresholds::from(&self.settings);
+        let full_summary = summarize_frames_with_thresholds(&samples, true, thresholds);
+        let mut focus_tl = FocusTimeline::new_for_identity(
+            identity.clone(),
+            self.settings.sanitized_focus_transition_cooldown_s(),
+        );
+        focus_tl.set_capture_anchor_unix_ms(base_ms);
+        focus_tl.record_relative_transition(0.0, GameFocusState::Foreground, Some(identity.pid));
+        focus_tl.annotate_samples(&mut samples);
+
+        self.game_detective.selected_candidate = Some(identity.clone());
+        self.game_detective.active_session = Some(GameSession::start(identity, base_ms));
+        self.game_detective.live_capture_started_unix_ms = Some(base_ms);
+        self.game_detective.live_has_dropped_column = true;
+        self.game_detective.demo_foreground_focused = Some(true);
+        self.game_detective.focus_timeline = focus_tl;
+        self.game_detective.analysis_scope = AnalysisScope::FocusedGameplay;
+        self.game_detective.gameplay_segment = None;
+        self.game_detective.frame_capture = FrameCaptureStatus::Available {
+            source_name: "PresentMon 2.6.0 — Demo Stream (cod.exe)".to_owned(),
+            samples,
+            summary: Box::new(full_summary),
+            has_dropped_column: true,
+        };
+        self.game_detective.last_applied_thresholds = Some(thresholds);
+        self.game_detective
+            .recompute_gameplay_summary(thresholds, None);
+        self.game_detective.selected_episode_idx = None;
+        self.game_detective.selected_episode_id = None;
+        self.game_detective.stutter_table_expanded = false;
+        self.game_detective.stutter_show_all = false;
+        self.game_detective.episode_filter = EpisodeFilterMode::All;
+        self.game_detective.episode_sort = EpisodeSortField::OldestFirst;
+        self.game_detective.sync_provider_state(&self.settings);
+        self.game_detective.live_capture_state = LiveCaptureState::Ready;
+    }
+
+    pub fn new_headless_for_test(
+        store: Arc<TelemetryStore>,
+        settings: AppSettings,
+        frames: Vec<TelemetryFrame>,
+        events: Vec<WindowsSystemEvent>,
+        inventory: Option<HardwareInventory>,
+        active_tab: ScreenTab,
+    ) -> Self {
+        let (app, _frame_tx, _events_tx) = Self::new_headless_with_channels_for_test(
+            store, settings, frames, events, inventory, active_tab,
+        );
+        app
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn new_headless_with_channels_for_test(
+        store: Arc<TelemetryStore>,
+        settings: AppSettings,
+        frames: Vec<TelemetryFrame>,
+        events: Vec<WindowsSystemEvent>,
+        inventory: Option<HardwareInventory>,
+        active_tab: ScreenTab,
+    ) -> (
+        Self,
+        Sender<TelemetryFrame>,
+        Sender<Vec<WindowsSystemEvent>>,
+    ) {
+        let (frame_tx, frame_rx) = crossbeam_channel::bounded(64);
+        let (_disk_lat_tx, disk_latency_rx) = crossbeam_channel::bounded(128);
+        let (events_tx, events_rx) = crossbeam_channel::bounded(16);
+        let (_event_meta_tx, event_meta_rx) = crossbeam_channel::bounded(1);
+        let (_inventory_tx, inventory_rx) = crossbeam_channel::bounded(1);
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::bounded(16);
+        let (_deep_scan_tx, deep_scan_rx) = crossbeam_channel::bounded(1);
+        let channels = CollectorChannels {
+            frame_rx,
+            disk_latency_rx,
+            events_rx,
+            event_meta_rx,
+            inventory_rx,
+            cmd_tx,
+            deep_scan_rx,
+            worker_handle: None,
+        };
+        let mut history = VecDeque::with_capacity(MAX_IN_MEMORY_FRAMES);
+        let mut game_detective = GameDetectiveState::default();
+        for f in frames {
+            let _ = game_detective.on_new_frame(&f);
+            if history.len() >= MAX_IN_MEMORY_FRAMES {
+                history.pop_front();
+            }
+            history.push_back(f);
+        }
+        let mut hist_mut = history;
+        let slice = hist_mut.make_contiguous();
+        let findings = analyze_system_state(slice, &events);
+        let status_banner = if settings.effective_safe_mode() {
+            TextKey::SafeModeBanner
+                .logical(settings.language)
+                .to_owned()
+        } else {
+            TextKey::ReadyBanner.logical(settings.language).to_owned()
+        };
+
+        let test_sessions_dir = store
+            .path()
+            .parent()
+            .map(|p| p.join("game_sessions_test"))
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("pcdx_test_sessions_{}", std::process::id()))
+            });
+        let now_init_ms = hist_mut
+            .back()
+            .map(|f| f.timestamp_unix_ms)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let init_policy = RetentionPolicy::from_settings(&settings);
+        let session_store = GameSessionStore::open(test_sessions_dir, init_policy, now_init_ms)
+            .expect("open isolated headless test session store");
+
+        let app = Self {
+            last_saved_settings: settings.clone(),
+            settings,
+            active_tab,
+            channels,
+            store,
+            startup_duration: Duration::from_millis(12),
+            history: hist_mut,
+            events,
+            inventory,
+            findings,
+            process_search: String::new(),
+            status_banner,
+            ai_prompt: String::new(),
+            api_key_editor: String::new(),
+            ai_response: String::new(),
+            ai_result: None,
+            ai_cancel: None,
+            deep_scan_report: None,
+            recovered_blackbox: Vec::new(),
+            tray: None,
+            force_exit: false,
+            pending_autostart_confirm: None,
+            selected_incident_id: None,
+            selected_event_record_id: None,
+            live_range: LiveChartTimeRange::FiveMinutes,
+            live_auto_scroll: true,
+            live_show_cpu: true,
+            live_show_ram: true,
+            live_show_gpu: true,
+            live_show_disk: false,
+            hist_range: HistTimeRange::OneHour,
+            hist_show_cpu: true,
+            hist_show_gpu: true,
+            hist_show_ram: true,
+            hist_show_commit: true,
+            hist_show_storage: true,
+            event_severity_filter: EventSeverityFilter::All,
+            event_channel_filter: "All".into(),
+            event_search: String::new(),
+            event_group_bursts: false,
+            ram_sort_col: RamSortCol::WorkingSet,
+            ram_sort_desc: true,
+            proc_sort_col: ProcSortCol::WorkingSet,
+            proc_sort_desc: true,
+            game_detective,
+            ephemeral_lang_override: true,
+            headless_test_mode: true,
+            crash_search: String::new(),
+            event_sort_desc: true,
+            event_page: 0,
+            gpu_show_util: true,
+            gpu_show_temp: true,
+            gpu_show_vram: true,
+            event_query_meta: None,
+            screenshot_requested: false,
+            live_samples_received: 0,
+            session_store,
+            settings_confirm_delete_all_unpinned: false,
+            settings_cleanup_feedback: None,
+            settings_recovery_warning: None,
+            last_periodic_retention_ms: now_init_ms,
+            disk_latency_history: VecDeque::with_capacity(900),
+        };
+        (app, frame_tx, events_tx)
+    }
+
+    pub fn set_active_tab_for_test(&mut self, tab: ScreenTab) {
+        self.active_tab = tab;
+    }
+
+    pub fn active_tab_for_test(&self) -> ScreenTab {
+        self.active_tab
+    }
+
+    pub fn set_settings_for_test(&mut self, settings: AppSettings) {
+        self.settings = settings.clone();
+        self.last_saved_settings = settings;
+    }
+
+    pub fn set_deep_scan_for_test(&mut self, report: Option<DeepScanReport>) {
+        self.deep_scan_report = report;
+    }
+
+    pub fn game_detective_mut_for_test(&mut self) -> &mut GameDetectiveState {
+        &mut self.game_detective
+    }
+
+    pub fn session_store_for_test(&self) -> &GameSessionStore {
+        &self.session_store
+    }
+
+    pub fn session_store_mut_for_test(&mut self) -> &mut GameSessionStore {
+        &mut self.session_store
+    }
+
+    pub fn sync_game_session_persistence_for_test(&mut self, finalize_on_shutdown: bool) {
+        self.sync_game_session_persistence(finalize_on_shutdown);
+    }
+
+    fn drain_incoming_channels(&mut self) {
+        let lang = self.settings.language;
+        if let Some(receiver) = &self.ai_result {
+            if let Ok(result) = receiver.try_recv() {
+                self.ai_response = match result {
+                    Ok(text) => text,
+                    Err(e) => format!(
+                        "{}: {e}",
+                        tr_logical(lang, "AI request failed", "فشل طلب المساعد الذكي")
+                    ),
+                };
+                self.ai_result = None;
+                self.ai_cancel = None;
+            }
+        }
+        while let Ok(report) = self.channels.deep_scan_rx.try_recv() {
+            self.deep_scan_report = Some(report);
+        }
+        while let Ok(dl) = self.channels.disk_latency_rx.try_recv() {
+            if self.disk_latency_history.len() >= 900 {
+                self.disk_latency_history.pop_front();
+            }
+            self.game_detective.record_disk_latency_sample(dl.clone());
+            self.disk_latency_history.push_back(dl);
+        }
+        let mut updated = false;
+        let mut exited_game_session = false;
+        while let Ok(mut frame) = self.channels.frame_rx.try_recv() {
+            if let Ok(demo_mode) = std::env::var("PCDX_DEMO_LOAD") {
+                if demo_mode.eq_ignore_ascii_case("low") {
+                    frame.cpu_total_pct = 11.4;
+                    frame.gpu.utilization_pct.value = Some(14);
+                    frame.gpu.temperature_c.value = Some(36);
+                    frame.memory.in_use_physical_mb =
+                        ((frame.memory.total_physical_mb as f64) * 0.415).round() as u64;
+                    frame.memory.available_physical_mb = frame
+                        .memory
+                        .total_physical_mb
+                        .saturating_sub(frame.memory.in_use_physical_mb);
+                    for d in &mut frame.storage_health {
+                        if d.capacity_gb > 0 {
+                            d.used_gb = ((d.capacity_gb as f64) * 0.56).round() as u64;
+                            d.available_gb = d.capacity_gb.saturating_sub(d.used_gb);
+                        }
+                    }
+                } else if demo_mode.eq_ignore_ascii_case("high") {
+                    frame.cpu_total_pct = 86.4;
+                    frame.gpu.utilization_pct.value = Some(98);
+                    frame.gpu.temperature_c.value = Some(78);
+                    frame.memory.in_use_physical_mb =
+                        ((frame.memory.total_physical_mb as f64) * 0.885).round() as u64;
+                    frame.memory.available_physical_mb = frame
+                        .memory
+                        .total_physical_mb
+                        .saturating_sub(frame.memory.in_use_physical_mb);
+                    for d in &mut frame.storage_health {
+                        if d.capacity_gb > 0 {
+                            d.used_gb = ((d.capacity_gb as f64) * 0.912).round() as u64;
+                            d.available_gb = d.capacity_gb.saturating_sub(d.used_gb);
+                        }
+                    }
+                }
+            }
+            if self.game_detective.on_new_frame(&frame) {
+                exited_game_session = true;
+            }
+            if self.history.len() >= MAX_IN_MEMORY_FRAMES {
+                self.history.pop_front();
+            }
+            self.history.push_back(frame);
+            self.live_samples_received = self.live_samples_received.saturating_add(1);
+            updated = true;
+        }
+        if exited_game_session {
+            let _ = self
+                .channels
+                .cmd_tx
+                .try_send(CollectorCommand::RefreshEventsAndInventory);
+            // Finalize the exited game session before scanning for a subsequent launch on the same tick.
+            self.sync_game_session_persistence(false);
+        }
+
+        let mut events_updated = false;
+        while let Ok(evts) = self.channels.events_rx.try_recv() {
+            self.events = evts;
+            updated = true;
+            events_updated = true;
+        }
+
+        while let Ok(meta) = self.channels.event_meta_rx.try_recv() {
+            self.event_query_meta = Some(meta);
+        }
+
+        while let Ok(inv) = self.channels.inventory_rx.try_recv() {
+            self.inventory = Some(inv);
+        }
+
+        let latest_ts_ms = self
+            .history
+            .back()
+            .map(|f| f.timestamp_unix_ms)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+
+        if updated || self.game_detective.live_capture_handle.is_some() {
+            let latest_procs = self
+                .history
+                .back()
+                .map(|f| f.top_processes.as_slice())
+                .unwrap_or(&[]);
+            self.game_detective.tick_smart_auto_monitor(
+                &self.settings,
+                latest_procs,
+                &self.channels.cmd_tx,
+                Some(&self.session_store),
+                latest_ts_ms,
+            );
+        }
+        self.game_detective
+            .drain_live_capture(&self.settings, latest_ts_ms);
+        self.game_detective.sync_provider_state(&self.settings);
+
+        // If refreshed Windows crash/WER/TDR events arrived shortly after a game exited,
+        // promote that same saved session (no duplicate ID) cleanly to FullDiagnostic.
+        if events_updated {
+            if let Some(sess) = self.game_detective.active_session.clone() {
+                if sess
+                    .ended_at_unix_ms
+                    .is_some_and(|end_ms| (latest_ts_ms - end_ms).abs() <= 90_000)
+                {
+                    let history_slice = self.history.make_contiguous();
+                    let diag = diagnose_game_session_with_meta(
+                        &sess,
+                        history_slice,
+                        &self.events,
+                        self.event_query_meta.as_ref(),
+                    );
+                    if diag.has_confirmed_incident {
+                        self.game_detective.last_diagnosis = Some(diag);
+                        self.game_detective.smart_auto.anomaly_detected_current = true;
+                        self.game_detective.needs_finalize_current = true;
+                    }
+                }
+            }
+        }
+
+        if updated {
+            let slice = self.history.make_contiguous();
+            self.findings = analyze_system_state(slice, &self.events);
+        }
+        self.sync_game_session_persistence(false);
+    }
+
+    /// Persists active/completed/switched game sessions locally in `<app_data>/game_sessions`,
+    /// checkpoints in-progress sessions every ~10 seconds for crash recovery, and enforces
+    /// bounded retention cleanly without ever touching active or pinned sessions unless forced.
+    fn sync_game_session_persistence(&mut self, finalize_on_shutdown: bool) {
+        let now_ms = self
+            .history
+            .back()
+            .map(|f| f.timestamp_unix_ms)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let policy = RetentionPolicy::from_settings(&self.settings);
+
+        while let Some(mut outgoing) = self.game_detective.pending_finalize_queue.pop_front() {
+            let existing_pin = self
+                .session_store
+                .list_summaries()
+                .iter()
+                .find(|s| s.session_id == outgoing.summary.session_id)
+                .map(|s| (s.pinned, s.pinned_at_unix_ms))
+                .unwrap_or((false, None));
+            outgoing.summary.pinned = existing_pin.0;
+            outgoing.summary.pinned_at_unix_ms = existing_pin.1;
+            let active_id = self
+                .game_detective
+                .active_session
+                .as_ref()
+                .filter(|s| s.is_active)
+                .and(self.game_detective.active_persist_session_id.as_deref());
+            let _ = self
+                .session_store
+                .upsert_session(outgoing, policy, now_ms, active_id);
+        }
+
+        let active_meta = self.game_detective.active_session.as_ref().map(|s| {
+            let is_finished = finalize_on_shutdown || !s.is_active || s.ended_at_unix_ms.is_some();
+            (is_finished, s.session_start_unix_ms)
+        });
+
+        if let Some((is_finished, _start_ms)) = active_meta {
+            let status = if is_finished {
+                SavedSessionStatus::Completed
+            } else {
+                SavedSessionStatus::Recording
+            };
+            let existing_entry = self
+                .game_detective
+                .active_persist_session_id
+                .as_deref()
+                .and_then(|id| {
+                    self.session_store
+                        .list_summaries()
+                        .iter()
+                        .find(|s| s.session_id == id)
+                        .cloned()
+                });
+
+            let already_saved_completed = !finalize_on_shutdown
+                && !self.game_detective.needs_finalize_current
+                && is_finished
+                && existing_entry
+                    .as_ref()
+                    .is_some_and(|e| e.status == SavedSessionStatus::Completed);
+
+            let should_write = if already_saved_completed {
+                false
+            } else {
+                finalize_on_shutdown
+                    || self.game_detective.needs_finalize_current
+                    || existing_entry.is_none()
+                    || (!is_finished
+                        && (now_ms - self.game_detective.last_session_checkpoint_ms) >= 10_000)
+            };
+
+            if should_write {
+                let (pinned, pinned_at) = existing_entry
+                    .as_ref()
+                    .map(|e| (e.pinned, e.pinned_at_unix_ms))
+                    .unwrap_or((false, None));
+                let history_slice = self.history.make_contiguous();
+                let is_auto = self.game_detective.smart_auto.active_run_is_auto;
+                let save_lw = self.settings.smart_auto_save_lightweight_normal;
+                if let Some(rec) = self.game_detective.build_persist_record_with_mode(
+                    status,
+                    now_ms,
+                    history_slice,
+                    &self.events,
+                    self.event_query_meta.as_ref(),
+                    pinned,
+                    pinned_at,
+                    is_auto,
+                    save_lw,
+                ) {
+                    let saved_id = rec.summary.session_id.clone();
+                    let saved_sess = rec.session.clone();
+                    let is_full =
+                        rec.summary.detail_level == SavedSessionDetailLevel::FullDiagnostic;
+                    let had_anom = matches!(
+                        rec.summary.trigger_kind,
+                        SessionTriggerKind::SmartAutoAnomaly
+                            | SessionTriggerKind::SmartAutoCrashOrHang
+                    ) || !rec.preserved_event_windows.is_empty();
+                    let active_id = if is_finished {
+                        None
+                    } else {
+                        self.game_detective.active_persist_session_id.as_deref()
+                    };
+                    let save_out = self
+                        .session_store
+                        .upsert_session(rec, policy, now_ms, active_id);
+                    self.game_detective.last_session_checkpoint_ms = now_ms;
+                    self.game_detective.needs_finalize_current = false;
+                    if save_out.persisted {
+                        self.session_store.save_session_disk_latency(
+                            &saved_id,
+                            &self.game_detective.session_disk_latency_buffer,
+                        );
+                    }
+                    if is_finished && save_out.persisted {
+                        self.game_detective.smart_auto.mark_run_finalized(
+                            &saved_sess.identity,
+                            &saved_id,
+                            now_ms,
+                            is_full,
+                            had_anom,
+                        );
+                    }
+                }
+            }
+        }
+
+        if (now_ms - self.last_periodic_retention_ms) >= 60_000 {
+            self.last_periodic_retention_ms = now_ms;
+            let active_id = self
+                .game_detective
+                .active_session
+                .as_ref()
+                .filter(|s| s.is_active)
+                .and(self.game_detective.active_persist_session_id.as_deref());
+            let _ = self.session_store.enforce_retention(
+                policy,
+                now_ms,
+                CleanupTrigger::Periodic,
+                active_id,
+            );
+        }
+    }
+
+    fn sanitize_drive_model(raw: &str, idx: usize) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return format!("Storage Drive #{idx}");
+        }
+        if trimmed.starts_with('(') {
+            let inner = trimmed
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .trim()
+                .trim_end_matches(['\\', '/']);
+            if inner.is_empty() {
+                return format!("Storage Drive #{idx}");
+            }
+            return format!("Storage Drive {inner}");
+        }
+        trimmed.trim_end_matches(['\\', '/']).replace("\\)", ")")
+    }
+
+    fn is_latest_sample_stale(&self, latest: &TelemetryFrame) -> bool {
+        if self.channels.worker_handle.is_none() {
+            return false;
+        }
+        let max_age_ms =
+            (self.settings.active_intervals().cpu_ram_gpu.as_millis() as i64 * 4).max(15_000);
+        rtl::is_sample_stale(
+            latest.timestamp_unix_ms,
+            chrono::Utc::now().timestamp_millis(),
+            max_age_ms,
+        )
+    }
+
+    fn format_sourced<T: std::fmt::Display>(
+        &self,
+        metric: &SourcedMetric<T>,
+        unit: &str,
+    ) -> (String, Color32) {
+        if let (Some(v), SensorAvailability::Available) = (&metric.value, metric.status) {
+            return (format!("{v} {unit}"), Palette::ACCENT_CYAN);
+        }
+        let color = match metric.status {
+            SensorAvailability::Available => Palette::ACCENT_CYAN,
+            SensorAvailability::PermissionRequired
+            | SensorAvailability::AdminPrivilegeRequired
+            | SensorAvailability::KernelDriverRequired
+            | SensorAvailability::TemporarilyUnavailable => Palette::ACCENT_AMBER,
+            _ => Palette::TEXT_MUTED,
+        };
+        (
+            sensor_status_text(metric.status, self.settings.language).to_string(),
+            color,
+        )
+    }
+
+    fn render_tab_v65_header_and_guide(&self, ui: &mut Ui, tab: ScreenTab) {
+        let lang = self.settings.language;
+        let is_ar = lang == Language::Arabic;
+        let latest = self.history.back();
+        let finding_count = self.findings.len();
+        let crit_events = self
+            .events
+            .iter()
+            .filter(|e| e.level == 1 || e.level == 2 || e.kind.is_incident_marker())
+            .count();
+
+        let (title, purpose, status_tone, status_badge) = match tab {
+            ScreenTab::CommandCenter => (
+                TextKey::CmdHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Overview of your PC hardware identity, live CPU/GPU/RAM/Disk health, and top prioritized findings.",
+                    "نظرة شاملة لهوية عتاد جهازك وحالة المعالج والبطاقة والذاكرة والقرص وأهم النتائج المرتبة حسب الأولوية.",
+                ),
+                if finding_count == 0 {
+                    SeverityTone::Ok
+                } else {
+                    SeverityTone::Warn
+                },
+                if is_ar {
+                    format!("النتائج النشطة: {finding_count}")
+                } else {
+                    format!("Active Findings: {finding_count}")
+                },
+            ),
+            ScreenTab::LiveHardwareMonitor => (
+                TextKey::LiveHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Real-time charts of CPU, memory, GPU, and disk activity with honest gap indicators when sampling pauses.",
+                    "رسوم بيانية مباشرة لنشاط المعالج والذاكرة والرسوميات والقرص مع إظهار أي فجوات تسجيل بوضوح.",
+                ),
+                if let Some(f) = latest {
+                    if f.cpu_total_pct > 90.0 {
+                        SeverityTone::Warn
+                    } else {
+                        SeverityTone::Ok
+                    }
+                } else {
+                    SeverityTone::Neutral
+                },
+                if let Some(f) = latest {
+                    format!("CPU {:.0}% | {} frames", f.cpu_total_pct, self.history.len())
+                } else {
+                    tr_logical(lang, "Collecting samples...", "جارٍ جمع العينات...").to_owned()
+                },
+            ),
+            ScreenTab::CpuDetective => (
+                TextKey::CpuHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Monitors processor load across all threads, clock behavior, and single-core bottlenecks.",
+                    "يراقب ضغط المعالج وتوزيع الحمل عبر الخيوط وسرعة التردد واكتشاف اختناق النواة الواحدة.",
+                ),
+                if let Some(f) = latest {
+                    let peak = f.cpu_per_core_pct.iter().copied().fold(0.0f32, f32::max);
+                    if peak > 90.0 {
+                        SeverityTone::Warn
+                    } else {
+                        SeverityTone::Ok
+                    }
+                } else {
+                    SeverityTone::Neutral
+                },
+                if let Some(f) = latest {
+                    format!("Total CPU {:.1}%", f.cpu_total_pct)
+                } else {
+                    tr_logical(lang, "Waiting for CPU sample", "بانتظار عينة المعالج").to_owned()
+                },
+            ),
+            ScreenTab::GpuDetective => (
+                TextKey::GpuHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Tracks graphics utilization, verified temperature, VRAM usage, and clock telemetry without kernel drivers.",
+                    "يتتبع استهلاك البطاقة الرسومية وحرارتها وذاكرة VRAM وترددها بأمان دون تعريفات نواة.",
+                ),
+                if let Some(f) = latest {
+                    if f.gpu.temperature_c.value.is_some_and(|t| t >= 88) {
+                        SeverityTone::Warn
+                    } else {
+                        SeverityTone::Info
+                    }
+                } else {
+                    SeverityTone::Neutral
+                },
+                if let Some(f) = latest {
+                    let u = f
+                        .gpu
+                        .utilization_pct
+                        .value
+                        .map(|v| format!("{v}%"))
+                        .unwrap_or_else(|| "N/A".into());
+                    let t = f
+                        .gpu
+                        .temperature_c
+                        .value
+                        .map(|v| format!("{v}°C"))
+                        .unwrap_or_else(|| "N/A".into());
+                    format!("GPU {u} | {t}")
+                } else {
+                    tr_logical(lang, "Waiting for GPU sample", "بانتظار عينة الرسوميات").to_owned()
+                },
+            ),
+            ScreenTab::RamDetective => (
+                TextKey::RamHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Checks physical memory pressure, virtual commit headroom, and long-running per-process memory growth trends.",
+                    "يفحص ضغط الذاكرة الفعلية والالتزام الافتراضي ويتتبع اتجاهات نمو الذاكرة لكل عملية.",
+                ),
+                if let Some(f) = latest {
+                    let pct = (f.memory.in_use_physical_mb as f64
+                        / f.memory.total_physical_mb.max(1) as f64)
+                        * 100.0;
+                    if pct >= 88.0 {
+                        SeverityTone::Warn
+                    } else {
+                        SeverityTone::Ok
+                    }
+                } else {
+                    SeverityTone::Neutral
+                },
+                if let Some(f) = latest {
+                    let pct = (f.memory.in_use_physical_mb as f64
+                        / f.memory.total_physical_mb.max(1) as f64)
+                        * 100.0;
+                    format!(
+                        "RAM {pct:.0}% ({}/{})",
+                        f.memory.in_use_physical_mb, f.memory.total_physical_mb
+                    )
+                } else {
+                    tr_logical(lang, "Waiting for RAM sample", "بانتظار عينة الذاكرة").to_owned()
+                },
+            ),
+            ScreenTab::SsdStorageHealth => (
+                TextKey::StorageHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Monitors disk read/write throughput and read-only SMART drive health attributes reported by Windows.",
+                    "يراقب سرعة القراءة والكتابة وحالة صحة الأقراص (SMART) بوضع القراءة فقط.",
+                ),
+                SeverityTone::Info,
+                if let Some(f) = latest {
+                    if is_ar {
+                        format!("الأقراص المرصودة: {}", f.storage_health.len())
+                    } else {
+                        format!("Drives monitored: {}", f.storage_health.len())
+                    }
+                } else {
+                    tr_logical(lang, "Waiting for storage sample", "بانتظار عينة التخزين").to_owned()
+                },
+            ),
+            ScreenTab::FreezeCrashDetective => (
+                TextKey::FreezeHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Inspects BlackBox pre-incident flight logs and verified Windows crash/freeze evidence around system incidents.",
+                    "يفحص مسجّل الصندوق الأسود وأدلة Windows المؤكدة للأعطال أو التوقف المفاجئ.",
+                ),
+                if crit_events > 0 {
+                    SeverityTone::Warn
+                } else {
+                    SeverityTone::Ok
+                },
+                if is_ar {
+                    format!("أحداث حرجة محمّلة: {crit_events}")
+                } else {
+                    format!("Critical/Error events: {crit_events}")
+                },
+            ),
+            ScreenTab::WindowsEventAnalyzer => (
+                TextKey::EventsHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Browse, filter, and group Windows System and Application event logs without modifying log state.",
+                    "تصفح وفلترة وتجميع سجلات أحداث النظام والتطبيقات في Windows بأمان دون تعديل السجلات.",
+                ),
+                if crit_events > 0 {
+                    SeverityTone::Warn
+                } else {
+                    SeverityTone::Ok
+                },
+                if is_ar {
+                    format!("{} حدث | {} خطأ/حرج", self.events.len(), crit_events)
+                } else {
+                    format!("{} events | {} errors/crit", self.events.len(), crit_events)
+                },
+            ),
+            ScreenTab::ProcessExplorer => (
+                TextKey::ProcHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Read-only live view of running Windows processes sorted by CPU, RAM, or disk activity.",
+                    "عرض حي بوضع القراءة فقط للعمليات الجارية مرتبة حسب استهلاك المعالج أو الذاكرة أو القرص.",
+                ),
+                SeverityTone::Info,
+                if let Some(f) = latest {
+                    format!("{} processes sampled", f.top_processes.len())
+                } else {
+                    tr_logical(lang, "Sampling processes...", "جارٍ مسح العمليات...").to_owned()
+                },
+            ),
+            ScreenTab::BottleneckAnalyzer => (
+                TextKey::BottleneckHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Highlights whether CPU threads, GPU utilization, memory commit, or storage I/O show sustained saturation.",
+                    "يوضح بأسلوب مبسط هل يظهر تشبع مستمر في خيوط المعالج أو البطاقة الرسومية أو الذاكرة أو القرص.",
+                ),
+                SeverityTone::Info,
+                if let Some(f) = latest {
+                    format!("CPU {:.0}%", f.cpu_total_pct)
+                } else {
+                    tr_logical(lang, "Waiting for samples", "بانتظار العينات").to_owned()
+                },
+            ),
+            ScreenTab::HistoricalTimeline => (
+                TextKey::HistHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Reviews persisted multi-hour BlackBox telemetry history and detects recording gaps accurately.",
+                    "يعرض السجل التاريخي المحفوظ في الصندوق الأسود ويميز فجوات التوقف بدقة.",
+                ),
+                SeverityTone::Info,
+                if is_ar {
+                    format!(
+                        "{} إطار | قاعدة البيانات {} KB",
+                        self.history.len(),
+                        self.store.file_size_kb()
+                    )
+                } else {
+                    format!(
+                        "{} frames | DB {} KB",
+                        self.history.len(),
+                        self.store.file_size_kb()
+                    )
+                },
+            ),
+            ScreenTab::AiAssistant => (
+                TextKey::AiHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Optional, opt-in AI helper that summarizes local findings only when Safe Mode is off and you click send.",
+                    "مساعد اختياري يعمل بموافقتك الصريحة فقط لتلخيص النتائج المحلية عندما يكون الوضع الآمن مغلقاً.",
+                ),
+                if self.settings.effective_safe_mode() || !self.settings.ai_assistant_enabled {
+                    SeverityTone::Ok
+                } else {
+                    SeverityTone::Info
+                },
+                if self.settings.effective_safe_mode() {
+                    tr_logical(lang, "Blocked by Safe Mode", "معطّل بالوضع الآمن").to_owned()
+                } else if self.settings.ai_assistant_enabled {
+                    tr_logical(lang, "Opt-In Enabled", "مفعّل بإذنك").to_owned()
+                } else {
+                    tr_logical(lang, "Opt-In Disabled (Offline)", "معطّل افتراضياً (محلي)").to_owned()
+                },
+            ),
+            ScreenTab::ReportCenter => (
+                TextKey::ReportsHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Export clean JSON diagnostics or self-contained HTML reports with optional PII redaction.",
+                    "تصدير تقارير JSON منظمة أو تقارير HTML شاملة مع خيار إخفاء المعلومات الشخصية تلقائياً.",
+                ),
+                if self.settings.redact_pii_on_export {
+                    SeverityTone::Ok
+                } else {
+                    SeverityTone::Warn
+                },
+                if self.settings.redact_pii_on_export {
+                    tr_logical(lang, "PII Redaction ON", "إخفاء الهوية مفعّل").to_owned()
+                } else {
+                    tr_logical(lang, "PII Redaction OFF", "إخفاء الهوية متوقف").to_owned()
+                },
+            ),
+            ScreenTab::SettingsAndPerformance => (
+                TextKey::SettingsHeading.logical(lang),
+                tr_logical(
+                    lang,
+                    "Configure view complexity, interface scaling, polling cadence, Safe Mode, and opt-in diagnostic captures.",
+                    "تخصيص وضع العرض البسيط أو المتقدم، وحجم الواجهة، ومعدل المسح، والوضع الآمن وخيارات الالتقاط.",
+                ),
+                if self.settings.effective_safe_mode() {
+                    SeverityTone::Ok
+                } else {
+                    SeverityTone::Info
+                },
+                format!(
+                    "{} | {}",
+                    self.settings.view_mode.label(lang),
+                    match self.settings.language {
+                        Language::English => "English",
+                        Language::Arabic => "العربية",
+                    }
+                ),
+            ),
+            ScreenTab::GamePerformanceDetective => return,
+        };
+
+        rtl::page_header_card(ui, lang, title, purpose, status_tone, &status_badge);
+        ui.add_space(6.0);
+
+        if matches!(
+            tab,
+            ScreenTab::CommandCenter
+                | ScreenTab::CpuDetective
+                | ScreenTab::GpuDetective
+                | ScreenTab::RamDetective
+                | ScreenTab::SsdStorageHealth
+        ) {
+            return;
+        }
+
+        if !self.settings.view_mode.is_advanced() {
+            let (performing, detected, next_step, guide_tone) = match tab {
+                ScreenTab::CommandCenter => (
+                    if finding_count == 0 {
+                        tr_logical(
+                            lang,
+                            "Normal — no active warnings or confirmed faults",
+                            "طبيعي — لا توجد تحذيرات نشطة أو أعطال مؤكدة",
+                        )
+                        .to_owned()
+                    } else if is_ar {
+                        format!("توجد {finding_count} ملاحظات تشخيصية تستحق المراجعة أدناه")
+                    } else {
+                        format!("{finding_count} diagnostic finding(s) flagged below for review")
+                    },
+                    if let Some(first) = self.findings.first() {
+                        if is_ar {
+                            first.title_ar.clone()
+                        } else {
+                            first.title_en.clone()
+                        }
+                    } else if let Some(f) = latest {
+                        if is_ar {
+                            format!(
+                                "عينة حية: المعالج {:.0}%، الذاكرة {}/{} MB، {} حدث محمّل.",
+                                f.cpu_total_pct,
+                                f.memory.in_use_physical_mb,
+                                f.memory.total_physical_mb,
+                                self.events.len()
+                            )
+                        } else {
+                            format!(
+                                "Live sample: CPU {:.0}%, RAM {}/{} MB, {} Windows events loaded.",
+                                f.cpu_total_pct,
+                                f.memory.in_use_physical_mb,
+                                f.memory.total_physical_mb,
+                                self.events.len()
+                            )
+                        }
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Waiting for first collector telemetry frame.",
+                            "بانتظار وصول أول عينة قياس من النظام.",
+                        )
+                        .to_owned()
+                    },
+                    tr_logical(
+                        lang,
+                        "Open Tab 15 for game FPS/stutters, or review any finding card below in read-only safety.",
+                        "انتقل للتبويب 15 لمراقبة إطارات الألعاب وتقطيعها، أو راجع أي بطاقة ملاحظة أدناه بأمان تام.",
+                    )
+                    .to_owned(),
+                    status_tone,
+                ),
+                ScreenTab::FreezeCrashDetective => (
+                    if crit_events == 0 {
+                        tr_logical(
+                            lang,
+                            "Normal — no recent critical crash or hang markers",
+                            "طبيعي — لم يُرصد عطل أو توقف حرج مؤخراً",
+                        )
+                        .to_owned()
+                    } else if is_ar {
+                        format!("{crit_events} أحداث خطأ/حرجة في نافذة البحث")
+                    } else {
+                        format!("{crit_events} critical/error Windows event(s) in window")
+                    },
+                    if crit_events == 0 {
+                        tr_logical(
+                            lang,
+                            "No confirmed system crash logged in loaded Windows events.",
+                            "لا يوجد عطل نظام مؤكد مسجل في الأحداث المحمّلة.",
+                        )
+                        .to_owned()
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Critical Windows event entries require timestamp verification.",
+                            "توجد سجلات أحداث حرجة تتطلب مراجعة التوقيت.",
+                        )
+                        .to_owned()
+                    },
+                    tr_logical(
+                        lang,
+                        "Verify event timestamps match an actual freeze/reboot before concluding a hardware fault.",
+                        "تأكد من تطابق توقيت الحدث مع توقيت التجمد الفعلي قبل الاستنتاج بوجود عطل عتادي.",
+                    )
+                    .to_owned(),
+                    status_tone,
+                ),
+                ScreenTab::GamePerformanceDetective => unreachable!(),
+                _ => {
+                    let ev_sum = if let Some(f) = latest {
+                        let ram_pct = (f.memory.in_use_physical_mb as f64
+                            / f.memory.total_physical_mb.max(1) as f64)
+                            * 100.0;
+                        if is_ar {
+                            format!(
+                                "المعالج {:.1}% | الذاكرة {:.0}% | {} عملية | {} قرص",
+                                f.cpu_total_pct,
+                                ram_pct,
+                                f.top_processes.len(),
+                                f.storage_health.len()
+                            )
+                        } else {
+                            format!(
+                                "CPU {:.1}% | RAM {:.0}% | {} processes | {} storage devices",
+                                f.cpu_total_pct,
+                                ram_pct,
+                                f.top_processes.len(),
+                                f.storage_health.len()
+                            )
+                        }
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Waiting for first telemetry sample.",
+                            "بانتظار وصول أول عينة قياس.",
+                        )
+                        .to_owned()
+                    };
+                    (
+                        if finding_count == 0 {
+                            tr_logical(
+                                lang,
+                                "Metrics within healthy range",
+                                "المؤشرات ضمن الوضع الطبيعي",
+                            )
+                            .to_owned()
+                        } else {
+                            status_badge.clone()
+                        },
+                        if finding_count == 0 && crit_events == 0 {
+                            ev_sum
+                        } else if is_ar {
+                            format!("نتائج النظام: {finding_count} | أحداث حرجة محمّلة: {crit_events}")
+                        } else {
+                            format!(
+                                "System findings: {finding_count} | Critical events loaded: {crit_events}"
+                            )
+                        },
+                        tr_logical(
+                            lang,
+                            "Switch to Advanced View in the top bar anytime if you want full raw diagnostic tables.",
+                            "يمكنك التبديل إلى «العرض المتقدم» من الشريط العلوي في أي وقت لرؤية الجداول الخام الكاملة.",
+                        )
+                        .to_owned(),
+                        status_tone,
+                    )
+                }
+            };
+
+            rtl::compact_status_action_card(
+                ui,
+                lang,
+                guide_tone,
+                &performing,
+                &detected,
+                Some(&next_step),
+            );
+            ui.add_space(6.0);
+        }
+    }
+
+    pub fn render_ui_frame_for_test(&mut self, ctx: &egui::Context) {
+        crate::diagnostics::crash_log::update_crash_breadcrumbs(
+            crate::diagnostics::crash_log::CrashBreadcrumbs {
+                active_tab: format!("{:?}", self.active_tab),
+                active_subpage: format!("{:?}", self.game_detective.active_subpage),
+                language: format!("{:?}", self.settings.language),
+                view_mode: format!("{:?}", self.settings.view_mode),
+                safe_mode: self.settings.effective_safe_mode(),
+                compare_session_a_id: self.game_detective.compare_session_a_id.clone(),
+                compare_session_b_id: self.game_detective.compare_session_b_id.clone(),
+                viewed_saved_session_id: self
+                    .game_detective
+                    .viewed_saved_session
+                    .as_ref()
+                    .map(|r| r.summary.session_id.clone()),
+            },
+        );
+        self.drain_incoming_channels();
+
+        // Apply Configurable Interface Scaling (Priority 7)
+        ctx.set_zoom_factor(self.settings.ui_scale);
+
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+                if event.id == tray.show_id {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                } else if event.id == tray.quit_id {
+                    self.force_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.settings.allows_background_tray()
+            && self.tray.is_some()
+            && !self.force_exit
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            self.status_banner = tr_logical(
+                self.settings.language,
+                "Monitoring continues while minimized; use tray icon to restore",
+                "تستمر المراقبة أثناء التصغير؛ استخدم أيقونة شريط المهام للاستعادة",
+            )
+            .into();
+        }
+
+        let intervals = self.settings.active_intervals();
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if is_minimized && self.settings.suspend_ui_when_minimized {
+            ctx.request_repaint_after(intervals.ui_repaint_minimized);
+            return;
+        } else {
+            let repaint_dur = if self.game_detective.live_capture_handle.is_some() {
+                std::time::Duration::from_millis(250).min(intervals.ui_repaint_active)
+            } else {
+                intervals.ui_repaint_active
+            };
+            ctx.request_repaint_after(repaint_dur);
+        }
+
+        let lang = self.settings.language;
+
+        let adv_view = self.settings.view_mode.is_advanced();
+
+        // Top Bar: Sidebar Toggle, Brand, View Mode, Safe Mode, Language, & Advanced Controls
+        egui::TopBottomPanel::top("top_header_bar").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let sidebar_tip = tr_logical(
+                    lang,
+                    "Collapse or expand the navigation sidebar",
+                    "طي أو توسيع القائمة الجانبية للتنقل",
+                );
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Icon,
+                    "☰",
+                    self.settings.sidebar_compact,
+                    true,
+                    Some(sidebar_tip),
+                    None,
+                    Some(30.0),
+                )
+                .clicked()
+                {
+                    self.settings.sidebar_compact = !self.settings.sidebar_compact;
+                }
+
+                ui.label(
+                    RichText::new("PC DETECTIVE X")
+                        .size(16.0)
+                        .color(Palette::ACCENT_CYAN)
+                        .strong(),
+                );
+
+                if self.active_tab != ScreenTab::GamePerformanceDetective {
+                    let top_now_ms = self
+                        .history
+                        .back()
+                        .map(|f| f.timestamp_unix_ms)
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                    let smart_ind =
+                        self.game_detective
+                            .smart_auto_indicators(&self.settings, lang, top_now_ms);
+                    if !smart_ind.is_empty() {
+                        ui.separator();
+                        for (tone, text) in smart_ind {
+                            rtl::pill(ui, lang, tone, text);
+                        }
+                    }
+                }
+
+                if adv_view {
+                    if let Some(latest) = self.history.back() {
+                        ui.separator();
+                        let oh = &latest.self_overhead;
+                        let summary = if lang == Language::Arabic {
+                            format!(
+                                "الاستهلاك: {:.2}% | {:.0} MB | {} KB ({} μs)",
+                                oh.app_cpu_pct,
+                                oh.app_working_set_mb,
+                                oh.db_size_kb,
+                                oh.collection_duration_us
+                            )
+                        } else {
+                            format!(
+                                "Self Overhead: CPU {:.2}% | RAM {:.1} MB | redb {} KB ({} tx) | {} μs",
+                                oh.app_cpu_pct,
+                                oh.app_working_set_mb,
+                                oh.db_size_kb,
+                                oh.db_writes_total,
+                                oh.collection_duration_us
+                            )
+                        };
+                        rtl::small(ui, lang, &summary, Palette::ACCENT_EMERALD);
+                    }
+                }
+
+                ui.separator();
+                let safe_active = self.settings.effective_safe_mode();
+                let safe_label = if self.settings.runtime_safe_mode_override {
+                    TextKey::SafeModeLocked.logical(lang)
+                } else if safe_active {
+                    TextKey::SafeModeOn.logical(lang)
+                } else {
+                    TextKey::SafeModeOff.logical(lang)
+                };
+                let safe_tip = tr_logical(
+                    lang,
+                    "Read-only Safe Mode blocks optional diagnostic captures or changes",
+                    "الوضع الآمن للقراءة فقط يمنع أي خيارات التقاط أو تعديل اختيارية",
+                );
+                let safe_disabled_reason = tr_logical(
+                    lang,
+                    "Locked ON by --safe-mode startup option",
+                    "مقفول في وضع التشغيل عبر خيار --safe-mode",
+                );
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    safe_label,
+                    safe_active,
+                    !self.settings.runtime_safe_mode_override,
+                    Some(safe_tip),
+                    Some(safe_disabled_reason),
+                )
+                .clicked()
+                {
+                    self.settings.safe_mode = !self.settings.safe_mode;
+                    self.pending_autostart_confirm = None;
+                }
+
+                if adv_view {
+                    ui.separator();
+                    for (mode, key) in [
+                        (PerformanceMode::Eco, TextKey::ModeEcoShort),
+                        (PerformanceMode::Balanced, TextKey::ModeBalancedShort),
+                        (PerformanceMode::DeepDiagnostic, TextKey::ModeDeepShort),
+                    ] {
+                        let selected = self.settings.mode == mode;
+                        if rtl::button_styled(
+                            ui,
+                            lang,
+                            ButtonVariant::Tab,
+                            key.logical(lang),
+                            selected,
+                            true,
+                            None,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.settings.mode = mode;
+                        }
+                    }
+                }
+
+                ui.separator();
+                for vm in [UiViewMode::Simple, UiViewMode::Advanced] {
+                    let vm_tip = match vm {
+                        UiViewMode::Simple => tr_logical(
+                            lang,
+                            "Clean everyday view focused on clear answers",
+                            "عرض مبسط يركّز على النتائج الواضحة دون تعقيد",
+                        ),
+                        UiViewMode::Advanced => tr_logical(
+                            lang,
+                            "Full technical telemetry, PIDs, paths, and sampling controls",
+                            "العرض المتقدم مع القياسات الفنية والمعرّفات وإعدادات المسح",
+                        ),
+                    };
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        vm.label(lang),
+                        self.settings.view_mode == vm,
+                        true,
+                        Some(vm_tip),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.settings.view_mode = vm;
+                    }
+                }
+
+                ui.separator();
+                let (switch_lang, switch_label) = match lang {
+                    Language::English => (Language::Arabic, TextKey::SwitchToArabic.ar()),
+                    Language::Arabic => (Language::English, TextKey::SwitchToEnglish.en()),
+                };
+                let switch_tip = tr_logical(
+                    lang,
+                    "Switch interface language between English and Arabic",
+                    "تبديل لغة الواجهة بين العربية والإنجليزية",
+                );
+                let lang_resp = rtl::button_styled_with_min_width(
+                    ui,
+                    switch_lang,
+                    ButtonVariant::Secondary,
+                    switch_label,
+                    false,
+                    true,
+                    None,
+                    None,
+                    Some(74.0),
+                )
+                .on_hover_text(rtl::rich(lang, switch_tip));
+                if lang_resp.clicked() {
+                    self.ephemeral_lang_override = false;
+                    self.settings.language = switch_lang;
+                }
+            });
+            ui.add_space(4.0);
+        });
+
+        // Navigation Sidebar (6 Functional Groups covering all 15 Workstation Screens)
+        let compact = self.settings.sidebar_compact;
+        let nav_w = sidebar_width_mode(ctx.screen_rect().width(), lang, compact);
+        let nav_panel = if lang == Language::Arabic {
+            egui::SidePanel::right("navigation_sidebar")
+                .resizable(false)
+                .default_width(nav_w)
+                .min_width(nav_w)
+                .max_width(nav_w)
+        } else {
+            egui::SidePanel::left("navigation_sidebar")
+                .resizable(false)
+                .default_width(nav_w)
+                .min_width(nav_w)
+                .max_width(nav_w)
+        };
+
+        nav_panel.show(ctx, |ui| {
+            ui.add_space(6.0);
+            if !compact {
+                rtl::small(
+                    ui,
+                    lang,
+                    TextKey::AppSubtitle.logical(lang),
+                    Palette::TEXT_MUTED,
+                );
+                ui.add_space(4.0);
+            }
+            ScrollArea::vertical()
+                .id_salt(("sidebar_scroll", compact, adv_view))
+                .show(ui, |ui| {
+                    let btn_w = (nav_w - 16.0).max(if compact { 48.0 } else { 180.0 });
+                    for group in SidebarGroup::ALL {
+                        if !compact {
+                            ui.add_space(4.0);
+                            rtl::small(ui, lang, group.title_logical(lang), Palette::TEXT_MUTED);
+                            ui.add_space(2.0);
+                        }
+                        for &tab in group.tabs() {
+                            let is_active = self.active_tab == tab;
+                            let label =
+                                tab.sidebar_label_logical(lang, self.settings.view_mode, compact);
+                            let tip = compact.then(|| tab.logical_title(lang));
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Navigation,
+                                label,
+                                is_active,
+                                true,
+                                tip,
+                                None,
+                                Some(btn_w),
+                            )
+                            .clicked()
+                            {
+                                self.active_tab = tab;
+                            }
+                        }
+                    }
+                });
+        });
+
+        // Main Diagnostic Content Area
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let mut scroll_area = ScrollArea::vertical().id_salt((
+                "central_panel_scroll",
+                self.active_tab as u8,
+                self.game_detective.active_subpage,
+            ));
+            if let Ok(raw_y) = std::env::var("PCDX_DEMO_SCROLL_Y") {
+                if let Ok(y) = raw_y.trim().parse::<f32>() {
+                    if y.is_finite() && y >= 0.0 {
+                        scroll_area = scroll_area.vertical_scroll_offset(y);
+                    }
+                }
+            }
+            scroll_area.show(ui, |ui| match self.active_tab {
+                ScreenTab::CommandCenter => self.render_command_center(ui),
+                ScreenTab::LiveHardwareMonitor => self.render_live_monitor(ui),
+                ScreenTab::CpuDetective => self.render_cpu_detective(ui),
+                ScreenTab::GpuDetective => self.render_gpu_detective(ui),
+                ScreenTab::RamDetective => self.render_ram_detective(ui),
+                ScreenTab::SsdStorageHealth => self.render_storage_health(ui),
+                ScreenTab::FreezeCrashDetective => self.render_freeze_detective(ui),
+                ScreenTab::WindowsEventAnalyzer => self.render_event_analyzer(ui),
+                ScreenTab::ProcessExplorer => self.render_process_explorer(ui),
+                ScreenTab::BottleneckAnalyzer => self.render_bottleneck_analyzer(ui),
+                ScreenTab::HistoricalTimeline => self.render_historical_timeline(ui),
+                ScreenTab::AiAssistant => self.render_ai_assistant(ui),
+                ScreenTab::ReportCenter => self.render_report_center(ui),
+                ScreenTab::SettingsAndPerformance => self.render_settings(ui),
+                ScreenTab::GamePerformanceDetective => {
+                    let slice = self.history.make_contiguous();
+                    let mut nav = None;
+                    render_game_detective_screen_with_store(
+                        ui,
+                        &mut self.game_detective,
+                        &mut self.settings,
+                        slice,
+                        &self.events,
+                        self.event_query_meta.as_ref(),
+                        &self.channels.cmd_tx,
+                        &mut nav,
+                        Some(&mut self.session_store),
+                    );
+                    if self.game_detective.export_report_requested {
+                        self.game_detective.export_report_requested = false;
+                        let json_path = report_path("pc_detective_x_game_report.json");
+                        let html_path = report_path("pc_detective_x_game_report.html");
+                        let lang = self.settings.language;
+                        let (
+                            capture_source,
+                            frame_summary,
+                            gameplay_summary,
+                            correlated_spikes,
+                            correlated_episodes,
+                        ) = match &self.game_detective.frame_capture {
+                            FrameCaptureStatus::Available {
+                                source_name,
+                                summary,
+                                ..
+                            } => {
+                                let (active_sum, gp_opt, _) =
+                                    self.game_detective.active_display_summary(summary.as_ref());
+                                let anchor_ms = self.game_detective.resolved_csv_anchor_ms(
+                                    self.game_detective.active_session.as_ref(),
+                                    summary.duration_s,
+                                );
+                                let eff_frames =
+                                    self.game_detective.build_effective_telemetry_view(slice);
+                                let correlated = self
+                                    .game_detective
+                                    .active_session
+                                    .as_ref()
+                                    .map(|sess| {
+                                        correlate_spikes_with_telemetry(
+                                            &active_sum.spikes,
+                                            &eff_frames,
+                                            anchor_ms,
+                                            &sess.identity,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                let episodes = self
+                                    .game_detective
+                                    .active_session
+                                    .as_ref()
+                                    .map(|sess| {
+                                        correlate_episodes_with_telemetry_and_events(
+                                            &active_sum.stutter_episodes,
+                                            &eff_frames,
+                                            &self.events,
+                                            anchor_ms,
+                                            &sess.identity,
+                                            false,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                (
+                                    source_name.as_str(),
+                                    Some(summary.as_ref()),
+                                    gp_opt,
+                                    correlated,
+                                    episodes,
+                                )
+                            }
+                            FrameCaptureStatus::Unavailable(_) => {
+                                ("None", None, None, Vec::new(), Vec::new())
+                            }
+                        };
+                        match export_game_performance_report_scoped(
+                            &json_path,
+                            &html_path,
+                            lang,
+                            self.game_detective.live_capture_state,
+                            capture_source,
+                            self.game_detective.active_session.as_ref(),
+                            frame_summary,
+                            frame_summary
+                                .and(self.game_detective.focused_summary_cache.as_ref())
+                                .filter(|f| f.frame_count > 0),
+                            frame_summary.and(gameplay_summary),
+                            &correlated_spikes,
+                            &correlated_episodes,
+                            self.game_detective.last_diagnosis.as_ref(),
+                            self.settings.redact_pii_on_export,
+                        ) {
+                            Ok(()) => {
+                                self.game_detective.export_status_banner = Some((
+                                    format!(
+                                        "{}: {} & {}",
+                                        tr_logical(
+                                            lang,
+                                            "Exported game performance report",
+                                            "تم تصدير تقرير أداء اللعبة"
+                                        ),
+                                        json_path.display(),
+                                        html_path.display()
+                                    ),
+                                    true,
+                                ));
+                            }
+                            Err(e) => {
+                                self.game_detective.export_status_banner = Some((
+                                    format!(
+                                        "{}: {e}",
+                                        tr_logical(
+                                            lang,
+                                            "Game report export failed",
+                                            "فشل تصدير تقرير اللعبة"
+                                        )
+                                    ),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(saved_rec) = self.game_detective.export_saved_session_request.take()
+                    {
+                        let lang = self.settings.language;
+                        let safe_id: String = saved_rec
+                            .summary
+                            .session_id
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let json_path =
+                            report_path(&format!("pc_detective_x_saved_{safe_id}_report.json"));
+                        let html_path =
+                            report_path(&format!("pc_detective_x_saved_{safe_id}_report.html"));
+                        match export_game_performance_report_scoped(
+                            &json_path,
+                            &html_path,
+                            lang,
+                            LiveCaptureState::Stopped,
+                            &saved_rec.summary.capture_source_label,
+                            Some(&saved_rec.session),
+                            saved_rec.full_summary.as_ref(),
+                            saved_rec
+                                .focused_summary
+                                .as_ref()
+                                .filter(|f| f.frame_count > 0),
+                            saved_rec
+                                .gameplay_summary
+                                .as_ref()
+                                .filter(|g| g.frame_count > 0),
+                            &saved_rec.correlated_spikes,
+                            &saved_rec.correlated_episodes,
+                            Some(&saved_rec.diagnosis),
+                            self.settings.redact_pii_on_export,
+                        ) {
+                            Ok(()) => {
+                                self.game_detective.export_status_banner = Some((
+                                    format!(
+                                        "{}: {} & {}",
+                                        tr_logical(
+                                            lang,
+                                            "Exported archived session report",
+                                            "تم تصدير تقرير الجلسة المحفوظة"
+                                        ),
+                                        json_path.display(),
+                                        html_path.display()
+                                    ),
+                                    true,
+                                ));
+                            }
+                            Err(e) => {
+                                self.game_detective.export_status_banner = Some((
+                                    format!(
+                                        "{}: {e}",
+                                        tr_logical(
+                                            lang,
+                                            "Saved session export failed",
+                                            "فشل تصدير تقرير الجلسة المحفوظة"
+                                        )
+                                    ),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                    self.sync_game_session_persistence(false);
+                    if let Some(target) = nav {
+                        self.active_tab = target;
+                    }
+                }
+            });
+        });
+
+        if self.settings != self.last_saved_settings {
+            let smart_auto_just_turned_on = !self.last_saved_settings.allows_smart_auto_capture()
+                && self.settings.allows_smart_auto_capture();
+            if smart_auto_just_turned_on {
+                self.game_detective
+                    .smart_auto
+                    .clear_manual_stops_on_reenable();
+                if self.live_samples_received > 0 {
+                    if let Some(latest_f) = self.history.back() {
+                        self.game_detective.tick_smart_auto_monitor(
+                            &self.settings,
+                            latest_f.top_processes.as_slice(),
+                            &self.channels.cmd_tx,
+                            Some(&self.session_store),
+                            latest_f.timestamp_unix_ms,
+                        );
+                    }
+                }
+            }
+            match self
+                .channels
+                .cmd_tx
+                .try_send(CollectorCommand::UpdateSettings(self.settings.clone()))
+            {
+                Ok(()) => {
+                    if self.ephemeral_lang_override {
+                        self.last_saved_settings = self.settings.clone();
+                    } else if let Err(e) = self.settings.save_to_disk() {
+                        self.status_banner = format!(
+                            "{}: {e}",
+                            tr_logical(lang, "Settings persistence error", "خطأ في حفظ الإعدادات")
+                        );
+                    } else {
+                        self.last_saved_settings = self.settings.clone();
+                    }
+                }
+                Err(e) => {
+                    self.status_banner = format!(
+                        "{}: {e}",
+                        tr_logical(
+                            lang,
+                            "Collector busy; settings will retry",
+                            "الجامع مشغول؛ سيتم إعادة محاولة حفظ الإعدادات"
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn write_color_image_bmp(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let w = img.width() as u32;
+    let h = img.height() as u32;
+    let pixel_bytes = w.saturating_mul(h).saturating_mul(4);
+    let file_size = 54u32.saturating_add(pixel_bytes);
+    let mut buf = Vec::with_capacity(file_size as usize);
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&file_size.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(w as i32).to_le_bytes());
+    buf.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&32u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&pixel_bytes.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    for p in &img.pixels {
+        buf.extend_from_slice(&[p.b(), p.g(), p.r(), 255]);
+    }
+    std::fs::write(path, buf)
+}
+
+impl eframe::App for PcDetectiveApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Ok(bmp_path) = std::env::var("PCDX_SCREENSHOT_BMP") {
+            let trimmed = bmp_path.trim();
+            if !trimmed.is_empty() {
+                if let Some(img) = ctx.input(|i| {
+                    i.events.iter().find_map(|e| {
+                        if let egui::Event::Screenshot { image, .. } = e {
+                            Some(image.clone())
+                        } else {
+                            None
+                        }
+                    })
+                }) {
+                    let _ = write_color_image_bmp(std::path::Path::new(trimmed), &img);
+                    self.force_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+        }
+        self.render_ui_frame_for_test(ctx);
+        if let Ok(bmp_path) = std::env::var("PCDX_SCREENSHOT_BMP") {
+            if !bmp_path.trim().is_empty() && !self.screenshot_requested {
+                let pass = ctx.cumulative_pass_nr();
+                if (self.live_samples_received == 0
+                    || self.inventory.is_none()
+                    || self.game_detective.session_async_loader.is_loading_any())
+                    && pass < 150
+                {
+                    std::thread::sleep(Duration::from_millis(30));
+                    ctx.request_repaint();
+                } else if pass >= 4 {
+                    self.screenshot_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint();
+                }
+            } else if !bmp_path.trim().is_empty() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+impl PcDetectiveApp {
+    // ------------------------------------------------------------------------
+    // TAB 1: COMMAND CENTER
+    // ------------------------------------------------------------------------
+    fn render_command_center(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        let is_ar = lang == Language::Arabic;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::CommandCenter);
+
+        if let Some(inv) = &self.inventory {
+            crate::ui::theme::status_strip_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            &format!("{}: {}", tr_logical(lang, "Host", "الجهاز"), inv.hostname),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        ui.separator();
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!("{}: {}", tr_logical(lang, "OS", "النظام"), inv.os_version),
+                            Palette::TEXT_SECONDARY,
+                        );
+                        ui.separator();
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "{}: {} {} (BIOS {})",
+                                tr_logical(lang, "Board", "اللوحة"),
+                                inv.motherboard_vendor,
+                                inv.motherboard_product,
+                                inv.bios_version
+                            ),
+                            Palette::TEXT_SECONDARY,
+                        );
+                        ui.separator();
+                        let elevated = crate::windows::is_process_elevated();
+                        let (elev_key, elev_tone) = if elevated {
+                            (TextKey::CmdElevationAdmin, SeverityTone::Ok)
+                        } else {
+                            (TextKey::CmdElevationStandard, SeverityTone::Neutral)
+                        };
+                        rtl::pill(ui, lang, elev_tone, elev_key.logical(lang));
+                        if self.settings.effective_safe_mode() {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Ok,
+                                TextKey::SafeModeOn.logical(lang),
+                            );
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        let overview_diag =
+            crate::diagnostics::game_perf::build_plain_system_health_diagnosis_for_findings(
+                self.history.back(),
+                &self.findings,
+            );
+        crate::ui::screens_game::render_plain_diagnostic_card(
+            ui,
+            lang,
+            self.settings.view_mode,
+            &overview_diag,
+            Some(("System Health Interpretation", "التفسير الذكي لحالة النظام")),
+        );
+        ui.add_space(6.0);
+
+        if let Some(latest) = self.history.back().cloned() {
+            let mut next_tab: Option<ScreenTab> = None;
+            let is_stale = self.is_latest_sample_stale(&latest);
+
+            // 1. CPU Gauge Spec (prominent model, utilization %, clock, peak thread, temp)
+            let cpu_model = self
+                .inventory
+                .as_ref()
+                .map(|i| i.cpu_brand.clone())
+                .unwrap_or_else(|| tr_logical(lang, "System Processor", "معالج النظام").to_owned());
+            let cpu_subtitle = self
+                .inventory
+                .as_ref()
+                .map(|i| {
+                    if is_ar {
+                        format!("{} نواة / {} خيط", i.physical_cores, i.logical_cores)
+                    } else {
+                        format!("{} Cores / {} Threads", i.physical_cores, i.logical_cores)
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if is_ar {
+                        format!("{} خيوط منطقية", latest.cpu_per_core_pct.len())
+                    } else {
+                        format!("{} Logical Threads", latest.cpu_per_core_pct.len())
+                    }
+                });
+            let cpu_val = latest.cpu_total_pct.clamp(0.0, 100.0);
+            let cpu_display = format!("{cpu_val:.1}%");
+            let peak_thread = latest
+                .cpu_per_core_pct
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(0.0f32, f32::max);
+            let cpu_clock_txt = if latest.cpu_frequency_mhz > 0 {
+                format!("{:.2} GHz", latest.cpu_frequency_mhz as f32 / 1000.0)
+            } else {
+                tr_logical(lang, "N/A", "غير متاح").to_owned()
+            };
+            let cpu_temp_txt = match latest.cpu_temp_c.value {
+                Some(t) => format!("{t:.0}°C"),
+                None => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            };
+            let cpu_secondary = vec![
+                (tr_logical(lang, "Clock", "التردد"), cpu_clock_txt),
+                (
+                    tr_logical(lang, "Peak Thread", "أعلى خيط"),
+                    format!("{peak_thread:.0}%"),
+                ),
+                (tr_logical(lang, "Temp", "الحرارة"), cpu_temp_txt),
+            ];
+            let cpu_tip = tr_logical(
+                lang,
+                "Live CPU utilization %, core clock speed, peak thread load, and verified OS temperature when exposed cleanly without kernel drivers. Click to open CPU Detective.",
+                "استهلاك المعالج الفعلي والتردد وأعلى خيط وحرارة النظام عند التوفر بأمان دون تعريفات نواة. انقر لفتح تفاصيل المعالج.",
+            );
+
+            // 2. GPU Gauge Spec (GPU Utilization % primary when available, Temp / VRAM / Power secondary)
+            let gpu_subtitle = match latest.gpu.vram_total_mb.value {
+                Some(tot) => {
+                    let gb = tot as f32 / 1024.0;
+                    if is_ar {
+                        format!("{gb:.1} GB ذاكرة فيديو مخصصة (VRAM)")
+                    } else {
+                        format!("{gb:.1} GB Dedicated VRAM")
+                    }
+                }
+                None => tr_logical(lang, "OS Display Adapter", "محول العرض في النظام").to_owned(),
+            };
+            let gpu_vram_txt = match (
+                latest.gpu.vram_used_mb.value,
+                latest.gpu.vram_total_mb.value,
+            ) {
+                (Some(u), Some(tot)) => {
+                    format!("{:.1}/{:.1} GB", u as f32 / 1024.0, tot as f32 / 1024.0)
+                }
+                _ => match latest.gpu.dxgi_process_vram_mb.value {
+                    Some(self_mb) => format!("Self {self_mb} MB"),
+                    None => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                },
+            };
+            let gpu_power_or_clk = if let Some(w) = latest.gpu.power_draw_w.value {
+                format!("{w:.0} W")
+            } else if let Some(clk) = latest.gpu.core_clock_mhz.value {
+                format!("{clk} MHz")
+            } else {
+                tr_logical(lang, "Unavailable", "غير متاح").to_owned()
+            };
+            let gpu_temp_txt = match latest.gpu.temperature_c.value {
+                Some(t) => format!("{t}°C"),
+                None => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            };
+
+            let (gpu_kind, gpu_val, gpu_display, gpu_unit, gpu_caption, gpu_secondary) =
+                if let Some(util_pct) = latest.gpu.utilization_pct.value {
+                    (
+                        rtl::GaugeMetricKind::GpuUtilization,
+                        Some((util_pct as f32).clamp(0.0, 100.0)),
+                        format!("{util_pct}%"),
+                        "%",
+                        tr_logical(lang, "GPU Usage", "استهلاك الرسوميات").to_owned(),
+                        vec![
+                            (tr_logical(lang, "Temp", "الحرارة"), gpu_temp_txt),
+                            ("VRAM", gpu_vram_txt),
+                            (
+                                if latest.gpu.power_draw_w.value.is_some() {
+                                    tr_logical(lang, "Power", "الطاقة")
+                                } else {
+                                    tr_logical(lang, "Clock", "التردد")
+                                },
+                                gpu_power_or_clk,
+                            ),
+                        ],
+                    )
+                } else if let Some(temp_c) = latest.gpu.temperature_c.value {
+                    (
+                        rtl::GaugeMetricKind::GpuTemperature,
+                        Some((temp_c as f32).clamp(0.0, 100.0)),
+                        format!("{temp_c}°C"),
+                        "°C",
+                        tr_logical(lang, "GPU Temperature", "حرارة الرسوميات").to_owned(),
+                        vec![
+                            (
+                                tr_logical(lang, "Usage", "الاستهلاك"),
+                                tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                            ),
+                            ("VRAM", gpu_vram_txt),
+                            (
+                                if latest.gpu.power_draw_w.value.is_some() {
+                                    tr_logical(lang, "Power", "الطاقة")
+                                } else {
+                                    tr_logical(lang, "Clock", "التردد")
+                                },
+                                gpu_power_or_clk,
+                            ),
+                        ],
+                    )
+                } else {
+                    (
+                        rtl::GaugeMetricKind::GpuUtilization,
+                        None,
+                        tr_logical(lang, "Sensor N/A", "الحساس غير متاح").to_owned(),
+                        "",
+                        tr_logical(lang, "GPU Usage", "استهلاك الرسوميات").to_owned(),
+                        vec![
+                            (tr_logical(lang, "Temp", "الحرارة"), gpu_temp_txt),
+                            ("VRAM", gpu_vram_txt),
+                            (tr_logical(lang, "Power", "الطاقة"), gpu_power_or_clk),
+                        ],
+                    )
+                };
+            let gpu_tip = tr_logical(
+                lang,
+                "Shows real measured GPU utilization (%), temperature, VRAM, and board power when exposed cleanly by NVML/DXGI without inventing unavailable readings.",
+                "يعرض الاستهلاك الفعلي لبطاقة الرسوميات (%) والحرارة وذاكرة الفيديو والطاقة عند التوفر دون أي أرقام مصطنعة.",
+            );
+
+            // 3. RAM Gauge Spec (physical memory % + used/free/commit)
+            let ram_pct = (latest.memory.in_use_physical_mb as f32
+                / latest.memory.total_physical_mb.max(1) as f32
+                * 100.0)
+                .clamp(0.0, 100.0);
+            let ram_display = format!("{ram_pct:.1}%");
+            let ram_used_gb = latest.memory.in_use_physical_mb as f64 / 1024.0;
+            let ram_avail_gb = latest.memory.available_physical_mb as f64 / 1024.0;
+            let ram_total_gb = latest.memory.total_physical_mb as f64 / 1024.0;
+            let ram_model = format!(
+                "{ram_total_gb:.1} GB {}",
+                tr_logical(lang, "Physical RAM", "ذاكرة عشوائية فعلية")
+            );
+            let commit_pct_txt = match (
+                latest.memory.commit_total_mb.value,
+                latest.memory.commit_limit_mb.value,
+            ) {
+                (Some(u), Some(l)) if l > 0 => format!("{:.0}%", (u as f64 / l as f64) * 100.0),
+                _ => tr_logical(lang, "N/A", "غير متاح").to_owned(),
+            };
+            let ram_subtitle = match latest.memory.commit_limit_mb.value {
+                Some(l) if l > 0 => {
+                    let lgb = l as f64 / 1024.0;
+                    if is_ar {
+                        format!("حد الالتزام الافتراضي: {lgb:.1} GB")
+                    } else {
+                        format!("Commit Limit: {lgb:.1} GB")
+                    }
+                }
+                _ => {
+                    tr_logical(lang, "Windows Physical Memory", "الذاكرة الفعلية للنظام").to_owned()
+                }
+            };
+            let ram_secondary = vec![
+                (
+                    tr_logical(lang, "Used", "المستخدم"),
+                    format!("{ram_used_gb:.1}/{ram_total_gb:.1} GB"),
+                ),
+                (
+                    tr_logical(lang, "Free", "المتاح"),
+                    format!("{ram_avail_gb:.1} GB"),
+                ),
+                (tr_logical(lang, "Commit", "الالتزام"), commit_pct_txt),
+            ];
+            let ram_tip = tr_logical(
+                lang,
+                "Physical RAM allocation and commit pressure via Windows GlobalMemoryStatusEx. Click to inspect per-process memory growth.",
+                "استهلاك الذاكرة الفعلية والالتزام الافتراضي في ويندوز. انقر لعرض اتجاهات العمليات.",
+            );
+
+            // 4. Storage Gauge Spec (real hardware drive model + space used % strictly separate from SMART health)
+            let total_cap_gb: u64 = latest.storage_health.iter().map(|d| d.capacity_gb).sum();
+            let total_used_gb: u64 = latest.storage_health.iter().map(|d| d.used_gb).sum();
+            let total_avail_gb: u64 = latest.storage_health.iter().map(|d| d.available_gb).sum();
+            let has_capacity_stats = total_cap_gb > 0 && (total_used_gb > 0 || total_avail_gb > 0);
+            let (storage_val, storage_display) = if has_capacity_stats {
+                let pct = ((total_used_gb as f32 / total_cap_gb as f32) * 100.0).clamp(0.0, 100.0);
+                (Some(pct), format!("{pct:.1}%"))
+            } else {
+                (
+                    None,
+                    tr_logical(lang, "Capacity N/A", "السعة غير متاحة").to_owned(),
+                )
+            };
+            let storage_model = match latest.storage_health.first() {
+                Some(d) => {
+                    let clean = Self::sanitize_drive_model(&d.model, 0);
+                    if latest.storage_health.len() > 1 {
+                        format!("{clean} (+{})", latest.storage_health.len() - 1)
+                    } else {
+                        clean
+                    }
+                }
+                None => {
+                    tr_logical(lang, "Local Storage Volumes", "أقراص التخزين المحلية").to_owned()
+                }
+            };
+            let storage_subtitle = if is_ar {
+                format!(
+                    "{} قرص/وحدة | السعة الإجمالية: {total_cap_gb} GB",
+                    latest.storage_health.len()
+                )
+            } else {
+                format!(
+                    "{} Volume(s) | Total Capacity: {total_cap_gb} GB",
+                    latest.storage_health.len()
+                )
+            };
+            let any_smart_fail = latest
+                .storage_health
+                .iter()
+                .any(|d| d.predicted_failure.value == Some(true));
+            let any_smart_ok = latest
+                .storage_health
+                .iter()
+                .any(|d| d.predicted_failure.value == Some(false));
+            let first_temp = latest
+                .storage_health
+                .iter()
+                .find_map(|d| d.temperature_c.value);
+            let smart_chip_val = if any_smart_fail {
+                match first_temp {
+                    Some(t) => format!("SMART Warning • {t}°C"),
+                    None => "SMART Warning".to_owned(),
+                }
+            } else if any_smart_ok {
+                match first_temp {
+                    Some(t) => format!("SMART Healthy • {t}°C"),
+                    None => "SMART Healthy".to_owned(),
+                }
+            } else {
+                match first_temp {
+                    Some(t) => format!("{t}°C • SMART N/A"),
+                    None => tr_logical(lang, "SMART Unavailable", "SMART غير متاح").to_owned(),
+                }
+            };
+            let storage_secondary = vec![
+                (
+                    tr_logical(lang, "Used", "المستخدم"),
+                    if has_capacity_stats {
+                        format!("{total_used_gb}/{total_cap_gb} GB")
+                    } else {
+                        "N/A".to_owned()
+                    },
+                ),
+                (
+                    tr_logical(lang, "Free", "المتاح"),
+                    if has_capacity_stats {
+                        format!("{total_avail_gb} GB")
+                    } else {
+                        "N/A".to_owned()
+                    },
+                ),
+                (tr_logical(lang, "Drive", "القرص"), smart_chip_val),
+            ];
+            let storage_tip = tr_logical(
+                lang,
+                "Shows disk space used (%) strictly separate from SSD wear/SMART health. Click to inspect drive temperature and I/O throughput.",
+                "يعرض نسبة المساحة المستخدمة فقط بمعزل تام عن صحة/تآكل SMART. انقر لعرض حرارة القرص وسرعات الإدخال.",
+            );
+
+            let action_txt = tr_logical(lang, "View Details →", "← عرض التفاصيل");
+            let cpu_title = tr_logical(lang, "CPU", "المعالج (CPU)");
+            let gpu_title = tr_logical(lang, "GPU", "الرسوميات (GPU)");
+            let ram_title = tr_logical(lang, "Memory (RAM)", "الذاكرة (RAM)");
+            let storage_title = tr_logical(lang, "Storage", "التخزين");
+
+            let cpu_spec = rtl::HardwareGaugeCard {
+                id_source: "cmd_gauge_cpu",
+                category_icon: "[CPU]",
+                title: cpu_title,
+                hardware_model: &cpu_model,
+                hardware_subtitle: &cpu_subtitle,
+                metric_kind: rtl::GaugeMetricKind::CpuUtilization,
+                value: Some(cpu_val),
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &cpu_display,
+                unit_label: "%",
+                metric_caption: tr_logical(lang, "CPU Usage", "استهلاك المعالج"),
+                secondary_metrics: &cpu_secondary,
+                is_stale,
+                action_label: Some(action_txt),
+                interactive: true,
+                ..Default::default()
+            };
+            let gpu_spec = rtl::HardwareGaugeCard {
+                id_source: "cmd_gauge_gpu",
+                category_icon: "[GPU]",
+                title: gpu_title,
+                hardware_model: &latest.gpu.model_name,
+                hardware_subtitle: &gpu_subtitle,
+                metric_kind: gpu_kind,
+                value: gpu_val,
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &gpu_display,
+                unit_label: gpu_unit,
+                metric_caption: &gpu_caption,
+                secondary_metrics: &gpu_secondary,
+                is_stale,
+                action_label: Some(action_txt),
+                interactive: true,
+                ..Default::default()
+            };
+            let ram_spec = rtl::HardwareGaugeCard {
+                id_source: "cmd_gauge_ram",
+                category_icon: "[RAM]",
+                title: ram_title,
+                hardware_model: &ram_model,
+                hardware_subtitle: &ram_subtitle,
+                metric_kind: rtl::GaugeMetricKind::PhysicalRamUsage,
+                value: Some(ram_pct),
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &ram_display,
+                unit_label: "%",
+                metric_caption: tr_logical(lang, "RAM Used", "الذاكرة المستخدمة"),
+                secondary_metrics: &ram_secondary,
+                is_stale,
+                action_label: Some(action_txt),
+                interactive: true,
+                ..Default::default()
+            };
+            let storage_spec = rtl::HardwareGaugeCard {
+                id_source: "cmd_gauge_storage",
+                category_icon: "[DISK]",
+                title: storage_title,
+                hardware_model: &storage_model,
+                hardware_subtitle: &storage_subtitle,
+                metric_kind: rtl::GaugeMetricKind::StorageCapacityUsed,
+                value: storage_val,
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &storage_display,
+                unit_label: "%",
+                metric_caption: tr_logical(lang, "Disk Space Used", "المساحة المستخدمة"),
+                secondary_metrics: &storage_secondary,
+                is_stale,
+                action_label: Some(action_txt),
+                interactive: true,
+                ..Default::default()
+            };
+
+            let render_spec_card =
+                |ui: &mut Ui,
+                 spec: &rtl::HardwareGaugeCard<'_>,
+                 _tip: &str,
+                 target: ScreenTab,
+                 next_tab: &mut Option<ScreenTab>| {
+                    let r = rtl::hardware_gauge_card(ui, lang, spec);
+                    if r.clicked {
+                        *next_tab = Some(target);
+                    }
+                };
+
+            let grid_cols = if ui.available_width() >= 500.0 { 2 } else { 1 };
+            if grid_cols == 2 {
+                let (first_idx, second_idx) = if lang == Language::Arabic {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                ui.columns(2, |cols| {
+                    render_spec_card(
+                        &mut cols[first_idx],
+                        &cpu_spec,
+                        cpu_tip,
+                        ScreenTab::CpuDetective,
+                        &mut next_tab,
+                    );
+                    render_spec_card(
+                        &mut cols[second_idx],
+                        &gpu_spec,
+                        gpu_tip,
+                        ScreenTab::GpuDetective,
+                        &mut next_tab,
+                    );
+                });
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    render_spec_card(
+                        &mut cols[first_idx],
+                        &ram_spec,
+                        ram_tip,
+                        ScreenTab::RamDetective,
+                        &mut next_tab,
+                    );
+                    render_spec_card(
+                        &mut cols[second_idx],
+                        &storage_spec,
+                        storage_tip,
+                        ScreenTab::SsdStorageHealth,
+                        &mut next_tab,
+                    );
+                });
+            } else {
+                render_spec_card(
+                    ui,
+                    &cpu_spec,
+                    cpu_tip,
+                    ScreenTab::CpuDetective,
+                    &mut next_tab,
+                );
+                ui.add_space(8.0);
+                render_spec_card(
+                    ui,
+                    &gpu_spec,
+                    gpu_tip,
+                    ScreenTab::GpuDetective,
+                    &mut next_tab,
+                );
+                ui.add_space(8.0);
+                render_spec_card(
+                    ui,
+                    &ram_spec,
+                    ram_tip,
+                    ScreenTab::RamDetective,
+                    &mut next_tab,
+                );
+                ui.add_space(8.0);
+                render_spec_card(
+                    ui,
+                    &storage_spec,
+                    storage_tip,
+                    ScreenTab::SsdStorageHealth,
+                    &mut next_tab,
+                );
+            }
+
+            if let Some(tab) = next_tab {
+                self.active_tab = tab;
+            }
+
+            // Brief Overall System Status & Quick Actions Strip
+            ui.add_space(8.0);
+            crate::ui::theme::status_strip_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    let oh = &latest.self_overhead;
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        let (overall_tone, overall_badge) = if self.findings.is_empty() {
+                            (
+                                SeverityTone::Ok,
+                                tr_logical(lang, "No Active Findings", "لا توجد نتائج نشطة")
+                                    .to_owned(),
+                            )
+                        } else {
+                            (
+                                SeverityTone::Warn,
+                                if is_ar {
+                                    format!("ملاحظات للمراجعة: {}", self.findings.len())
+                                } else {
+                                    format!("Items to Review: {}", self.findings.len())
+                                },
+                            )
+                        };
+                        rtl::pill(ui, lang, overall_tone, &overall_badge);
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Ok,
+                            TextKey::CmdBlackBoxState.logical(lang),
+                        );
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "{}: {} | {}: {}",
+                                TextKey::FreezeSessionRecords.logical(lang),
+                                oh.blackbox_session_records,
+                                TextKey::FreezeCrashRecovery.logical(lang),
+                                self.recovered_blackbox.len()
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                        if rtl::button(ui, lang, TextKey::BtnRunDeepScan.logical(lang)).clicked() {
+                            let _ = self.channels.cmd_tx.send(CollectorCommand::RunDeepScan);
+                            self.status_banner = tr_logical(
+                                lang,
+                                "Deep Scan requested in background thread",
+                                "تم إرسال طلب الفحص العميق للعمل في الخلفية",
+                            )
+                            .into();
+                        }
+                        if rtl::button(ui, lang, TextKey::BtnOpenGameDetective.logical(lang))
+                            .clicked()
+                        {
+                            self.active_tab = ScreenTab::GamePerformanceDetective;
+                        }
+                    });
+                });
+            });
+
+            // Optional Mini Live Trends
+            if self.history.len() >= 2 {
+                ui.add_space(8.0);
+                card_frame().show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::subheading(
+                            ui,
+                            lang,
+                            TextKey::CmdLiveTrendsHeading.logical(lang),
+                            Palette::ACCENT_CYAN,
+                        );
+                        let slice = self.history.make_contiguous();
+                        let visible = filter_frames_by_window(slice, Some(180));
+                        let cpu_segs =
+                            extract_segments(visible, 8.0, |f| Some(f.cpu_total_pct as f64));
+                        let gpu_segs = extract_segments(visible, 8.0, |f| {
+                            f.gpu.utilization_pct.value.map(|u| u as f64)
+                        });
+                        let ram_segs = extract_segments(visible, 8.0, |f| {
+                            Some(
+                                (f.memory.in_use_physical_mb as f64
+                                    / f.memory.total_physical_mb.max(1) as f64)
+                                    * 100.0,
+                            )
+                        });
+                        let chart_cols = responsive_cols(ui, 260.0, 3);
+                        ui.columns(chart_cols, |cols| {
+                            Plot::new("cmd_mini_cpu")
+                                .height(88.0)
+                                .include_y(0.0)
+                                .include_y(100.0)
+                                .show_axes([false, true])
+                                .allow_drag(false)
+                                .allow_zoom(false)
+                                .show(&mut cols[0], |plot_ui| {
+                                    for seg in cpu_segs {
+                                        plot_ui.line(
+                                            Line::new(seg)
+                                                .name(rtl::visual_str(
+                                                    lang,
+                                                    tr_logical(lang, "CPU %", "المعالج %"),
+                                                ))
+                                                .color(Palette::ACCENT_CYAN)
+                                                .width(1.8),
+                                        );
+                                    }
+                                });
+                            if chart_cols >= 2 {
+                                Plot::new("cmd_mini_gpu")
+                                    .height(88.0)
+                                    .include_y(0.0)
+                                    .include_y(100.0)
+                                    .show_axes([false, true])
+                                    .allow_drag(false)
+                                    .allow_zoom(false)
+                                    .show(&mut cols[1], |plot_ui| {
+                                        for seg in gpu_segs {
+                                            plot_ui.line(
+                                                Line::new(seg)
+                                                    .name(rtl::visual_str(
+                                                        lang,
+                                                        tr_logical(lang, "GPU %", "الرسوميات %"),
+                                                    ))
+                                                    .color(Palette::ACCENT_EMERALD)
+                                                    .width(1.8),
+                                            );
+                                        }
+                                    });
+                            }
+                            if chart_cols >= 3 {
+                                Plot::new("cmd_mini_ram")
+                                    .height(88.0)
+                                    .include_y(0.0)
+                                    .include_y(100.0)
+                                    .show_axes([false, true])
+                                    .allow_drag(false)
+                                    .allow_zoom(false)
+                                    .show(&mut cols[2], |plot_ui| {
+                                        for seg in ram_segs {
+                                            plot_ui.line(
+                                                Line::new(seg)
+                                                    .name(rtl::visual_str(
+                                                        lang,
+                                                        tr_logical(lang, "RAM %", "الذاكرة %"),
+                                                    ))
+                                                    .color(Palette::ACCENT_VIOLET)
+                                                    .width(1.8),
+                                            );
+                                        }
+                                    });
+                            }
+                        });
+                    });
+                });
+            }
+
+            // Full process table on Advanced View only
+            if self.settings.view_mode.is_advanced() {
+                let mut open_procs = false;
+                ui.add_space(8.0);
+                card_frame().show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            rtl::subheading(
+                                ui,
+                                lang,
+                                TextKey::CmdTopConsumers.logical(lang),
+                                Palette::ACCENT_CYAN,
+                            );
+                            if rtl::button(ui, lang, TextKey::BtnOpenProcessExplorer.logical(lang))
+                                .clicked()
+                            {
+                                open_procs = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        rtl::ltr_grid_scope(ui, |ui| {
+                            ScrollArea::horizontal()
+                                .id_salt("cmd_top_procs_hscroll")
+                                .show(ui, |ui| {
+                                    egui::Grid::new("cmd_top_procs_grid")
+                                        .striped(true)
+                                        .spacing([14.0, 4.0])
+                                        .show(ui, |ui| {
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                TextKey::RamColPid.logical(lang),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                TextKey::RamColName.logical(lang),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                TextKey::ProcColCpu.logical(lang),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                TextKey::ProcColWorkingSet.logical(lang),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                TextKey::ProcColPrivate.logical(lang),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                TextKey::ProcColRead.logical(lang),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                TextKey::ProcColWrite.logical(lang),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            ui.end_row();
+
+                                            for p in latest.top_processes.iter().take(5) {
+                                                ui.label(format!("{}", p.pid));
+                                                ui.label(RichText::new(&p.name).strong());
+                                                ui.label(format!("{:.1}%", p.cpu_pct));
+                                                ui.label(format!("{}", p.working_set_mb));
+                                                rtl::label(
+                                                    ui,
+                                                    lang,
+                                                    &self
+                                                        .format_sourced(&p.private_bytes_mb, "MB")
+                                                        .0,
+                                                );
+                                                ui.label(format!("{} KB/s", p.disk_read_kbps));
+                                                ui.label(format!("{} KB/s", p.disk_write_kbps));
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        });
+                    });
+                });
+                if open_procs {
+                    self.active_tab = ScreenTab::ProcessExplorer;
+                }
+            }
+        } else {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Info,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::EmptyTelemetryDetail.logical(lang),
+            );
+        }
+
+        ui.add_space(10.0);
+        rtl::subheading(
+            ui,
+            lang,
+            TextKey::CmdPrioritizedFindings.logical(lang),
+            Palette::ACCENT_CYAN,
+        );
+        self.render_findings_list(ui);
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 2: LIVE HARDWARE MONITOR (Priority 1: Discontinuous Line Integrity)
+    // ------------------------------------------------------------------------
+    fn render_live_monitor(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::LiveHardwareMonitor);
+
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label(ui, lang, TextKey::LabelTimeRange.logical(lang));
+                    for (range, key) in [
+                        (LiveChartTimeRange::OneMinute, TextKey::Range1Min),
+                        (LiveChartTimeRange::FiveMinutes, TextKey::Range5Min),
+                        (LiveChartTimeRange::FifteenMinutes, TextKey::Range15Min),
+                        (LiveChartTimeRange::All, TextKey::RangeAll),
+                    ] {
+                        let selected = self.live_range == range;
+                        if rtl::selectable(ui, lang, selected, key.logical(lang)).clicked() {
+                            self.live_range = range;
+                        }
+                    }
+                    ui.separator();
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.live_show_cpu,
+                        TextKey::LiveSeriesCpu.logical(lang),
+                    );
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.live_show_ram,
+                        TextKey::LiveSeriesRam.logical(lang),
+                    );
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.live_show_gpu,
+                        TextKey::LiveSeriesGpu.logical(lang),
+                    );
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.live_show_disk,
+                        TextKey::LiveSeriesDisk.logical(lang),
+                    );
+                    ui.separator();
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.live_auto_scroll,
+                        TextKey::LiveAutoScroll.logical(lang),
+                    );
+                });
+            });
+        });
+
+        let window_secs = match self.live_range {
+            LiveChartTimeRange::OneMinute => Some(60),
+            LiveChartTimeRange::FiveMinutes => Some(300),
+            LiveChartTimeRange::FifteenMinutes => Some(900),
+            LiveChartTimeRange::All => None,
+        };
+
+        let slice = self.history.make_contiguous();
+        let visible_frames = filter_frames_by_window(slice, window_secs);
+
+        let max_gap_secs = match self.settings.mode {
+            PerformanceMode::Eco => 12.0,
+            PerformanceMode::Balanced => 6.0,
+            PerformanceMode::DeepDiagnostic => 3.0,
+        };
+
+        let cpu_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            Some(f.cpu_total_pct as f64)
+        });
+        let ram_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            Some(
+                (f.memory.in_use_physical_mb as f64 / f.memory.total_physical_mb.max(1) as f64)
+                    * 100.0,
+            )
+        });
+        let gpu_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            f.gpu.utilization_pct.value.map(|u| u as f64)
+        });
+        let disk_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            Some(f.disk_total_read_mbps + f.disk_total_write_mbps)
+        });
+        let recording_gaps = detect_time_gaps(visible_frames, max_gap_secs);
+
+        if !visible_frames.is_empty() {
+            let cpu_vals: Vec<f32> = visible_frames.iter().map(|f| f.cpu_total_pct).collect();
+            let cpu_min = cpu_vals.iter().copied().fold(f32::INFINITY, f32::min);
+            let cpu_max = cpu_vals.iter().copied().fold(0.0f32, f32::max);
+            let cpu_avg = cpu_vals.iter().sum::<f32>() / cpu_vals.len() as f32;
+
+            let ram_vals: Vec<f32> = visible_frames
+                .iter()
+                .map(|f| {
+                    (f.memory.in_use_physical_mb as f32 / f.memory.total_physical_mb.max(1) as f32)
+                        * 100.0
+                })
+                .collect();
+            let ram_min = ram_vals.iter().copied().fold(f32::INFINITY, f32::min);
+            let ram_max = ram_vals.iter().copied().fold(0.0f32, f32::max);
+            let ram_avg = ram_vals.iter().sum::<f32>() / ram_vals.len() as f32;
+
+            let span_secs = if visible_frames.len() > 1 {
+                (visible_frames.last().unwrap().timestamp_unix_ms
+                    - visible_frames.first().unwrap().timestamp_unix_ms)
+                    / 1000
+            } else {
+                0
+            };
+
+            ui.add_space(6.0);
+            subcard_frame(false).show(ui, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    let cpu_span_txt = if lang == Language::Arabic {
+                        format!(
+                            "المدى: {span_secs}ث ({} عينة) | المعالج: أدنى {cpu_min:.1}% / أعلى {cpu_max:.1}% / متوسط {cpu_avg:.1}%",
+                            visible_frames.len()
+                        )
+                    } else {
+                        format!(
+                            "Span: {}s ({} frames) | CPU Min {:.1}% / Max {:.1}% / Avg {:.1}%",
+                            span_secs,
+                            visible_frames.len(),
+                            cpu_min,
+                            cpu_max,
+                            cpu_avg
+                        )
+                    };
+                    rtl::small(ui, lang, &cpu_span_txt, Palette::ACCENT_CYAN);
+                    ui.separator();
+                    let ram_span_txt = if lang == Language::Arabic {
+                        format!("الذاكرة: أدنى {ram_min:.1}% / أعلى {ram_max:.1}% / متوسط {ram_avg:.1}%")
+                    } else {
+                        format!("RAM Min {ram_min:.1}% / Max {ram_max:.1}% / Avg {ram_avg:.1}%")
+                    };
+                    rtl::small(ui, lang, &ram_span_txt, Palette::ACCENT_VIOLET);
+                    if !recording_gaps.is_empty() {
+                        ui.separator();
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            &format!(
+                                "{} {}",
+                                recording_gaps.len(),
+                                TextKey::LiveRecordingGap.logical(lang)
+                            ),
+                        );
+                    }
+                });
+            });
+        } else {
+            ui.add_space(6.0);
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Info,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::EmptyTelemetryDetail.logical(lang),
+            );
+        }
+
+        ui.add_space(6.0);
+
+        Plot::new("live_hardware_monitor_plot")
+            .height(340.0)
+            .include_y(0.0)
+            .include_y(100.0)
+            .x_axis_formatter(|mark, _range| format_local_timestamp(mark.value))
+            .legend(egui_plot::Legend::default())
+            .show(ui, |plot_ui| {
+                for (g_start, g_end) in &recording_gaps {
+                    let band = vec![
+                        [*g_start, 0.0],
+                        [*g_start, 100.0],
+                        [*g_end, 100.0],
+                        [*g_end, 0.0],
+                    ];
+                    plot_ui.polygon(
+                        Polygon::new(band)
+                            .name(rtl::visual_str(
+                                lang,
+                                TextKey::LiveRecordingGap.logical(lang),
+                            ))
+                            .fill_color(Color32::from_rgba_unmultiplied(251, 191, 36, 40)),
+                    );
+                }
+
+                if self.live_show_cpu {
+                    for (idx, seg) in cpu_segs.into_iter().enumerate() {
+                        let line = Line::new(seg).color(Palette::ACCENT_CYAN).width(2.0);
+                        let line = if idx == 0 {
+                            line.name(rtl::visual_str(lang, TextKey::LiveSeriesCpu.logical(lang)))
+                        } else {
+                            line.name("")
+                        };
+                        plot_ui.line(line);
+                    }
+                }
+
+                if self.live_show_ram {
+                    for (idx, seg) in ram_segs.into_iter().enumerate() {
+                        let line = Line::new(seg).color(Palette::ACCENT_VIOLET).width(2.0);
+                        let line = if idx == 0 {
+                            line.name(rtl::visual_str(lang, TextKey::LiveSeriesRam.logical(lang)))
+                        } else {
+                            line.name("")
+                        };
+                        plot_ui.line(line);
+                    }
+                }
+
+                if self.live_show_gpu {
+                    for (idx, seg) in gpu_segs.into_iter().enumerate() {
+                        let line = Line::new(seg).color(Palette::ACCENT_EMERALD).width(2.0);
+                        let line = if idx == 0 {
+                            line.name(rtl::visual_str(lang, TextKey::LiveSeriesGpu.logical(lang)))
+                        } else {
+                            line.name("")
+                        };
+                        plot_ui.line(line);
+                    }
+                }
+
+                if self.live_show_disk {
+                    for (idx, seg) in disk_segs.into_iter().enumerate() {
+                        let line = Line::new(seg).color(Palette::ACCENT_AMBER).width(1.8);
+                        let line = if idx == 0 {
+                            line.name(rtl::visual_str(lang, TextKey::LiveSeriesDisk.logical(lang)))
+                        } else {
+                            line.name("")
+                        };
+                        plot_ui.line(line);
+                    }
+                }
+            });
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 3: CPU DETECTIVE
+    // ------------------------------------------------------------------------
+    fn render_cpu_detective(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        let is_ar = lang == Language::Arabic;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::CpuDetective);
+
+        if let Some(latest) = self.history.back() {
+            let is_stale = self.is_latest_sample_stale(latest);
+            let cpu_model = self
+                .inventory
+                .as_ref()
+                .map(|i| i.cpu_brand.clone())
+                .unwrap_or_else(|| tr_logical(lang, "System Processor", "معالج النظام").to_owned());
+            let cpu_subtitle = self
+                .inventory
+                .as_ref()
+                .map(|i| {
+                    if is_ar {
+                        format!(
+                            "{} نواة / {} خيط | {} MHz",
+                            i.physical_cores, i.logical_cores, latest.cpu_frequency_mhz
+                        )
+                    } else {
+                        format!(
+                            "{} Cores / {} Threads | {} MHz",
+                            i.physical_cores, i.logical_cores, latest.cpu_frequency_mhz
+                        )
+                    }
+                })
+                .unwrap_or_else(|| format!("{} MHz", latest.cpu_frequency_mhz));
+            let cpu_pct = latest.cpu_total_pct.clamp(0.0, 100.0);
+            let cpu_pct_disp = format!("{cpu_pct:.1}%");
+            let max_core = latest
+                .cpu_per_core_pct
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(0.0f32, f32::max);
+            let util_secondary = vec![
+                (
+                    tr_logical(lang, "Clock", "التردد"),
+                    format!("{:.2} GHz", latest.cpu_frequency_mhz as f32 / 1000.0),
+                ),
+                (
+                    tr_logical(lang, "Peak Thread", "أعلى خيط"),
+                    format!("{max_core:.1}%"),
+                ),
+                (
+                    tr_logical(lang, "Threads", "الخيوط"),
+                    format!("{}", latest.cpu_per_core_pct.len()),
+                ),
+            ];
+            let cpu_util_spec = rtl::HardwareGaugeCard {
+                id_source: "cpu_detective_util_gauge",
+                category_icon: "[CPU]",
+                title: tr_logical(lang, "CPU Load", "حمل المعالج"),
+                hardware_model: &cpu_model,
+                hardware_subtitle: &cpu_subtitle,
+                metric_kind: rtl::GaugeMetricKind::CpuUtilization,
+                value: Some(cpu_pct),
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &cpu_pct_disp,
+                unit_label: "%",
+                metric_caption: tr_logical(lang, "CPU Usage", "استهلاك المعالج"),
+                secondary_metrics: &util_secondary,
+                is_stale,
+                interactive: false,
+                ..Default::default()
+            };
+
+            let (cpu_temp_val, cpu_temp_disp, cpu_temp_unit) = match latest.cpu_temp_c.value {
+                Some(t) => (Some(t.clamp(0.0, 120.0)), format!("{t:.1}°C"), "°C"),
+                None => (
+                    None,
+                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                    "",
+                ),
+            };
+            let temp_secondary = vec![
+                (
+                    tr_logical(lang, "Source", "المصدر"),
+                    latest.cpu_temp_c.source.clone(),
+                ),
+                (
+                    tr_logical(lang, "Safety Mode", "الوضع الأمني"),
+                    tr_logical(lang, "Read-Only", "قراءة فقط").to_owned(),
+                ),
+            ];
+            let cpu_temp_spec = rtl::HardwareGaugeCard {
+                id_source: "cpu_detective_temp_gauge",
+                category_icon: "[TEMP]",
+                title: tr_logical(lang, "Package Temperature", "حرارة المعالج"),
+                hardware_model: &cpu_model,
+                hardware_subtitle: sensor_status_text(latest.cpu_temp_c.status, lang),
+                metric_kind: rtl::GaugeMetricKind::CpuTemperature,
+                value: cpu_temp_val,
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &cpu_temp_disp,
+                unit_label: cpu_temp_unit,
+                metric_caption: tr_logical(lang, "CPU Temperature", "حرارة المعالج"),
+                secondary_metrics: &temp_secondary,
+                is_stale,
+                interactive: false,
+                ..Default::default()
+            };
+
+            if ui.available_width() >= 500.0 {
+                let (c0, c1) = if lang == Language::Arabic {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                ui.columns(2, |cols| {
+                    rtl::hardware_gauge_card(&mut cols[c0], lang, &cpu_util_spec);
+                    rtl::hardware_gauge_card(&mut cols[c1], lang, &cpu_temp_spec);
+                });
+            } else {
+                rtl::hardware_gauge_card(ui, lang, &cpu_util_spec);
+                ui.add_space(6.0);
+                rtl::hardware_gauge_card(ui, lang, &cpu_temp_spec);
+            }
+
+            ui.add_space(6.0);
+            let cpu_eval = rtl::evaluate_gauge_metric(
+                rtl::GaugeMetricKind::CpuUtilization,
+                Some(cpu_pct),
+                is_stale,
+                lang,
+            );
+            rtl::compact_status_action_card(
+                ui,
+                lang,
+                SeverityTone::Info,
+                &cpu_eval.status_text,
+                &cpu_eval.status_explanation,
+                Some(TextKey::CpuSensorHonestyNote.logical(lang)),
+            );
+
+            ui.add_space(8.0);
+            rtl::subheading(
+                ui,
+                lang,
+                TextKey::CpuPerCoreHeading.logical(lang),
+                Palette::ACCENT_CYAN,
+            );
+
+            let num_threads = latest.cpu_per_core_pct.len();
+            let cols_count = responsive_cols(ui, 225.0, 4);
+            let prefix_w = 40.0;
+            let pct_w = 54.0;
+            let bar_w =
+                ((ui.available_width() - 32.0) / cols_count as f32 - prefix_w - pct_w - 22.0)
+                    .clamp(68.0, 148.0);
+
+            let render_core_grid = |ui: &mut Ui| {
+                card_frame().show(ui, |ui| {
+                    rtl::ltr_grid_scope(ui, |ui| {
+                        egui::Grid::new("cpu_cores_full_grid")
+                            .striped(true)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                for (idx, usage) in latest.cpu_per_core_pct.iter().enumerate() {
+                                    let clamped = usage.clamp(0.0, 100.0);
+                                    let bar_color = if clamped > 90.0 {
+                                        Palette::ACCENT_AMBER
+                                    } else if clamped > 55.0 {
+                                        Palette::ACCENT_TEAL
+                                    } else {
+                                        Palette::ACCENT_CYAN
+                                    };
+
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [prefix_w, 18.0],
+                                            egui::Label::new(
+                                                RichText::new(format!("T#{idx:02}"))
+                                                    .monospace()
+                                                    .color(Palette::TEXT_SECONDARY),
+                                            ),
+                                        );
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(bar_w, 13.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            bar_rect,
+                                            egui::Rounding::same(4.0),
+                                            Palette::BG_ELEVATED,
+                                        );
+                                        if clamped > 0.0 {
+                                            let fill_rect = egui::Rect::from_min_size(
+                                                bar_rect.min,
+                                                egui::vec2(
+                                                    (bar_rect.width() * (clamped / 100.0)).max(3.0),
+                                                    bar_rect.height(),
+                                                ),
+                                            );
+                                            ui.painter().rect_filled(
+                                                fill_rect,
+                                                egui::Rounding::same(4.0),
+                                                bar_color,
+                                            );
+                                        }
+                                        ui.painter().rect_stroke(
+                                            bar_rect,
+                                            egui::Rounding::same(4.0),
+                                            egui::Stroke::new(1.0, Palette::BORDER_SUBTLE),
+                                        );
+                                        ui.add_sized(
+                                            [pct_w, 18.0],
+                                            egui::Label::new(
+                                                RichText::new(format!("{clamped:5.1}%"))
+                                                    .monospace()
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            ),
+                                        );
+                                    });
+
+                                    if (idx + 1) % cols_count == 0 || idx + 1 == num_threads {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+                });
+            };
+            if self.settings.view_mode.is_advanced() {
+                render_core_grid(ui);
+            } else {
+                egui::CollapsingHeader::new(rtl::rich(
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Per-Thread Utilization Grid (Advanced)",
+                        "شبكة استهلاك خيوط المعالجة المنفردة (متقدم)",
+                    ),
+                ))
+                .id_salt(("v65_cpu_cores", self.settings.view_mode.is_advanced()))
+                .default_open(false)
+                .show(ui, render_core_grid);
+            }
+
+            let max_core = latest
+                .cpu_per_core_pct
+                .iter()
+                .cloned()
+                .fold(0.0f32, f32::max);
+            if max_core > 90.0 && latest.cpu_total_pct < 40.0 {
+                ui.add_space(6.0);
+                let msg = if lang == Language::Arabic {
+                    format!(
+                        "ملاحظة: رُصد تشبع في خيط معالجة منفرد ({max_core:.1}%) بينما الحمل الكلي للمعالج {0:.1}% فقط.",
+                        latest.cpu_total_pct
+                    )
+                } else {
+                    format!(
+                        "Notice: Single-thread contention observed (Peak thread {max_core:.1}%, total CPU {:.1}%).",
+                        latest.cpu_total_pct
+                    )
+                };
+                rtl::label_colored(ui, lang, &msg, Palette::ACCENT_AMBER);
+            }
+        } else {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Info,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::EmptyTelemetryDetail.logical(lang),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 4: GPU DETECTIVE
+    // ------------------------------------------------------------------------
+    fn render_gpu_detective(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        let is_ar = lang == Language::Arabic;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::GpuDetective);
+
+        if let Some(latest) = self.history.back() {
+            let is_stale = self.is_latest_sample_stale(latest);
+            let g = &latest.gpu;
+            let (c_str, c_col) = self.format_sourced(&g.core_clock_mhz, "MHz");
+            let (p_str, p_col) = self.format_sourced(&g.power_draw_w, "W");
+            let vram_note = match (g.vram_used_mb.value, g.vram_total_mb.value) {
+                (Some(used), Some(tot)) => {
+                    format!("{:.1}/{:.1} GB", used as f32 / 1024.0, tot as f32 / 1024.0)
+                }
+                _ => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            };
+            let gpu_subtitle = match g.vram_total_mb.value {
+                Some(tot) => {
+                    let gb = tot as f32 / 1024.0;
+                    if is_ar {
+                        format!("{gb:.1} GB ذاكرة فيديو مخصصة (VRAM)")
+                    } else {
+                        format!("{gb:.1} GB Dedicated VRAM")
+                    }
+                }
+                None => sensor_status_text(g.utilization_pct.status, lang).to_owned(),
+            };
+
+            let (util_val, util_disp, util_unit) = match g.utilization_pct.value {
+                Some(u) => (Some((u as f32).clamp(0.0, 100.0)), format!("{u}%"), "%"),
+                None => (
+                    None,
+                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                    "",
+                ),
+            };
+            let (temp_val, temp_disp, temp_unit) = match g.temperature_c.value {
+                Some(t) => (Some((t as f32).clamp(0.0, 120.0)), format!("{t}°C"), "°C"),
+                None => (
+                    None,
+                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                    "",
+                ),
+            };
+
+            let util_secondary = vec![
+                (TextKey::GpuClock.logical(lang), c_str.clone()),
+                (TextKey::GpuPower.logical(lang), p_str.clone()),
+            ];
+            let temp_secondary = vec![
+                ("VRAM", vram_note.clone()),
+                (TextKey::GpuClock.logical(lang), c_str.clone()),
+            ];
+
+            let util_spec = rtl::HardwareGaugeCard {
+                id_source: "gpu_detective_util_gauge",
+                category_icon: "[GPU]",
+                title: TextKey::GpuCoreUtil.logical(lang),
+                hardware_model: &g.model_name,
+                hardware_subtitle: &gpu_subtitle,
+                metric_kind: rtl::GaugeMetricKind::GpuUtilization,
+                value: util_val,
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &util_disp,
+                unit_label: util_unit,
+                metric_caption: tr_logical(lang, "GPU Usage", "استهلاك الرسوميات"),
+                secondary_metrics: &util_secondary,
+                is_stale,
+                interactive: false,
+                ..Default::default()
+            };
+            let temp_spec = rtl::HardwareGaugeCard {
+                id_source: "gpu_detective_temp_gauge",
+                category_icon: "[TEMP]",
+                title: TextKey::GpuCoreTemp.logical(lang),
+                hardware_model: &g.model_name,
+                hardware_subtitle: &g.temperature_c.source,
+                metric_kind: rtl::GaugeMetricKind::GpuTemperature,
+                value: temp_val,
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &temp_disp,
+                unit_label: temp_unit,
+                metric_caption: tr_logical(lang, "GPU Temperature", "حرارة الرسوميات"),
+                secondary_metrics: &temp_secondary,
+                is_stale,
+                interactive: false,
+                ..Default::default()
+            };
+
+            if ui.available_width() >= 500.0 {
+                let (c0, c1) = if lang == Language::Arabic {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                ui.columns(2, |cols| {
+                    rtl::hardware_gauge_card(&mut cols[c0], lang, &util_spec);
+                    rtl::hardware_gauge_card(&mut cols[c1], lang, &temp_spec);
+                });
+            } else {
+                rtl::hardware_gauge_card(ui, lang, &util_spec);
+                ui.add_space(6.0);
+                rtl::hardware_gauge_card(ui, lang, &temp_spec);
+            }
+
+            ui.add_space(8.0);
+            let cols = responsive_cols(ui, 210.0, 2);
+            let render_clock_card = |ui: &mut Ui| {
+                subcard_frame(false).show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::small(
+                            ui,
+                            lang,
+                            TextKey::GpuClock.logical(lang),
+                            Palette::TEXT_MUTED,
+                        );
+                        ui.heading(RichText::new(rtl::visual_str(lang, &c_str)).color(c_col));
+                    });
+                });
+            };
+            let render_power_card = |ui: &mut Ui| {
+                subcard_frame(false).show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::small(
+                            ui,
+                            lang,
+                            TextKey::GpuPower.logical(lang),
+                            Palette::TEXT_MUTED,
+                        );
+                        ui.heading(RichText::new(rtl::visual_str(lang, &p_str)).color(p_col));
+                    });
+                });
+            };
+            if cols >= 2 {
+                ui.columns(2, |c| {
+                    render_clock_card(&mut c[0]);
+                    render_power_card(&mut c[1]);
+                });
+            } else {
+                render_clock_card(ui);
+                ui.add_space(4.0);
+                render_power_card(ui);
+            }
+
+            ui.add_space(8.0);
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        TextKey::GpuVramBreakdown.logical(lang),
+                        Palette::ACCENT_CYAN,
+                    );
+                    let (v_str, _) = self.format_sourced(&g.vram_used_mb, "MB");
+                    let (tot_str, _) = self.format_sourced(&g.vram_total_mb, "MB");
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{}: {v_str} / {tot_str}",
+                            tr_logical(lang, "System VRAM", "ذاكرة الفيديو للنظام"),
+                        ),
+                    );
+                    if let (Some(used), Some(tot)) = (g.vram_used_mb.value, g.vram_total_mb.value) {
+                        if tot > 0 {
+                            ui.add(
+                                egui::ProgressBar::new(used as f32 / tot as f32).show_percentage(),
+                            );
+                        }
+                    }
+                    let (app_vram, _) = self.format_sourced(&g.dxgi_process_vram_mb, "MB");
+                    rtl::small(
+                        ui,
+                        lang,
+                        &format!(
+                            "{}: {app_vram}",
+                            tr_logical(
+                                lang,
+                                "PC Detective X DXGI Process VRAM (Self)",
+                                "ذاكرة فيديو البرنامج عبر DXGI (الحصة الذاتية)"
+                            )
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                });
+            });
+
+            ui.add_space(8.0);
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::subheading(
+                            ui,
+                            lang,
+                            TextKey::GpuTempVramHistoryTitle.logical(lang),
+                            Palette::ACCENT_CYAN,
+                        );
+                        rtl::checkbox(
+                            ui,
+                            lang,
+                            &mut self.gpu_show_util,
+                            tr_logical(lang, "GPU Core %", "استهلاك النواة %"),
+                        );
+                        rtl::checkbox(
+                            ui,
+                            lang,
+                            &mut self.gpu_show_temp,
+                            tr_logical(lang, "Temp (°C)", "الحرارة °C"),
+                        );
+                        rtl::checkbox(
+                            ui,
+                            lang,
+                            &mut self.gpu_show_vram,
+                            tr_logical(lang, "VRAM Used %", "ذاكرة الفيديو %"),
+                        );
+                    });
+                    let slice = self.history.make_contiguous();
+                    let gpu_segs = extract_segments(slice, 8.0, |f| {
+                        f.gpu.utilization_pct.value.map(|u| u as f64)
+                    });
+                    let gpu_temp_segs = extract_segments(slice, 8.0, |f| {
+                        f.gpu.temperature_c.value.map(|t| t as f64)
+                    });
+                    let gpu_vram_segs = extract_segments(slice, 8.0, |f| {
+                        let u = f.gpu.vram_used_mb.value? as f64;
+                        let tot = f.gpu.vram_total_mb.value?.max(1) as f64;
+                        Some((u / tot) * 100.0)
+                    });
+                    if gpu_segs.is_empty() && gpu_temp_segs.is_empty() && gpu_vram_segs.is_empty() {
+                        rtl::small(
+                            ui,
+                            lang,
+                            TextKey::GpuNoHistoryYet.logical(lang),
+                            Palette::TEXT_MUTED,
+                        );
+                    } else {
+                        Plot::new("gpu_history_plot")
+                            .height(230.0)
+                            .include_y(0.0)
+                            .include_y(100.0)
+                            .legend(egui_plot::Legend::default())
+                            .x_axis_formatter(|mark, _range| format_local_timestamp(mark.value))
+                            .show(ui, |plot_ui| {
+                                if self.gpu_show_util {
+                                    for (idx, seg) in gpu_segs.into_iter().enumerate() {
+                                        let line = Line::new(seg)
+                                            .color(Palette::ACCENT_EMERALD)
+                                            .width(2.0);
+                                        let line = if idx == 0 {
+                                            line.name(rtl::visual_str(
+                                                lang,
+                                                tr_logical(lang, "GPU Core %", "نواة البطاقة %"),
+                                            ))
+                                        } else {
+                                            line.name("")
+                                        };
+                                        plot_ui.line(line);
+                                    }
+                                }
+                                if self.gpu_show_temp {
+                                    for (idx, seg) in gpu_temp_segs.into_iter().enumerate() {
+                                        let line =
+                                            Line::new(seg).color(Palette::ACCENT_AMBER).width(1.8);
+                                        let line = if idx == 0 {
+                                            line.name(rtl::visual_str(
+                                                lang,
+                                                tr_logical(lang, "GPU Temp °C", "الحرارة °C"),
+                                            ))
+                                        } else {
+                                            line.name("")
+                                        };
+                                        plot_ui.line(line);
+                                    }
+                                }
+                                if self.gpu_show_vram {
+                                    for (idx, seg) in gpu_vram_segs.into_iter().enumerate() {
+                                        let line =
+                                            Line::new(seg).color(Palette::ACCENT_VIOLET).width(1.8);
+                                        let line = if idx == 0 {
+                                            line.name(rtl::visual_str(
+                                                lang,
+                                                tr_logical(lang, "VRAM Used %", "VRAM %"),
+                                            ))
+                                        } else {
+                                            line.name("")
+                                        };
+                                        plot_ui.line(line);
+                                    }
+                                }
+                            });
+                    }
+                });
+            });
+        } else {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Info,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::EmptyTelemetryDetail.logical(lang),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 5: RAM DETECTIVE
+    // ------------------------------------------------------------------------
+    fn render_ram_detective(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        let is_ar = lang == Language::Arabic;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::RamDetective);
+
+        if let Some(latest) = self.history.back().cloned() {
+            let is_stale = self.is_latest_sample_stale(&latest);
+            let m = &latest.memory;
+            let phys_pct = (m.in_use_physical_mb as f32 / m.total_physical_mb.max(1) as f32
+                * 100.0)
+                .clamp(0.0, 100.0);
+            let phys_disp = format!("{phys_pct:.1}%");
+            let total_gb = m.total_physical_mb as f64 / 1024.0;
+            let used_gb = m.in_use_physical_mb as f64 / 1024.0;
+            let avail_gb = m.available_physical_mb as f64 / 1024.0;
+            let phys_model = format!(
+                "{total_gb:.1} GB {}",
+                tr_logical(lang, "Physical RAM", "ذاكرة فعلية")
+            );
+            let phys_subtitle = if is_ar {
+                format!("السعة المثبتة: {} MB", m.total_physical_mb)
+            } else {
+                format!("Installed Capacity: {} MB", m.total_physical_mb)
+            };
+            let phys_secondary = vec![
+                (
+                    tr_logical(lang, "Used", "المستخدم"),
+                    format!("{used_gb:.1} GB"),
+                ),
+                (
+                    tr_logical(lang, "Available", "المتاح"),
+                    format!("{avail_gb:.1} GB"),
+                ),
+            ];
+            let phys_spec = rtl::HardwareGaugeCard {
+                id_source: "ram_detective_phys_gauge",
+                category_icon: "[RAM]",
+                title: TextKey::RamPhysicalTitle.logical(lang),
+                hardware_model: &phys_model,
+                hardware_subtitle: &phys_subtitle,
+                metric_kind: rtl::GaugeMetricKind::PhysicalRamUsage,
+                value: Some(phys_pct),
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &phys_disp,
+                unit_label: "%",
+                metric_caption: tr_logical(lang, "RAM Used", "الذاكرة المستخدمة"),
+                secondary_metrics: &phys_secondary,
+                is_stale,
+                interactive: false,
+                ..Default::default()
+            };
+
+            let (commit_val, commit_disp, commit_unit, commit_sub, commit_sec) =
+                match (m.commit_total_mb.value, m.commit_limit_mb.value) {
+                    (Some(used), Some(limit)) if limit > 0 => {
+                        let c_pct = ((used as f32 / limit as f32) * 100.0).clamp(0.0, 100.0);
+                        let ugb = used as f64 / 1024.0;
+                        let lgb = limit as f64 / 1024.0;
+                        let fg = (limit.saturating_sub(used)) as f64 / 1024.0;
+                        (
+                            Some(c_pct),
+                            format!("{c_pct:.1}%"),
+                            "%",
+                            format!("Win32 Commit Charge ({used} / {limit} MB)"),
+                            vec![
+                                (
+                                    tr_logical(lang, "Committed", "المحجوز"),
+                                    format!("{ugb:.1}/{lgb:.1} GB"),
+                                ),
+                                (
+                                    tr_logical(lang, "Headroom", "المتبقي"),
+                                    format!("{fg:.1} GB"),
+                                ),
+                            ],
+                        )
+                    }
+                    _ => (
+                        None,
+                        tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                        "",
+                        TextKey::RamCommitHint.logical(lang).to_owned(),
+                        vec![],
+                    ),
+                };
+            let commit_spec = rtl::HardwareGaugeCard {
+                id_source: "ram_detective_commit_gauge",
+                category_icon: "[VM]",
+                title: TextKey::RamCommitTitle.logical(lang),
+                hardware_model: tr_logical(
+                    lang,
+                    "Windows Virtual Commit Pool",
+                    "نطاق الالتزام الافتراضي (RAM + Pagefile)",
+                ),
+                hardware_subtitle: &commit_sub,
+                metric_kind: rtl::GaugeMetricKind::MemoryCommitPressure,
+                value: commit_val,
+                min_value: 0.0,
+                max_value: 100.0,
+                display_value: &commit_disp,
+                unit_label: commit_unit,
+                metric_caption: tr_logical(lang, "Commit Charge", "نسبة الالتزام الافتراضي"),
+                secondary_metrics: &commit_sec,
+                is_stale,
+                interactive: false,
+                ..Default::default()
+            };
+
+            if ui.available_width() >= 500.0 {
+                let (c0, c1) = if lang == Language::Arabic {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                ui.columns(2, |cols| {
+                    rtl::hardware_gauge_card(&mut cols[c0], lang, &phys_spec);
+                    rtl::hardware_gauge_card(&mut cols[c1], lang, &commit_spec);
+                });
+            } else {
+                rtl::hardware_gauge_card(ui, lang, &phys_spec);
+                ui.add_space(6.0);
+                rtl::hardware_gauge_card(ui, lang, &commit_spec);
+            }
+
+            ui.add_space(6.0);
+            let (standby, standby_col) = self.format_sourced(&m.standby_cached_mb, "MB");
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            TextKey::RamStandbyTitle.logical(lang),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        ui.separator();
+                        rtl::strong(ui, lang, &standby, standby_col);
+                        ui.separator();
+                        rtl::small(
+                            ui,
+                            lang,
+                            TextKey::RamStandbyHint.logical(lang),
+                            Palette::TEXT_MUTED,
+                        );
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    let is_advanced = self.settings.view_mode.is_advanced();
+                    let mut render_ram_section = |ui: &mut Ui| {
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            rtl::label(ui, lang, TextKey::LabelSearch.logical(lang));
+                            ui.text_edit_singleline(&mut self.process_search);
+                            ui.separator();
+                            rtl::label(ui, lang, TextKey::LabelSortBy.logical(lang));
+                            for (col, key) in [
+                                (RamSortCol::WorkingSet, TextKey::RamColWorkingSet),
+                                (RamSortCol::PrivateCommit, TextKey::RamColPrivateCommit),
+                                (RamSortCol::GrowthRate, TextKey::RamColGrowthRate),
+                                (RamSortCol::R2, TextKey::RamColR2),
+                                (RamSortCol::Name, TextKey::RamColName),
+                            ] {
+                                let selected = self.ram_sort_col == col;
+                                if rtl::selectable(ui, lang, selected, key.logical(lang)).clicked()
+                                {
+                                    if selected {
+                                        self.ram_sort_desc = !self.ram_sort_desc;
+                                    } else {
+                                        self.ram_sort_col = col;
+                                        self.ram_sort_desc = true;
+                                    }
+                                }
+                            }
+                            ui.label(if self.ram_sort_desc { "▼" } else { "▲" });
+                        });
+
+                        ui.add_space(6.0);
+                        let filter = self.process_search.to_lowercase();
+                        let mut procs: Vec<_> = latest
+                            .top_processes
+                            .iter()
+                            .filter(|p| {
+                                filter.is_empty() || p.name.to_lowercase().contains(&filter)
+                            })
+                            .cloned()
+                            .collect();
+
+                        procs.sort_by(|a, b| {
+                            let ord = match self.ram_sort_col {
+                                RamSortCol::Pid => a.pid.cmp(&b.pid),
+                                RamSortCol::Name => {
+                                    a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                                }
+                                RamSortCol::WorkingSet => a.working_set_mb.cmp(&b.working_set_mb),
+                                RamSortCol::PrivateCommit => a
+                                    .private_bytes_mb
+                                    .value
+                                    .unwrap_or(0)
+                                    .cmp(&b.private_bytes_mb.value.unwrap_or(0)),
+                                RamSortCol::GrowthRate => a
+                                    .growth_rate_mb_per_min
+                                    .partial_cmp(&b.growth_rate_mb_per_min)
+                                    .unwrap_or(std::cmp::Ordering::Equal),
+                                RamSortCol::R2 => a
+                                    .r_squared
+                                    .partial_cmp(&b.r_squared)
+                                    .unwrap_or(std::cmp::Ordering::Equal),
+                            };
+                            if self.ram_sort_desc {
+                                ord.reverse()
+                            } else {
+                                ord
+                            }
+                        });
+
+                        if procs.is_empty() {
+                            rtl::small(
+                                ui,
+                                lang,
+                                TextKey::EmptyProcessSearch.logical(lang),
+                                Palette::TEXT_MUTED,
+                            );
+                        } else {
+                            rtl::ltr_grid_scope(ui, |ui| {
+                                ScrollArea::horizontal()
+                                    .id_salt("ram_leak_hscroll")
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("ram_leak_full_grid")
+                                            .striped(true)
+                                            .spacing([12.0, 4.0])
+                                            .show(ui, |ui| {
+                                                rtl::strong(ui, lang, TextKey::RamColPid.logical(lang), Palette::TEXT_SECONDARY);
+                                                rtl::strong(ui, lang, TextKey::RamColName.logical(lang), Palette::TEXT_SECONDARY);
+                                                rtl::strong(ui, lang, TextKey::RamColWorkingSet.logical(lang), Palette::TEXT_SECONDARY);
+                                                rtl::strong(ui, lang, TextKey::RamColPrivateCommit.logical(lang), Palette::TEXT_SECONDARY);
+                                                rtl::strong(ui, lang, TextKey::RamColGrowthRate.logical(lang), Palette::TEXT_SECONDARY);
+                                                rtl::strong(ui, lang, TextKey::RamColR2.logical(lang), Palette::TEXT_SECONDARY);
+                                                rtl::strong(ui, lang, TextKey::RamColSamples.logical(lang), Palette::TEXT_SECONDARY);
+                                                rtl::strong(ui, lang, TextKey::RamColAssessment.logical(lang), Palette::TEXT_SECONDARY);
+                                                ui.end_row();
+
+                                                for p in &procs {
+                                                    ui.label(format!("{}", p.pid));
+                                                    ui.label(RichText::new(&p.name).strong());
+                                                    ui.label(format!("{} MB", p.working_set_mb));
+                                                    rtl::label(ui, lang, &self.format_sourced(&p.private_bytes_mb, "MB").0);
+
+                                                    let rate_col = match p.leak_assessment {
+                                                        crate::collectors::ProcessLeakAssessment::SustainedGrowth => {
+                                                            Palette::ACCENT_ROSE
+                                                        }
+                                                        crate::collectors::ProcessLeakAssessment::SuspectedGrowth => {
+                                                            Palette::ACCENT_AMBER
+                                                        }
+                                                        crate::collectors::ProcessLeakAssessment::Stable => {
+                                                            Palette::ACCENT_EMERALD
+                                                        }
+                                                        crate::collectors::ProcessLeakAssessment::InsufficientEvidence => {
+                                                            Palette::ACCENT_SLATE
+                                                        }
+                                                    };
+                                                    let status_text = leak_assessment_text(
+                                                        p.leak_assessment,
+                                                        p.sample_count,
+                                                        p.observation_duration_mins,
+                                                        p.growth_rate_mb_per_min,
+                                                        lang,
+                                                    );
+
+                                                    ui.label(
+                                                        RichText::new(format!("{:+.2} MB/min", p.growth_rate_mb_per_min))
+                                                            .color(rate_col)
+                                                            .strong(),
+                                                    );
+                                                    ui.label(format!("{:.2}", p.r_squared));
+                                                    ui.label(format!("{}", p.sample_count));
+                                                    rtl::label_colored(ui, lang, &status_text, rate_col);
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                            });
+                        }
+                    };
+                    if is_advanced {
+                        render_ram_section(ui);
+                    } else {
+                        egui::CollapsingHeader::new(rtl::rich(
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Detailed Per-Process Memory Regression Table (Advanced)",
+                                "جدول الانحدار التفصيلي لذاكرة العمليات (متقدم)",
+                            ),
+                        ))
+                        .id_salt(("v65_ram_leak_grid", is_advanced))
+                        .default_open(false)
+                        .show(ui, render_ram_section);
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        TextKey::RamWorkflowHeading.logical(lang),
+                        Palette::ACCENT_CYAN,
+                    );
+
+                    let mem_assessment =
+                        crate::diagnostics::memory_pressure::evaluate_memory_pressure(&latest);
+                    let status_title = if lang == Language::Arabic {
+                        &mem_assessment.title_ar
+                    } else {
+                        &mem_assessment.title_en
+                    };
+                    let status_col = match mem_assessment.severity {
+                        crate::diagnostics::memory_pressure::MemorySeverity::Critical => {
+                            Palette::ACCENT_ROSE
+                        }
+                        crate::diagnostics::memory_pressure::MemorySeverity::Warning => {
+                            Palette::ACCENT_AMBER
+                        }
+                        crate::diagnostics::memory_pressure::MemorySeverity::Elevated => {
+                            Color32::from_rgb(253, 224, 71)
+                        }
+                        crate::diagnostics::memory_pressure::MemorySeverity::Normal => {
+                            Palette::ACCENT_EMERALD
+                        }
+                    };
+
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            TextKey::RamCurrentState.logical(lang),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::strong(ui, lang, status_title, status_col);
+                    });
+                    let detail_text = if lang == Language::Arabic {
+                        &mem_assessment.short_summary_ar
+                    } else {
+                        &mem_assessment.short_summary_en
+                    };
+                    rtl::small(ui, lang, detail_text, Palette::TEXT_SECONDARY);
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(rtl::rich(
+                        lang,
+                        tr_logical(
+                            lang,
+                            "1. Top Resident Consumers Breakdown (Working Set vs Private Commit)",
+                            "1. تفصيل أعلى العمليات استهلاكاً (مساحة العمل الفيزيائية مقابل الالتزام الخاص)",
+                        ),
+                    ))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        rtl::label(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Working Set represents physical RAM currently occupied by the process. Private Commit is virtual memory guaranteed by the OS.",
+                                "مساحة العمل (Working Set) تمثل الرام الفيزيائي المشغول حالياً، بينما الالتزام الخاص يمثل الذاكرة الافتراضية المحجوزة للعملية.",
+                            ),
+                        );
+                        for p in latest.top_processes.iter().take(4) {
+                            let priv_str = self.format_sourced(&p.private_bytes_mb, "MB").0;
+                            let ws_lbl = tr_logical(lang, "Working Set", "مساحة العمل");
+                            let priv_lbl = tr_logical(lang, "Private Commit", "الالتزام الخاص");
+                            rtl::small(
+                                ui,
+                                lang,
+                                &format!(
+                                    "• {} (PID {}): {} MB {ws_lbl} | {} {priv_lbl}",
+                                    p.name, p.pid, p.working_set_mb, priv_str
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(rtl::rich(
+                        lang,
+                        tr_logical(
+                            lang,
+                            "2. Reclaimable vs Non-Reclaimable Memory Taxonomy",
+                            "2. تصنيف الذاكرة القابلة للاسترداد وغير القابلة للاسترداد",
+                        ),
+                    ))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let tax_cols = responsive_cols(ui, 290.0, 2);
+                        let render_reclaim = |ui: &mut Ui| {
+                            subcard_frame(false).show(ui, |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "Reclaimable Memory:",
+                                            "ذاكرة قابلة للاسترداد تلقائياً:",
+                                        ),
+                                        Palette::ACCENT_EMERALD,
+                                    );
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "• Windows Standby / File Cache: Clean cached files (read-only binaries, game assets, DLLs). Instantly released upon demand with ZERO disk writes.",
+                                            "• الذاكرة الاحتياطية (Standby Cache): ملفات مخبأة نظيفة يتم تحريرها فوراً عند الحاجة دون أي كتابة على القرص.",
+                                        ),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "• Unmodified Working Set Pages: Clean executable code pages that can be discarded without paging to disk.",
+                                            "• صفحات مساحة العمل غير المعدلة: صفحات كود نظيفة يمكن التخلص منها دون ترحيل للقرص.",
+                                        ),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "• Pageable Idle Private Pages: Modified heap pages that can be paged out to disk pagefile if critical pressure occurs.",
+                                            "• صفحات الذاكرة الخاصة القابلة للترحيل: صفحات يمكن كتابتها في ملف الترحيل إذا اشتد الضغط.",
+                                        ),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                });
+                            });
+                        };
+                        let render_nonreclaim = |ui: &mut Ui| {
+                            subcard_frame(false).show(ui, |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "Non-Reclaimable Memory:",
+                                            "ذاكرة غير قابلة للاسترداد الفوري:",
+                                        ),
+                                        Palette::ACCENT_AMBER,
+                                    );
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "• Non-Paged Pool: Kernel drivers, network socket buffers, and core Windows NT subsystem structures.",
+                                            "• التجمع غير القابل للترحيل (Non-Paged Pool): برامج التشغيل ومخازن الشبكة وبنية نواة النظام.",
+                                        ),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "• Locked / Pinned Physical RAM: Direct Memory Access (DMA) buffers and DirectX/Vulkan staging memory.",
+                                            "• الذاكرة المثبتة (Pinned RAM): مخازن النفاذ المباشر للذاكرة وحجوزات DirectX/Vulkan.",
+                                        ),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "• Active Working Set: Pages actively accessed by running threads within the current working-set reference interval.",
+                                            "• مساحة العمل النشطة: صفحات برمجية تقرأها أو تكتبها العمليات في اللحظة الراهنة.",
+                                        ),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                });
+                            });
+                        };
+                        if tax_cols >= 2 {
+                            ui.columns(2, |cols| {
+                                render_reclaim(&mut cols[0]);
+                                render_nonreclaim(&mut cols[1]);
+                            });
+                        } else {
+                            render_reclaim(ui);
+                            ui.add_space(4.0);
+                            render_nonreclaim(ui);
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(rtl::rich(
+                        lang,
+                        tr_logical(
+                            lang,
+                            "3. Heavy Workload Pressure vs. True Memory Leak",
+                            "3. التمييز العلمي بين ضغط أحمال العمل الكبيرة والتسريب الفعلي للذاكرة",
+                        ),
+                    ))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Normal Heavy Workload (Unreal Engine, 3D Editors, Compilers, Browsers):",
+                                "أحمال العمل الثقيلة الطبيعية (مثل محرك Unreal وتطبيقات التصميم ومحركات التصفح):",
+                            ),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Allocates large heaps on project or scene loading, then plateaus. Working sets expand to fill available RAM to accelerate execution. This does NOT indicate a leak.",
+                                "تحجز أكواماً ضخمة عند فتح المشاريع ثم تستقر. تتوسع مساحة العمل لتملأ الرام المتاح لتسريع الأداء. هذا ليس تسريباً.",
+                            ),
+                            Palette::TEXT_SECONDARY,
+                        );
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(lang, "True Software Memory Leak:", "تسريب الذاكرة البرمجي الحقيقي:"),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Monotonic, unbounded growth in Private Commit that never plateaus, even during prolonged idle periods (+MB/min and R² >= 0.85 over 15+ min).",
+                                "نمو مستمر وغير محدود في الالتزام الخاص لا يستقر حتى أثناء الخمول، بمعدل تزايد موجب ومعامل R² >= 0.85 على مدار 15 دقيقة فأكثر.",
+                            ),
+                            Palette::TEXT_SECONDARY,
+                        );
+                    });
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(rtl::rich(
+                        lang,
+                        tr_logical(
+                            lang,
+                            "4. Additional Measurements Required to Prove Paging or Thrashing",
+                            "4. القياسات الإضافية اللازمة لإثبات الترحيل للقرص أو التقطيع",
+                        ),
+                    ))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "• Hard Page Faults: Standard counters report total faults (including soft faults from RAM cache). Confirming true paging latency requires ETW MemoryPageAccess tracing.",
+                                "• أخطاء الصفحات الصلبة: عدادات الأداء تجمع بين الأخطاء الخفيفة والصلبة؛ إثبات الترحيل الفعلي يتطلب تتبع ETW لمسار MemoryPageAccess.",
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "• Pagefile Disk Queue Depth: Disk throughput alone does not distinguish asset file I/O from pagefile writes without per-file ETW DiskIO instrumentation.",
+                                "• عمق صف كتابة ملف الترحيل: سرعة القرص وحدها لا تميز بين قراءة ملفات اللعبة والترحيل دون تتبع تفصيلي لكل ملف.",
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "• Heap Allocation Call Stacks: Use Windows UMDH or Windows Performance Recorder (WPR) to pinpoint exact allocation call stacks.",
+                                "• تتبع نداءات حجز الذاكرة: لتحديد الدالة المتسببة في التسريب بدقة، يتم استخدام أدوات مثل UMDH أو مسجل أداء ويندوز WPR.",
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::RamScientificNote.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                });
+            });
+        } else {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Info,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::EmptyTelemetryDetail.logical(lang),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 6: SSD & STORAGE HEALTH
+    // ------------------------------------------------------------------------
+    fn render_storage_health(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::SsdStorageHealth);
+
+        if let Some(latest) = self.history.back() {
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            TextKey::StorageActivityLabel.logical(lang),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::label(
+                            ui,
+                            lang,
+                            &format!(
+                                "{}: {:.2} MB/s",
+                                tr_logical(lang, "Read", "قراءة"),
+                                latest.disk_total_read_mbps
+                            ),
+                        );
+                        ui.separator();
+                        rtl::label(
+                            ui,
+                            lang,
+                            &format!(
+                                "{}: {:.2} MB/s",
+                                tr_logical(lang, "Write", "كتابة"),
+                                latest.disk_total_write_mbps
+                            ),
+                        );
+                        ui.separator();
+                        rtl::label(
+                            ui,
+                            lang,
+                            &format!(
+                                "{}: {:.2} MB/s",
+                                tr_logical(lang, "Total", "الإجمالي"),
+                                latest.disk_total_read_mbps + latest.disk_total_write_mbps
+                            ),
+                        );
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+            rtl::subheading(
+                ui,
+                lang,
+                TextKey::StorageDrivesHeading.logical(lang),
+                Palette::ACCENT_CYAN,
+            );
+            ui.add_space(4.0);
+
+            if latest.storage_health.is_empty() {
+                rtl::empty_state(
+                    ui,
+                    lang,
+                    SeverityTone::Neutral,
+                    TextKey::StorageEmpty.logical(lang),
+                    TextKey::StorageTechNote.logical(lang),
+                );
+            } else {
+                let drv_cols = if ui.available_width() >= 540.0 && latest.storage_health.len() > 1 {
+                    2
+                } else {
+                    1
+                };
+                let is_stale = self.is_latest_sample_stale(latest);
+                for (chunk_idx, chunk) in latest.storage_health.chunks(drv_cols).enumerate() {
+                    let render_drive_card =
+                        |ui: &mut Ui, d: &crate::windows::StorageSmartHealth, slot: usize| {
+                            let card_id = format!(
+                                "storage_drive_cap_gauge_{chunk_idx}_{slot}_{}",
+                                d.drive_index
+                            );
+                            let clean_model =
+                                Self::sanitize_drive_model(&d.model, d.drive_index as usize);
+                            let has_cap =
+                                d.capacity_gb > 0 && (d.used_gb > 0 || d.available_gb > 0);
+                            let (cap_val, cap_disp, cap_unit) = if has_cap {
+                                let pct = ((d.used_gb as f32 / d.capacity_gb as f32) * 100.0)
+                                    .clamp(0.0, 100.0);
+                                (Some(pct), format!("{pct:.1}%"), "%")
+                            } else {
+                                (
+                                    None,
+                                    tr_logical(lang, "Capacity N/A", "السعة غير متاحة").to_owned(),
+                                    "",
+                                )
+                            };
+                            let title = if lang == Language::Arabic {
+                                format!("القرص #{}", d.drive_index)
+                            } else {
+                                format!("Drive #{}", d.drive_index)
+                            };
+                            let (t_txt, _) = self.format_sourced(&d.temperature_c, "°C");
+                            let smart_short = match d.predicted_failure.value {
+                                Some(true) => "SMART Warning",
+                                Some(false) => "SMART Healthy",
+                                None => tr_logical(lang, "SMART N/A", "SMART غير متاح"),
+                            };
+                            let subtitle =
+                                format!("{} GB Volume | {}", d.capacity_gb, d.serial_redacted);
+                            let secondary_metrics = vec![
+                                (
+                                    tr_logical(lang, "Used", "المستخدم"),
+                                    if has_cap {
+                                        format!("{}/{} GB", d.used_gb, d.capacity_gb)
+                                    } else {
+                                        "N/A".to_owned()
+                                    },
+                                ),
+                                (
+                                    tr_logical(lang, "Free", "المتاح"),
+                                    if has_cap {
+                                        format!("{} GB", d.available_gb)
+                                    } else {
+                                        "N/A".to_owned()
+                                    },
+                                ),
+                                (
+                                    tr_logical(lang, "Drive", "القرص"),
+                                    format!("{smart_short} • {t_txt}"),
+                                ),
+                            ];
+                            let spec = rtl::HardwareGaugeCard {
+                                id_source: &card_id,
+                                category_icon: "[DISK]",
+                                title: &title,
+                                hardware_model: &clean_model,
+                                hardware_subtitle: &subtitle,
+                                metric_kind: rtl::GaugeMetricKind::StorageCapacityUsed,
+                                value: cap_val,
+                                min_value: 0.0,
+                                max_value: 100.0,
+                                display_value: &cap_disp,
+                                unit_label: cap_unit,
+                                metric_caption: tr_logical(
+                                    lang,
+                                    "Disk Space Used",
+                                    "المساحة المستخدمة",
+                                ),
+                                secondary_metrics: &secondary_metrics,
+                                is_stale,
+                                interactive: false,
+                                ..Default::default()
+                            };
+                            rtl::hardware_gauge_card(ui, lang, &spec);
+                        };
+
+                    if drv_cols == 2 && chunk.len() == 2 {
+                        let (c0, c1) = if lang == Language::Arabic {
+                            (1, 0)
+                        } else {
+                            (0, 1)
+                        };
+                        ui.columns(2, |cols| {
+                            render_drive_card(&mut cols[c0], &chunk[0], 0);
+                            render_drive_card(&mut cols[c1], &chunk[1], 1);
+                        });
+                    } else if latest.storage_health.len() == 1 && ui.available_width() >= 540.0 {
+                        let d = &chunk[0];
+                        let (c0, c1) = if lang == Language::Arabic {
+                            (1, 0)
+                        } else {
+                            (0, 1)
+                        };
+                        ui.columns(2, |cols| {
+                            render_drive_card(&mut cols[c0], d, 0);
+                            let smart_ui = &mut cols[c1];
+                            card_frame().show(smart_ui, |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::subheading(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "SMART Health & Firmware Telemetry",
+                                            "صحة SMART وقراءات البرامج الثابتة",
+                                        ),
+                                        Palette::ACCENT_CYAN,
+                                    );
+                                    ui.add_space(6.0);
+                                    let (fail_key, fail_tone) = match d.predicted_failure.value {
+                                        Some(true) => {
+                                            (TextKey::StorageFailing, SeverityTone::Critical)
+                                        }
+                                        Some(false) => (TextKey::StorageHealthy, SeverityTone::Ok),
+                                        None => (
+                                            TextKey::StorageStatusUnavailable,
+                                            SeverityTone::Neutral,
+                                        ),
+                                    };
+                                    rtl::pill(ui, lang, fail_tone, fail_key.logical(lang));
+                                    ui.add_space(6.0);
+                                    let (t_txt, t_col) =
+                                        self.format_sourced(&d.temperature_c, "°C");
+                                    rtl::label_colored(
+                                        ui,
+                                        lang,
+                                        &format!(
+                                            "{}: {t_txt}",
+                                            tr_logical(lang, "SMART Temp", "حرارة SMART")
+                                        ),
+                                        t_col,
+                                    );
+                                    rtl::label(
+                                        ui,
+                                        lang,
+                                        &format!(
+                                            "{}: {} GB ({}: {} GB | {}: {} GB)",
+                                            tr_logical(lang, "Volume Capacity", "سعة القرص"),
+                                            d.capacity_gb,
+                                            tr_logical(lang, "Used", "المستخدم"),
+                                            d.used_gb,
+                                            tr_logical(lang, "Free", "المتاح"),
+                                            d.available_gb
+                                        ),
+                                    );
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        &format!(
+                                            "{}: {}",
+                                            tr_logical(lang, "Volume Identifier", "معرف الوحدة"),
+                                            d.serial_redacted
+                                        ),
+                                        Palette::TEXT_MUTED,
+                                    );
+                                });
+                            });
+                        });
+                    } else {
+                        for (slot, d) in chunk.iter().enumerate() {
+                            render_drive_card(ui, d, slot);
+                        }
+                    }
+                    ui.add_space(6.0);
+                }
+            }
+
+            ui.add_space(6.0);
+            subcard_frame(false).show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::StorageTechNote.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                });
+            });
+        } else {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Info,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::EmptyTelemetryDetail.logical(lang),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 7: FREEZE & CRASH DETECTIVE (Priority 3 & 4: Structured Incident Browser)
+    // ------------------------------------------------------------------------
+    fn render_freeze_detective(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::FreezeCrashDetective);
+
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::FreezeBlackBoxStatus.logical(lang),
+                    Palette::ACCENT_CYAN,
+                );
+                ui.add_space(4.0);
+                if let Some(latest) = self.history.back() {
+                    let oh = &latest.self_overhead;
+                    let cols = responsive_cols(ui, 185.0, 4);
+                    let render_rec = |ui: &mut Ui| {
+                        subcard_frame(false).show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    TextKey::FreezeRecordingState.logical(lang),
+                                    Palette::TEXT_MUTED,
+                                );
+                                rtl::strong(
+                                    ui,
+                                    lang,
+                                    TextKey::CmdBlackBoxState.logical(lang),
+                                    Palette::ACCENT_EMERALD,
+                                );
+                            });
+                        });
+                    };
+                    let render_sess = |ui: &mut Ui| {
+                        subcard_frame(false).show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    TextKey::FreezeSessionRecords.logical(lang),
+                                    Palette::TEXT_MUTED,
+                                );
+                                ui.heading(format!("{}", oh.blackbox_session_records));
+                                let total_txt = match lang {
+                                    Language::English => {
+                                        format!("Total: {}", oh.blackbox_records_total)
+                                    }
+                                    Language::Arabic => {
+                                        format!("الإجمالي: {}", oh.blackbox_records_total)
+                                    }
+                                };
+                                rtl::small(ui, lang, &total_txt, Palette::TEXT_MUTED);
+                            });
+                        });
+                    };
+                    let render_recov = |ui: &mut Ui| {
+                        subcard_frame(false).show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    TextKey::FreezeCrashRecovery.logical(lang),
+                                    Palette::TEXT_MUTED,
+                                );
+                                let rec_txt = match lang {
+                                    Language::English => {
+                                        format!("{} frames", self.recovered_blackbox.len())
+                                    }
+                                    Language::Arabic => rtl::visual_str(
+                                        lang,
+                                        &format!("{} إطار", self.recovered_blackbox.len()),
+                                    ),
+                                };
+                                ui.heading(RichText::new(rec_txt).color(
+                                    if self.recovered_blackbox.is_empty() {
+                                        Palette::ACCENT_SLATE
+                                    } else {
+                                        Palette::ACCENT_AMBER
+                                    },
+                                ));
+                            });
+                        });
+                    };
+                    let render_db = |ui: &mut Ui| {
+                        subcard_frame(false).show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    TextKey::FreezeDatabaseStatus.logical(lang),
+                                    Palette::TEXT_MUTED,
+                                );
+                                ui.heading(format!("{} KB (redb)", oh.db_size_kb));
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    &format!(
+                                        "{} {}",
+                                        oh.db_writes_total,
+                                        tr_logical(lang, "commits (tx)", "عملية كتابة (tx)")
+                                    ),
+                                    Palette::TEXT_MUTED,
+                                );
+                            });
+                        });
+                    };
+                    if cols >= 4 {
+                        ui.columns(4, |c| {
+                            render_rec(&mut c[0]);
+                            render_sess(&mut c[1]);
+                            render_recov(&mut c[2]);
+                            render_db(&mut c[3]);
+                        });
+                    } else if cols >= 2 {
+                        ui.columns(2, |c| {
+                            render_rec(&mut c[0]);
+                            render_sess(&mut c[1]);
+                        });
+                        ui.add_space(4.0);
+                        ui.columns(2, |c| {
+                            render_recov(&mut c[0]);
+                            render_db(&mut c[1]);
+                        });
+                    } else {
+                        render_rec(ui);
+                        render_sess(ui);
+                        render_recov(ui);
+                        render_db(ui);
+                    }
+                }
+
+                ui.add_space(6.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::button(ui, lang, TextKey::BtnRunDeepScan.logical(lang)).clicked() {
+                        let _ = self.channels.cmd_tx.send(CollectorCommand::RunDeepScan);
+                        self.status_banner = tr_logical(
+                            lang,
+                            "Deep Scan initiated in background...",
+                            "بدأ الفحص العميق في الخلفية...",
+                        )
+                        .into();
+                    }
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::FreezeUncleanDisclaimer.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                });
+            });
+        });
+
+        if let Some(report) = &self.deep_scan_report {
+            ui.add_space(6.0);
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    egui::CollapsingHeader::new(rtl::rich(
+                        lang,
+                        TextKey::FreezeDeepScanTitle.logical(lang),
+                    ))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for stage in &report.stages {
+                            subcard_frame(false).show(ui, |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        stage.localized_name(lang),
+                                        Palette::ACCENT_CYAN,
+                                    );
+                                    for item in stage.localized_observations(lang) {
+                                        rtl::label(ui, lang, &format!("• {item}"));
+                                    }
+                                    for limitation in stage.localized_limitations(lang) {
+                                        rtl::small(
+                                            ui,
+                                            lang,
+                                            &format!("• {limitation}"),
+                                            Palette::ACCENT_AMBER,
+                                        );
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+                });
+            });
+        }
+
+        ui.add_space(10.0);
+        rtl::row_wrapped(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                TextKey::FreezeBrowserHeading.logical(lang),
+                Palette::ACCENT_CYAN,
+            );
+            rtl::label(ui, lang, TextKey::LabelSearch.logical(lang));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.crash_search)
+                    .desired_width(210.0)
+                    .hint_text(rtl::visual_str(
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Filter incidents / source...",
+                            "تصفية الحوادث أو المصدر...",
+                        ),
+                    )),
+            );
+        });
+        ui.add_space(4.0);
+
+        let q = self.crash_search.trim().to_ascii_lowercase();
+        let incidents: Vec<DiagnosticFinding> = self
+            .findings
+            .iter()
+            .filter(|f| {
+                if q.is_empty() {
+                    return true;
+                }
+                f.title_en.to_ascii_lowercase().contains(&q)
+                    || f.title_ar.to_ascii_lowercase().contains(&q)
+                    || f.source.to_ascii_lowercase().contains(&q)
+                    || f.root_cause_explanation_en
+                        .to_ascii_lowercase()
+                        .contains(&q)
+            })
+            .cloned()
+            .collect();
+        if incidents.is_empty() {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Ok,
+                TextKey::FreezeNoIncidents.logical(lang),
+                TextKey::CmdSystemCleanTitle.logical(lang),
+            );
+            return;
+        }
+
+        if self.selected_incident_id.is_none() {
+            self.selected_incident_id = incidents.first().map(|f| f.id.clone());
+        }
+
+        let selected_snapshot = self.selected_incident_id.clone();
+        let mut clicked_incident_id: Option<String> = None;
+
+        let mut render_incident_list = |ui: &mut Ui| {
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::strong(
+                        ui,
+                        lang,
+                        TextKey::FreezeDetectedIncidents.logical(lang),
+                        Palette::TEXT_PRIMARY,
+                    );
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .id_salt("freeze_incidents_scroll")
+                        .max_height(460.0)
+                        .show(ui, |ui| {
+                            for inc in &incidents {
+                                let is_selected = selected_snapshot.as_deref() == Some(&inc.id);
+                                subcard_frame(is_selected).show(ui, |ui| {
+                                    rtl::card_scope(ui, lang, |ui| {
+                                        rtl::row_wrapped(ui, lang, |ui| {
+                                            rtl::pill(
+                                                ui,
+                                                lang,
+                                                SeverityTone::from_evidence(inc.status),
+                                                evidence_status_badge(inc.status, lang),
+                                            );
+                                            if let Some(ts) = inc.incident_timestamp_ms {
+                                                ui.small(format_local_datetime(ts as f64 / 1000.0));
+                                            }
+                                        });
+                                        let title_text = match lang {
+                                            Language::English => &inc.title_en,
+                                            Language::Arabic => &inc.title_ar,
+                                        };
+                                        if rtl::selectable(ui, lang, is_selected, title_text)
+                                            .clicked()
+                                        {
+                                            clicked_incident_id = Some(inc.id.clone());
+                                        }
+                                        rtl::small(ui, lang, &inc.source, Palette::TEXT_MUTED);
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                });
+            });
+        };
+
+        let render_incident_detail = |ui: &mut Ui| {
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    if let Some(selected_id) = &selected_snapshot {
+                        if let Some(inc) = incidents.iter().find(|i| &i.id == selected_id) {
+                            ScrollArea::vertical()
+                                .id_salt("freeze_details_scroll")
+                                .max_height(460.0)
+                                .show(ui, |ui| {
+                                    rtl::row_wrapped(ui, lang, |ui| {
+                                        rtl::pill(
+                                            ui,
+                                            lang,
+                                            SeverityTone::from_evidence(inc.status),
+                                            evidence_status_badge(inc.status, lang),
+                                        );
+                                        if let Some(ts) = inc.incident_timestamp_ms {
+                                            ui.label(
+                                                RichText::new(format_local_datetime(
+                                                    ts as f64 / 1000.0,
+                                                ))
+                                                .strong(),
+                                            );
+                                        }
+                                        rtl::small(ui, lang, &inc.source, Palette::TEXT_MUTED);
+                                    });
+                                    ui.add_space(4.0);
+                                    let title = match lang {
+                                        Language::English => &inc.title_en,
+                                        Language::Arabic => &inc.title_ar,
+                                    };
+                                    rtl::subheading(ui, lang, title, Palette::TEXT_PRIMARY);
+                                    ui.separator();
+
+                                    egui::CollapsingHeader::new(rtl::rich(
+                                        lang,
+                                        TextKey::FreezeSectionFacts.logical(lang),
+                                    ))
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        for fact in match lang {
+                                            Language::English => &inc.facts_observed_en,
+                                            Language::Arabic => &inc.facts_observed_ar,
+                                        } {
+                                            rtl::label_colored(
+                                                ui,
+                                                lang,
+                                                &format!("• {fact}"),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+
+                                    egui::CollapsingHeader::new(rtl::rich(
+                                        lang,
+                                        TextKey::FreezeSectionRootCause.logical(lang),
+                                    ))
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        let expl = match lang {
+                                            Language::English => &inc.root_cause_explanation_en,
+                                            Language::Arabic => &inc.root_cause_explanation_ar,
+                                        };
+                                        rtl::label(ui, lang, expl);
+                                    });
+                                    ui.add_space(4.0);
+
+                                    if !inc.missing_evidence_en.is_empty() {
+                                        egui::CollapsingHeader::new(
+                                            rtl::rich(
+                                                lang,
+                                                TextKey::FreezeSectionMissing.logical(lang),
+                                            )
+                                            .color(Palette::ACCENT_AMBER),
+                                        )
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            for miss in match lang {
+                                                Language::English => &inc.missing_evidence_en,
+                                                Language::Arabic => &inc.missing_evidence_ar,
+                                            } {
+                                                rtl::label_colored(
+                                                    ui,
+                                                    lang,
+                                                    &format!("? {miss}"),
+                                                    Palette::ACCENT_AMBER,
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                    }
+
+                                    if !inc.remediation_steps_en.is_empty() {
+                                        egui::CollapsingHeader::new(
+                                            rtl::rich(
+                                                lang,
+                                                TextKey::FreezeSectionActions.logical(lang),
+                                            )
+                                            .color(Palette::ACCENT_EMERALD),
+                                        )
+                                        .default_open(true)
+                                        .show(ui, |ui| {
+                                            for (idx, step) in (match lang {
+                                                Language::English => &inc.remediation_steps_en,
+                                                Language::Arabic => &inc.remediation_steps_ar,
+                                            })
+                                            .iter()
+                                            .enumerate()
+                                            {
+                                                rtl::label(
+                                                    ui,
+                                                    lang,
+                                                    &format!("{}. {step}", idx + 1),
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                            return;
+                        }
+                    }
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::FreezeSelectPrompt.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                });
+            });
+        };
+
+        let available_width = ui.available_width();
+        if available_width >= 820.0 {
+            let left_width = (available_width * 0.38).clamp(300.0, 440.0);
+            let right_width = (available_width - left_width - 12.0).max(320.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_width, ui.available_height()),
+                    egui::Layout::top_down(rtl::text_align(lang)),
+                    |ui| render_incident_list(ui),
+                );
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_width, ui.available_height()),
+                    egui::Layout::top_down(rtl::text_align(lang)),
+                    |ui| render_incident_detail(ui),
+                );
+            });
+        } else {
+            render_incident_list(ui);
+            ui.add_space(8.0);
+            render_incident_detail(ui);
+        }
+        if let Some(id) = clicked_incident_id {
+            self.selected_incident_id = Some(id);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // FINDINGS LIST (USED IN COMMAND CENTER)
+    // ------------------------------------------------------------------------
+    fn render_findings_list(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        if self.findings.is_empty() {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Ok,
+                TextKey::CmdSystemCleanTitle.logical(lang),
+                TextKey::FreezeNoIncidents.logical(lang),
+            );
+            return;
+        }
+
+        let mut navigate_to: Option<ScreenTab> = None;
+
+        // V6.8 Simple View Overview Decluttering: group repeated unconfirmed KP41 symptom
+        // findings into a single clear card and keep walls of raw bullets in Freeze/Crash Detective
+        // or Advanced View.
+        if !self.settings.view_mode.is_advanced() {
+            let mut kp41_count = 0usize;
+            let mut others = Vec::new();
+            for f in &self.findings {
+                if f.id.starts_with("kp41-symptom-") {
+                    kp41_count += 1;
+                } else {
+                    others.push(f);
+                }
+            }
+
+            if kp41_count > 0 {
+                card_frame().show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        let title = if lang == Language::Arabic {
+                            format!("تم تسجيل إعادة تشغيل غير متوقعة لنظام Windows ({kp41_count}) — السبب غير مؤكد")
+                        } else if kp41_count == 1 {
+                            "Unexpected Windows Restart Recorded — Cause Not Confirmed".to_owned()
+                        } else {
+                            format!("Unexpected Windows Restarts Recorded ({kp41_count} events) — Cause Not Confirmed")
+                        };
+                        let expl = tr_logical(
+                            lang,
+                            "Windows logged unclean restart event(s) (Kernel-Power 41). By itself, this is not proof of a CPU, GPU, or PSU hardware fault.",
+                            "سجل النظام أحداث إعادة تشغيل غير نظيفة (Kernel-Power 41). هذا العَرَض وحده ليس دليلاً على عطل في المعالج أو البطاقة أو مزود الطاقة.",
+                        );
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Neutral,
+                                evidence_status_badge(
+                                    crate::diagnostics::EvidenceStatus::InsufficientEvidence,
+                                    lang,
+                                ),
+                            );
+                            rtl::subheading(ui, lang, &title, Palette::TEXT_PRIMARY);
+                        });
+                        rtl::label(ui, lang, expl);
+                        ui.add_space(4.0);
+                        if rtl::button(ui, lang, TextKey::BtnInvestigateFreeze.logical(lang))
+                            .clicked()
+                        {
+                            navigate_to = Some(ScreenTab::FreezeCrashDetective);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+
+            let max_other = if kp41_count > 0 { 2 } else { 3 };
+            for f in others.into_iter().take(max_other) {
+                card_frame().show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::from_evidence(f.status),
+                                evidence_status_badge(f.status, lang),
+                            );
+                            let title = match lang {
+                                Language::English => &f.title_en,
+                                Language::Arabic => &f.title_ar,
+                            };
+                            rtl::subheading(ui, lang, title, Palette::TEXT_PRIMARY);
+                        });
+                        let expl = match lang {
+                            Language::English => &f.root_cause_explanation_en,
+                            Language::Arabic => &f.root_cause_explanation_ar,
+                        };
+                        rtl::label(ui, lang, expl);
+                        ui.add_space(4.0);
+                        if (f.id.starts_with("whea") || f.id.starts_with("kp41"))
+                            && rtl::button(ui, lang, TextKey::BtnInvestigateFreeze.logical(lang))
+                                .clicked()
+                        {
+                            navigate_to = Some(ScreenTab::FreezeCrashDetective);
+                        } else if (f.id.starts_with("leak") || f.id.starts_with("commit"))
+                            && rtl::button(ui, lang, TextKey::BtnInvestigateRam.logical(lang))
+                                .clicked()
+                        {
+                            navigate_to = Some(ScreenTab::RamDetective);
+                        } else if f.id.starts_with("storage")
+                            && rtl::button(ui, lang, TextKey::BtnInvestigateStorage.logical(lang))
+                                .clicked()
+                        {
+                            navigate_to = Some(ScreenTab::SsdStorageHealth);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+
+            if let Some(tab) = navigate_to {
+                self.active_tab = tab;
+            }
+            return;
+        }
+
+        for f in &self.findings {
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::from_evidence(f.status),
+                            evidence_status_badge(f.status, lang),
+                        );
+                        let title = match lang {
+                            Language::English => &f.title_en,
+                            Language::Arabic => &f.title_ar,
+                        };
+                        rtl::subheading(ui, lang, title, Palette::TEXT_PRIMARY);
+                    });
+
+                    let expl = match lang {
+                        Language::English => &f.root_cause_explanation_en,
+                        Language::Arabic => &f.root_cause_explanation_ar,
+                    };
+                    rtl::label(ui, lang, expl);
+
+                    ui.add_space(4.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::FreezeSectionFacts.logical(lang),
+                        Palette::ACCENT_CYAN,
+                    );
+                    for fact in match lang {
+                        Language::English => &f.facts_observed_en,
+                        Language::Arabic => &f.facts_observed_ar,
+                    } {
+                        rtl::label_colored(ui, lang, &format!("• {fact}"), Palette::TEXT_SECONDARY);
+                    }
+
+                    if !f.remediation_steps_en.is_empty() {
+                        ui.add_space(4.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            TextKey::FreezeSectionActions.logical(lang),
+                            Palette::ACCENT_EMERALD,
+                        );
+                        for step in match lang {
+                            Language::English => &f.remediation_steps_en,
+                            Language::Arabic => &f.remediation_steps_ar,
+                        } {
+                            rtl::label(ui, lang, &format!("→ {step}"));
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    if (f.id.starts_with("whea") || f.id.starts_with("kp41"))
+                        && rtl::button(ui, lang, TextKey::BtnInvestigateFreeze.logical(lang))
+                            .clicked()
+                    {
+                        navigate_to = Some(ScreenTab::FreezeCrashDetective);
+                    } else if (f.id.starts_with("leak") || f.id.starts_with("commit"))
+                        && rtl::button(ui, lang, TextKey::BtnInvestigateRam.logical(lang)).clicked()
+                    {
+                        navigate_to = Some(ScreenTab::RamDetective);
+                    } else if f.id.starts_with("storage")
+                        && rtl::button(ui, lang, TextKey::BtnInvestigateStorage.logical(lang))
+                            .clicked()
+                    {
+                        navigate_to = Some(ScreenTab::SsdStorageHealth);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        if let Some(tab) = navigate_to {
+            self.active_tab = tab;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 8: WINDOWS EVENT ANALYZER (Priority 5)
+    // ------------------------------------------------------------------------
+    fn render_event_analyzer(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::WindowsEventAnalyzer);
+        rtl::row_wrapped(ui, lang, |ui| {
+            if rtl::button(ui, lang, TextKey::BtnRefreshEvents.logical(lang)).clicked() {
+                let _ = self
+                    .channels
+                    .cmd_tx
+                    .send(CollectorCommand::RefreshEventsAndInventory);
+            }
+        });
+        ui.add_space(4.0);
+
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label(ui, lang, TextKey::LabelSearch.logical(lang));
+                    ui.text_edit_singleline(&mut self.event_search);
+                    ui.separator();
+                    rtl::label(ui, lang, TextKey::EventsSeverity.logical(lang));
+                    for (f, key) in [
+                        (EventSeverityFilter::All, TextKey::LabelAll),
+                        (
+                            EventSeverityFilter::CriticalError,
+                            TextKey::EventsSeverityCrit,
+                        ),
+                        (EventSeverityFilter::Warning, TextKey::EventsSeverityWarn),
+                        (
+                            EventSeverityFilter::Information,
+                            TextKey::EventsSeverityInfo,
+                        ),
+                    ] {
+                        let selected = self.event_severity_filter == f;
+                        if rtl::selectable(ui, lang, selected, key.logical(lang)).clicked() {
+                            self.event_severity_filter = f;
+                        }
+                    }
+                    ui.separator();
+                    rtl::label(ui, lang, TextKey::EventsChannel.logical(lang));
+                    for (ch, lbl) in [
+                        ("All", TextKey::LabelAll.logical(lang)),
+                        ("System", tr_logical(lang, "System", "النظام")),
+                        ("Application", tr_logical(lang, "Application", "التطبيقات")),
+                    ] {
+                        let selected = self.event_channel_filter == ch;
+                        if rtl::selectable(ui, lang, selected, lbl).clicked() {
+                            self.event_channel_filter = ch.to_string();
+                            self.event_page = 0;
+                        }
+                    }
+                    ui.separator();
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.event_group_bursts,
+                        TextKey::EventsGroupBursts.logical(lang),
+                    );
+                    if rtl::selectable(
+                        ui,
+                        lang,
+                        self.event_sort_desc,
+                        tr_logical(lang, "Newest First", "الأحدث أولاً"),
+                    )
+                    .clicked()
+                    {
+                        self.event_sort_desc = !self.event_sort_desc;
+                        self.event_page = 0;
+                    }
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+
+        let search_text = self.event_search.to_lowercase();
+        let mut filtered_events: Vec<&WindowsSystemEvent> = self
+            .events
+            .iter()
+            .filter(|e| {
+                if self.event_channel_filter == "All" {
+                    true
+                } else {
+                    e.channel.eq_ignore_ascii_case(&self.event_channel_filter)
+                }
+            })
+            .filter(|e| match self.event_severity_filter {
+                EventSeverityFilter::All => true,
+                EventSeverityFilter::CriticalError => {
+                    e.level == 1 || e.level == 2 || e.kind.is_incident_marker()
+                }
+                EventSeverityFilter::Warning => e.level == 3,
+                EventSeverityFilter::Information => e.level > 3 || e.level == 0,
+            })
+            .filter(|e| {
+                if search_text.is_empty() {
+                    return true;
+                }
+                e.provider_name.to_lowercase().contains(&search_text)
+                    || e.summary.to_lowercase().contains(&search_text)
+                    || format!("{}", e.event_id).contains(&search_text)
+            })
+            .collect();
+
+        if self.event_sort_desc {
+            filtered_events.sort_by(|a, b| b.timestamp_unix_ms.cmp(&a.timestamp_unix_ms));
+        } else {
+            filtered_events.sort_by(|a, b| a.timestamp_unix_ms.cmp(&b.timestamp_unix_ms));
+        }
+
+        if filtered_events.is_empty() {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Neutral,
+                TextKey::EventsEmpty.logical(lang),
+                "",
+            );
+            return;
+        }
+
+        if self.event_group_bursts {
+            let deref_events: Vec<WindowsSystemEvent> =
+                filtered_events.iter().map(|&e| e.clone()).collect();
+            let bursts = group_bursts(&deref_events, 180_000);
+
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::small(
+                        ui,
+                        lang,
+                        &format!(
+                            "{} {}",
+                            bursts.len(),
+                            tr_logical(lang, "burst patterns", "أنماط متكررة")
+                        ),
+                        Palette::ACCENT_CYAN,
+                    );
+                    rtl::ltr_grid_scope(ui, |ui| {
+                        ScrollArea::horizontal()
+                            .id_salt("win_event_bursts_hscroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("win_event_bursts_grid")
+                                    .striped(true)
+                                    .spacing([14.0, 4.0])
+                                    .show(ui, |ui| {
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::EventsColCount.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::EventsColId.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::EventsColProvider.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::EventsColKind.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::EventsColChannel.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::EventsColWindow.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        ui.end_row();
+
+                                        for b in &bursts {
+                                            ui.label(
+                                                RichText::new(format!("×{}", b.members.len()))
+                                                    .strong()
+                                                    .color(Palette::ACCENT_AMBER),
+                                            );
+                                            ui.label(format!("{}", b.event_id));
+                                            ui.label(&b.provider);
+                                            rtl::inline(
+                                                ui,
+                                                lang,
+                                                event_kind_label(b.kind, lang),
+                                                Palette::TEXT_PRIMARY,
+                                            );
+                                            ui.label(&b.channel);
+                                            let t_first =
+                                                format_local_timestamp(b.first_ms as f64 / 1000.0);
+                                            let t_last =
+                                                format_local_timestamp(b.last_ms as f64 / 1000.0);
+                                            ui.label(format!("{t_first} -> {t_last}"));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    });
+                });
+            });
+        } else {
+            const PAGE_SIZE: usize = 100;
+            let total_matched = filtered_events.len();
+            let total_pages = total_matched.div_ceil(PAGE_SIZE).max(1);
+            if self.event_page >= total_pages {
+                self.event_page = total_pages - 1;
+            }
+            let start_idx = self.event_page * PAGE_SIZE;
+            let end_idx = (start_idx + PAGE_SIZE).min(total_matched);
+
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        let count_lbl = if lang == Language::Arabic {
+                            format!(
+                                "عرض {}–{} من {} حدث مطابق",
+                                start_idx + 1,
+                                end_idx,
+                                total_matched
+                            )
+                        } else {
+                            format!(
+                                "Showing {}–{} of {} matched events",
+                                start_idx + 1,
+                                end_idx,
+                                total_matched
+                            )
+                        };
+                        rtl::small(ui, lang, &count_lbl, Palette::ACCENT_CYAN);
+                        if self.event_page > 0
+                            && rtl::button(ui, lang, tr_logical(lang, "Prev Page", "السابق"))
+                                .clicked()
+                        {
+                            self.event_page -= 1;
+                        }
+                        if end_idx < total_matched
+                            && rtl::button(ui, lang, tr_logical(lang, "Next Page", "التالي"))
+                                .clicked()
+                        {
+                            self.event_page += 1;
+                        }
+                    });
+                    ui.add_space(4.0);
+                });
+                rtl::ltr_grid_scope(ui, |ui| {
+                    ScrollArea::both()
+                        .id_salt("win_events_hscroll")
+                        .max_height(380.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("win_events_grid")
+                                .striped(true)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        TextKey::EventsColRecord.logical(lang),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        TextKey::EventsColKind.logical(lang),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        TextKey::EventsColId.logical(lang),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        TextKey::EventsColProvider.logical(lang),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        TextKey::EventsColChannel.logical(lang),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        TextKey::EventsColTimestamp.logical(lang),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        TextKey::EventsColSummary.logical(lang),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    ui.end_row();
+
+                                    for e in &filtered_events[start_idx..end_idx] {
+                                        let selected =
+                                            self.selected_event_record_id == Some(e.record_id);
+                                        if ui
+                                            .selectable_label(
+                                                selected,
+                                                RichText::new(format!("{}", e.record_id)).strong(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.selected_event_record_id = Some(e.record_id);
+                                        }
+
+                                        let kind_col = match e.kind {
+                                            EventKind::WheaFatal
+                                            | EventKind::BugCheckReport
+                                            | EventKind::KernelPowerUnclean => Palette::ACCENT_ROSE,
+                                            EventKind::WheaCorrected
+                                            | EventKind::DisplayTimeout
+                                            | EventKind::ResourceExhaustion
+                                            | EventKind::ApplicationCrash
+                                            | EventKind::ApplicationHang => Palette::ACCENT_AMBER,
+                                            _ => Palette::ACCENT_SLATE,
+                                        };
+
+                                        rtl::inline(
+                                            ui,
+                                            lang,
+                                            event_kind_label(e.kind, lang),
+                                            kind_col,
+                                        );
+                                        ui.label(format!("{}", e.event_id));
+                                        ui.label(&e.provider_name);
+                                        ui.label(&e.channel);
+                                        ui.label(format_local_datetime(
+                                            e.timestamp_unix_ms as f64 / 1000.0,
+                                        ));
+                                        let sum = event_summary_localized(e, lang);
+                                        rtl::inline(ui, lang, &sum, Palette::TEXT_SECONDARY);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+            });
+        }
+
+        if let Some(record_id) = self.selected_event_record_id {
+            if let Some(ev) = self.events.iter().find(|e| e.record_id == record_id) {
+                ui.add_space(8.0);
+                card_frame().show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            let rec_title = if lang == Language::Arabic {
+                                format!("تفاصيل سجل الحدث #{}", ev.record_id)
+                            } else {
+                                format!("Event Record #{}", ev.record_id)
+                            };
+                            rtl::subheading(ui, lang, &rec_title, Palette::ACCENT_CYAN);
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Info,
+                                event_kind_label(ev.kind, lang),
+                            );
+                        });
+                        ui.separator();
+                        rtl::label(
+                            ui,
+                            lang,
+                            &format!(
+                                "{}: {} (GUID: {})",
+                                TextKey::EventsColProvider.logical(lang),
+                                ev.provider_name,
+                                ev.provider_guid.as_deref().unwrap_or("-")
+                            ),
+                        );
+                        rtl::label(
+                            ui,
+                            lang,
+                            &format!(
+                                "{}: {} | {}: {} | {}: {}",
+                                TextKey::EventsColId.logical(lang),
+                                ev.event_id,
+                                TextKey::EventsColChannel.logical(lang),
+                                ev.channel,
+                                tr_logical(lang, "Level", "المستوى"),
+                                ev.level
+                            ),
+                        );
+                        rtl::label(
+                            ui,
+                            lang,
+                            &format!(
+                                "{}: {}",
+                                TextKey::EventsColTimestamp.logical(lang),
+                                format_local_datetime(ev.timestamp_unix_ms as f64 / 1000.0)
+                            ),
+                        );
+                        let sum = event_summary_localized(ev, lang);
+                        rtl::label(ui, lang, &sum);
+
+                        if !ev.event_data.is_empty() {
+                            ui.add_space(4.0);
+                            let render_raw_ev = |ui: &mut Ui| {
+                                rtl::strong(
+                                    ui,
+                                    lang,
+                                    TextKey::EventsInspectorFields.logical(lang),
+                                    Palette::ACCENT_CYAN,
+                                );
+                                rtl::ltr_grid_scope(ui, |ui| {
+                                    egui::Grid::new("event_data_fields_grid")
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            for (k, v) in &ev.event_data {
+                                                ui.monospace(k);
+                                                ui.monospace(v);
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                            };
+                            if self.settings.view_mode.is_advanced() {
+                                render_raw_ev(ui);
+                            } else {
+                                egui::CollapsingHeader::new(rtl::rich(
+                                    lang,
+                                    &format!(
+                                        "{} ({})",
+                                        TextKey::EventsInspectorFields.logical(lang),
+                                        ev.event_data.len()
+                                    ),
+                                ))
+                                .id_salt(("v65_ev_fields", ev.record_id))
+                                .default_open(false)
+                                .show(ui, render_raw_ev);
+                            }
+                        }
+                    });
+                });
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 9: PROCESS EXPLORER
+    // ------------------------------------------------------------------------
+    fn render_process_explorer(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::ProcessExplorer);
+
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label(ui, lang, TextKey::ProcFilterLabel.logical(lang));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.process_search).desired_width(180.0),
+                    );
+                    ui.separator();
+                    rtl::label(ui, lang, TextKey::LabelSortBy.logical(lang));
+                    for (col, key) in [
+                        (ProcSortCol::WorkingSet, TextKey::RamColWorkingSet),
+                        (ProcSortCol::Cpu, TextKey::ProcColCpu),
+                        (ProcSortCol::PrivateBytes, TextKey::RamColPrivateCommit),
+                        (ProcSortCol::DiskRead, TextKey::ProcColRead),
+                        (ProcSortCol::DiskWrite, TextKey::ProcColWrite),
+                        (ProcSortCol::Name, TextKey::RamColName),
+                    ] {
+                        let selected = self.proc_sort_col == col;
+                        if rtl::selectable(ui, lang, selected, key.logical(lang)).clicked() {
+                            if selected {
+                                self.proc_sort_desc = !self.proc_sort_desc;
+                            } else {
+                                self.proc_sort_col = col;
+                                self.proc_sort_desc = true;
+                            }
+                        }
+                    }
+                    ui.label(if self.proc_sort_desc { "▼" } else { "▲" });
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+
+        if let Some(latest) = self.history.back() {
+            let filter = self.process_search.to_lowercase();
+            let mut procs: Vec<_> = latest
+                .top_processes
+                .iter()
+                .filter(|p| filter.is_empty() || p.name.to_lowercase().contains(&filter))
+                .cloned()
+                .collect();
+
+            procs.sort_by(|a, b| {
+                let ord = match self.proc_sort_col {
+                    ProcSortCol::Pid => a.pid.cmp(&b.pid),
+                    ProcSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    ProcSortCol::Cpu => a
+                        .cpu_pct
+                        .partial_cmp(&b.cpu_pct)
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                    ProcSortCol::WorkingSet => a.working_set_mb.cmp(&b.working_set_mb),
+                    ProcSortCol::PrivateBytes => a
+                        .private_bytes_mb
+                        .value
+                        .unwrap_or(0)
+                        .cmp(&b.private_bytes_mb.value.unwrap_or(0)),
+                    ProcSortCol::DiskRead => a.disk_read_kbps.cmp(&b.disk_read_kbps),
+                    ProcSortCol::DiskWrite => a.disk_write_kbps.cmp(&b.disk_write_kbps),
+                };
+                if self.proc_sort_desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
+
+            if procs.is_empty() {
+                rtl::empty_state(
+                    ui,
+                    lang,
+                    SeverityTone::Neutral,
+                    TextKey::EmptyProcessSearch.logical(lang),
+                    "",
+                );
+            } else {
+                card_frame().show(ui, |ui| {
+                    ScrollArea::horizontal()
+                        .id_salt("proc_explorer_hscroll")
+                        .show(ui, |ui| {
+                            rtl::ltr_grid_scope(ui, |ui| {
+                                egui::Grid::new("proc_explorer_grid")
+                                    .striped(true)
+                                    .spacing([14.0, 4.0])
+                                    .show(ui, |ui| {
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::RamColPid.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::RamColName.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::ProcColCpu.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::ProcColWorkingSet.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::ProcColPrivate.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::ProcColRead.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::strong(
+                                            ui,
+                                            lang,
+                                            TextKey::ProcColWrite.logical(lang),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        ui.end_row();
+
+                                        for p in &procs {
+                                            ui.label(format!("{}", p.pid));
+                                            ui.label(RichText::new(&p.name).strong());
+                                            let cpu_col = if p.cpu_pct > 15.0 {
+                                                Palette::ACCENT_ROSE
+                                            } else {
+                                                Palette::TEXT_PRIMARY
+                                            };
+                                            ui.label(
+                                                RichText::new(format!("{:.1}%", p.cpu_pct))
+                                                    .color(cpu_col),
+                                            );
+                                            ui.label(format!("{}", p.working_set_mb));
+                                            rtl::label(
+                                                ui,
+                                                lang,
+                                                &self.format_sourced(&p.private_bytes_mb, "MB").0,
+                                            );
+                                            ui.label(format!("{}", p.disk_read_kbps));
+                                            ui.label(format!("{}", p.disk_write_kbps));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        });
+                });
+            }
+
+            ui.add_space(6.0);
+            rtl::small(
+                ui,
+                lang,
+                TextKey::ProcNormNote.logical(lang),
+                Palette::TEXT_MUTED,
+            );
+        } else {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Info,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::EmptyTelemetryDetail.logical(lang),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 10: BOTTLENECK ANALYZER
+    // ------------------------------------------------------------------------
+    fn render_bottleneck_analyzer(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::BottleneckAnalyzer);
+
+        if let Some(latest) = self.history.back() {
+            let max_single_core = latest
+                .cpu_per_core_pct
+                .iter()
+                .cloned()
+                .fold(0.0f32, f32::max);
+            let gpu_u = latest.gpu.utilization_pct.value;
+            let commit_pct = match (
+                latest.memory.commit_total_mb.value,
+                latest.memory.commit_limit_mb.value,
+            ) {
+                (Some(used), Some(limit)) if limit > 0 => (used as f32 / limit as f32) * 100.0,
+                _ => 0.0,
+            };
+
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        TextKey::BottleneckIndicators.logical(lang),
+                        Palette::ACCENT_CYAN,
+                    );
+                    ui.add_space(4.0);
+                    let cols = responsive_cols(ui, 185.0, 4);
+                    let (gpu_txt, gpu_col) = self.format_sourced(&latest.gpu.utilization_pct, "%");
+                    ui.columns(cols, |c| {
+                        subcard_frame(false).show(&mut c[0], |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    TextKey::BottleneckTotalCpu.logical(lang),
+                                    Palette::TEXT_MUTED,
+                                );
+                                ui.heading(format!("{:.1}%", latest.cpu_total_pct));
+                                ui.add(egui::ProgressBar::new(latest.cpu_total_pct / 100.0));
+                            });
+                        });
+                        if cols >= 2 {
+                            subcard_frame(false).show(&mut c[1], |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        TextKey::BottleneckPeakThread.logical(lang),
+                                        Palette::TEXT_MUTED,
+                                    );
+                                    ui.heading(format!("{max_single_core:.1}%"));
+                                    ui.add(egui::ProgressBar::new(max_single_core / 100.0));
+                                });
+                            });
+                        }
+                        if cols >= 3 {
+                            subcard_frame(false).show(&mut c[2], |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        TextKey::BottleneckGpuLoad.logical(lang),
+                                        Palette::TEXT_MUTED,
+                                    );
+                                    ui.heading(
+                                        RichText::new(rtl::visual_str(lang, &gpu_txt))
+                                            .color(gpu_col),
+                                    );
+                                    if let Some(u) = gpu_u {
+                                        ui.add(egui::ProgressBar::new(u as f32 / 100.0));
+                                    }
+                                });
+                            });
+                        }
+                        if cols >= 4 {
+                            subcard_frame(false).show(&mut c[3], |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        TextKey::BottleneckCommitPressure.logical(lang),
+                                        Palette::TEXT_MUTED,
+                                    );
+                                    ui.heading(format!("{commit_pct:.1}%"));
+                                    ui.add(egui::ProgressBar::new(commit_pct / 100.0));
+                                });
+                            });
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(8.0);
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        TextKey::BottleneckDiagnosisHeading.logical(lang),
+                        Palette::ACCENT_CYAN,
+                    );
+                    let mem_assessment =
+                        crate::diagnostics::memory_pressure::evaluate_memory_pressure(latest);
+
+                    match gpu_u {
+                        Some(load) if max_single_core > 90.0 && load < 65 => {
+                            let idx = latest
+                                .cpu_per_core_pct
+                                .iter()
+                                .position(|&x| (x - max_single_core).abs() < 0.1)
+                                .unwrap_or(0);
+                            let msg = if lang == Language::Arabic {
+                                format!(
+                                    "تزاحم محتمل في خيط معالجة منفرد: الخيط #{idx:02} عند {max_single_core:.1}% بينما استهلاك البطاقة الرسومية {load}% فقط."
+                                )
+                            } else {
+                                format!(
+                                    "Potential Single-Thread CPU Contention: Thread #{idx:02} is at {max_single_core:.1}%, while GPU load is only {load}%."
+                                )
+                            };
+                            rtl::strong(ui, lang, &msg, Palette::ACCENT_AMBER);
+                        }
+                        Some(load) if load >= 95 => {
+                            rtl::strong(
+                                ui,
+                                lang,
+                                TextKey::BottleneckGpuBound.logical(lang),
+                                Palette::ACCENT_EMERALD,
+                            );
+                        }
+                        _ if mem_assessment.pressure_type
+                            != crate::diagnostics::memory_pressure::MemoryPressureType::Balanced =>
+                        {
+                            let (title, summary, lims) = match lang {
+                                Language::English => (
+                                    &mem_assessment.title_en,
+                                    &mem_assessment.short_summary_en,
+                                    &mem_assessment.limitations_en,
+                                ),
+                                Language::Arabic => (
+                                    &mem_assessment.title_ar,
+                                    &mem_assessment.short_summary_ar,
+                                    &mem_assessment.limitations_ar,
+                                ),
+                            };
+                            let text_col = match mem_assessment.severity {
+                                crate::diagnostics::memory_pressure::MemorySeverity::Critical => {
+                                    Palette::ACCENT_ROSE
+                                }
+                                crate::diagnostics::memory_pressure::MemorySeverity::Warning => {
+                                    Palette::ACCENT_AMBER
+                                }
+                                crate::diagnostics::memory_pressure::MemorySeverity::Elevated => {
+                                    Color32::from_rgb(253, 224, 71)
+                                }
+                                crate::diagnostics::memory_pressure::MemorySeverity::Normal => {
+                                    Palette::ACCENT_EMERALD
+                                }
+                            };
+                            rtl::strong(ui, lang, title, text_col);
+                            rtl::label(ui, lang, summary);
+                            for lim in lims {
+                                rtl::small(ui, lang, &format!("• {lim}"), Palette::TEXT_MUTED);
+                            }
+                        }
+                        Some(_) => {
+                            rtl::label(
+                                ui,
+                                lang,
+                                TextKey::BottleneckBalanced.logical(lang),
+                            );
+                        }
+                        None => {
+                            rtl::label(
+                                ui,
+                                lang,
+                                TextKey::BottleneckGpuUnknown.logical(lang),
+                            );
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::BottleneckConstraint.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                });
+            });
+        } else {
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Info,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::EmptyTelemetryDetail.logical(lang),
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 11: HISTORICAL TIMELINE (Priority 2: Separate, Aligned, Linked Plots)
+    // ------------------------------------------------------------------------
+    fn render_historical_timeline(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::HistoricalTimeline);
+
+        let hist_secs = match self.hist_range {
+            HistTimeRange::FifteenMinutes => Some(900),
+            HistTimeRange::OneHour => Some(3600),
+            HistTimeRange::SixHours => Some(21600),
+            HistTimeRange::TwentyFourHours => Some(86400),
+            HistTimeRange::All => None,
+        };
+
+        let history_len = self.history.len();
+        let db_size_kb = self.store.file_size_kb();
+        let slice = self.history.make_contiguous();
+        let visible_frames = filter_frames_by_window(slice, hist_secs);
+        let max_gap_secs = 15.0; // 15 seconds threshold for historical gaps
+        let recording_gaps = detect_time_gaps(visible_frames, max_gap_secs);
+
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(
+                        ui,
+                        lang,
+                        TextKey::LabelTimeRange.logical(lang),
+                        Palette::TEXT_SECONDARY,
+                    );
+                    for (range, label) in [
+                        (
+                            HistTimeRange::FifteenMinutes,
+                            tr_logical(lang, "15 Min", "15 دقيقة"),
+                        ),
+                        (HistTimeRange::OneHour, tr_logical(lang, "1 Hour", "ساعة")),
+                        (
+                            HistTimeRange::SixHours,
+                            tr_logical(lang, "6 Hours", "6 ساعات"),
+                        ),
+                        (
+                            HistTimeRange::TwentyFourHours,
+                            tr_logical(lang, "24 Hours", "24 ساعة"),
+                        ),
+                        (HistTimeRange::All, TextKey::LabelAll.logical(lang)),
+                    ] {
+                        let selected = self.hist_range == range;
+                        if rtl::selectable(ui, lang, selected, label).clicked() {
+                            self.hist_range = range;
+                        }
+                    }
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Info,
+                        &format!("{}: {}", tr_logical(lang, "Frames", "العينات"), history_len),
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Neutral,
+                        &format!(
+                            "{}: {} KB",
+                            tr_logical(lang, "Database", "قاعدة البيانات"),
+                            db_size_kb
+                        ),
+                    );
+                });
+
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(
+                        ui,
+                        lang,
+                        TextKey::HistShowPlots.logical(lang),
+                        Palette::TEXT_SECONDARY,
+                    );
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.hist_show_cpu,
+                        tr_logical(lang, "CPU %", "المعالج %"),
+                    );
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.hist_show_gpu,
+                        tr_logical(lang, "GPU %", "الرسوميات %"),
+                    );
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.hist_show_ram,
+                        tr_logical(lang, "RAM MB", "الذاكرة MB"),
+                    );
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.hist_show_commit,
+                        tr_logical(lang, "Commit MB", "الالتزام MB"),
+                    );
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.hist_show_storage,
+                        tr_logical(lang, "Storage MB/s", "التخزين MB/s"),
+                    );
+                    if !recording_gaps.is_empty() {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            &format!(
+                                "{}: {}",
+                                TextKey::LiveRecordingGap.logical(lang),
+                                recording_gaps.len()
+                            ),
+                        );
+                    }
+                });
+            });
+        });
+
+        if visible_frames.is_empty() {
+            section_spacer(ui);
+            rtl::empty_state(
+                ui,
+                lang,
+                SeverityTone::Neutral,
+                TextKey::EmptyTelemetryTitle.logical(lang),
+                TextKey::HistNoFrames.logical(lang),
+            );
+            return;
+        }
+
+        let cpu_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            Some(f.cpu_total_pct as f64)
+        });
+        let gpu_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            f.gpu.utilization_pct.value.map(|u| u as f64)
+        });
+        let ram_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            Some(f.memory.in_use_physical_mb as f64)
+        });
+        let commit_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            f.memory.commit_total_mb.value.map(|m| m as f64)
+        });
+        let disk_segs = extract_segments(visible_frames, max_gap_secs, |f| {
+            Some(f.disk_total_read_mbps + f.disk_total_write_mbps)
+        });
+
+        let (effective_min_x, effective_max_x) =
+            compute_synchronized_time_bounds(visible_frames, hist_secs);
+
+        let visible_incident_events: Vec<(f64, u32)> = self
+            .events
+            .iter()
+            .filter(|e| e.kind.is_incident_marker())
+            .filter_map(|e| {
+                let t = e.timestamp_unix_ms as f64 / 1000.0;
+                if t >= effective_min_x && t <= effective_max_x {
+                    Some((t, e.event_id))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let blackout = self.recovered_blackbox.last().and_then(|last| {
+            self.events
+                .iter()
+                .filter(|e| e.kind == EventKind::KernelPowerUnclean)
+                .filter(|e| e.timestamp_unix_ms > last.timestamp_ms)
+                .min_by_key(|e| e.timestamp_unix_ms)
+                .and_then(|e| {
+                    let start = last.timestamp_ms as f64 / 1000.0;
+                    let end = e.timestamp_unix_ms as f64 / 1000.0;
+                    if end >= effective_min_x && start <= effective_max_x {
+                        Some((start.max(effective_min_x), end.min(effective_max_x)))
+                    } else {
+                        None
+                    }
+                })
+        });
+
+        struct HistPlotSpec<'a> {
+            id: &'a str,
+            visible: bool,
+            title: &'a str,
+            series_name: &'a str,
+            color: Color32,
+            segs: Vec<Vec<[f64; 2]>>,
+            y_100: bool,
+            blackout_y: Option<f64>,
+        }
+
+        let plots = [
+            HistPlotSpec {
+                id: "hist_cpu_plot",
+                visible: self.hist_show_cpu,
+                title: TextKey::HistPlotCpu.logical(lang),
+                series_name: tr_logical(lang, "CPU %", "المعالج %"),
+                color: Palette::ACCENT_CYAN,
+                segs: cpu_segs,
+                y_100: true,
+                blackout_y: Some(100.0),
+            },
+            HistPlotSpec {
+                id: "hist_gpu_plot",
+                visible: self.hist_show_gpu,
+                title: TextKey::HistPlotGpu.logical(lang),
+                series_name: tr_logical(lang, "GPU %", "الرسوميات %"),
+                color: Palette::ACCENT_EMERALD,
+                segs: gpu_segs,
+                y_100: true,
+                blackout_y: Some(100.0),
+            },
+            HistPlotSpec {
+                id: "hist_ram_plot",
+                visible: self.hist_show_ram,
+                title: TextKey::HistPlotRam.logical(lang),
+                series_name: tr_logical(lang, "RAM Used (MB)", "الذاكرة المستخدمة (MB)"),
+                color: Palette::ACCENT_VIOLET,
+                segs: ram_segs,
+                y_100: false,
+                blackout_y: None,
+            },
+            HistPlotSpec {
+                id: "hist_commit_plot",
+                visible: self.hist_show_commit,
+                title: TextKey::HistPlotCommit.logical(lang),
+                series_name: tr_logical(lang, "Commit (MB)", "الالتزام الافتراضي (MB)"),
+                color: Palette::ACCENT_AMBER,
+                segs: commit_segs,
+                y_100: false,
+                blackout_y: None,
+            },
+            HistPlotSpec {
+                id: "hist_storage_plot",
+                visible: self.hist_show_storage,
+                title: TextKey::HistPlotStorage.logical(lang),
+                series_name: tr_logical(lang, "Disk I/O (MB/s)", "تدفق التخزين (MB/s)"),
+                color: Palette::ACCENT_ROSE,
+                segs: disk_segs,
+                y_100: false,
+                blackout_y: Some(500.0),
+            },
+        ];
+
+        for spec in plots {
+            if !spec.visible {
+                continue;
+            }
+            section_spacer(ui);
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::subheading(ui, lang, spec.title, spec.color);
+                });
+                let mut plot = Plot::new(spec.id)
+                    .height(132.0)
+                    .include_x(effective_min_x)
+                    .include_x(effective_max_x)
+                    .include_y(0.0)
+                    .link_axis("hist_timeline_axis", true, false)
+                    .link_cursor("hist_timeline_cursor", true, false)
+                    .x_axis_formatter(|mark, _| format_local_timestamp(mark.value));
+                if spec.y_100 {
+                    plot = plot.include_y(100.0);
+                }
+                plot.show(ui, |plot_ui| {
+                    for (idx, seg) in spec.segs.into_iter().enumerate() {
+                        let line = Line::new(seg).color(spec.color);
+                        let line = if idx == 0 {
+                            line.name(rtl::visual_str(lang, spec.series_name))
+                        } else {
+                            line.name("")
+                        };
+                        plot_ui.line(line);
+                    }
+                    for gap in &recording_gaps {
+                        plot_ui.vline(
+                            VLine::new(gap.0)
+                                .name(rtl::visual_str(
+                                    lang,
+                                    TextKey::LiveRecordingGap.logical(lang),
+                                ))
+                                .color(Color32::from_rgba_unmultiplied(239, 68, 68, 80)),
+                        );
+                    }
+                    for &(t, id) in &visible_incident_events {
+                        let ev_lbl = if lang == Language::Arabic {
+                            format!("حدث {id}")
+                        } else {
+                            format!("Event {id}")
+                        };
+                        plot_ui.vline(
+                            VLine::new(t)
+                                .name(rtl::visual_str(lang, &ev_lbl))
+                                .color(Palette::ACCENT_AMBER),
+                        );
+                    }
+                    if let (Some((a, b)), Some(max_y)) = (blackout, spec.blackout_y) {
+                        let band: PlotPoints =
+                            vec![[a, 0.0], [a, max_y], [b, max_y], [b, 0.0]].into();
+                        plot_ui.polygon(
+                            Polygon::new(band)
+                                .name(rtl::visual_str(
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Pre-Reboot Unobserved Interval",
+                                        "فترة غير مرصودة قبل إعادة التشغيل",
+                                    ),
+                                ))
+                                .fill_color(Color32::from_rgba_unmultiplied(248, 113, 113, 35)),
+                        );
+                    }
+                });
+            });
+        }
+
+        if let Some((a, b)) = blackout {
+            section_spacer(ui);
+            rtl::small(
+                ui,
+                lang,
+                &format!(
+                    "{}: {:.1}s",
+                    tr_logical(
+                        lang,
+                        "Observation Gap elapsed between last BlackBox sample and Kernel-Power reboot event",
+                        "الفجوة الزمنية غير المرصودة بين آخر عينة في BlackBox وحدث إعادة التشغيل غير النظيف",
+                    ),
+                    b - a
+                ),
+                Palette::ACCENT_AMBER,
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 12: AI DIAGNOSTIC ASSISTANT
+    // ------------------------------------------------------------------------
+    fn render_ai_assistant(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::AiAssistant);
+
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                if self.settings.effective_safe_mode() {
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        TextKey::AiSafeModeBlocked.logical(lang),
+                        Palette::ACCENT_EMERALD,
+                    );
+                    return;
+                }
+
+                rtl::checkbox(
+                    ui,
+                    lang,
+                    &mut self.settings.ai_assistant_enabled,
+                    TextKey::AiEnableToggle.logical(lang),
+                );
+
+                if !self.settings.ai_assistant_enabled {
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        TextKey::AiDisabledNotice.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                    return;
+                }
+
+                ui.add_space(4.0);
+                let cols = responsive_cols(ui, 300.0, 2);
+                ui.columns(cols, |cols_ui| {
+                    rtl::card_scope(&mut cols_ui[0], lang, |ui| {
+                        rtl::strong(ui, lang, TextKey::AiEndpoint.logical(lang), Palette::TEXT_SECONDARY);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.ai_endpoint_url)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    });
+                    let model_col = if cols > 1 { &mut cols_ui[1] } else { &mut cols_ui[0] };
+                    rtl::card_scope(model_col, lang, |ui| {
+                        rtl::strong(ui, lang, TextKey::AiModel.logical(lang), Palette::TEXT_SECONDARY);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings.ai_model)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    });
+                });
+
+                ui.add_space(4.0);
+                rtl::checkbox(
+                    ui,
+                    lang,
+                    &mut self.settings.allow_remote_ai,
+                    TextKey::AiAllowRemote.logical(lang),
+                );
+
+                ui.add_space(6.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(ui, lang, TextKey::AiPrompt.logical(lang), Palette::TEXT_SECONDARY);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ai_prompt).desired_width(340.0),
+                    );
+                    if rtl::button_enabled(
+                        ui,
+                        lang,
+                        self.ai_result.is_none(),
+                        TextKey::AiAskButton.logical(lang),
+                    )
+                    .clicked()
+                    {
+                        let summaries: Vec<String> = self
+                            .findings
+                            .iter()
+                            .take(10)
+                            .map(|f| f.title_en.clone())
+                            .collect();
+                        let prompt = format!(
+                            "Explain the evidence carefully without claiming confirmed root causes.\nUser question: {}\nObservations: {:?}\nDo not infer or repeat private identifiers that are not explicitly present in the observations.",
+                            self.ai_prompt, summaries
+                        );
+                        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        self.ai_result = Some(crate::ai::request_explanation_checked(
+                            self.settings.ai_endpoint_url.clone(),
+                            self.settings.ai_model.clone(),
+                            prompt,
+                            self.settings.allow_remote_ai,
+                            self.settings.effective_safe_mode(),
+                            Some(Arc::clone(&cancel)),
+                        ));
+                        self.ai_cancel = Some(cancel);
+                        self.ai_response = tr_logical(
+                            lang,
+                            "Requesting AI explanation from configured endpoint...",
+                            "جاري إرسال طلب التفسير إلى الخادم المحدد...",
+                        )
+                        .to_string();
+                    }
+                    if self.ai_result.is_some()
+                        && rtl::button(ui, lang, TextKey::AiCancelButton.logical(lang)).clicked()
+                    {
+                        if let Some(cancel) = self.ai_cancel.take() {
+                            cancel.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        self.ai_result = None;
+                        self.ai_response = tr_logical(
+                            lang,
+                            "AI request cancelled by user.",
+                            "تم إلغاء طلب المساعد الذكي من قِبل المستخدم.",
+                        )
+                        .to_string();
+                    }
+                });
+            });
+        });
+
+        if !self.ai_response.is_empty() {
+            section_spacer(ui);
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        TextKey::AiResponseTitle.logical(lang),
+                        Palette::ACCENT_CYAN,
+                    );
+                    rtl::label(ui, lang, &self.ai_response);
+                });
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 13: REPORT CENTER
+    // ------------------------------------------------------------------------
+    fn render_report_center(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::ReportCenter);
+
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::checkbox(
+                    ui,
+                    lang,
+                    &mut self.settings.redact_pii_on_export,
+                    TextKey::ReportsRedactPii.logical(lang),
+                );
+
+                ui.add_space(6.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::button(ui, lang, TextKey::ReportsExportJson.logical(lang)).clicked() {
+                        if let Some(inv) = &self.inventory {
+                            let path = report_path("pc_detective_x_report.json");
+                            match export_json_report_with_game(
+                                &path,
+                                inv,
+                                &self.findings,
+                                &self.events,
+                                self.history.back(),
+                                self.game_detective.last_diagnosis.as_ref(),
+                                self.settings.redact_pii_on_export,
+                            ) {
+                                Ok(_) => {
+                                    self.status_banner = format!(
+                                        "{}: {}",
+                                        tr_logical(lang, "Saved JSON report", "تم حفظ تقرير JSON"),
+                                        path.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    self.status_banner = format!(
+                                        "{}: {e}",
+                                        tr_logical(lang, "JSON export failed", "فشل تصدير JSON")
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if rtl::button(ui, lang, TextKey::ReportsExportHtml.logical(lang)).clicked() {
+                        if let Some(inv) = &self.inventory {
+                            let path = report_path("pc_detective_x_report.html");
+                            match export_html_report_localized(
+                                &path,
+                                inv,
+                                &self.findings,
+                                &self.events,
+                                self.settings.redact_pii_on_export,
+                                self.settings.language,
+                                self.game_detective.last_diagnosis.as_ref(),
+                            ) {
+                                Ok(()) => {
+                                    self.status_banner = format!(
+                                        "{}: {}",
+                                        tr_logical(lang, "Saved HTML report", "تم حفظ تقرير HTML"),
+                                        path.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    self.status_banner = format!(
+                                        "{}: {e}",
+                                        tr_logical(lang, "HTML export failed", "فشل تصدير HTML")
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if rtl::button(ui, lang, TextKey::ReportsExportCsv.logical(lang)).clicked() {
+                        let path = report_path("pc_detective_x_telemetry.csv");
+                        let vec_hist: Vec<TelemetryFrame> = self.history.iter().cloned().collect();
+                        match export_csv_telemetry(&path, &vec_hist) {
+                            Ok(_) => {
+                                self.status_banner = format!(
+                                    "{}: {}",
+                                    tr_logical(lang, "Saved CSV telemetry", "تم حفظ قياسات CSV"),
+                                    path.display()
+                                );
+                            }
+                            Err(e) => {
+                                self.status_banner = format!(
+                                    "{}: {e}",
+                                    tr_logical(lang, "CSV export failed", "فشل تصدير CSV")
+                                );
+                            }
+                        }
+                    }
+
+                    if rtl::button(ui, lang, TextKey::ReportsOpenFolder.logical(lang)).clicked() {
+                        let dir = crate::settings::app_data_directory().join("reports");
+                        if self.settings.effective_safe_mode() {
+                            self.status_banner = format!(
+                                "{}: {}",
+                                tr_logical(
+                                    lang,
+                                    "Safe Mode active (external explorer.exe launch disabled). Reports path",
+                                    "الوضع الآمن مفعل (تم تعطيل فتح مجلد النظام خارجياً). مسار التقارير",
+                                ),
+                                dir.display()
+                            );
+                        } else {
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+        rtl::label_colored(ui, lang, &self.status_banner, Palette::ACCENT_EMERALD);
+
+        // Live Report Preview (logical UTF-8 preview)
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::ReportsPreviewHeading.logical(lang),
+                    Palette::ACCENT_CYAN,
+                );
+                if let Some(inv) = &self.inventory {
+                    let host_display = if self.settings.redact_pii_on_export {
+                        "[REDACTED-HOST]"
+                    } else {
+                        &inv.hostname
+                    };
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{}: {} | OS: {}",
+                            tr_logical(lang, "Target Host", "الجهاز المستهدف"),
+                            host_display,
+                            inv.os_version
+                        ),
+                    );
+                }
+                rtl::label(
+                    ui,
+                    lang,
+                    &format!(
+                        "{}: {}",
+                        tr_logical(lang, "Total Findings Generated", "إجمالي النتائج التشخيصية"),
+                        self.findings.len()
+                    ),
+                );
+                rtl::label(
+                    ui,
+                    lang,
+                    &format!(
+                        "{}: {}",
+                        tr_logical(lang, "Windows Events Sampled", "أحداث ويندوز المرصودة"),
+                        self.events.len()
+                    ),
+                );
+                rtl::label(
+                    ui,
+                    lang,
+                    &format!(
+                        "{}: {}",
+                        tr_logical(
+                            lang,
+                            "Telemetry Time-Series Frames",
+                            "عينات السلاسل الزمنية المسجلة"
+                        ),
+                        self.history.len()
+                    ),
+                );
+                if let Some(diag) = &self.game_detective.last_diagnosis {
+                    let cause = match lang {
+                        Language::English => &diag.cause_en,
+                        Language::Arabic => &diag.cause_ar,
+                    };
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        &format!(
+                            "{}: {} — {}",
+                            tr_logical(
+                                lang,
+                                "Included Game Forensics Verdict",
+                                "حكم محقق أداء الألعاب المرفق"
+                            ),
+                            diag.category.label(lang),
+                            cause
+                        ),
+                        Palette::ACCENT_AMBER,
+                    );
+                }
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // TAB 14: SETTINGS & PERFORMANCE (Priority 7: Scaling & Profiles)
+    // ------------------------------------------------------------------------
+    fn render_settings(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        self.render_tab_v65_header_and_guide(ui, ScreenTab::SettingsAndPerformance);
+
+        if let Some((warn_en, warn_ar)) = &self.settings_recovery_warning {
+            let warn_txt = tr_logical(lang, warn_en, warn_ar);
+            subcard_frame(false).show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::label_colored(ui, lang, warn_txt, Palette::ACCENT_AMBER);
+                });
+            });
+            ui.add_space(4.0);
+        }
+
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Interface Complexity Mode (Simple vs Advanced View)",
+                        "وضع بساطة الواجهة (العرض البسيط مقابل العرض المتقدم)",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Both views analyze the exact same underlying diagnostics, PresentMon capture, and safety rules. Simple View highlights key outcomes first; Advanced View expands dense forensic tables and hardware charts.",
+                        "يعتمد كلا الوضعين على نفس المحرك التشخيصي الدقيق ونفس قواعد الأمان. يُبرز العرض البسيط الخلاصة الواضحة أولاً، بينما يفتح العرض المتقدم الجداول والرسوم التفصيلية.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    for (mode, lbl) in [
+                        (
+                            UiViewMode::Simple,
+                            tr_logical(
+                                lang,
+                                "Simple View (Recommended)",
+                                "العرض البسيط (موصى به)",
+                            ),
+                        ),
+                        (UiViewMode::Advanced, UiViewMode::Advanced.label(lang)),
+                    ] {
+                        if rtl::selectable(ui, lang, self.settings.view_mode == mode, lbl).clicked()
+                        {
+                            self.settings.view_mode = mode;
+                        }
+                    }
+                });
+            });
+        });
+        section_spacer(ui);
+
+        let intervals = self.settings.active_intervals();
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::SettingsProfilesHeading.logical(lang),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(
+                        ui,
+                        lang,
+                        TextKey::SettingsSelectProfile.logical(lang),
+                        Palette::TEXT_SECONDARY,
+                    );
+                    for (mode, label) in [
+                        (PerformanceMode::Eco, TextKey::ModeEcoFull.logical(lang)),
+                        (
+                            PerformanceMode::Balanced,
+                            TextKey::ModeBalancedFull.logical(lang),
+                        ),
+                        (
+                            PerformanceMode::DeepDiagnostic,
+                            TextKey::ModeDeepFull.logical(lang),
+                        ),
+                    ] {
+                        let selected = self.settings.mode == mode;
+                        if rtl::selectable(ui, lang, selected, label).clicked() {
+                            self.settings.mode = mode;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                let cols = responsive_cols(ui, 210.0, 4);
+                ui.columns(cols, |cols_ui| {
+                    let items = [
+                        format!(
+                            "{}: {:?}",
+                            tr_logical(lang, "CPU/RAM/GPU", "المعالج والذاكرة والرسوميات"),
+                            intervals.cpu_ram_gpu
+                        ),
+                        format!(
+                            "{}: {:?}",
+                            tr_logical(lang, "Temperatures", "درجات الحرارة"),
+                            intervals.temperatures
+                        ),
+                        format!(
+                            "{}: {:?}",
+                            tr_logical(lang, "Processes/Disks", "العمليات والأقراص"),
+                            intervals.disk_and_processes
+                        ),
+                        format!(
+                            "{}: {:?}",
+                            tr_logical(lang, "DB Batch Flush", "تخزين قاعدة البيانات"),
+                            intervals.db_flush_batch
+                        ),
+                    ];
+                    for (idx, text) in items.iter().enumerate() {
+                        let c = &mut cols_ui[idx % cols];
+                        subcard_frame(false).show(c, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(ui, lang, text, Palette::TEXT_SECONDARY);
+                            });
+                        });
+                    }
+                });
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::SettingsScaleHeading.logical(lang),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(
+                        ui,
+                        lang,
+                        TextKey::SettingsScaleLabel.logical(lang),
+                        Palette::TEXT_SECONDARY,
+                    );
+                    for (scale, label) in [
+                        (0.85f32, TextKey::SettingsScaleCompact.logical(lang)),
+                        (1.00f32, TextKey::SettingsScaleDefault.logical(lang)),
+                        (1.15f32, TextKey::SettingsScaleLarge.logical(lang)),
+                        (1.25f32, TextKey::SettingsScaleXLarge.logical(lang)),
+                    ] {
+                        let selected = (self.settings.ui_scale - scale).abs() < 0.01;
+                        if rtl::selectable(ui, lang, selected, label).clicked() {
+                            self.settings.ui_scale = scale;
+                        }
+                    }
+                });
+            });
+        });
+
+        section_spacer(ui);
+        let safe_mode = self.settings.effective_safe_mode();
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::SettingsV5SafetyHeading.logical(lang),
+                    Palette::ACCENT_EMERALD,
+                );
+                if self.settings.runtime_safe_mode_override {
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        TextKey::SettingsSafeModeLockNotice.logical(lang),
+                        Palette::ACCENT_EMERALD,
+                    );
+                } else {
+                    rtl::checkbox(
+                        ui,
+                        lang,
+                        &mut self.settings.safe_mode,
+                        TextKey::SettingsSafeModeToggle.logical(lang),
+                    );
+                }
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.presentmon_import_enabled,
+                    TextKey::SettingsPresentMonConsent.logical(lang),
+                );
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.presentmon_live_capture_enabled,
+                    TextKey::SettingsPresentMonLiveConsent.logical(lang),
+                );
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.smart_auto_capture_enabled,
+                    tr_logical(
+                        lang,
+                        "Smart Auto Capture — automatically detect supported games and start scoped PresentMon monitoring",
+                        "الالتقاط الذكي التلقائي — اكتشاف الألعاب المدعومة تلقائياً وبدء مراقبة PresentMon المحددة",
+                    ),
+                );
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode && self.settings.smart_auto_capture_enabled,
+                    &mut self.settings.smart_auto_save_lightweight_normal,
+                    tr_logical(
+                        lang,
+                        "Save lightweight summaries for normal sessions (auto-upgrade to full 15s pre/10s post-event diagnostics on anomalies or crashes)",
+                        "حفظ ملخصات خفيفة للجلسات السليمة (والترقية تلقائياً إلى تشخيص كامل 15ث قبل / 10ث بعد عند رصد خلل أو انهيار)",
+                    ),
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Smart Auto Capture uses process-scoped ETW PresentMon (--process_id) only for recognized games with zero hooks, zero anti-cheat interference, and no continuous desktop capture.",
+                        "تعتمد المراقبة الذكية على PresentMon المحدد برقم عملية اللعبة فقط (--process_id) دون أي حقن أو تدخل مع أنظمة مكافحة الغش ودون التقاط مستمر لسطح المكتب.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label(
+                        ui,
+                        lang,
+                        TextKey::SettingsPresentMonExePathLabel.logical(lang),
+                    );
+                    ui.add_enabled(
+                        !safe_mode,
+                        egui::TextEdit::singleline(&mut self.settings.presentmon_exe_path)
+                            .desired_width(340.0)
+                            .hint_text(r"C:\Program Files\...\PresentMon_x64.exe"),
+                    );
+                });
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(
+                        ui,
+                        lang,
+                        TextKey::GameSpikeThresholdsHeading.logical(lang),
+                        Palette::TEXT_SECONDARY,
+                    );
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::GameSpikeThresholdMinMs.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.frame_spike_threshold_ms)
+                            .speed(0.5)
+                            .range(8.0..=500.0)
+                            .suffix(" ms"),
+                    );
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::GameSpikeThresholdMult.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.frame_spike_multiplier)
+                            .speed(0.05)
+                            .range(1.2..=10.0)
+                            .suffix("x"),
+                    );
+                    rtl::small(
+                        ui,
+                        lang,
+                        TextKey::GameSpikeThresholdDeltaMs.logical(lang),
+                        Palette::TEXT_MUTED,
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.frame_stutter_delta_ms)
+                            .speed(0.5)
+                            .range(2.0..=250.0)
+                            .suffix(" ms"),
+                    );
+                });
+                let display_dir = if self.headless_test_mode
+                    && std::env::var_os("PCDX_DATA_DIR")
+                        .filter(|v| !v.is_empty())
+                        .is_none()
+                {
+                    self.store
+                        .path()
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(crate::settings::app_data_directory)
+                } else {
+                    crate::settings::app_data_directory()
+                };
+                let dir_note = if lang == Language::Arabic {
+                    format!(
+                        "{}: {} ({}: {} ساعة، الحد 1–720 ساعة)",
+                        tr_logical(lang, "Dedicated Storage Directory", "مجلد التخزين المخصص"),
+                        display_dir.display(),
+                        tr_logical(lang, "bounded retention", "فترة الاحتفاظ المحدودة"),
+                        self.settings.effective_retention_hours()
+                    )
+                } else {
+                    format!(
+                        "{}: {} ({}: {}h, capped 1–720h)",
+                        tr_logical(lang, "Dedicated Storage Directory", "مجلد التخزين المخصص"),
+                        display_dir.display(),
+                        tr_logical(lang, "bounded retention", "فترة الاحتفاظ المحدودة"),
+                        self.settings.effective_retention_hours()
+                    )
+                };
+                rtl::small(ui, lang, &dir_note, Palette::TEXT_MUTED);
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Game Session History & Storage",
+                        "سجل جلسات الألعاب والتخزين",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Saves game FPS summaries, stutter episodes, hardware evidence, and crash context locally in an isolated folder with bounded retention.",
+                        "يحفظ ملخصات FPS ولحظات التقطيع وأدلة العتاد والأعطال محلياً في مجلد معزول مع احتفاظ تلقائي محدود الحجم.",
+                    ),
+                    Palette::TEXT_SECONDARY,
+                );
+                ui.add_space(4.0);
+
+                rtl::checkbox(
+                    ui,
+                    lang,
+                    &mut self.settings.game_session_auto_cleanup,
+                    tr_logical(
+                        lang,
+                        "Automatically remove oldest unpinned expired sessions when limits are reached",
+                        "حذف أقدم الجلسات غير المثبتة تلقائياً عند انتهاء المدة أو اكتمال السعة",
+                    ),
+                );
+
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Max Session Retention Age (default 72 hours / 3 days):",
+                            "مدة الاحتفاظ بالجلسات (الافتراضي 72 ساعة / 3 أيام):",
+                        ),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.game_session_retention_hours)
+                            .speed(1)
+                            .range(1..=720)
+                            .suffix(" h"),
+                    );
+                });
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Max Session Storage Limit (default 500 MiB):",
+                            "الحد الأقصى لتخزين الجلسات (الافتراضي 500 MiB):",
+                        ),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.game_session_max_storage_mib)
+                            .speed(10)
+                            .range(1..=4096)
+                            .suffix(" MiB"),
+                    );
+                    rtl::label(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Max Saved Session Count (default 20):",
+                            "الحد الأقصى لعدد الجلسات (الافتراضي 20):",
+                        ),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.game_session_max_count)
+                            .speed(1)
+                            .range(1..=500),
+                    );
+                });
+
+                let cur_policy = RetentionPolicy::from_settings(&self.settings);
+                let stats = self.session_store.storage_stats(cur_policy);
+                let used_mib = (stats.total_bytes as f64) / (1024.0 * 1024.0);
+                let cap_mib = (stats.max_storage_bytes as f64) / (1024.0 * 1024.0);
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        if stats.recording_halted_due_to_storage {
+                            SeverityTone::Warn
+                        } else {
+                            SeverityTone::Info
+                        },
+                        &format!(
+                            "{}: {:.2} / {:.0} MiB",
+                            tr_logical(lang, "Used", "المستخدم"),
+                            used_mib,
+                            cap_mib
+                        ),
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Neutral,
+                        &format!(
+                            "{}: {} / {}",
+                            tr_logical(lang, "Saved", "المحفوظة"),
+                            stats.total_sessions,
+                            stats.max_sessions
+                        ),
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Info,
+                        &format!(
+                            "{}: {} | {}: {}",
+                            tr_logical(lang, "Pinned", "مثبتة"),
+                            stats.pinned_sessions,
+                            tr_logical(lang, "Unpinned", "غير مثبتة"),
+                            stats.unpinned_sessions
+                        ),
+                    );
+                    if stats.corrupted_file_count > 0 {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            &format!(
+                                "{}: {}",
+                                tr_logical(lang, "Corrupted files", "ملفات تالفة"),
+                                stats.corrupted_file_count
+                            ),
+                        );
+                    }
+                });
+
+                if self.settings.view_mode.is_advanced() {
+                    let sess_dir_note = format!(
+                        "{}: {}",
+                        tr_logical(lang, "Game Session Directory", "مجلد سجل جلسات الألعاب"),
+                        stats.storage_dir.display()
+                    );
+                    rtl::small(ui, lang, &sess_dir_note, Palette::TEXT_MUTED);
+                }
+
+                ui.add_space(4.0);
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let active_id = self
+                    .game_detective
+                    .active_session
+                    .as_ref()
+                    .filter(|s| s.is_active)
+                    .and(self.game_detective.active_persist_session_id.as_deref())
+                    .map(str::to_owned);
+
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Clean Expired Sessions",
+                            "تنظيف الجلسات المنتهية",
+                        ),
+                        Some(tr_logical(
+                            lang,
+                            "Remove expired unpinned sessions and trim excess unpinned sessions under your configured limits",
+                            "حذف الجلسات غير المثبتة المنتهية الصلاحية وتقليص الزيادة عن الحد الأقصى",
+                        )),
+                    )
+                    .clicked()
+                    {
+                        self.settings_confirm_delete_all_unpinned = false;
+                        let outcome = self.session_store.enforce_retention(
+                            cur_policy,
+                            now_ms,
+                            CleanupTrigger::ManualExpired,
+                            active_id.as_deref(),
+                        );
+                        let summary_msg = outcome.localized_summary(lang);
+                        let ok = !outcome.blocked_by_pinned_or_policy;
+                        self.settings_cleanup_feedback = Some((summary_msg, ok));
+                    }
+
+                    if self.settings_confirm_delete_all_unpinned {
+                        if rtl::btn_destructive(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Confirm Delete All Unpinned",
+                                "تأكيد حذف كل غير المثبتة",
+                            ),
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.settings_confirm_delete_all_unpinned = false;
+                            let outcome = self.session_store.delete_all_unpinned(
+                                now_ms,
+                                active_id.as_deref(),
+                            );
+                            if let Some(ref cur_view) = self.game_detective.viewed_saved_session {
+                                if !self
+                                    .session_store
+                                    .list_summaries()
+                                    .iter()
+                                    .any(|s| s.session_id == cur_view.summary.session_id)
+                                {
+                                    self.game_detective.viewed_saved_session = None;
+                                }
+                            }
+                            self.settings_cleanup_feedback =
+                                Some((outcome.localized_summary(lang), true));
+                        }
+                        if rtl::btn_secondary(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Cancel", "إلغاء"),
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.settings_confirm_delete_all_unpinned = false;
+                        }
+                    } else if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Destructive,
+                        tr_logical(
+                            lang,
+                            "Delete All Unpinned Sessions",
+                            "حذف جميع الجلسات غير المثبتة",
+                        ),
+                        false,
+                        stats.unpinned_sessions > 0,
+                        Some(tr_logical(
+                            lang,
+                            "Delete all unpinned saved game sessions (pinned sessions are preserved)",
+                            "حذف جميع الجلسات غير المثبتة مع الإبقاء على الجلسات المثبتة",
+                        )),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.settings_confirm_delete_all_unpinned = true;
+                    }
+                });
+
+                if let Some((ref msg, ok)) = self.settings_cleanup_feedback {
+                    ui.add_space(4.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        msg,
+                        if ok {
+                            Palette::ACCENT_EMERALD
+                        } else {
+                            Palette::ACCENT_AMBER
+                        },
+                    );
+                }
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::SettingsIntegrationHeading.logical(lang),
+                    Palette::ACCENT_AMBER,
+                );
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.minimize_to_tray_on_close,
+                    TextKey::SettingsMinimizeTray.logical(lang),
+                );
+
+                let desired_autostart = self.settings.start_with_windows;
+                let mut autostart_ui = desired_autostart;
+                let autostart_resp = rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut autostart_ui,
+                    TextKey::SettingsAutostart.logical(lang),
+                );
+                if autostart_resp.changed() {
+                    self.pending_autostart_confirm = Some(autostart_ui);
+                }
+
+                if let Some(pending_enable) = self.pending_autostart_confirm {
+                    ui.add_space(4.0);
+                    subcard_frame(true).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            let action_desc = if pending_enable {
+                                tr_logical(
+                                    lang,
+                                    "ADD / UPDATE per-user startup value \"PCDetectiveX\" under HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                    "إضافة / تحديث قيمة التشغيل التلقائي للمستخدم \"PCDetectiveX\" ضمن HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                )
+                            } else {
+                                tr_logical(
+                                    lang,
+                                    "REMOVE per-user startup value \"PCDetectiveX\" from HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                    "إزالة قيمة التشغيل التلقائي للمستخدم \"PCDetectiveX\" من HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                                )
+                            };
+                            rtl::label_colored(
+                                ui,
+                                lang,
+                                &format!(
+                                    "{}:\n{}",
+                                    tr_logical(
+                                        lang,
+                                        "Explicit Registry Modification Consent Required",
+                                        "موافقة صريحة مطلوبة لتعديل سجل النظام",
+                                    ),
+                                    action_desc
+                                ),
+                                Palette::ACCENT_AMBER,
+                            );
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                if rtl::button(
+                                    ui,
+                                    lang,
+                                    TextKey::SettingsConfirmRegistryBtn.logical(lang),
+                                )
+                                .clicked()
+                                {
+                                    match crate::windows::startup_tray::set_start_with_windows_with_guard(
+                                        pending_enable,
+                                        self.settings.effective_safe_mode(),
+                                    ) {
+                                        Ok(()) => {
+                                            self.settings.start_with_windows = pending_enable;
+                                            self.status_banner = if pending_enable {
+                                                tr_logical(
+                                                    lang,
+                                                    "Confirmed: Added per-user HKCU Run startup entry.",
+                                                    "تم التأكيد: أُضيفت قيمة التشغيل التلقائي ضمن HKCU Run.",
+                                                )
+                                                .into()
+                                            } else {
+                                                tr_logical(
+                                                    lang,
+                                                    "Confirmed: Removed per-user HKCU Run startup entry.",
+                                                    "تم التأكيد: أُزيلت قيمة التشغيل التلقائي من HKCU Run.",
+                                                )
+                                                .into()
+                                            };
+                                        }
+                                        Err(e) => {
+                                            self.status_banner = format!(
+                                                "{}: {e}",
+                                                tr_logical(
+                                                    lang,
+                                                    "Autostart change aborted",
+                                                    "تم إحباط تعديل التشغيل التلقائي",
+                                                )
+                                            );
+                                        }
+                                    }
+                                    self.pending_autostart_confirm = None;
+                                }
+                                if rtl::button(ui, lang, TextKey::BtnCancel.logical(lang)).clicked() {
+                                    self.pending_autostart_confirm = None;
+                                    self.status_banner = tr_logical(
+                                        lang,
+                                        "Startup registry change cancelled by user.",
+                                        "تم إلغاء تعديل سجل التشغيل التلقائي.",
+                                    )
+                                    .into();
+                                }
+                            });
+                        });
+                    });
+                }
+
+                rtl::checkbox(
+                    ui,
+                    lang,
+                    &mut self.settings.suspend_ui_when_minimized,
+                    TextKey::SettingsSuspendMinimized.logical(lang),
+                );
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::SettingsPrivilegeHeading.logical(lang),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    TextKey::SettingsPrivilegeBullet1.logical(lang),
+                    Palette::TEXT_SECONDARY,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    TextKey::SettingsPrivilegeBullet2.logical(lang),
+                    Palette::TEXT_SECONDARY,
+                );
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::SettingsCredHeading.logical(lang),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::label(ui, lang, TextKey::SettingsCredHint.logical(lang));
+                rtl::row_wrapped(ui, lang, |ui| {
+                    ui.add_enabled(
+                        !safe_mode,
+                        egui::TextEdit::singleline(&mut self.api_key_editor)
+                            .password(true)
+                            .desired_width(260.0),
+                    );
+                    if rtl::button_enabled(
+                        ui,
+                        lang,
+                        !safe_mode,
+                        TextKey::SettingsSaveToken.logical(lang),
+                    )
+                    .clicked()
+                    {
+                        self.status_banner =
+                            match crate::windows::credentials::save_api_token(&self.api_key_editor)
+                            {
+                                Ok(_) => tr_logical(
+                                    lang,
+                                    "API key stored in Windows Credential Manager",
+                                    "تم حفظ مفتاح API في مدير اعتماد ويندوز",
+                                )
+                                .into(),
+                                Err(e) => format!(
+                                    "{}: {e}",
+                                    tr_logical(
+                                        lang,
+                                        "Credential Manager store failed",
+                                        "فشل حفظ المفتاح في مدير الاعتماد",
+                                    )
+                                ),
+                            };
+                        self.api_key_editor.clear();
+                    }
+                });
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    TextKey::SettingsSelfOverheadHeading.logical(lang),
+                    Palette::ACCENT_CYAN,
+                );
+                if let Some(latest) = self.history.back() {
+                    let oh = &latest.self_overhead;
+                    let cols = responsive_cols(ui, 200.0, 4);
+                    ui.columns(cols, |cols_ui| {
+                        let metrics = [
+                            format!(
+                                "{}: {:.3}%",
+                                tr_logical(lang, "Process CPU", "استهلاك المعالج"),
+                                oh.app_cpu_pct
+                            ),
+                            format!(
+                                "{}: {:.1} MB",
+                                tr_logical(lang, "Working Set", "الذاكرة النشطة"),
+                                oh.app_working_set_mb
+                            ),
+                            format!(
+                                "{}: {:.1} MB",
+                                tr_logical(lang, "Private Commit", "الذاكرة المحجوزة"),
+                                oh.app_private_mb
+                            ),
+                            format!(
+                                "{}: {} KB",
+                                tr_logical(lang, "redb Store", "حجم redb"),
+                                oh.db_size_kb
+                            ),
+                        ];
+                        for (idx, text) in metrics.iter().enumerate() {
+                            let c = &mut cols_ui[idx % cols];
+                            subcard_frame(false).show(c, |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::label(ui, lang, text);
+                                });
+                            });
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    &format!(
+                        "{}: {:?}",
+                        tr_logical(lang, "Startup Initialization Duration", "زمن تهيئة الإقلاع"),
+                        self.startup_duration
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            });
+        });
+
+        section_spacer(ui);
+        if ui
+            .button(
+                rtl::rich(lang, TextKey::SettingsExitApp.logical(lang)).color(Palette::ACCENT_ROSE),
+            )
+            .clicked()
+        {
+            self.force_exit = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+fn report_path(file: &str) -> std::path::PathBuf {
+    let dir = crate::settings::app_data_directory().join("reports");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(file)
+}
+
+impl Drop for PcDetectiveApp {
+    fn drop(&mut self) {
+        self.game_detective.stop_live_capture();
+        self.sync_game_session_persistence(true);
+        if !self.headless_test_mode
+            && !self.ephemeral_lang_override
+            && self.settings != self.last_saved_settings
+        {
+            let _ = self.settings.save_to_disk();
+        }
+        let _ = self
+            .channels
+            .cmd_tx
+            .send_timeout(CollectorCommand::Shutdown, Duration::from_secs(2));
+        if let Some(worker) = self.channels.worker_handle.take() {
+            let _ = worker.join();
+        }
+    }
+}
