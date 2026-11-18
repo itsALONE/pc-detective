@@ -1921,6 +1921,7 @@ fn v614_17_spike_explorer_scale_sort_filter_zero_to_1150_and_rtl_layout() {
                     },
                     baseline_ms: 8.33,
                     verified_dropped: Some(is_severe),
+                    focus_state: pc_detective_x::diagnostics::game_perf::GameFocusState::Foreground,
                 },
                 estimated_unix_ms: Some(base_ms + (t_s * 1000.0).round() as i64),
                 status: if has_match {
@@ -2190,6 +2191,7 @@ fn v614_18_telemetry_alignment_past_max_history_capture_stop_and_reopen() {
         frame_time_ms: 85.0,
         baseline_ms: 8.33,
         verified_dropped: Some(true),
+        focus_state: pc_detective_x::diagnostics::game_perf::GameFocusState::Foreground,
     }];
     let reopened_spikes = compute_v614_spikes_view_read_only(&rec, &re_sum, &[]);
     assert_eq!(reopened_spikes.len(), 1);
@@ -2209,6 +2211,7 @@ fn v614_19_missing_telemetry_honest_reason_and_episode_vs_spike_reconciliation()
         frame_time_ms: 145.0,
         baseline_ms: 10.0,
         verified_dropped: Some(true),
+        focus_state: pc_detective_x::diagnostics::game_perf::GameFocusState::Foreground,
     };
 
     // Case A: empty telemetry buffer
@@ -2351,6 +2354,7 @@ fn v614_21_synchronized_spike_forensics_pdh_latency_and_no_high_mbps_blame() {
             frame_time_ms: 48.0,
             baseline_ms: 11.0,
             verified_dropped: Some(true),
+            focus_state: pc_detective_x::diagnostics::game_perf::GameFocusState::Foreground,
         }],
         &frames,
         Some(base_ms),

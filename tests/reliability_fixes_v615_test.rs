@@ -7,10 +7,19 @@ use pc_detective_x::collectors::{
     ProcessTelemetry, SelfResourceMetrics, TelemetryFrame, TrackedGameIdentity,
 };
 use pc_detective_x::diagnostics::game_perf::{
-    build_plain_system_health_diagnosis_for_findings, correlate_episodes_with_telemetry,
+    build_game_session_summary, build_plain_game_diagnosis,
+    build_plain_system_health_diagnosis_for_findings, build_startup_self_check_report,
+    classify_spike_cause_candidate, correlate_episodes_with_telemetry,
     correlate_spikes_with_telemetry, diagnose_game_session_with_meta,
-    summarize_frames_with_thresholds, FocusTimeline, FrameSample, FrameSpikeThresholds,
-    GameFocusState, GameSession,
+    filter_focused_gameplay_samples, summarize_frames_with_thresholds, AnalysisScope,
+    FocusTimeline, FrameCaptureStatus, FrameSample, FrameSpikeEvent, FrameSpikeThresholds,
+    GameDiagnosticInput, GameFocusState, GameSession, GameTelemetryAggregates, LiveCaptureState,
+    PlainDiagnosticVerdict, SelfCheckState, SpikeCorrelationStatus, StartupSelfCheckInput,
+    StutterCauseCandidate,
+};
+use pc_detective_x::diagnostics::stutter_evidence::{
+    build_session_stutter_diagnosis_summary, evaluate_spike_forensics, HonestSpikeSeverity,
+    SpikeEvidenceCategory,
 };
 use pc_detective_x::diagnostics::{DiagnosticFinding, EvidenceStatus};
 use pc_detective_x::settings::{
@@ -22,9 +31,10 @@ use pc_detective_x::storage::game_sessions::{
     CleanupTrigger, ComparisonScopeMode, GameSessionStore, RetentionPolicy, SavedDataOrigin,
     SavedGameSessionRecord, SavedSessionStatus, GAME_SESSION_SCHEMA_VERSION,
 };
-use pc_detective_x::storage::TelemetryStore;
+use pc_detective_x::storage::{TelemetryStore, MAX_TELEMETRY_DB_ROWS};
 use pc_detective_x::ui::i18n::{shape_arabic_for_egui, wrap_and_shape_arabic_with_measurer};
-use pc_detective_x::ui::screens_game::GameSubPage;
+use pc_detective_x::ui::screens_game::{GameSubPage, SpikeFilterMode, SpikeSortField};
+use pc_detective_x::ui::spike_explorer::filter_and_sort_spike_rows;
 use pc_detective_x::ui::{configure_workstation_theme_and_fonts, ScreenTab};
 use pc_detective_x::windows::{SensorAvailability, SourcedMetric, SystemMemoryDetails};
 use std::fs;
@@ -859,4 +869,470 @@ fn v615_retention_72h_500mib_preserves_pinned_and_cleans_expired_unpinned() {
     assert!(ids_after_cap.contains(&ep_id.as_str()));
     assert!(ids_after_cap.contains(&fp_id.as_str()));
     assert!(!ids_after_cap.contains(&fu_id.as_str()));
+}
+
+#[test]
+fn v6152_zero_focused_duration_with_background_spikes_never_claims_gameplay_stutter() {
+    let _iso = IsolatedDataDirGuard::new("zero_focus_v6152");
+    let start_ms = 1_794_914_052_872_i64;
+    let identity = TrackedGameIdentity {
+        pid: 32128,
+        name: "ROB RUN.exe".to_owned(),
+        start_time_secs: 1_794_914_000,
+        exe_path: r"C:\Games\Rob Run\ROB RUN.exe".to_owned(),
+    };
+    let thresholds = FrameSpikeThresholds::default();
+
+    // Simulate a background-only session (0.0s Focused Gameplay) with rapid normal ticks
+    // interspersed with >300ms background FPS-cap intervals causing spikes & a BackgroundFpsCap episode.
+    let mut samples = Vec::new();
+    let mut t = 0.0_f64;
+    for i in 0..160 {
+        let is_bg_throttle_burst = (30..38).contains(&i) || (85..93).contains(&i);
+        let ft = if is_bg_throttle_burst {
+            420.0
+        } else if i % 29 == 0 && i > 10 {
+            180.0
+        } else {
+            1.0
+        };
+        samples.push(FrameSample {
+            time_s: t,
+            frame_time_ms: ft,
+            fps: 1000.0 / ft,
+            display_latency_ms: None,
+            gpu_active_ms: None,
+            dropped: Some(false),
+            application: identity.name.clone(),
+            process_id: Some(identity.pid),
+            swap_chain_address: None,
+            present_mode: None,
+            displayed_time_ms: None,
+            focus_state: GameFocusState::Background,
+        });
+        t += ft / 1000.0;
+    }
+
+    let focused_filtered = filter_focused_gameplay_samples(&samples, None, None);
+    let mut focused_sum =
+        summarize_frames_with_thresholds(&focused_filtered.kept_samples, false, thresholds);
+    focused_sum.background_frames_excluded = focused_filtered.background_frames_excluded;
+    focused_sum.excluded_background_time_s = focused_filtered.excluded_background_time_s;
+    focused_sum.transition_frames_excluded = focused_filtered.transition_frames_excluded;
+    focused_sum.excluded_transition_time_s = focused_filtered.excluded_transition_time_s;
+
+    let full_sum = summarize_frames_with_thresholds(&samples, false, thresholds);
+    assert_eq!(focused_sum.frame_count, 0);
+    assert_eq!(full_sum.confirmed_focused_stutter_count, 0);
+    assert!(full_sum.background_cap_episode_count >= 1);
+    assert!(!full_sum.spikes.is_empty());
+
+    // Build synchronized telemetry with moderate background disk read throughput (75 MB/s)
+    // and no PDH disk latency queue — must NOT blame StorageIoActivity.
+    let mut tel = Vec::new();
+    for k in 0..8 {
+        let mut f = make_sample_telemetry(start_ms + k * 2_000, 12_000, 32_768);
+        f.cpu_total_pct = 25.0;
+        f.cpu_per_core_pct = vec![25.0; 32];
+        f.disk_total_read_mbps = 75.0;
+        f.gpu.utilization_pct = SourcedMetric::available(15, "NVML");
+        f.gpu.temperature_c = SourcedMetric::available(45, "NVML");
+        tel.push(f);
+    }
+    let hw_agg = GameTelemetryAggregates::from_telemetry_frames(&tel);
+    let corr_eps = correlate_episodes_with_telemetry(
+        &full_sum.stutter_episodes,
+        &tel,
+        Some(start_ms),
+        &identity,
+    );
+    let corr_spikes =
+        correlate_spikes_with_telemetry(&full_sum.spikes, &tel, Some(start_ms), &identity);
+
+    // 1. Plain diagnosis on FullSession fallback with 0s Focused Gameplay
+    let diag = build_plain_game_diagnosis(&GameDiagnosticInput {
+        game_name: &identity.name,
+        is_archived: true,
+        frame_sum: Some(&full_sum),
+        focused_sum: Some(&focused_sum),
+        scope_used: AnalysisScope::FullSession,
+        hw: &hw_agg,
+        crash_diagnosis: None,
+    });
+    assert_eq!(diag.verdict, PlainDiagnosticVerdict::Insufficient);
+    assert!(
+        diag.what_happening_en
+            .contains("0.0s of focused foreground gameplay")
+            && diag
+                .what_happening_en
+                .contains("0 confirmed gameplay stutters"),
+        "Unexpected English conclusion: {}",
+        diag.what_happening_en
+    );
+    assert!(
+        !diag.is_normal_en.contains("choppy pacing")
+            && !diag
+                .is_normal_en
+                .contains("dipped noticeably during active gameplay")
+            && !diag.is_normal_en.contains("minor stutters"),
+        "Misleading active-gameplay stutter phrasing leaked: {}",
+        diag.is_normal_en
+    );
+    assert!(
+        diag.what_happening_ar.contains("0.0 ثانية من اللعب النشط")
+            && diag.what_happening_ar.contains("0 نوبة تقطيع لعب مؤكدة"),
+        "Unexpected Arabic conclusion: {}",
+        diag.what_happening_ar
+    );
+
+    // 2. Stutter narrative must never claim '0.0s ... was excluded'
+    let narrative_en = full_sum.plain_stutter_narrative(false, &corr_eps, Language::English);
+    assert!(
+        !narrative_en
+            .starts_with("No confirmed in-game stutter episodes were observed in this scope. 0.0s"),
+        "Must not print '0.0s of background ... was excluded': {narrative_en}"
+    );
+    assert!(
+        !narrative_en.contains(" 0.0s of background"),
+        "Zero excluded duration leaked in narrative: {narrative_en}"
+    );
+
+    // 3. Stutter Diagnosis Summary must not surface background spikes under Confirmed Anomalies
+    let stutter_sum = build_session_stutter_diagnosis_summary(&full_sum, &corr_eps, &hw_agg, false);
+    assert_eq!(stutter_sum.confirmed_anomaly_count, 0);
+    assert_eq!(stutter_sum.isolated_spike_count, 0);
+
+    // 4. Spike Explorer & Spike Forensics Inspector must classify background spikes as Informational & non-SSD fault
+    let rows = filter_and_sort_spike_rows(
+        &corr_spikes,
+        &corr_eps,
+        None,
+        SpikeFilterMode::All,
+        SpikeSortField::WorstFrameTime,
+    );
+    assert!(!rows.is_empty());
+    for (idx, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.evidence_category,
+            SpikeEvidenceCategory::UnclassifiedInsufficientContext
+        );
+        assert_eq!(row.honest_severity, HonestSpikeSeverity::Informational);
+        assert_eq!(
+            corr_spikes[row.orig_idx].cause_candidate,
+            StutterCauseCandidate::InsufficientEvidence
+        );
+        let detail = evaluate_spike_forensics(
+            idx,
+            &corr_spikes[row.orig_idx],
+            &corr_spikes,
+            &corr_eps,
+            &tel,
+            &[],
+            &[],
+            &identity,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(detail.honest_severity, HonestSpikeSeverity::Informational);
+        assert_eq!(
+            detail.evidence_category,
+            SpikeEvidenceCategory::UnclassifiedInsufficientContext
+        );
+    }
+
+    // Also test stale (>3.5s) vs aligned telemetry slice classification directly:
+    let mut mock_slice = pc_detective_x::diagnostics::game_perf::TelemetrySliceMetrics {
+        disk_read_mbps: 75.0,
+        max_nearest_distance_ms: Some(4_500),
+        ..Default::default()
+    };
+    assert_eq!(
+        classify_spike_cause_candidate(SpikeCorrelationStatus::MatchedTelemetry, Some(&mock_slice)),
+        StutterCauseCandidate::InsufficientEvidence
+    );
+    mock_slice.max_nearest_distance_ms = Some(400);
+    assert_eq!(
+        classify_spike_cause_candidate(SpikeCorrelationStatus::MatchedTelemetry, Some(&mock_slice)),
+        StutterCauseCandidate::StorageIoActivity
+    );
+
+    // 5. build_game_session_summary must report 0 foreground spikes and 0 suspected issues
+    let mut sess = GameSession::start(identity, start_ms);
+    sess.ended_at_unix_ms = Some(start_ms + 30_000);
+    sess.is_active = false;
+    let diag_crash = diagnose_game_session_with_meta(&sess, &tel, &[], None);
+    let sess_sum = build_game_session_summary(
+        &sess,
+        &tel,
+        &diag_crash,
+        &FrameCaptureStatus::Available {
+            source_name: "PresentMon".into(),
+            samples: Vec::new(),
+            summary: Box::new(full_sum),
+            has_dropped_column: false,
+        },
+        start_ms + 30_000,
+    );
+    assert_eq!(sess_sum.detected_frametime_spikes, Some(0));
+    assert_eq!(sess_sum.suspected_issues_count, 0);
+    let _ = FrameSpikeEvent {
+        time_s: 0.0,
+        frame_time_ms: 1.0,
+        baseline_ms: 1.0,
+        verified_dropped: None,
+        focus_state: GameFocusState::Foreground,
+    };
+}
+
+#[test]
+fn v6152_telemetry_redb_bounded_row_cap_and_startup_self_check_states() {
+    let _iso = IsolatedDataDirGuard::new("redb_selfcheck_v6152");
+    let dir = TempTestDir::new("redb_cap");
+    let db_path = dir.path().join("telemetry.redb");
+    let store = TelemetryStore::open(&db_path).expect("open temp telemetry.redb");
+
+    // 1. Insert more than MAX_TELEMETRY_DB_ROWS (e.g. +120 rows) in batches of 300;
+    //    verify incremental ceiling keeps rows <= MAX_TELEMETRY_DB_ROWS while preserving newest samples.
+    let total_to_insert = MAX_TELEMETRY_DB_ROWS + 120;
+    let base_ts = chrono::Utc::now().timestamp_millis() - (total_to_insert as i64) * 1_000;
+    let mut batch = Vec::with_capacity(300);
+    for i in 0..total_to_insert {
+        let mut frame = make_sample_telemetry(base_ts + (i as i64) * 1_000, 10_000, 32_768);
+        if i == total_to_insert - 1 {
+            // Attach 25 synthetic processes to verify persisted row top_processes trim <= 20
+            for p in 0..25_u32 {
+                frame.top_processes.push(ProcessTelemetry {
+                    pid: 5000 + p,
+                    name: format!("proc_{p}.exe"),
+                    start_time_secs: 1_700_000_000 + p as u64,
+                    exe_path: format!(r"C:\Apps\proc_{p}.exe"),
+                    cpu_pct: 1.0,
+                    working_set_mb: 100,
+                    private_bytes_mb: SourcedMetric::available(100, "test"),
+                    disk_read_kbps: 0,
+                    disk_write_kbps: 0,
+                    growth_rate_mb_per_min: 0.0,
+                    r_squared: 0.0,
+                    sample_count: 1,
+                    observation_duration_mins: 0.1,
+                    leak_assessment: ProcessLeakAssessment::InsufficientEvidence,
+                });
+            }
+        }
+        batch.push(frame);
+        if batch.len() >= 300 || i + 1 == total_to_insert {
+            store.append_batch(&batch, 720).expect("append batch");
+            batch.clear();
+        }
+    }
+    let (size_kb, rows) = store.health_stats();
+    assert!(size_kb > 0);
+    assert!(
+        rows <= MAX_TELEMETRY_DB_ROWS,
+        "Persisted row count ({rows}) exceeded MAX_TELEMETRY_DB_ROWS ({MAX_TELEMETRY_DB_ROWS})"
+    );
+    let recent = store.load_recent_frames(600);
+    assert_eq!(recent.len(), 600);
+    assert!(recent.last().unwrap().top_processes.len() <= 20);
+
+    // 2. Verify Startup Self-Check clearly distinguishes Ready, Limited, PermissionRequired, and Unavailable
+    let mut full_frame = make_sample_telemetry(base_ts, 12_000, 32_768);
+    full_frame.gpu.utilization_pct = SourcedMetric::available(50, "NVML");
+    full_frame.cpu_temp_c = SourcedMetric::available(62.0, "driver");
+
+    let ready_report = build_startup_self_check_report(&StartupSelfCheckInput {
+        safe_mode: false,
+        presentmon_live_opt_in: true,
+        smart_auto_enabled: true,
+        presentmon_provider: None,
+        presentmon_candidate_exists: true,
+        etw_permitted: true,
+        live_capture_state: LiveCaptureState::Ready,
+        latest_frame: Some(&full_frame),
+        telemetry_db_size_kb: 512,
+        telemetry_db_rows: 100,
+        session_count: 2,
+        session_max_count: 20,
+        session_used_bytes: 10 * 1024 * 1024,
+        session_max_bytes: 500 * 1024 * 1024,
+        session_retention_hours: 72,
+        session_storage_halted: false,
+        session_corrupted_count: 0,
+    });
+    assert_eq!(ready_report.overall, SelfCheckState::Ready);
+    assert_eq!(ready_report.items.len(), 6);
+    assert!(ready_report
+        .items
+        .iter()
+        .all(|i| i.state == SelfCheckState::Ready));
+
+    let perm_report = build_startup_self_check_report(&StartupSelfCheckInput {
+        safe_mode: false,
+        presentmon_live_opt_in: true,
+        smart_auto_enabled: true,
+        presentmon_provider: None,
+        presentmon_candidate_exists: true,
+        etw_permitted: false,
+        live_capture_state: LiveCaptureState::AccessDenied,
+        latest_frame: Some(&full_frame),
+        telemetry_db_size_kb: 512,
+        telemetry_db_rows: 100,
+        session_count: 2,
+        session_max_count: 20,
+        session_used_bytes: 10 * 1024 * 1024,
+        session_max_bytes: 500 * 1024 * 1024,
+        session_retention_hours: 72,
+        session_storage_halted: false,
+        session_corrupted_count: 0,
+    });
+    assert_eq!(perm_report.overall, SelfCheckState::PermissionRequired);
+
+    let unavail_report = build_startup_self_check_report(&StartupSelfCheckInput {
+        safe_mode: false,
+        presentmon_live_opt_in: true,
+        smart_auto_enabled: true,
+        presentmon_provider: None,
+        presentmon_candidate_exists: false,
+        etw_permitted: true,
+        live_capture_state: LiveCaptureState::ProviderMissing,
+        latest_frame: None,
+        telemetry_db_size_kb: 0,
+        telemetry_db_rows: 0,
+        session_count: 0,
+        session_max_count: 20,
+        session_used_bytes: 0,
+        session_max_bytes: 500 * 1024 * 1024,
+        session_retention_hours: 72,
+        session_storage_halted: true,
+        session_corrupted_count: 0,
+    });
+    assert_eq!(unavail_report.overall, SelfCheckState::Unavailable);
+    assert!(unavail_report
+        .items
+        .iter()
+        .any(|i| i.id == "presentmon" && i.state == SelfCheckState::Unavailable));
+    assert!(unavail_report
+        .items
+        .iter()
+        .any(|i| i.id == "smart_auto" && i.state == SelfCheckState::Limited));
+}
+
+#[test]
+fn v6152_packaging_script_rejects_stale_or_incomplete_binaries_and_verifies_hashes() {
+    let _iso = IsolatedDataDirGuard::new("pkg_guard_v6152");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script_path = repo_root.join("scripts").join("package_portable.ps1");
+    let script_text = fs::read_to_string(&script_path).expect("read package_portable.ps1");
+
+    // 1. Script defaults strictly to target\release\pc-detective-x.exe and never x86_64-pc-windows-msvc by default
+    assert!(
+        script_text.contains(r"target\release\pc-detective-x.exe"),
+        "package_portable.ps1 must default to canonical target\\release binary"
+    );
+    assert!(
+        script_text.contains("063FF08851F2010D63FE6BEECDF9FA511169FE5D01ED59A5B7D1C1E4DD18DE9E"),
+        "package_portable.ps1 must explicitly block known stale V6.9.2 hash"
+    );
+
+    let tmp = TempTestDir::new("pkg_test");
+
+    // 2. Undersized binary (< 13 MB) is rejected
+    let small_exe = tmp.path().join("small_stale.exe");
+    fs::write(&small_exe, b"MZ-stale-v692").expect("write small binary");
+    let out_small = tmp.path().join("out_small");
+    let res_small = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+            "-ExePath",
+            &small_exe.to_string_lossy(),
+            "-OutDir",
+            &out_small.to_string_lossy(),
+            "-AllowOlderBinary",
+        ])
+        .output()
+        .expect("run package_portable.ps1 on undersized binary");
+    assert!(
+        !res_small.status.success(),
+        "Packaging script must reject undersized stale binaries"
+    );
+
+    // 3. >=13 MB binary missing required V6.15.2 feature marker is rejected
+    let incomplete_exe = tmp.path().join("incomplete.exe");
+    let mut incomplete_buf = vec![b'A'; 13_100_000];
+    let partial_marker = b"7. Saved Game Sessions";
+    incomplete_buf[..partial_marker.len()].copy_from_slice(partial_marker);
+    fs::write(&incomplete_exe, &incomplete_buf).expect("write incomplete binary");
+    let out_inc = tmp.path().join("out_incomplete");
+    let res_inc = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+            "-ExePath",
+            &incomplete_exe.to_string_lossy(),
+            "-OutDir",
+            &out_inc.to_string_lossy(),
+            "-AllowOlderBinary",
+        ])
+        .output()
+        .expect("run package_portable.ps1 on incomplete binary");
+    assert!(
+        !res_inc.status.success(),
+        "Packaging script must reject binaries missing V6.15.2 markers"
+    );
+
+    // 4. Valid >=13 MB binary with all required markers packages cleanly, stages PresentMon assets,
+    //    verifies SHA-256, and writes RELEASE_MANIFEST.json into isolated TempTestDir
+    let valid_dir = tmp.path().join("valid_src");
+    fs::create_dir_all(&valid_dir).expect("mkdir valid_src");
+    let valid_exe = valid_dir.join("pc-detective-x.exe");
+    let mut valid_buf = vec![b'X'; 13_100_000];
+    let markers = concat!(
+        "7. Saved Game Sessions|",
+        "8. Compare Sessions|",
+        "smart_auto_capture_enabled|",
+        "smart_auto_save_lightweight_normal|",
+        "game_session_retention_hours|",
+        "game_session_max_storage_mib|",
+        "settings.json.corrupt_backup.|",
+        "telemetry database lock held by an active instance"
+    );
+    valid_buf[..markers.len()].copy_from_slice(markers.as_bytes());
+    fs::write(&valid_exe, &valid_buf).expect("write synthetic complete binary");
+
+    let out_ok = tmp.path().join("out_ok");
+    let res_ok = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &script_path.to_string_lossy(),
+            "-ExePath",
+            &valid_exe.to_string_lossy(),
+            "-OutDir",
+            &out_ok.to_string_lossy(),
+            "-AllowOlderBinary",
+        ])
+        .output()
+        .expect("run package_portable.ps1 on complete binary");
+    assert!(
+        res_ok.status.success(),
+        "Expected packaging success, stderr={}",
+        String::from_utf8_lossy(&res_ok.stderr)
+    );
+    assert!(out_ok.join("pc-detective-x.exe").is_file());
+    assert!(out_ok
+        .join("tools")
+        .join("PresentMon")
+        .join("PresentMon-2.6.0-x64.exe")
+        .is_file());
+    assert!(out_ok.join("RELEASE_MANIFEST.json").is_file());
 }

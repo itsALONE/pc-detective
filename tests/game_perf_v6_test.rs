@@ -608,6 +608,7 @@ fn spike_correlation_validates_alignment_and_telemetry_windows() {
         frame_time_ms: 54.0,
         baseline_ms: 16.6,
         verified_dropped: Some(false),
+        focus_state: pc_detective_x::diagnostics::game_perf::GameFocusState::Foreground,
     }];
 
     // 1. Valid anchor aligns inside frames

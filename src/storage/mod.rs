@@ -10,6 +10,10 @@ const BLACKBOX_RECOVERY_TABLE: TableDefinition<i64, &[u8]> =
 
 const TELEMETRY_TABLE: TableDefinition<i64, &[u8]> = TableDefinition::new("telemetry_history_v3");
 
+/// Hard row ceiling for persisted `telemetry_history_v3` (~2 hours at 2s intervals, 6x the
+/// maximum `load_recent_frames(600)` scan window) to prevent multi-hundred-MB `.redb` bloat.
+pub const MAX_TELEMETRY_DB_ROWS: usize = 3_600;
+
 pub struct TelemetryStore {
     db: Database,
     path: PathBuf,
@@ -117,8 +121,18 @@ impl TelemetryStore {
         {
             let mut table = write_txn.open_table(TELEMETRY_TABLE)?;
             for frame in frames {
-                if let Ok(encoded) = bincode::serialize(frame) {
-                    table.insert(frame.timestamp_unix_ms, encoded.as_slice())?;
+                let trimmed;
+                let frame_ref = if frame.top_processes.len() > 20 {
+                    trimmed = TelemetryFrame {
+                        top_processes: frame.top_processes[..20].to_vec(),
+                        ..frame.clone()
+                    };
+                    &trimmed
+                } else {
+                    frame
+                };
+                if let Ok(encoded) = bincode::serialize(frame_ref) {
+                    table.insert(frame_ref.timestamp_unix_ms, encoded.as_slice())?;
                 }
             }
 
@@ -129,6 +143,20 @@ impl TelemetryStore {
             }
             for k in expired_keys {
                 let _ = table.remove(k);
+            }
+
+            // Incremental row ceiling enforcement so `telemetry.redb` stays compact even if the
+            // user configures multi-week retention windows without truncating recent history.
+            let current_len = table.len()? as usize;
+            if current_len > MAX_TELEMETRY_DB_ROWS {
+                let drop_count = (current_len - MAX_TELEMETRY_DB_ROWS).min(256);
+                let mut oldest_keys = Vec::with_capacity(drop_count);
+                for (k, _) in table.iter()?.take(drop_count).flatten() {
+                    oldest_keys.push(k.value());
+                }
+                for k in oldest_keys {
+                    let _ = table.remove(k);
+                }
             }
         }
         write_txn.commit()?;
@@ -198,5 +226,19 @@ impl TelemetryStore {
         std::fs::metadata(&self.path)
             .map(|m| m.len() / 1024)
             .unwrap_or(0)
+    }
+
+    /// Read-only health check returning `(file_size_kb, persisted_row_count)` for startup diagnostics.
+    pub fn health_stats(&self) -> (u64, usize) {
+        let kb = self.file_size_kb();
+        let rows = self
+            .db
+            .begin_read()
+            .ok()
+            .and_then(|tx| tx.open_table(TELEMETRY_TABLE).ok())
+            .and_then(|t| t.len().ok())
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        (kb, rows)
     }
 }

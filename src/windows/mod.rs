@@ -206,6 +206,37 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
+/// Read-only check returning `true` when the current token has either Administrator elevation
+/// or membership in `Performance Log Users` (`WinBuiltinPerfLoggingUsersSid`, `S-1-5-32-559`),
+/// which Windows requires for unprivileged PresentMon / ETW session capture.
+pub fn has_etw_trace_permission() -> bool {
+    if is_process_elevated() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::Security::{
+            CheckTokenMembership, CreateWellKnownSid, WinBuiltinPerfLoggingUsersSid, PSID,
+        };
+
+        let mut sid_buf = [0u8; 68];
+        let mut sid_len = sid_buf.len() as u32;
+        let psid = PSID(sid_buf.as_mut_ptr() as *mut _);
+        if CreateWellKnownSid(WinBuiltinPerfLoggingUsersSid, None, psid, &mut sid_len).is_ok() {
+            let mut is_member = BOOL(0);
+            if CheckTokenMembership(None, psid, &mut is_member).is_ok() {
+                return is_member.as_bool();
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Queries Win32 `GetPerformanceInfo` and `GlobalMemoryStatusEx` for accurate Commit Charge & Standby RAM
 pub fn query_windows_memory_details(sys: &sysinfo::System) -> SystemMemoryDetails {
     let total_mb = sys.total_memory() / (1024 * 1024);

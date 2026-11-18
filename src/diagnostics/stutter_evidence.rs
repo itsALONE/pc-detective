@@ -7,10 +7,10 @@
 
 use crate::collectors::TelemetryFrame;
 use crate::diagnostics::game_perf::{
-    attach_disk_latency_to_slice, summarize_telemetry_slice, CorrelatedFrameSpike,
-    CorrelatedStutterEpisode, FramePacingRegime, FrameStatsSummary, GameFocusState,
-    GameTelemetryAggregates, SpikeCorrelationStatus, StutterCauseCandidate, StutterClassification,
-    StutterEpisode, TelemetrySliceMetrics, TelemetryWindowStatus,
+    attach_disk_latency_to_slice, is_non_gameplay_spike, summarize_telemetry_slice,
+    CorrelatedFrameSpike, CorrelatedStutterEpisode, FramePacingRegime, FrameStatsSummary,
+    GameFocusState, GameTelemetryAggregates, SpikeCorrelationStatus, StutterCauseCandidate,
+    StutterClassification, StutterEpisode, TelemetrySliceMetrics, TelemetryWindowStatus,
 };
 use crate::settings::Language;
 use crate::windows::classify::EventKind;
@@ -623,7 +623,16 @@ pub fn build_session_stutter_diagnosis_summary(
 ) -> SessionStutterDiagnosisSummary {
     let confirmed_count = frame_sum.confirmed_focused_stutter_count;
     let non_gameplay_count = frame_sum.non_gameplay_episode_count();
-    let isolated_spike_count = frame_sum.stutter_spike_count;
+    let gameplay_spike_count = frame_sum
+        .spikes
+        .iter()
+        .filter(|s| !is_non_gameplay_spike(s, &frame_sum.stutter_episodes))
+        .count();
+    let isolated_spike_count = if confirmed_count == 0 {
+        gameplay_spike_count
+    } else {
+        frame_sum.stutter_spike_count
+    };
     let worst_ms = frame_sum.worst_frame_time_ms;
     let avg_fps = frame_sum.avg_fps;
     let low_1 = frame_sum.canonical_1_pct_low_fps();
@@ -3014,30 +3023,6 @@ pub fn evaluate_spike_forensics(
 
     let (matched_event_refs, matched_os_events) =
         collect_matched_os_events(spike.estimated_unix_ms, spike.spike.frame_time_ms, events);
-    let evidence_category = if has_manual_gameplay_segment && in_manual_gameplay_segment {
-        SpikeEvidenceCategory::ManuallyMarkedGameplayStutter
-    } else if overlapping_ep.is_some_and(|e| {
-        e.episode.classification == StutterClassification::SustainedFpsDegradation
-            || (e.episode.slow_frame_count >= 5 && e.episode.duration_ms >= 250.0)
-    }) {
-        SpikeEvidenceCategory::SustainedFramePacingDegradation
-    } else if overlapping_ep
-        .is_some_and(|e| e.episode.classification == StutterClassification::FocusTransitionHitch)
-        || during
-            .as_ref()
-            .is_some_and(|d| d.disk_read_mbps >= 150.0 && d.gpu_util_pct.is_none_or(|g| g < 85.0))
-    {
-        SpikeEvidenceCategory::PossibleLoadingOrSceneTransition
-    } else if matches!(
-        overlapping_ep.map(|e| e.episode.focus_state),
-        Some(GameFocusState::Background | GameFocusState::Unknown) | None
-    ) && !spike.spike.verified_dropped.unwrap_or(false)
-        && spike.spike.frame_time_ms < spike.spike.baseline_ms.max(8.0) * 2.5
-    {
-        SpikeEvidenceCategory::UnclassifiedInsufficientContext
-    } else {
-        SpikeEvidenceCategory::VerifiedFrameTimeSpike
-    };
 
     let mut pressure_flags: Vec<BilingualText> = Vec::new();
     let aligned_during = if spike.status == SpikeCorrelationStatus::MatchedTelemetry {
@@ -3121,26 +3106,14 @@ pub fn evaluate_spike_forensics(
         ));
     }
 
-    let ep_dur_ms = overlapping_ep
-        .map(|e| e.episode.duration_ms)
-        .unwrap_or(spike.spike.frame_time_ms);
-    let slow_cnt = overlapping_ep
-        .map(|e| e.episode.slow_frame_count)
-        .unwrap_or(1);
-    let is_bg_or_unverified = matches!(
-        evidence_category,
-        SpikeEvidenceCategory::PossibleLoadingOrSceneTransition
-            | SpikeEvidenceCategory::UnclassifiedInsufficientContext
-    );
     let has_corroboration = !pressure_flags.is_empty() || !matched_event_refs.is_empty();
-    let honest_severity = reevaluate_spike_severity(
-        spike.spike.frame_time_ms,
-        spike.spike.baseline_ms,
-        ep_dur_ms,
-        slow_cnt,
+    let (evidence_category, honest_severity) = classify_spike_category_and_severity(
+        spike,
+        overlapping_ep,
+        during.as_ref(),
+        has_manual_gameplay_segment && in_manual_gameplay_segment,
         nearby_spike_count_10s,
         has_corroboration,
-        is_bg_or_unverified,
     );
 
     let mut missing_or_stale_notes = collect_missing_evidence(
@@ -3163,7 +3136,7 @@ pub fn evaluate_spike_forensics(
 
     let inferred_focus = overlapping_ep
         .map(|e| e.episode.focus_state)
-        .unwrap_or(GameFocusState::Unknown);
+        .unwrap_or(spike.spike.focus_state);
     let hardware_comparisons =
         build_hardware_comparisons(before.as_ref(), during.as_ref(), after.as_ref());
 
@@ -3190,4 +3163,78 @@ pub fn evaluate_spike_forensics(
         matched_os_events,
         missing_or_stale_notes,
     }
+}
+
+/// Shared honest classification and severity evaluation for a spike event (used by both
+/// the Frame-Time Spike Explorer table and the detailed Spike Forensics Inspector).
+pub fn classify_spike_category_and_severity(
+    spike: &CorrelatedFrameSpike,
+    overlapping_ep: Option<&CorrelatedStutterEpisode>,
+    during_metrics: Option<&TelemetrySliceMetrics>,
+    in_manual_segment: bool,
+    nearby_10s: usize,
+    has_hw_corroboration: bool,
+) -> (SpikeEvidenceCategory, HonestSpikeSeverity) {
+    let ep_focus = overlapping_ep.map(|e| e.episode.focus_state);
+    let ep_cls = overlapping_ep.map(|e| e.episode.classification);
+    let is_bg_episode = matches!(spike.spike.focus_state, GameFocusState::Background)
+        || ep_focus == Some(GameFocusState::Background)
+        || ep_cls == Some(StutterClassification::BackgroundFpsCap);
+    let is_transition_episode =
+        matches!(spike.spike.focus_state, GameFocusState::TransitionCooldown)
+            || ep_focus == Some(GameFocusState::TransitionCooldown)
+            || ep_cls == Some(StutterClassification::FocusTransitionHitch);
+
+    let evidence_category = if in_manual_segment {
+        SpikeEvidenceCategory::ManuallyMarkedGameplayStutter
+    } else if is_bg_episode {
+        SpikeEvidenceCategory::UnclassifiedInsufficientContext
+    } else if is_transition_episode
+        || during_metrics
+            .is_some_and(|d| d.disk_read_mbps >= 150.0 && d.gpu_util_pct.is_none_or(|g| g < 85.0))
+    {
+        SpikeEvidenceCategory::PossibleLoadingOrSceneTransition
+    } else if overlapping_ep.is_some_and(|e| {
+        e.episode.classification == StutterClassification::SustainedFpsDegradation
+            || (e.episode.classification.is_confirmed_gameplay_stutter()
+                && e.episode.slow_frame_count >= 5
+                && e.episode.duration_ms >= 250.0)
+    }) {
+        SpikeEvidenceCategory::SustainedFramePacingDegradation
+    } else if matches!(
+        ep_focus,
+        Some(GameFocusState::Background | GameFocusState::Unknown) | None
+    ) && !spike.spike.verified_dropped.unwrap_or(false)
+        && spike.spike.frame_time_ms < spike.spike.baseline_ms.max(8.0) * 2.5
+    {
+        SpikeEvidenceCategory::UnclassifiedInsufficientContext
+    } else {
+        SpikeEvidenceCategory::VerifiedFrameTimeSpike
+    };
+
+    if is_bg_episode || is_transition_episode {
+        return (evidence_category, HonestSpikeSeverity::Informational);
+    }
+
+    let ep_dur = overlapping_ep
+        .map(|e| e.episode.duration_ms)
+        .unwrap_or(spike.spike.frame_time_ms);
+    let slow_cnt = overlapping_ep
+        .map(|e| e.episode.slow_frame_count)
+        .unwrap_or(1);
+    let is_bg_or_unverified = matches!(
+        evidence_category,
+        SpikeEvidenceCategory::PossibleLoadingOrSceneTransition
+            | SpikeEvidenceCategory::UnclassifiedInsufficientContext
+    );
+    let honest_severity = reevaluate_spike_severity(
+        spike.spike.frame_time_ms,
+        spike.spike.baseline_ms,
+        ep_dur,
+        slow_cnt,
+        nearby_10s,
+        has_hw_corroboration,
+        is_bg_or_unverified,
+    );
+    (evidence_category, honest_severity)
 }

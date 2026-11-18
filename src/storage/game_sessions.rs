@@ -1,10 +1,10 @@
 use crate::collectors::{TelemetryFrame, TrackedGameIdentity};
 use crate::diagnostics::game_perf::{
-    attach_disk_latency_to_correlated, correlate_episodes_with_telemetry_and_events,
-    correlate_spikes_with_telemetry, AnalysisScope, CorrelatedFrameSpike, CorrelatedStutterEpisode,
-    FocusTimeline, FrameSample, FrameStatsSummary, GameCrashCategory, GameCrashDiagnosis,
-    GameSession, GameTelemetryAggregates, GameplaySegmentWindow, PresentMonProviderInfo,
-    PreservedAnomalyWindow,
+    attach_disk_latency_to_correlated, classify_spike_cause_candidate,
+    correlate_episodes_with_telemetry_and_events, correlate_spikes_with_telemetry, AnalysisScope,
+    CorrelatedFrameSpike, CorrelatedStutterEpisode, FocusTimeline, FrameSample, FrameStatsSummary,
+    GameCrashCategory, GameCrashDiagnosis, GameFocusState, GameSession, GameTelemetryAggregates,
+    GameplaySegmentWindow, PresentMonProviderInfo, PreservedAnomalyWindow, StutterCauseCandidate,
 };
 use crate::diagnostics::stutter_evidence::{
     build_session_stutter_diagnosis_summary, upgrade_legacy_correlated_episodes_read_only,
@@ -3472,6 +3472,23 @@ pub fn compute_v614_spikes_view_read_only(
         let mut dummy_eps = Vec::new();
         attach_disk_latency_to_correlated(&mut dummy_eps, &mut spikes, disk_samples);
     }
+    for sp in spikes.iter_mut() {
+        if let Some(non_gp_ep) = active_sum.stutter_episodes.iter().find(|ep| {
+            !ep.classification.is_confirmed_gameplay_stutter()
+                && sp.spike.time_s >= ep.start_time_s - 0.1
+                && sp.spike.time_s <= ep.end_time_s + 0.1
+        }) {
+            sp.spike.focus_state = non_gp_ep.focus_state;
+            sp.cause_candidate = StutterCauseCandidate::InsufficientEvidence;
+        } else if matches!(
+            sp.spike.focus_state,
+            GameFocusState::Background | GameFocusState::TransitionCooldown
+        ) {
+            sp.cause_candidate = StutterCauseCandidate::InsufficientEvidence;
+        } else {
+            sp.cause_candidate = classify_spike_cause_candidate(sp.status, sp.metrics.as_ref());
+        }
+    }
     spikes
 }
 
@@ -3542,20 +3559,8 @@ pub fn compute_v614_stutter_view_read_only(
         })
         || record.telemetry_frames.is_empty();
 
-    let summary = if scope == record.summary.primary_scope {
-        if let Some(ref saved_sum) = record.diagnosis.stutter_diagnosis_report {
-            saved_sum.clone()
-        } else {
-            build_session_stutter_diagnosis_summary(
-                active_sum,
-                &episodes,
-                &hw,
-                is_historical_limited,
-            )
-        }
-    } else {
-        build_session_stutter_diagnosis_summary(active_sum, &episodes, &hw, is_historical_limited)
-    };
+    let summary =
+        build_session_stutter_diagnosis_summary(active_sum, &episodes, &hw, is_historical_limited);
 
     (episodes, summary)
 }

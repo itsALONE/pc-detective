@@ -4150,6 +4150,7 @@ fn render_subpage_live_fps_monitor(
                         game_name: game_title,
                         is_archived: false,
                         frame_sum: Some(active_sum),
+                        focused_sum: state.focused_summary_cache.as_ref(),
                         scope_used: eff_scope,
                         hw: &hw_agg,
                         crash_diagnosis: state.last_diagnosis.as_ref(),
@@ -4380,35 +4381,38 @@ pub(crate) fn render_hero_fps_kpis(
     let dur_val = session_dur_hms
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("{:.1}s", active_sum.duration_s));
+    let focused_dur_s = if focused_ref.frame_count == 0 {
+        0.0
+    } else {
+        focused_ref.duration_s
+    };
     let excl_s = focused_ref.total_excluded_time_s();
     let dur_sub = match (eff_scope, lang) {
-        (AnalysisScope::FocusedGameplay, Language::Arabic) => format!(
-            "لعب نشط {:.1} ث | مستبعد {:.1} ث",
-            focused_ref.duration_s, excl_s
-        ),
-        (AnalysisScope::FocusedGameplay, Language::English) => format!(
-            "Focused {:.1}s | Excluded {:.1}s",
-            focused_ref.duration_s, excl_s
-        ),
+        (AnalysisScope::FocusedGameplay, Language::Arabic) => {
+            format!("لعب نشط {:.1} ث | مستبعد {:.1} ث", focused_dur_s, excl_s)
+        }
+        (AnalysisScope::FocusedGameplay, Language::English) => {
+            format!("Focused {:.1}s | Excluded {:.1}s", focused_dur_s, excl_s)
+        }
         (AnalysisScope::GameplayOnly, Language::Arabic) => format!(
             "المقطع {:.1} ث | نشط {:.1} ث | مستبعد {:.1} ث",
             active_sum.duration_s,
-            focused_ref.duration_s,
+            focused_dur_s,
             active_sum.total_excluded_time_s()
         ),
         (AnalysisScope::GameplayOnly, Language::English) => format!(
             "Segment {:.1}s | Focused {:.1}s | Excl {:.1}s",
             active_sum.duration_s,
-            focused_ref.duration_s,
+            focused_dur_s,
             active_sum.total_excluded_time_s()
         ),
         (_, Language::Arabic) => format!(
             "النطاق {:.1} ث | نشط {:.1} ث | مستبعد {:.1} ث",
-            active_sum.duration_s, focused_ref.duration_s, excl_s
+            active_sum.duration_s, focused_dur_s, excl_s
         ),
         (_, Language::English) => format!(
             "Full {:.1}s | Focused {:.1}s | Excl {:.1}s",
-            active_sum.duration_s, focused_ref.duration_s, excl_s
+            active_sum.duration_s, focused_dur_s, excl_s
         ),
     };
 

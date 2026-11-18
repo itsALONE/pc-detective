@@ -5,10 +5,12 @@ use crate::collectors::{
 };
 use crate::diagnostics::deep_scan::DeepScanReport;
 use crate::diagnostics::game_perf::{
-    correlate_episodes_with_telemetry_and_events, correlate_spikes_with_telemetry,
-    diagnose_game_session_with_meta, summarize_frames_with_thresholds, AnalysisScope,
-    FocusTimeline, FrameCaptureStatus, FrameSample, FrameSpikeThresholds, GameFocusState,
-    GameSession, GameplaySegmentWindow, LiveCaptureState, DEFAULT_GAMEPLAY_TRANSITION_COOLDOWN_S,
+    build_startup_self_check_report, correlate_episodes_with_telemetry_and_events,
+    correlate_spikes_with_telemetry, diagnose_game_session_with_meta,
+    discover_presentmon_candidates, summarize_frames_with_thresholds, AnalysisScope, FocusTimeline,
+    FrameCaptureStatus, FrameSample, FrameSpikeThresholds, GameFocusState, GameSession,
+    GameplaySegmentWindow, LiveCaptureState, SelfCheckState, StartupSelfCheckInput,
+    StartupSelfCheckReport, DEFAULT_GAMEPLAY_TRANSITION_COOLDOWN_S,
 };
 use crate::diagnostics::{analyze_system_state, DiagnosticFinding};
 use crate::reports::{
@@ -176,6 +178,14 @@ pub struct PcDetectiveApp {
     settings_recovery_warning: Option<(String, String)>,
     last_periodic_retention_ms: i64,
     disk_latency_history: VecDeque<crate::windows::disk_latency::DiskLatencySample>,
+    cached_self_check: Option<(
+        std::time::Instant,
+        bool,
+        bool,
+        bool,
+        LiveCaptureState,
+        StartupSelfCheckReport,
+    )>,
 }
 
 fn parse_cli_or_env_tab() -> Option<ScreenTab> {
@@ -386,6 +396,7 @@ impl PcDetectiveApp {
             settings_recovery_warning,
             last_periodic_retention_ms: now_init_ms,
             disk_latency_history: VecDeque::with_capacity(900),
+            cached_self_check: None,
         };
         app.apply_tab15_demo_mode_if_requested();
         app.apply_v610_demo_session_history_if_requested();
@@ -1350,6 +1361,7 @@ impl PcDetectiveApp {
             settings_recovery_warning: None,
             last_periodic_retention_ms: now_init_ms,
             disk_latency_history: VecDeque::with_capacity(900),
+            cached_self_check: None,
         };
         (app, frame_tx, events_tx)
     }
@@ -3729,6 +3741,9 @@ impl PcDetectiveApp {
             Palette::ACCENT_CYAN,
         );
         self.render_findings_list(ui);
+
+        ui.add_space(8.0);
+        self.render_startup_self_check_card(ui);
     }
 
     // ------------------------------------------------------------------------
@@ -7660,6 +7675,9 @@ impl PcDetectiveApp {
             ui.add_space(4.0);
         }
 
+        self.render_startup_self_check_card(ui);
+        section_spacer(ui);
+
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
@@ -8511,6 +8529,138 @@ impl PcDetectiveApp {
             self.force_exit = true;
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn get_or_refresh_self_check(&mut self) -> StartupSelfCheckReport {
+        let safe_mode = self.settings.effective_safe_mode();
+        let pm_opt_in = self.settings.presentmon_live_capture_enabled;
+        let smart_auto = self.settings.smart_auto_capture_enabled;
+        let cap_state = self.game_detective.live_capture_state;
+        let has_validated_provider = self.game_detective.validated_provider.is_some();
+
+        if let Some((ts, cached_safe, cached_pm, cached_auto, cached_cap, ref report)) =
+            self.cached_self_check
+        {
+            let pm_row_ready = report
+                .items
+                .first()
+                .is_some_and(|i| i.state == SelfCheckState::Ready);
+            if ts.elapsed() < Duration::from_secs(5)
+                && cached_safe == safe_mode
+                && cached_pm == pm_opt_in
+                && cached_auto == smart_auto
+                && cached_cap == cap_state
+                && (!has_validated_provider || pm_row_ready)
+            {
+                return report.clone();
+            }
+        }
+
+        let (db_kb, db_rows) = self.store.health_stats();
+        let policy = RetentionPolicy::from_settings(&self.settings);
+        let sess_stats = self.session_store.storage_stats(policy);
+        let custom_pm_exists = !self.settings.presentmon_exe_path.trim().is_empty()
+            && std::path::Path::new(self.settings.presentmon_exe_path.trim()).is_file();
+        let pm_cand_exists = custom_pm_exists || !discover_presentmon_candidates().is_empty();
+        let etw_ok = crate::windows::has_etw_trace_permission();
+
+        let report = build_startup_self_check_report(&StartupSelfCheckInput {
+            safe_mode,
+            presentmon_live_opt_in: pm_opt_in,
+            smart_auto_enabled: smart_auto,
+            presentmon_provider: self.game_detective.validated_provider.as_ref(),
+            presentmon_candidate_exists: pm_cand_exists,
+            etw_permitted: etw_ok,
+            live_capture_state: cap_state,
+            latest_frame: self.history.back(),
+            telemetry_db_size_kb: db_kb,
+            telemetry_db_rows: db_rows,
+            session_count: sess_stats.total_sessions,
+            session_max_count: sess_stats.max_sessions,
+            session_used_bytes: sess_stats.total_bytes,
+            session_max_bytes: sess_stats.max_storage_bytes,
+            session_retention_hours: policy.retention_hours,
+            session_storage_halted: sess_stats.recording_halted_due_to_storage,
+            session_corrupted_count: sess_stats.corrupted_file_count,
+        });
+
+        self.cached_self_check = Some((
+            std::time::Instant::now(),
+            safe_mode,
+            pm_opt_in,
+            smart_auto,
+            cap_state,
+            report.clone(),
+        ));
+        report
+    }
+
+    fn render_startup_self_check_card(&mut self, ui: &mut Ui) {
+        let lang = self.settings.language;
+        let report = self.get_or_refresh_self_check();
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Startup & Subsystem Self-Check",
+                            "الفحص الذاتي لجاهزية النظام والملحقات",
+                        ),
+                        Palette::ACCENT_CYAN,
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        self_check_tone(report.overall),
+                        report.overall.label(lang),
+                    );
+                });
+                ui.add_space(4.0);
+                let cols = responsive_cols(ui, 260.0, 3);
+                for chunk in report.items.chunks(cols) {
+                    ui.columns(cols, |cols_ui| {
+                        for (idx, item) in chunk.iter().enumerate() {
+                            let c = &mut cols_ui[idx];
+                            subcard_frame(false).show(c, |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::row_wrapped(ui, lang, |ui| {
+                                        let title = match lang {
+                                            Language::English => item.title_en,
+                                            Language::Arabic => item.title_ar,
+                                        };
+                                        rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
+                                        rtl::pill(
+                                            ui,
+                                            lang,
+                                            self_check_tone(item.state),
+                                            item.state.label(lang),
+                                        );
+                                    });
+                                    let detail = match lang {
+                                        Language::English => &item.detail_en,
+                                        Language::Arabic => &item.detail_ar,
+                                    };
+                                    rtl::small(ui, lang, detail, Palette::TEXT_MUTED);
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        });
+    }
+}
+
+fn self_check_tone(state: SelfCheckState) -> SeverityTone {
+    match state {
+        SelfCheckState::Ready => SeverityTone::Ok,
+        SelfCheckState::Limited => SeverityTone::Info,
+        SelfCheckState::PermissionRequired => SeverityTone::Warn,
+        SelfCheckState::Unavailable => SeverityTone::Critical,
     }
 }
 

@@ -4,11 +4,10 @@
 use crate::collectors::{TelemetryFrame, TrackedGameIdentity};
 use crate::diagnostics::game_perf::{
     extract_nearby_frame_samples, CorrelatedFrameSpike, CorrelatedStutterEpisode, FrameSample,
-    FrameStatsSummary, GameFocusState, GameplaySegmentWindow, SpikeCorrelationStatus,
-    StutterClassification,
+    FrameStatsSummary, GameplaySegmentWindow, SpikeCorrelationStatus,
 };
 use crate::diagnostics::stutter_evidence::{
-    diagnose_telemetry_coverage, evaluate_spike_forensics, reevaluate_spike_severity,
+    classify_spike_category_and_severity, diagnose_telemetry_coverage, evaluate_spike_forensics,
     spike_feedback_key, EvidenceTone, HonestSpikeSeverity, SpikeEvidenceCategory,
     StutterFeedbackVote, TelemetryCoverageReason, UserStutterFeedbackEntry,
 };
@@ -127,49 +126,13 @@ pub fn filter_and_sort_spike_rows(
                         || m.disk_queue_length.is_some_and(|q| q >= 4.0))
             });
 
-        let evidence_category =
-            if in_manual_segment {
-                SpikeEvidenceCategory::ManuallyMarkedGameplayStutter
-            } else if ep_ref.is_some_and(|e| {
-                e.episode.classification == StutterClassification::SustainedFpsDegradation
-                    || (e.episode.slow_frame_count >= 5 && e.episode.duration_ms >= 250.0)
-            }) {
-                SpikeEvidenceCategory::SustainedFramePacingDegradation
-            } else if ep_ref.is_some_and(|e| {
-                e.episode.classification == StutterClassification::FocusTransitionHitch
-            }) || sp.metrics.as_ref().is_some_and(|d| {
-                d.disk_read_mbps >= 150.0 && d.gpu_util_pct.is_none_or(|g| g < 85.0)
-            }) {
-                SpikeEvidenceCategory::PossibleLoadingOrSceneTransition
-            } else if matches!(
-                ep_ref.map(|e| e.episode.focus_state),
-                Some(GameFocusState::Background | GameFocusState::Unknown) | None
-            ) && !sp.spike.verified_dropped.unwrap_or(false)
-                && sp.spike.frame_time_ms < sp.spike.baseline_ms.max(8.0) * 2.5
-            {
-                SpikeEvidenceCategory::UnclassifiedInsufficientContext
-            } else {
-                SpikeEvidenceCategory::VerifiedFrameTimeSpike
-            };
-
-        let ep_dur = ep_ref
-            .map(|e| e.episode.duration_ms)
-            .unwrap_or(sp.spike.frame_time_ms);
-        let slow_cnt = ep_ref.map(|e| e.episode.slow_frame_count).unwrap_or(1);
-        let is_bg_or_unverified = matches!(
-            evidence_category,
-            SpikeEvidenceCategory::PossibleLoadingOrSceneTransition
-                | SpikeEvidenceCategory::UnclassifiedInsufficientContext
-        );
-
-        let honest_severity = reevaluate_spike_severity(
-            sp.spike.frame_time_ms,
-            sp.spike.baseline_ms,
-            ep_dur,
-            slow_cnt,
+        let (evidence_category, honest_severity) = classify_spike_category_and_severity(
+            sp,
+            ep_ref,
+            sp.metrics.as_ref(),
+            in_manual_segment,
             nearby_10s,
             has_hw_corroboration,
-            is_bg_or_unverified,
         );
 
         let keep = match filter {

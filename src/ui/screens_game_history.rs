@@ -2546,6 +2546,7 @@ fn render_saved_fps_monitor(
                         game_name: &record.summary.game_name,
                         is_archived: true,
                         frame_sum: Some(active_sum),
+                        focused_sum: record.focused_summary.as_ref(),
                         scope_used: eff_scope,
                         hw: &hw_agg,
                         crash_diagnosis: Some(&record.diagnosis),

@@ -115,6 +115,24 @@ pub struct FrameSpikeEvent {
     pub frame_time_ms: f64,
     pub baseline_ms: f64,
     pub verified_dropped: Option<bool>,
+    #[serde(default)]
+    pub focus_state: GameFocusState,
+}
+
+/// Returns `true` when `spike` occurred during unfocused `Background` or `TransitionCooldown`,
+/// or overlaps a non-gameplay episode (`BackgroundFpsCap`, `FocusTransitionHitch`, `StableLowFpsPacing`, etc.).
+pub fn is_non_gameplay_spike(spike: &FrameSpikeEvent, episodes: &[StutterEpisode]) -> bool {
+    if matches!(
+        spike.focus_state,
+        GameFocusState::Background | GameFocusState::TransitionCooldown
+    ) {
+        return true;
+    }
+    episodes.iter().any(|ep| {
+        !ep.classification.is_confirmed_gameplay_stutter()
+            && spike.time_s >= ep.start_time_s - 0.1
+            && spike.time_s <= ep.end_time_s + 0.1
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1215,20 +1233,35 @@ impl FrameStatsSummary {
                     "No confirmed in-game stutter episodes were observed in this scope.".to_owned()
                 }
             };
-            if self.transition_frames_excluded > 0
-                || self.background_frames_excluded > 0
-                || alt_tab > 0
-                || bg_cap > 0
-            {
+            let excl_s = self.excluded_transition_time_s + self.excluded_background_time_s;
+            let bg_ep_s: f64 = self
+                .stutter_episodes
+                .iter()
+                .filter(|e| !e.classification.is_confirmed_gameplay_stutter())
+                .map(|e| e.duration_ms.max(0.0) / 1000.0)
+                .sum();
+            if excl_s > 0.05 {
                 let extra = if lang == Language::Arabic {
                     format!(
                         " تم استبعاد {:.1} ثانية من وقت الخلفية وتبديل النوافذ (Alt+Tab) تلقائياً حتى لا تشوّه النتيجة.",
-                        self.excluded_transition_time_s + self.excluded_background_time_s
+                        excl_s
                     )
                 } else {
                     format!(
                         " {:.1}s of background or Alt+Tab transition time was excluded so window switching does not skew your gameplay metrics.",
-                        self.excluded_transition_time_s + self.excluded_background_time_s
+                        excl_s
+                    )
+                };
+                base.push_str(&extra);
+            } else if bg_ep_s > 0.05 || alt_tab > 0 || bg_cap > 0 {
+                let non_gp_cnt = self.non_gameplay_episode_count();
+                let extra = if lang == Language::Arabic {
+                    format!(
+                        " النوبات المرصودة ({non_gp_cnt} نوبة، {bg_ep_s:.1} ث) وقعت أثناء الخلفية أو تبديل النوافذ (Alt+Tab) ولا تُعد تقطيعاً أثناء اللعب الفعلي."
+                    )
+                } else {
+                    format!(
+                        " The {non_gp_cnt} observed episode(s) ({bg_ep_s:.1}s) occurred during unfocused background throttling or Alt+Tab transitions and are not active gameplay stutters."
                     )
                 };
                 base.push_str(&extra);
@@ -2145,6 +2178,7 @@ pub fn summarize_frames_with_thresholds(
                 frame_time_ms: ft,
                 baseline_ms: median_ft,
                 verified_dropped: s.dropped,
+                focus_state: s.focus_state,
             });
         }
     }
@@ -2881,6 +2915,7 @@ impl StreamingFrameAggregator {
                 frame_time_ms: ft,
                 baseline_ms: local_med,
                 verified_dropped: sample.dropped,
+                focus_state: sample.focus_state,
             };
             if self.spikes.len() < Self::MAX_SPIKES {
                 self.spikes.push(ev);
@@ -3189,6 +3224,9 @@ pub fn classify_spike_cause_candidate(
     let Some(m) = metrics else {
         return StutterCauseCandidate::InsufficientEvidence;
     };
+    if m.max_nearest_distance_ms.is_some_and(|d| d > 3_500) {
+        return StutterCauseCandidate::InsufficientEvidence;
+    }
 
     let gpu_pressure =
         m.gpu_util_pct.is_some_and(|u| u >= 92.0) || m.gpu_temp_c.is_some_and(|t| t >= 85.0);
@@ -3199,7 +3237,9 @@ pub fn classify_spike_cause_candidate(
         (Some(used), Some(total)) if total > 0 => (used as f64 / total as f64) * 100.0 >= 88.0,
         _ => false,
     };
-    let storage_io = (m.disk_read_mbps + m.disk_write_mbps) >= 50.0;
+    let storage_io = m.disk_avg_response_ms.is_some_and(|ms| ms >= 20.0)
+        || m.disk_queue_length.is_some_and(|q| q >= 4.0)
+        || (m.disk_read_mbps + m.disk_write_mbps) >= 50.0;
 
     let active_flags = [
         (gpu_pressure, StutterCauseCandidate::GpuSaturationCandidate),
@@ -3275,10 +3315,17 @@ pub fn correlate_spikes_with_telemetry(
                 }
             }
             if let Some(slice) = summarize_telemetry_slice(&nearby, identity) {
-                let candidate = classify_spike_cause_candidate(
-                    SpikeCorrelationStatus::MatchedTelemetry,
-                    Some(&slice),
-                );
+                let candidate = if matches!(
+                    spike.focus_state,
+                    GameFocusState::Background | GameFocusState::TransitionCooldown
+                ) {
+                    StutterCauseCandidate::InsufficientEvidence
+                } else {
+                    classify_spike_cause_candidate(
+                        SpikeCorrelationStatus::MatchedTelemetry,
+                        Some(&slice),
+                    )
+                };
                 CorrelatedFrameSpike {
                     spike: spike.clone(),
                     estimated_unix_ms: Some(ts_ms),
@@ -4491,6 +4538,14 @@ pub fn attach_disk_latency_to_correlated(
         if let Some(ref mut m) = sp.metrics {
             attach_disk_latency_to_slice(m, ts - 2_500, ts + 2_500, disk_samples);
         }
+        sp.cause_candidate = if matches!(
+            sp.spike.focus_state,
+            GameFocusState::Background | GameFocusState::TransitionCooldown
+        ) {
+            StutterCauseCandidate::InsufficientEvidence
+        } else {
+            classify_spike_cause_candidate(sp.status, sp.metrics.as_ref())
+        };
     }
 }
 
@@ -5883,26 +5938,30 @@ pub fn build_game_session_summary(
 
     let (detected_frametime_spikes, max_frametime_spike_ms) = match frame_capture {
         FrameCaptureStatus::Available { summary, .. } => {
-            let max_ms = summary
+            let fg_spikes: Vec<&FrameSpikeEvent> = summary
                 .spikes
+                .iter()
+                .filter(|s| !is_non_gameplay_spike(s, &summary.stutter_episodes))
+                .collect();
+            let max_ms = fg_spikes
                 .iter()
                 .map(|s| s.frame_time_ms)
                 .fold(0.0_f64, f64::max);
-            if !summary.spikes.is_empty() {
+            if !fg_spikes.is_empty() && summary.confirmed_focused_stutter_count > 0 {
                 suspected_notes_en.push(format!(
                     "{} frametime spikes captured in PresentMon CSV (max {:.1} ms)",
-                    summary.spikes.len(),
+                    fg_spikes.len(),
                     max_ms
                 ));
                 suspected_notes_ar.push(format!(
                     "تم رصد {} قفزة في زمن الإطار بملف PresentMon (الحد الأقصى {:.1} ms)",
-                    summary.spikes.len(),
+                    fg_spikes.len(),
                     max_ms
                 ));
             }
             (
-                Some(summary.spikes.len()),
-                (!summary.spikes.is_empty()).then_some(max_ms),
+                Some(fg_spikes.len()),
+                (!fg_spikes.is_empty()).then_some(max_ms),
             )
         }
         FrameCaptureStatus::Unavailable(_) => (None, None),
@@ -7935,6 +7994,7 @@ pub struct GameDiagnosticInput<'a> {
     pub game_name: &'a str,
     pub is_archived: bool,
     pub frame_sum: Option<&'a FrameStatsSummary>,
+    pub focused_sum: Option<&'a FrameStatsSummary>,
     pub scope_used: AnalysisScope,
     pub hw: &'a GameTelemetryAggregates,
     pub crash_diagnosis: Option<&'a GameCrashDiagnosis>,
@@ -8050,7 +8110,19 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
 
     // 2. FPS, 1% / 0.1% Low & Frame-time spikes / confirmed stutters + background exclusions.
     let mut fps_is_degraded = false;
+    let zero_focused_gameplay = input.scope_used == AnalysisScope::FullSession
+        && input.frame_sum.is_some_and(|fs| {
+            input
+                .focused_sum
+                .is_some_and(|f| f.frame_count == 0 || f.duration_s <= 0.0)
+                || (fs.confirmed_focused_stutter_count == 0
+                    && fs.non_gameplay_episode_count() > 0
+                    && input.focused_sum.is_none())
+        });
     if let Some(fs) = input.frame_sum {
+        let excl_ref = input.focused_sum.unwrap_or(fs);
+        let excl_frames = excl_ref.total_excluded_frames();
+        let excl_s = excl_ref.total_excluded_time_s();
         if fs.frame_count >= 30 {
             let low1 = fs.canonical_1_pct_low_fps();
             let low01 = fs.canonical_0_1_pct_low_fps();
@@ -8066,12 +8138,39 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
 
             let stutters = fs.confirmed_focused_stutter_count;
             let low1_ratio = low1.map(|v| v / fs.avg_fps.max(1.0)).unwrap_or(1.0);
-            fps_is_degraded = stutters >= 3
-                || (low1.is_some_and(|v| v < 45.0) && fs.avg_fps >= 75.0)
-                || low1_ratio < 0.42;
-            let mild_variance = !fps_is_degraded && (stutters > 0 || low1_ratio < 0.55);
+            let skip_full_session_variance = zero_focused_gameplay
+                || (stutters == 0
+                    && input.scope_used == AnalysisScope::FullSession
+                    && (fs.non_gameplay_episode_count() > 0 || excl_frames > 0));
+            fps_is_degraded = if skip_full_session_variance {
+                false
+            } else {
+                stutters >= 3
+                    || (low1.is_some_and(|v| v < 45.0) && fs.avg_fps >= 75.0)
+                    || low1_ratio < 0.42
+            };
+            let mild_variance = if skip_full_session_variance {
+                false
+            } else {
+                !fps_is_degraded && (stutters > 0 || low1_ratio < 0.55)
+            };
             if fps_is_degraded || mild_variance {
                 has_caution = true;
+            }
+
+            if zero_focused_gameplay {
+                push_evidence_item(
+                    &mut evidence,
+                    EvidenceStatus::InsufficientEvidence,
+                    false,
+                    false,
+                    format!(
+                        "Focused Gameplay duration is 0.0s ({excl_frames} non-gameplay frames / {excl_s:.1}s excluded; 0 confirmed gameplay stutters)."
+                    ),
+                    format!(
+                        "مدة اللعب النشط في المقدمة 0.0 ثانية (تم استبعاد {excl_frames} إطار خلفية/انتقال خلال {excl_s:.1} ث؛ 0 نوبة تقطيع لعب مؤكدة)."
+                    ),
+                );
             }
 
             push_evidence_item(
@@ -8097,23 +8196,41 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                 ),
             );
 
+            let fg_spikes_count = fs
+                .spikes
+                .iter()
+                .filter(|s| !is_non_gameplay_spike(s, &fs.stutter_episodes))
+                .count();
+            let non_gp_spikes = fs.stutter_spike_count.saturating_sub(fg_spikes_count);
             push_evidence_item(
                 &mut evidence,
                 EvidenceStatus::VerifiedObservation,
                 stutters > 0,
                 false,
-                format!(
-                    "Frame-time pacing: {} confirmed gameplay stutter episode(s), {} isolated spike(s) above {:.1} ms.",
-                    stutters, fs.stutter_spike_count, fs.effective_spike_threshold_ms
-                ),
-                format!(
-                    "انتظام الإطارات: {} نوبة تقطيع لعب مؤكدة، و{} قفزة إطار فوق عتبة {:.1} ms.",
-                    stutters, fs.stutter_spike_count, fs.effective_spike_threshold_ms
-                ),
+                if non_gp_spikes > 0 {
+                    format!(
+                        "Frame-time pacing: {} confirmed gameplay stutter episode(s), {} foreground spike(s) above {:.1} ms ({} unfocused/transition spikes excluded).",
+                        stutters, fg_spikes_count, fs.effective_spike_threshold_ms, non_gp_spikes
+                    )
+                } else {
+                    format!(
+                        "Frame-time pacing: {} confirmed gameplay stutter episode(s), {} isolated spike(s) above {:.1} ms.",
+                        stutters, fg_spikes_count, fs.effective_spike_threshold_ms
+                    )
+                },
+                if non_gp_spikes > 0 {
+                    format!(
+                        "انتظام الإطارات: {} نوبة تقطيع لعب مؤكدة، و{} قفزة أمامية فوق عتبة {:.1} ms ({} قفزة خلفية/انتقال مستبعدة).",
+                        stutters, fg_spikes_count, fs.effective_spike_threshold_ms, non_gp_spikes
+                    )
+                } else {
+                    format!(
+                        "انتظام الإطارات: {} نوبة تقطيع لعب مؤكدة، و{} قفزة إطار فوق عتبة {:.1} ms.",
+                        stutters, fg_spikes_count, fs.effective_spike_threshold_ms
+                    )
+                },
             );
 
-            let excl_frames = fs.total_excluded_frames();
-            let excl_s = fs.total_excluded_time_s();
             if excl_frames > 0 || excl_s >= 1.0 {
                 push_evidence_item(
                     &mut evidence,
@@ -8343,7 +8460,7 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
     let frame_count = input.frame_sum.map(|s| s.frame_count).unwrap_or(0);
     let verdict = if has_critical {
         PlainDiagnosticVerdict::Critical
-    } else if input.frame_sum.is_none() || frame_count < 30 {
+    } else if input.frame_sum.is_none() || frame_count < 30 || zero_focused_gameplay {
         if has_caution {
             PlainDiagnosticVerdict::Caution
         } else {
@@ -8388,6 +8505,41 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                 "Check case airflow/fan speeds if thermal, or close background RAM-heavy apps before retesting.".into(),
                 "تحقق من التهوية وسرعة المراوح إذا كان حرارياً، أو أغلق التطبيقات المستهلكة للذاكرة وأعد التجربة.".into(),
             ),
+            (_, Some(fs)) if zero_focused_gameplay => {
+                let excl_ref = input.focused_sum.unwrap_or(fs);
+                let excl_s = excl_ref.total_excluded_time_s();
+                let bg_eps = fs.non_gameplay_episode_count();
+                let excl_note_en = if bg_eps > 0 || excl_s > 0.05 {
+                    format!(
+                        " All {} spike(s) / {bg_eps} episode(s) ({excl_s:.1}s) occurred while unfocused or during Alt+Tab transitions — not during active gameplay.",
+                        fs.stutter_spike_count
+                    )
+                } else {
+                    String::new()
+                };
+                let excl_note_ar = if bg_eps > 0 || excl_s > 0.05 {
+                    format!(
+                        " جميع القفزات ({}) / النوبات ({bg_eps}، {excl_s:.1} ث) حدثت أثناء وجود النافذة في الخلفية أو أثناء Alt+Tab وليست تقطيعاً أثناء اللعب الفعلي.",
+                        fs.stutter_spike_count
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    format!(
+                        "{session_kind_en} for {game_lbl} recorded 0.0s of focused foreground gameplay and 0 confirmed gameplay stutters (Full Session fallback: {:.1} FPS across {} frames).{excl_note_en}",
+                        fs.avg_fps, fs.frame_count
+                    ),
+                    format!(
+                        "{session_kind_ar} للعبة {game_lbl} سجلت 0.0 ثانية من اللعب النشط في المقدمة و0 نوبة تقطيع لعب مؤكدة (نطاق الجلسة الكاملة: {:.1} FPS عبر {} إطار).{excl_note_ar}",
+                        fs.avg_fps, fs.frame_count
+                    ),
+                    "Insufficient focused gameplay evidence: background throttling or Alt+Tab transitions do not establish in-game stuttering.".into(),
+                    "أدلة اللعب النشط غير مكتملة: تقييد الخلفية أو تبديل النوافذ (Alt+Tab) لا يُثبت وجود تقطيع أثناء اللعب الفعلي.".into(),
+                    "Switch focus into active in-game play (or record a Manual Gameplay Segment) for at least 30–60 seconds to measure focused pacing.".into(),
+                    "وجّه التركيز إلى داخل اللعب الفعلي (أو سجّل مقطع لعب يدوي) لمدة 30–60 ثانية على الأقل لقياس السلاسة الحقيقية.".into(),
+                )
+            }
             (PlainDiagnosticVerdict::Caution, Some(fs)) => {
                 let low1 = fs.canonical_1_pct_low_fps().map(|v| format!("{v:.1}")).unwrap_or_else(|| "N/A".into());
                 let stutters = fs.confirmed_focused_stutter_count;
@@ -8402,11 +8554,15 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                     ),
                     if fps_is_degraded {
                         "Concerning pacing: Frame times dipped noticeably during active gameplay even if average FPS looked acceptable.".into()
+                    } else if stutters == 0 {
+                        "No confirmed gameplay stutters (0), though non-frame hardware or thermal signals warrant attention.".into()
                     } else {
                         "Partially elevated metrics: Performance is playable overall, but minor stutters or resource contention appeared.".into()
                     },
                     if fps_is_degraded {
                         "يوجد تذبذب يستحق الانتباه: هبطت الإطارات في اللحظات الثقيلة رغم ارتفاع المتوسط العام.".into()
+                    } else if stutters == 0 {
+                        "لا توجد نوبات تقطيع لعب مؤكدة (0)، لكن توجد مؤشرات عتاد أو حرارة تستحق المراجعة.".into()
                     } else {
                         "مؤشرات متوسطة الانتباه: الأداء العام قابل للعب مع وجود تقطيع طفيف أو ضغط جزئي في الموارد.".into()
                     },
@@ -8756,4 +8912,354 @@ fn build_plain_system_health_diagnosis_detailed(
         next_step_en: step_en.into(),
         next_step_ar: step_ar.into(),
     }
+}
+
+/// Readiness state for each subsystem evaluated by the lightweight Startup Self-Check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelfCheckState {
+    Ready,
+    Limited,
+    PermissionRequired,
+    Unavailable,
+}
+
+impl SelfCheckState {
+    pub fn label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Ready, Language::English) => "Ready",
+            (Self::Ready, Language::Arabic) => "جاهز",
+            (Self::Limited, Language::English) => "Limited",
+            (Self::Limited, Language::Arabic) => "محدود",
+            (Self::PermissionRequired, Language::English) => "Permission Required",
+            (Self::PermissionRequired, Language::Arabic) => "يتطلب صلاحية",
+            (Self::Unavailable, Language::English) => "Unavailable",
+            (Self::Unavailable, Language::Arabic) => "غير متاح",
+        }
+    }
+
+    pub fn severity_rank(self) -> u8 {
+        match self {
+            Self::Ready => 0,
+            Self::Limited => 1,
+            Self::PermissionRequired => 2,
+            Self::Unavailable => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupSelfCheckItem {
+    pub id: &'static str,
+    pub title_en: &'static str,
+    pub title_ar: &'static str,
+    pub state: SelfCheckState,
+    pub detail_en: String,
+    pub detail_ar: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupSelfCheckReport {
+    pub overall: SelfCheckState,
+    pub items: Vec<StartupSelfCheckItem>,
+}
+
+pub struct StartupSelfCheckInput<'a> {
+    pub safe_mode: bool,
+    pub presentmon_live_opt_in: bool,
+    pub smart_auto_enabled: bool,
+    pub presentmon_provider: Option<&'a PresentMonProviderInfo>,
+    pub presentmon_candidate_exists: bool,
+    pub etw_permitted: bool,
+    pub live_capture_state: LiveCaptureState,
+    pub latest_frame: Option<&'a TelemetryFrame>,
+    pub telemetry_db_size_kb: u64,
+    pub telemetry_db_rows: usize,
+    pub session_count: usize,
+    pub session_max_count: usize,
+    pub session_used_bytes: u64,
+    pub session_max_bytes: u64,
+    pub session_retention_hours: u32,
+    pub session_storage_halted: bool,
+    pub session_corrupted_count: usize,
+}
+
+/// Evaluates lightweight startup & runtime readiness without elevating privileges,
+/// modifying Windows groups, or spawning intrusive background hooks.
+pub fn build_startup_self_check_report(
+    input: &StartupSelfCheckInput<'_>,
+) -> StartupSelfCheckReport {
+    let mut items = Vec::with_capacity(6);
+
+    // 1. PresentMon availability
+    let pm_ok = input.presentmon_provider.is_some() || input.presentmon_candidate_exists;
+    let (pm_state, pm_en, pm_ar) = if input.safe_mode {
+        (
+            SelfCheckState::Limited,
+            "Disabled in Safe Mode (strict OS-only telemetry).".to_owned(),
+            "معطّل في الوضع الآمن (قياسات النظام الأساسية فقط).".to_owned(),
+        )
+    } else if let Some(info) = input.presentmon_provider {
+        let ver = info.version.as_deref().unwrap_or("2.6.0");
+        (
+            SelfCheckState::Ready,
+            format!("PresentMon v{ver} validated ({})", info.path.display()),
+            format!("تم التحقق من أداة PresentMon الإصدار {ver} وهي جاهزة"),
+        )
+    } else if input.presentmon_candidate_exists {
+        (
+            SelfCheckState::Ready,
+            "PresentMon console binary located in tools/PresentMon.".to_owned(),
+            "ملف PresentMon التنفيذي متوفر وجاهز داخل tools/PresentMon.".to_owned(),
+        )
+    } else {
+        (
+            SelfCheckState::Unavailable,
+            "PresentMon executable not found (hardware telemetry only).".to_owned(),
+            "تعذر العثور على ملف PresentMon (سيقتصر القياس على العتاد فقط).".to_owned(),
+        )
+    };
+    items.push(StartupSelfCheckItem {
+        id: "presentmon",
+        title_en: "PresentMon Integration",
+        title_ar: "أداة PresentMon",
+        state: pm_state,
+        detail_en: pm_en,
+        detail_ar: pm_ar,
+    });
+
+    // 2. ETW permission availability
+    let etw_denied = input.live_capture_state == LiveCaptureState::AccessDenied;
+    let (etw_state, etw_en, etw_ar) = if input.safe_mode {
+        (
+            SelfCheckState::Limited,
+            "Skipped while Safe Mode is active.".to_owned(),
+            "متوقف أثناء تفعيل الوضع الآمن.".to_owned(),
+        )
+    } else if input.etw_permitted && !etw_denied {
+        (
+            SelfCheckState::Ready,
+            "Token holds ETW permissions (Administrator or Performance Log Users).".to_owned(),
+            "تتوفر صلاحيات تتبع ETW (مسؤول أو عضو Performance Log Users).".to_owned(),
+        )
+    } else {
+        (
+            SelfCheckState::PermissionRequired,
+            "Run as Administrator or join 'Performance Log Users' to enable ETW FPS capture (no auto-elevation).".to_owned(),
+            "يتطلب تشغيل كمسؤول أو العضوية في 'Performance Log Users' لالتقاط إطارات PresentMon (دون رفع صلاحيات تلقائي).".to_owned(),
+        )
+    };
+    items.push(StartupSelfCheckItem {
+        id: "etw_permission",
+        title_en: "ETW Capture Permissions",
+        title_ar: "صلاحيات تتبع ETW",
+        state: etw_state,
+        detail_en: etw_en,
+        detail_ar: etw_ar,
+    });
+
+    // 3. Sensor availability
+    let (sens_state, sens_en, sens_ar) = if input.safe_mode {
+        (
+            SelfCheckState::Limited,
+            "OS counters only; NVML/raw storage IOCTLs disabled by Safe Mode.".to_owned(),
+            "عدادات النظام فقط؛ NVML وقراءات الأقراص المباشرة معطلة بالوضع الآمن.".to_owned(),
+        )
+    } else if let Some(frame) = input.latest_frame {
+        let gpu_ok = frame.gpu.utilization_pct.value.is_some();
+        let cpu_t_ok = frame.cpu_temp_c.value.is_some();
+        if gpu_ok && cpu_t_ok {
+            (
+                SelfCheckState::Ready,
+                "CPU, RAM, GPU, temperatures, and storage counters active.".to_owned(),
+                "حساسات المعالج والذاكرة والبطاقة الرسومية والحرارة والتخزين نشطة.".to_owned(),
+            )
+        } else if gpu_ok {
+            (
+                SelfCheckState::Limited,
+                "Core OS + NVIDIA GPU sensors active; CPU package temp requires kernel driver (read-only mode).".to_owned(),
+                "النظام والبطاقة الرسومية متاحان؛ حرارة المعالج غير متاحة في وضع القراءة الآمن بدون تعريف نواة.".to_owned(),
+            )
+        } else {
+            (
+                SelfCheckState::Limited,
+                "Core CPU/RAM OS counters active; GPU NVML counters unavailable or idle."
+                    .to_owned(),
+                "عدادات المعالج والذاكرة متاحة؛ مستشعرات NVML للبطاقة غير متوفرة حالياً.".to_owned(),
+            )
+        }
+    } else {
+        (
+            SelfCheckState::Limited,
+            "Collecting initial Windows hardware telemetry sample...".to_owned(),
+            "جارٍ استلام أولى قراءات مستشعرات العتاد من النظام...".to_owned(),
+        )
+    };
+    items.push(StartupSelfCheckItem {
+        id: "sensors",
+        title_en: "Hardware Sensors",
+        title_ar: "مستشعرات العتاد",
+        state: sens_state,
+        detail_en: sens_en,
+        detail_ar: sens_ar,
+    });
+
+    // 4. Database access and health
+    let (db_state, db_en, db_ar) = if input.telemetry_db_size_kb > 250 * 1024 {
+        let mib = input.telemetry_db_size_kb as f64 / 1024.0;
+        (
+            SelfCheckState::Limited,
+            format!(
+                "Accessible ({mib:.1} MiB, {} rows; legacy size prunes incrementally without data loss).",
+                input.telemetry_db_rows
+            ),
+            format!(
+                "متاحة ({mib:.1} MiB، {} سجل؛ يُنظّم الحجم القديم تدريجياً بأمان).",
+                input.telemetry_db_rows
+            ),
+        )
+    } else {
+        (
+            SelfCheckState::Ready,
+            format!(
+                "telemetry.redb online ({} KB, {} rows).",
+                input.telemetry_db_size_kb, input.telemetry_db_rows
+            ),
+            format!(
+                "قاعدة telemetry.redb سليمة ومتصلة ({} KB، {} سجل).",
+                input.telemetry_db_size_kb, input.telemetry_db_rows
+            ),
+        )
+    };
+    items.push(StartupSelfCheckItem {
+        id: "telemetry_db",
+        title_en: "Telemetry Database Health",
+        title_ar: "صحة قاعدة القياسات",
+        state: db_state,
+        detail_en: db_en,
+        detail_ar: db_ar,
+    });
+
+    // 5. Session storage availability
+    let used_mib = input.session_used_bytes as f64 / (1024.0 * 1024.0);
+    let max_mib = input.session_max_bytes as f64 / (1024.0 * 1024.0);
+    let (sess_state, sess_en, sess_ar) = if input.session_storage_halted {
+        (
+            SelfCheckState::Limited,
+            format!(
+                "Storage limit reached ({used_mib:.1}/{max_mib:.0} MiB); unpin or clean sessions to resume recording."
+            ),
+            format!(
+                "بلغ مخزن الجلسات السقف ({used_mib:.1}/{max_mib:.0} MiB)؛ نظّف أو ألغِ التثبيت لاستئناف التسجيل."
+            ),
+        )
+    } else if input.session_corrupted_count > 0 {
+        (
+            SelfCheckState::Limited,
+            format!(
+                "Active ({}/{} sessions, {:.1}/{:.0} MiB, {}h retention; {} damaged file(s) safely isolated).",
+                input.session_count,
+                input.session_max_count,
+                used_mib,
+                max_mib,
+                input.session_retention_hours,
+                input.session_corrupted_count
+            ),
+            format!(
+                "نشط ({}/{} جلسة، {:.1}/{:.0} MiB، احتفاظ {}س؛ تم عزل {} ملف تالف بأمان).",
+                input.session_count,
+                input.session_max_count,
+                used_mib,
+                max_mib,
+                input.session_retention_hours,
+                input.session_corrupted_count
+            ),
+        )
+    } else {
+        (
+            SelfCheckState::Ready,
+            format!(
+                "Ready ({}/{} sessions, {:.1}/{:.0} MiB, {}h retention).",
+                input.session_count,
+                input.session_max_count,
+                used_mib,
+                max_mib,
+                input.session_retention_hours
+            ),
+            format!(
+                "جاهز ({}/{} جلسة، {:.1}/{:.0} MiB، احتفاظ {} ساعة).",
+                input.session_count,
+                input.session_max_count,
+                used_mib,
+                max_mib,
+                input.session_retention_hours
+            ),
+        )
+    };
+    items.push(StartupSelfCheckItem {
+        id: "session_storage",
+        title_en: "Game Session Storage",
+        title_ar: "تخزين جلسات الألعاب",
+        state: sess_state,
+        detail_en: sess_en,
+        detail_ar: sess_ar,
+    });
+
+    // 6. Active Smart Auto Capture configuration
+    let (auto_state, auto_en, auto_ar) = if input.safe_mode {
+        (
+            SelfCheckState::Limited,
+            "Disabled under Safe Mode (read-only protection).".to_owned(),
+            "معطّل أثناء الوضع الآمن (حماية للقراءة فقط).".to_owned(),
+        )
+    } else if input.smart_auto_enabled && input.presentmon_live_opt_in {
+        if !pm_ok {
+            (
+                SelfCheckState::Limited,
+                "Enabled, but PresentMon binary is missing (hardware session tracking only)."
+                    .to_owned(),
+                "مفعّل، لكن ملف PresentMon غير موجود (تتبع العتاد للجلسات فقط).".to_owned(),
+            )
+        } else if !input.etw_permitted || etw_denied {
+            (
+                SelfCheckState::PermissionRequired,
+                "Enabled, waiting for ETW permissions for FPS stream (hardware tracking active)."
+                    .to_owned(),
+                "مفعّل، وينتظر صلاحيات ETW لتدفق الإطارات (تتبع العتاد يعمل).".to_owned(),
+            )
+        } else {
+            (
+                SelfCheckState::Ready,
+                "Active (automatic game detection + PresentMon FPS capture ready).".to_owned(),
+                "نشط وجاهز (اكتشاف تلقائي للألعاب + التقاط PresentMon الحي).".to_owned(),
+            )
+        }
+    } else if input.smart_auto_enabled {
+        (
+            SelfCheckState::Limited,
+            "Smart Auto enabled without PresentMon live FPS opt-in.".to_owned(),
+            "الالتقاط الذكي مفعّل دون تفعيل خيار PresentMon المباشر.".to_owned(),
+        )
+    } else {
+        (
+            SelfCheckState::Limited,
+            "Manual tracking mode (Smart Auto disabled in Settings).".to_owned(),
+            "وضع الاختيار اليدوي (الالتقاط الذكي غير مفعّل بالإعدادات).".to_owned(),
+        )
+    };
+    items.push(StartupSelfCheckItem {
+        id: "smart_auto",
+        title_en: "Smart Auto Capture",
+        title_ar: "الالتقاط الذكي التلقائي",
+        state: auto_state,
+        detail_en: auto_en,
+        detail_ar: auto_ar,
+    });
+
+    let overall = items
+        .iter()
+        .map(|i| i.state)
+        .max_by_key(|s| s.severity_rank())
+        .unwrap_or(SelfCheckState::Ready);
+
+    StartupSelfCheckReport { overall, items }
 }
