@@ -4,6 +4,23 @@ All notable releases verified with automated regression tests, Clippy/fmt checks
 
 ---
 
+## V6.15.6 (2026-11-20) — Smart Auto Game Process Selection & Launcher Promotion Fix
+
+- **Executable:** `dist\PCDetectiveX_V6156\pc-detective-x.exe` (`13,989,888 bytes`, SHA-256: `3C44A8CB9D93263D7B46CD57302EDFCB4465ECF8A63EC7603F901C6A5334397B`)
+- **Bundled PresentMon:** `tools\PresentMon\PresentMon-2.6.0-x64.exe` (SHA-256: `B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF`)
+- **Verification Suite:** `213 passed, 0 failed, 1 ignored` (`cargo test --release`, including 6 new tests in `tests\smart_auto_launcher_v6156_test.rs`), `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean.
+
+### Fixed
+1. **Launcher / Protection Wrapper Exclusion (`src\diagnostics\game_perf.rs`):**
+   - Excluded anti-cheat / game-wrapper bootstrappers (`start_protected_game.exe`, `eac_launcher.exe`, `easyanticheat_launcher.exe`, `battleye_launcher.exe`, `beclient_x64.exe`, `*prelauncher*`, etc.) from `ProcessCandidateKind::LikelyGame` in `classify_process_candidate` so launchers running inside `\steamapps\common\` never hijack Smart Auto Capture.
+   - Granted `SupportedGameMatchReason::GameEngineShippingBinary` (`*-Win64-Shipping.exe`) equal candidate priority bonus (`+3,000`) alongside `KnownGameExecutable`.
+2. **Automatic Delayed-Child Promotion & Zero-Frame Ambiguity Reporting (`src\diagnostics\game_perf.rs`, `src\ui\screens_game.rs`):**
+   - Added `SmartAutoMonitorState::non_rendering_wrappers` + `detect_best_smart_auto_candidate` (`is_ambiguous` detection).
+   - Inside `tick_smart_auto_monitor`, if an automatically selected session (`active_run_is_auto == true`) has `0` PresentMon frames (`frame_count() == 0 && live_frames.is_empty()`), Smart Auto now promotes monitoring to a newly spawned/stronger rendering game candidate (`elapsed >= 2s`), records the wrapper in `non_rendering_wrappers` (preventing bounce-back when the game exits while the wrapper remains alive), and discards unpersisted `<5s` zero-frame wrapper sessions cleanly without phantom entries.
+   - Confirmed frame-producing games and manual user selections (`active_run_is_auto == false`) are never overridden; zero-frame ambiguous runs after `8s` surface an explicit bilingual status warning instead of silently hiding uncertainty.
+
+---
+
 ## V6.15.5 (2026-11-19) — Critical Reliability, Concurrency & Performance Maintenance
 
 - **Executable:** `dist\PCDetectiveX_V6155\pc-detective-x.exe` (`13,975,040 bytes`, SHA-256: `9571C18A8E50B47F011B1A8EBAF5374E6E097E22873D8A0DC79C19D8E874C880`)

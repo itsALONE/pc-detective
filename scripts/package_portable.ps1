@@ -9,12 +9,12 @@
          cargo build --release
       2. Package into new versioned directory:
          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 `
-           -OutDir C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_V6155
+           -OutDir C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_V6156
 #>
 param(
     [string]$ExePath = "",
     [string]$OutDir = "",
-    [string]$ReleaseVersion = "V6.15.5",
+    [string]$ReleaseVersion = "V6.15.6",
     [switch]$AllowOlderBinary
 )
 
@@ -27,7 +27,7 @@ if ([string]::IsNullOrWhiteSpace($ExePath)) {
     $ExePath = $CanonicalReleaseExe
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $RepoRoot "dist\PCDetectiveX_V6155"
+    $OutDir = Join-Path $RepoRoot "dist\PCDetectiveX_V6156"
 }
 
 if (!(Test-Path $ExePath -PathType Leaf)) {

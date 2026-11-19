@@ -3788,6 +3788,21 @@ pub fn classify_process_candidate(p: &ProcessTelemetry, self_pid: u32) -> Proces
         "vgc.exe",
         "easyanticheat.exe",
         "easyanticheat_eos.exe",
+        "start_protected_game.exe",
+        "eac_launcher.exe",
+        "easyanticheat_launcher.exe",
+        "battleye_launcher.exe",
+        "beclient_x64.exe",
+        "bsglauncher.exe",
+        "redprelauncher.exe",
+        "larianlauncher.exe",
+        "paradox launcher.exe",
+        "2klauncher.exe",
+        "rockstarservice.exe",
+        "socialclubhelper.exe",
+        "bethesdanetlauncher.exe",
+        "hoyoverse.exe",
+        "zfgamebrowser.exe",
         "beservice.exe",
         "beservice_x64.exe",
         "pbsvc.exe",
@@ -3809,6 +3824,8 @@ pub fn classify_process_candidate(p: &ProcessTelemetry, self_pid: u32) -> Proces
         || lower_path.contains("\\steam\\bin\\")
         || lower_path.contains("\\easyanticheat\\")
         || lower_path.contains("\\battleye\\")
+        || lower_name.starts_with("start_protected_game")
+        || lower_name.contains("prelauncher")
         || lower_name.contains("crashhandler")
         || lower_name.contains("crashreporter")
         || lower_name.contains("anticheat")
@@ -3980,38 +3997,67 @@ pub fn detect_supported_game_candidate(
     self_pid: u32,
     foreground_pid: Option<u32>,
 ) -> Option<SupportedGameDetection> {
-    let mut best: Option<SupportedGameDetection> = None;
+    detect_best_smart_auto_candidate_internal(processes, self_pid, foreground_pid, None).0
+}
+
+/// Smart Auto candidate ranker that also skips confirmed non-rendering wrappers and reports
+/// `is_ambiguous = true` when two supported non-foreground candidates have near-identical priority.
+pub fn detect_best_smart_auto_candidate(
+    processes: &[ProcessTelemetry],
+    self_pid: u32,
+    foreground_pid: Option<u32>,
+    smart_auto: &SmartAutoMonitorState,
+) -> (Option<SupportedGameDetection>, bool) {
+    detect_best_smart_auto_candidate_internal(processes, self_pid, foreground_pid, Some(smart_auto))
+}
+
+fn detect_best_smart_auto_candidate_internal(
+    processes: &[ProcessTelemetry],
+    self_pid: u32,
+    foreground_pid: Option<u32>,
+    smart_auto: Option<&SmartAutoMonitorState>,
+) -> (Option<SupportedGameDetection>, bool) {
+    let mut ranked: Vec<SupportedGameDetection> = Vec::new();
     for p in processes {
         let Some(reason) = is_supported_game_process(p, self_pid) else {
             continue;
         };
+        let identity = TrackedGameIdentity {
+            pid: p.pid,
+            name: p.name.clone(),
+            start_time_secs: p.start_time_secs,
+            exe_path: p.exe_path.clone(),
+        };
+        if smart_auto.is_some_and(|sa| sa.is_non_rendering_wrapper(&identity)) {
+            continue;
+        }
         let kind = classify_process_candidate(p, self_pid);
         let mut sc = game_candidate_score(p, kind) + 2_000;
-        if reason == SupportedGameMatchReason::KnownGameExecutable {
+        if matches!(
+            reason,
+            SupportedGameMatchReason::KnownGameExecutable
+                | SupportedGameMatchReason::GameEngineShippingBinary
+        ) {
             sc += 3_000;
         }
         if foreground_pid == Some(p.pid) {
             sc += 4_000;
         }
-        let candidate = SupportedGameDetection {
-            identity: TrackedGameIdentity {
-                pid: p.pid,
-                name: p.name.clone(),
-                start_time_secs: p.start_time_secs,
-                exe_path: p.exe_path.clone(),
-            },
+        ranked.push(SupportedGameDetection {
+            identity,
             reason,
             score: sc,
-        };
-        let replace = best.as_ref().is_none_or(|cur| {
-            candidate.score > cur.score
-                || (candidate.score == cur.score && candidate.identity.pid < cur.identity.pid)
         });
-        if replace {
-            best = Some(candidate);
-        }
     }
-    best
+    ranked.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.identity.pid.cmp(&b.identity.pid))
+    });
+    let is_ambiguous = ranked.len() >= 2
+        && foreground_pid != Some(ranked[0].identity.pid)
+        && ranked[0].score.saturating_sub(ranked[1].score) < 500;
+    (ranked.into_iter().next(), is_ambiguous)
 }
 
 fn game_candidate_score(p: &ProcessTelemetry, kind: ProcessCandidateKind) -> u64 {
@@ -7924,6 +7970,7 @@ pub struct SmartAutoMonitorState {
     pub handled_runs: HashMap<SmartAutoRunKey, SmartAutoRunRecord>,
     pub retry_attempts: HashMap<SmartAutoRunKey, u8>,
     pub last_retry_at_ms: HashMap<SmartAutoRunKey, i64>,
+    pub non_rendering_wrappers: HashSet<SmartAutoRunKey>,
 }
 
 impl SmartAutoMonitorState {
@@ -8026,7 +8073,31 @@ impl SmartAutoMonitorState {
         }
         self.retry_attempts.clear();
         self.last_retry_at_ms.clear();
+        self.non_rendering_wrappers.clear();
         self.status_reason = None;
+    }
+
+    pub fn mark_non_rendering_wrapper(&mut self, identity: &TrackedGameIdentity) {
+        if self.non_rendering_wrappers.len() >= 64 {
+            self.non_rendering_wrappers.clear();
+        }
+        let key = self.resolve_run_key(identity);
+        self.non_rendering_wrappers.insert(key);
+        self.non_rendering_wrappers
+            .insert(SmartAutoRunKey::from_identity(identity));
+    }
+
+    pub fn is_non_rendering_wrapper(&self, identity: &TrackedGameIdentity) -> bool {
+        let exact = SmartAutoRunKey::from_identity(identity);
+        if self.non_rendering_wrappers.contains(&exact) {
+            return true;
+        }
+        let name_low = identity.name.trim().to_ascii_lowercase();
+        self.non_rendering_wrappers.iter().any(|k| {
+            k.pid == identity.pid
+                && k.name_lower == name_low
+                && (k.start_time_secs == 0 || identity.start_time_secs == 0)
+        })
     }
 
     pub fn is_manually_stopped(&self, identity: &TrackedGameIdentity) -> bool {
@@ -8088,6 +8159,9 @@ impl SmartAutoMonitorState {
     /// Returns `true` only if Smart Auto Capture is allowed to attach to this process run without
     /// creating a duplicate session or overriding an explicit manual Stop Capture.
     pub fn can_auto_attach_run(&self, identity: &TrackedGameIdentity) -> bool {
+        if self.is_non_rendering_wrapper(identity) {
+            return false;
+        }
         let key = self.resolve_run_key(identity);
         match self.handled_runs.get(&key) {
             Some(rec) => !rec.user_stopped_manually && !rec.finalized,

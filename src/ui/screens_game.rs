@@ -3,7 +3,7 @@ use crate::diagnostics::game_perf::{
     attach_disk_latency_to_correlated, build_game_session_summary,
     build_incident_inspector_with_mode, build_plain_game_diagnosis,
     correlate_episodes_with_telemetry_and_events, correlate_spikes_with_telemetry,
-    detect_supported_game_candidate, diagnose_game_session_with_meta,
+    detect_best_smart_auto_candidate, diagnose_game_session_with_meta,
     discover_presentmon_candidates, filter_focused_gameplay_samples,
     filter_gameplay_segment_samples_with_duration, filter_session_frames,
     is_supported_game_process, push_bounded_live_frame, rank_all_non_system_candidates,
@@ -19,8 +19,8 @@ use crate::diagnostics::game_perf::{
     PlainLanguageGameDiagnosis, PresentMonFrameCapture, PresentMonProviderInfo,
     ProcessCandidateKind, RollingEventWindowTracker, SmartAutoMonitorState, SmartAutoPhase,
     SmartAutoRunKey, SpikeCorrelationStatus, StreamingFrameAggregator, StutterCauseCandidate,
-    StutterClassification, StutterEpisode, StutterSeverity, TelemetrySliceMetrics,
-    TelemetryWindowStatus, TimelineEntryKind, DEFAULT_POST_EVENT_WINDOW_MS,
+    StutterClassification, StutterEpisode, StutterSeverity, SupportedGameMatchReason,
+    TelemetrySliceMetrics, TelemetryWindowStatus, TimelineEntryKind, DEFAULT_POST_EVENT_WINDOW_MS,
     DEFAULT_PRE_EVENT_WINDOW_MS, OFFICIAL_PRESENTMON_GITHUB_URL,
 };
 use crate::diagnostics::stutter_evidence::{
@@ -2517,9 +2517,15 @@ impl GameDetectiveState {
             (Some(false), _) => Some(0),
             _ => query_foreground_process_id(),
         };
-        let detected = detect_supported_game_candidate(processes, std::process::id(), fg_pid);
+        let (detected, is_ambiguous) = detect_best_smart_auto_candidate(
+            processes,
+            std::process::id(),
+            fg_pid,
+            &self.smart_auto,
+        );
         self.smart_auto.detected_game = detected.clone();
 
+        let mut promoted_from_wrapper = false;
         if let Some(active_id) = self
             .active_session
             .as_ref()
@@ -2527,28 +2533,120 @@ impl GameDetectiveState {
             .map(|s| s.identity.clone())
         {
             self.smart_auto.touch_run_seen(&active_id, now_ms);
-            let is_recognized_game = self.smart_auto.active_run_is_auto
-                || processes.iter().any(|p| {
-                    p.pid == active_id.pid
-                        && (active_id.start_time_secs == 0
-                            || p.start_time_secs == 0
-                            || p.start_time_secs == active_id.start_time_secs)
-                        && p.name.eq_ignore_ascii_case(&active_id.name)
-                        && is_supported_game_process(p, std::process::id()).is_some()
-                });
-            if self.live_capture_handle.is_some() {
-                if self.live_header_seen || self.live_capture_state == LiveCaptureState::Capturing {
-                    self.smart_auto.status_reason = None;
-                } else {
-                    self.smart_auto.status_reason =
-                        smart_auto_reason_from_capture_state(self, &active_id.name, active_id.pid);
+            let elapsed_since_start_ms = self
+                .active_session
+                .as_ref()
+                .map(|s| now_ms.saturating_sub(s.session_start_unix_ms))
+                .unwrap_or(0);
+            let has_real_frames =
+                self.full_aggregator.frame_count() > 0 || !self.live_frames.is_empty();
+
+            if self.smart_auto.active_run_is_auto && !has_real_frames {
+                if let Some(ref cand) = detected {
+                    let is_different = cand.identity.pid != active_id.pid
+                        || !cand.identity.name.eq_ignore_ascii_case(&active_id.name);
+                    if is_different && self.smart_auto.can_auto_attach_run(&cand.identity) {
+                        let active_proc = processes.iter().find(|p| {
+                            p.pid == active_id.pid && p.name.eq_ignore_ascii_case(&active_id.name)
+                        });
+                        let cand_proc = processes.iter().find(|p| {
+                            p.pid == cand.identity.pid
+                                && p.name.eq_ignore_ascii_case(&cand.identity.name)
+                        });
+                        let active_not_game = active_proc.is_some_and(|ap| {
+                            is_supported_game_process(ap, std::process::id()).is_none()
+                        });
+                        let cand_higher_priority = fg_pid == Some(cand.identity.pid)
+                            || cand.reason != SupportedGameMatchReason::GameLibraryInstallPath
+                            || cand_proc.is_some_and(|cp| {
+                                cp.working_set_mb
+                                    > active_proc
+                                        .map(|a| a.working_set_mb)
+                                        .unwrap_or(0)
+                                        .saturating_add(256)
+                            });
+                        if active_not_game
+                            || (elapsed_since_start_ms >= 2_000
+                                && (cand_higher_priority || elapsed_since_start_ms >= 4_000))
+                        {
+                            if self.live_capture_handle.is_some() {
+                                self.stop_live_capture_with_reason(
+                                    LiveCaptureState::Stopped,
+                                    "Promoted monitoring from non-rendering wrapper to game process",
+                                );
+                            }
+                            self.smart_auto.mark_non_rendering_wrapper(&active_id);
+                            let persisted_on_disk = session_store.is_some_and(|s| {
+                                self.active_persist_session_id.as_deref().is_some_and(|id| {
+                                    s.list_summaries().iter().any(|e| e.session_id == id)
+                                })
+                            });
+                            if !persisted_on_disk {
+                                self.active_session = None;
+                                self.active_persist_session_id = None;
+                                self.needs_finalize_current = false;
+                            }
+                            promoted_from_wrapper = true;
+                        }
+                    }
                 }
-                return;
             }
-            if is_recognized_game {
-                if !self.smart_auto.can_auto_attach_run(&active_id) {
-                    if self.smart_auto.is_manually_stopped(&active_id) {
-                        self.smart_auto.status_reason = Some((
+
+            if !promoted_from_wrapper {
+                let is_recognized_game = self.smart_auto.active_run_is_auto
+                    || processes.iter().any(|p| {
+                        p.pid == active_id.pid
+                            && (active_id.start_time_secs == 0
+                                || p.start_time_secs == 0
+                                || p.start_time_secs == active_id.start_time_secs)
+                            && p.name.eq_ignore_ascii_case(&active_id.name)
+                            && is_supported_game_process(p, std::process::id()).is_some()
+                    });
+                if self.live_capture_handle.is_some() {
+                    if self.live_header_seen
+                        || self.live_capture_state == LiveCaptureState::Capturing
+                    {
+                        self.smart_auto.status_reason = None;
+                    } else if self.smart_auto.active_run_is_auto
+                        && !has_real_frames
+                        && elapsed_since_start_ms >= 8_000
+                    {
+                        self.smart_auto.status_reason = Some(if is_ambiguous {
+                            (
+                                format!(
+                                    "Multiple game candidates active while {} (PID {}) shows 0 frames — select the rendering game process manually if needed",
+                                    active_id.name, active_id.pid
+                                ),
+                                format!(
+                                    "توجد عدة عمليات محتملة بينما لم تسجل {} (PID {}) أي إطارات بعد — اختر عملية اللعبة يدوياً عند الحاجة",
+                                    active_id.name, active_id.pid
+                                ),
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "Waiting for DX/Vulkan frames from {} (PID {}) — if this is a launcher/wrapper, monitoring will auto-promote or can be selected manually",
+                                    active_id.name, active_id.pid
+                                ),
+                                format!(
+                                    "بانتظار إطارات الرسم من {} (PID {}) — إذا كانت مُشغّلاً سيتم الترقية تلقائياً أو يمكنك الاختيار يدوياً",
+                                    active_id.name, active_id.pid
+                                ),
+                            )
+                        });
+                    } else {
+                        self.smart_auto.status_reason = smart_auto_reason_from_capture_state(
+                            self,
+                            &active_id.name,
+                            active_id.pid,
+                        );
+                    }
+                    return;
+                }
+                if is_recognized_game {
+                    if !self.smart_auto.can_auto_attach_run(&active_id) {
+                        if self.smart_auto.is_manually_stopped(&active_id) {
+                            self.smart_auto.status_reason = Some((
                             format!(
                                 "Smart Auto paused after manual Stop Capture for {} — click Start FPS Capture to resume",
                                 active_id.name
@@ -2558,44 +2656,74 @@ impl GameDetectiveState {
                                 active_id.name
                             ),
                         ));
-                    } else {
-                        self.smart_auto.status_reason = None;
+                        } else {
+                            self.smart_auto.status_reason = None;
+                        }
+                        return;
                     }
-                    return;
-                }
 
-                // Ensure active recognized runs triggered outside Smart Auto have a stable tracking record
-                if self
-                    .smart_auto
-                    .existing_session_id_for_run(&active_id)
-                    .is_none()
-                {
-                    if let Some(sess) = self.active_session.clone() {
-                        let sid = self.ensure_persist_session_id_unique(&sess, session_store);
-                        self.smart_auto
-                            .register_active_run(&active_id, sid, now_ms, true);
+                    // Ensure active recognized runs triggered outside Smart Auto have a stable tracking record
+                    if self
+                        .smart_auto
+                        .existing_session_id_for_run(&active_id)
+                        .is_none()
+                    {
+                        if let Some(sess) = self.active_session.clone() {
+                            let sid = self.ensure_persist_session_id_unique(&sess, session_store);
+                            self.smart_auto
+                                .register_active_run(&active_id, sid, now_ms, true);
+                        }
                     }
-                }
 
-                self.sync_provider_state(settings);
-                match self.live_capture_state {
-                    LiveCaptureState::AccessDenied | LiveCaptureState::Unsupported => {
-                        self.smart_auto.status_reason = smart_auto_reason_from_capture_state(
-                            self,
-                            &active_id.name,
-                            active_id.pid,
-                        );
-                    }
-                    LiveCaptureState::ProviderMissing
-                    | LiveCaptureState::Stopped
-                    | LiveCaptureState::Error => {
-                        if self
-                            .smart_auto
-                            .can_retry_transient_failure(&active_id, now_ms)
-                        {
-                            self.smart_auto.record_retry_attempt(&active_id, now_ms);
+                    self.sync_provider_state(settings);
+                    match self.live_capture_state {
+                        LiveCaptureState::AccessDenied | LiveCaptureState::Unsupported => {
+                            self.smart_auto.status_reason = smart_auto_reason_from_capture_state(
+                                self,
+                                &active_id.name,
+                                active_id.pid,
+                            );
+                        }
+                        LiveCaptureState::ProviderMissing
+                        | LiveCaptureState::Stopped
+                        | LiveCaptureState::Error => {
+                            if self
+                                .smart_auto
+                                .can_retry_transient_failure(&active_id, now_ms)
+                            {
+                                self.smart_auto.record_retry_attempt(&active_id, now_ms);
+                                self.smart_auto.active_run_is_auto = true;
+                                self.live_capture_state = LiveCaptureState::Ready;
+                                self.sync_provider_state(settings);
+                                self.start_live_capture(settings, now_ms);
+                                self.smart_auto.status_reason = if self
+                                    .live_capture_handle
+                                    .is_some()
+                                    && self.live_header_seen
+                                {
+                                    None
+                                } else {
+                                    smart_auto_reason_from_capture_state(
+                                        self,
+                                        &active_id.name,
+                                        active_id.pid,
+                                    )
+                                };
+                            } else {
+                                self.smart_auto.status_reason =
+                                    smart_auto_reason_from_capture_state(
+                                        self,
+                                        &active_id.name,
+                                        active_id.pid,
+                                    );
+                            }
+                        }
+                        LiveCaptureState::Disabled
+                        | LiveCaptureState::Ready
+                        | LiveCaptureState::Starting
+                        | LiveCaptureState::Capturing
+                        | LiveCaptureState::Stopping => {
                             self.smart_auto.active_run_is_auto = true;
-                            self.live_capture_state = LiveCaptureState::Ready;
                             self.sync_provider_state(settings);
                             self.start_live_capture(settings, now_ms);
                             self.smart_auto.status_reason =
@@ -2608,36 +2736,11 @@ impl GameDetectiveState {
                                         active_id.pid,
                                     )
                                 };
-                        } else {
-                            self.smart_auto.status_reason = smart_auto_reason_from_capture_state(
-                                self,
-                                &active_id.name,
-                                active_id.pid,
-                            );
                         }
                     }
-                    LiveCaptureState::Disabled
-                    | LiveCaptureState::Ready
-                    | LiveCaptureState::Starting
-                    | LiveCaptureState::Capturing
-                    | LiveCaptureState::Stopping => {
-                        self.smart_auto.active_run_is_auto = true;
-                        self.sync_provider_state(settings);
-                        self.start_live_capture(settings, now_ms);
-                        self.smart_auto.status_reason =
-                            if self.live_capture_handle.is_some() && self.live_header_seen {
-                                None
-                            } else {
-                                smart_auto_reason_from_capture_state(
-                                    self,
-                                    &active_id.name,
-                                    active_id.pid,
-                                )
-                            };
-                    }
                 }
+                return;
             }
-            return;
         }
 
         let Some(cand) = detected else {
