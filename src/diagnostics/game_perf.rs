@@ -8974,6 +8974,7 @@ pub struct StartupSelfCheckInput<'a> {
     pub latest_frame: Option<&'a TelemetryFrame>,
     pub telemetry_db_size_kb: u64,
     pub telemetry_db_rows: usize,
+    pub telemetry_db_coverage_hours: f64,
     pub session_count: usize,
     pub session_max_count: usize,
     pub session_used_bytes: u64,
@@ -9104,28 +9105,52 @@ pub fn build_startup_self_check_report(
     });
 
     // 4. Database access and health
-    let (db_state, db_en, db_ar) = if input.telemetry_db_size_kb > 250 * 1024 {
+    let max_db_rows = crate::storage::MAX_TELEMETRY_DB_ROWS;
+    let span_en = if input.telemetry_db_coverage_hours >= 0.05 {
+        format!("{:.1}h span", input.telemetry_db_coverage_hours)
+    } else {
+        "starting".to_owned()
+    };
+    let span_ar = if input.telemetry_db_coverage_hours >= 0.05 {
+        format!("تغطية {:.1}س", input.telemetry_db_coverage_hours)
+    } else {
+        "بداية التسجيل".to_owned()
+    };
+    let (db_state, db_en, db_ar) = if input.telemetry_db_rows > max_db_rows {
         let mib = input.telemetry_db_size_kb as f64 / 1024.0;
         (
             SelfCheckState::Limited,
             format!(
-                "Accessible ({mib:.1} MiB, {} rows; legacy size prunes incrementally without data loss).",
-                input.telemetry_db_rows
+                "Accessible ({mib:.1} MiB on disk, {} logical rows -> {} cap; {span_en}, incremental pruning active — file size stays allocated until optional offline compaction).",
+                input.telemetry_db_rows, max_db_rows
             ),
             format!(
-                "متاحة ({mib:.1} MiB، {} سجل؛ يُنظّم الحجم القديم تدريجياً بأمان).",
-                input.telemetry_db_rows
+                "متاحة ({mib:.1} MiB على القرص، {} سجل منطقي نحو حد {}؛ {span_ar}، التنظيف التدريجي نشط — يبقى حجم الملف الفيزيائي محفوظاً حتى الضغط اليدوي الاختياري).",
+                input.telemetry_db_rows, max_db_rows
+            ),
+        )
+    } else if input.telemetry_db_size_kb > 250 * 1024 {
+        let mib = input.telemetry_db_size_kb as f64 / 1024.0;
+        (
+            SelfCheckState::Limited,
+            format!(
+                "Accessible ({mib:.1} MiB on disk, {} logical rows within {} cap; {span_en} — pre-allocated redb pages remain on disk without data loss).",
+                input.telemetry_db_rows, max_db_rows
+            ),
+            format!(
+                "متاحة ({mib:.1} MiB على القرص، {} سجل منطقي ضمن حد {}؛ {span_ar} — الصفحات المحجوزة مسبقاً في redb تبقى على القرص دون فقدان بيانات).",
+                input.telemetry_db_rows, max_db_rows
             ),
         )
     } else {
         (
             SelfCheckState::Ready,
             format!(
-                "telemetry.redb online ({} KB, {} rows).",
+                "telemetry.redb online ({} KB on disk, {} logical rows, {span_en}).",
                 input.telemetry_db_size_kb, input.telemetry_db_rows
             ),
             format!(
-                "قاعدة telemetry.redb سليمة ومتصلة ({} KB، {} سجل).",
+                "قاعدة telemetry.redb سليمة ومتصلة ({} KB على القرص، {} سجل منطقي، {span_ar}).",
                 input.telemetry_db_size_kb, input.telemetry_db_rows
             ),
         )

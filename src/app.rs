@@ -23,10 +23,11 @@ use crate::storage::game_sessions::{
     default_game_sessions_dir, CleanupTrigger, GameSessionStore, RetentionPolicy,
     SavedGameSessionRecord, SavedSessionDetailLevel, SavedSessionStatus, SessionTriggerKind,
 };
-use crate::storage::TelemetryStore;
+use crate::storage::{TelemetryDbHealth, TelemetryStore};
 use crate::ui::charts::{
-    compute_synchronized_time_bounds, detect_time_gaps, extract_segments, filter_frames_by_window,
-    format_local_datetime, format_local_timestamp,
+    compute_non_negative_y_upper, compute_synchronized_time_bounds, detect_time_gaps,
+    extract_segments, filter_frames_by_window, format_local_datetime, format_local_short_datetime,
+    format_local_timestamp,
 };
 use crate::ui::i18n::tr_logical;
 use crate::ui::locale_catalog::{
@@ -190,6 +191,7 @@ pub struct PcDetectiveApp {
         std::time::Instant,
         HistTimeRange,
         usize,
+        TelemetryDbHealth,
         Vec<TelemetryFrame>,
     )>,
 }
@@ -251,6 +253,23 @@ fn parse_cli_or_env_sidebar_compact() -> Option<bool> {
     match val.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "compact" => Some(true),
         "0" | "false" | "no" | "expanded" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_cli_or_env_hist_range() -> Option<HistTimeRange> {
+    let args: Vec<String> = std::env::args().collect();
+    let val = args
+        .windows(2)
+        .find(|w| w[0] == "--hist-range")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("PCDX_HIST_RANGE").ok())?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "15m" | "15min" | "15" => Some(HistTimeRange::FifteenMinutes),
+        "1h" | "1hour" | "60m" => Some(HistTimeRange::OneHour),
+        "6h" | "6hours" => Some(HistTimeRange::SixHours),
+        "24h" | "24hours" => Some(HistTimeRange::TwentyFourHours),
+        "all" => Some(HistTimeRange::All),
         _ => None,
     }
 }
@@ -367,7 +386,7 @@ impl PcDetectiveApp {
             live_show_gpu: true,
             live_show_disk: false,
 
-            hist_range: HistTimeRange::OneHour,
+            hist_range: parse_cli_or_env_hist_range().unwrap_or(HistTimeRange::OneHour),
             hist_show_cpu: true,
             hist_show_gpu: true,
             hist_show_ram: true,
@@ -1382,6 +1401,14 @@ impl PcDetectiveApp {
         self.active_tab
     }
 
+    pub fn hist_range_for_test(&self) -> HistTimeRange {
+        self.hist_range
+    }
+
+    pub fn has_cached_timeline_for_test(&self) -> bool {
+        self.cached_timeline_frames.is_some()
+    }
+
     pub fn set_settings_for_test(&mut self, settings: AppSettings) {
         self.settings = settings.clone();
         self.last_saved_settings = settings;
@@ -1595,12 +1622,15 @@ impl PcDetectiveApp {
                 .upsert_session(outgoing, policy, now_ms, active_id);
         }
 
+        const MIN_SMART_AUTO_NORMAL_PERSIST_MS: i64 = 5_000;
+
         let active_meta = self.game_detective.active_session.as_ref().map(|s| {
-            let is_finished = finalize_on_shutdown || !s.is_active || s.ended_at_unix_ms.is_some();
-            (is_finished, s.session_start_unix_ms)
+            let natural_exit = !s.is_active || s.ended_at_unix_ms.is_some();
+            let is_finished = finalize_on_shutdown || natural_exit;
+            (is_finished, natural_exit, s.session_start_unix_ms)
         });
 
-        if let Some((is_finished, _start_ms)) = active_meta {
+        if let Some((is_finished, natural_exit, start_ms)) = active_meta {
             let status = if is_finished {
                 SavedSessionStatus::Completed
             } else {
@@ -1625,7 +1655,26 @@ impl PcDetectiveApp {
                     .as_ref()
                     .is_some_and(|e| e.status == SavedSessionStatus::Completed);
 
-            let should_write = if already_saved_completed {
+            let is_auto = self.game_detective.smart_auto.active_run_is_auto;
+            let has_anom_hint = self.game_detective.smart_auto.anomaly_detected_current
+                || self.game_detective.rolling_windows.has_anomaly();
+            let has_focused_frames = self
+                .game_detective
+                .focused_summary_cache
+                .as_ref()
+                .is_some_and(|s| s.frame_count > 0);
+            let elapsed_ms = now_ms.saturating_sub(start_ms);
+            // Suppress transient <5s empty Smart Auto records caused by quick app restarts
+            // (e.g., reopening elevated), while preserving manual, anomaly/crash, focused-FPS,
+            // and genuine >=5s sessions.
+            let defer_trivial_smart_auto = is_auto
+                && existing_entry.is_none()
+                && !has_anom_hint
+                && !has_focused_frames
+                && elapsed_ms < MIN_SMART_AUTO_NORMAL_PERSIST_MS
+                && (!natural_exit || finalize_on_shutdown);
+
+            let should_write = if already_saved_completed || defer_trivial_smart_auto {
                 false
             } else {
                 finalize_on_shutdown
@@ -1641,7 +1690,6 @@ impl PcDetectiveApp {
                     .map(|e| (e.pinned, e.pinned_at_unix_ms))
                     .unwrap_or((false, None));
                 let history_slice = self.history.make_contiguous();
-                let is_auto = self.game_detective.smart_auto.active_run_is_auto;
                 let save_lw = self.settings.smart_auto_save_lightweight_normal;
                 if let Some(rec) = self.game_detective.build_persist_record_with_mode(
                     status,
@@ -1654,39 +1702,49 @@ impl PcDetectiveApp {
                     is_auto,
                     save_lw,
                 ) {
-                    let saved_id = rec.summary.session_id.clone();
-                    let saved_sess = rec.session.clone();
-                    let is_full =
-                        rec.summary.detail_level == SavedSessionDetailLevel::FullDiagnostic;
-                    let had_anom = matches!(
-                        rec.summary.trigger_kind,
-                        SessionTriggerKind::SmartAutoAnomaly
-                            | SessionTriggerKind::SmartAutoCrashOrHang
-                    ) || !rec.preserved_event_windows.is_empty();
-                    let active_id = if is_finished {
-                        None
-                    } else {
-                        self.game_detective.active_persist_session_id.as_deref()
-                    };
-                    let save_out = self
-                        .session_store
-                        .upsert_session(rec, policy, now_ms, active_id);
-                    self.game_detective.last_session_checkpoint_ms = now_ms;
-                    self.game_detective.needs_finalize_current = false;
-                    if save_out.persisted {
-                        self.session_store.save_session_disk_latency(
-                            &saved_id,
-                            &self.game_detective.session_disk_latency_buffer,
-                        );
-                    }
-                    if is_finished && save_out.persisted {
-                        self.game_detective.smart_auto.mark_run_finalized(
-                            &saved_sess.identity,
-                            &saved_id,
-                            now_ms,
-                            is_full,
-                            had_anom,
-                        );
+                    let suppress_empty_restart_artifact = existing_entry.is_none()
+                        && rec.summary.trigger_kind == SessionTriggerKind::SmartAutoNormal
+                        && rec.summary.duration_ms < MIN_SMART_AUTO_NORMAL_PERSIST_MS
+                        && rec
+                            .focused_summary
+                            .as_ref()
+                            .is_none_or(|s| s.frame_count == 0)
+                        && (!natural_exit || finalize_on_shutdown);
+                    if !suppress_empty_restart_artifact {
+                        let saved_id = rec.summary.session_id.clone();
+                        let saved_sess = rec.session.clone();
+                        let is_full =
+                            rec.summary.detail_level == SavedSessionDetailLevel::FullDiagnostic;
+                        let had_anom = matches!(
+                            rec.summary.trigger_kind,
+                            SessionTriggerKind::SmartAutoAnomaly
+                                | SessionTriggerKind::SmartAutoCrashOrHang
+                        ) || !rec.preserved_event_windows.is_empty();
+                        let active_id = if is_finished {
+                            None
+                        } else {
+                            self.game_detective.active_persist_session_id.as_deref()
+                        };
+                        let save_out = self
+                            .session_store
+                            .upsert_session(rec, policy, now_ms, active_id);
+                        self.game_detective.last_session_checkpoint_ms = now_ms;
+                        self.game_detective.needs_finalize_current = false;
+                        if save_out.persisted {
+                            self.session_store.save_session_disk_latency(
+                                &saved_id,
+                                &self.game_detective.session_disk_latency_buffer,
+                            );
+                        }
+                        if is_finished && save_out.persisted {
+                            self.game_detective.smart_auto.mark_run_finalized(
+                                &saved_sess.identity,
+                                &saved_id,
+                                now_ms,
+                                is_full,
+                                had_anom,
+                            );
+                        }
                     }
                 }
             }
@@ -2573,6 +2631,12 @@ impl PcDetectiveApp {
                     }
                 });
         });
+
+        // Release historical timeline cache immediately when navigating off Tab 11.
+        if self.active_tab != ScreenTab::HistoricalTimeline && self.cached_timeline_frames.is_some()
+        {
+            self.cached_timeline_frames = None;
+        }
 
         // Main Diagnostic Content Area
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -6986,14 +7050,9 @@ impl PcDetectiveApp {
     // ------------------------------------------------------------------------
     // TAB 11: HISTORICAL TIMELINE (Priority 2: Separate, Aligned, Linked Plots)
     // ------------------------------------------------------------------------
-    fn refresh_timeline_cache_if_needed(&mut self, hist_secs: Option<u64>) -> (usize, usize) {
-        let max_gap_secs = if self.hist_range == HistTimeRange::FifteenMinutes {
-            15.0
-        } else {
-            120.0
-        };
+    fn refresh_timeline_cache_if_needed(&mut self, hist_secs: Option<u64>) -> TelemetryDbHealth {
         let needs_rebuild = match &self.cached_timeline_frames {
-            Some((ts, cached_range, cached_live, cached_frames)) => {
+            Some((ts, cached_range, cached_live, _, cached_frames)) => {
                 *cached_range != self.hist_range
                     || ts.elapsed() >= Duration::from_secs(5)
                     || *cached_live != self.live_samples_received
@@ -7002,33 +7061,36 @@ impl PcDetectiveApp {
             None => true,
         };
         if needs_rebuild {
+            let db_health = self.store.health_details();
             let mut merged = self.store.load_timeline_frames(hist_secs);
             let last_db_ts = merged.last().map(|f| f.timestamp_unix_ms);
             for f in &self.history {
                 if last_db_ts.is_none_or(|ts| f.timestamp_unix_ms > ts) {
-                    merged.push(f.clone());
+                    let mut compact = f.clone();
+                    compact.top_processes.clear();
+                    compact.top_processes.shrink_to_fit();
+                    compact.storage_health.clear();
+                    compact.storage_health.shrink_to_fit();
+                    compact.cpu_per_core_pct.clear();
+                    compact.cpu_per_core_pct.shrink_to_fit();
+                    merged.push(compact);
                 }
             }
             merged.sort_by_key(|f| f.timestamp_unix_ms);
             merged.dedup_by_key(|f| f.timestamp_unix_ms);
-            let visible = filter_frames_by_window(&merged, hist_secs);
-            let visible_count = visible.len();
-            let gap_count = detect_time_gaps(visible, max_gap_secs).len();
             self.cached_timeline_frames = Some((
                 std::time::Instant::now(),
                 self.hist_range,
                 self.live_samples_received,
+                db_health,
                 merged,
             ));
-            return (visible_count, gap_count);
+            return db_health;
         }
-        let frames = self
-            .cached_timeline_frames
+        self.cached_timeline_frames
             .as_ref()
-            .map(|(_, _, _, f)| f.as_slice())
-            .unwrap_or(&[]);
-        let visible = filter_frames_by_window(frames, hist_secs);
-        (visible.len(), detect_time_gaps(visible, max_gap_secs).len())
+            .map(|(_, _, _, h, _)| *h)
+            .unwrap_or_else(|| self.store.health_details())
     }
 
     fn render_historical_timeline(&mut self, ui: &mut Ui) {
@@ -7046,8 +7108,7 @@ impl PcDetectiveApp {
         };
 
         let mut hist_secs = range_to_secs(self.hist_range);
-        let db_size_kb = self.store.file_size_kb();
-        let (history_len, gap_count) = self.refresh_timeline_cache_if_needed(hist_secs);
+        let mut db_health = self.refresh_timeline_cache_if_needed(hist_secs);
         let prev_range = self.hist_range;
 
         card_frame().show(ui, |ui| {
@@ -7080,22 +7141,111 @@ impl PcDetectiveApp {
                             self.hist_range = range;
                         }
                     }
+                });
+
+                if self.hist_range != prev_range {
+                    hist_secs = range_to_secs(self.hist_range);
+                    db_health = self.refresh_timeline_cache_if_needed(hist_secs);
+                }
+
+                let max_gap_secs_hdr = if self.hist_range == HistTimeRange::FifteenMinutes {
+                    15.0
+                } else {
+                    120.0
+                };
+                let (history_len, gap_count, recorded_span_secs) = {
+                    let slice = self
+                        .cached_timeline_frames
+                        .as_ref()
+                        .map(|(_, _, _, _, f)| f.as_slice())
+                        .unwrap_or(&[]);
+                    let visible = filter_frames_by_window(slice, hist_secs);
+                    let span = if visible.len() >= 2 {
+                        (visible.last().unwrap().timestamp_unix_ms
+                            - visible.first().unwrap().timestamp_unix_ms)
+                            .max(0) as f64
+                            / 1000.0
+                    } else {
+                        0.0
+                    };
+                    (
+                        visible.len(),
+                        detect_time_gaps(visible, max_gap_secs_hdr).len(),
+                        span,
+                    )
+                };
+
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
                     rtl::pill(
                         ui,
                         lang,
                         SeverityTone::Info,
                         &format!("{}: {}", tr_logical(lang, "Frames", "العينات"), history_len),
                     );
+                    let span_fmt = if recorded_span_secs >= 3600.0 {
+                        if lang == Language::Arabic {
+                            format!("{:.1} ساعة", recorded_span_secs / 3600.0)
+                        } else {
+                            format!("{:.1}h", recorded_span_secs / 3600.0)
+                        }
+                    } else if lang == Language::Arabic {
+                        format!("{:.0} د", (recorded_span_secs / 60.0).floor())
+                    } else {
+                        format!("{:.0}m", (recorded_span_secs / 60.0).floor())
+                    };
+                    let req_lbl = match self.hist_range {
+                        HistTimeRange::FifteenMinutes => tr_logical(lang, "15m", "15د"),
+                        HistTimeRange::OneHour => tr_logical(lang, "1h", "1س"),
+                        HistTimeRange::SixHours => tr_logical(lang, "6h", "6س"),
+                        HistTimeRange::TwentyFourHours => tr_logical(lang, "24h", "24س"),
+                        HistTimeRange::All => tr_logical(lang, "All", "الكل"),
+                    };
+                    let (cov_tone, cov_text) = match hist_secs {
+                        Some(req_s) if recorded_span_secs + 120.0 < req_s as f64 => (
+                            SeverityTone::Warn,
+                            if lang == Language::Arabic {
+                                format!("المتاح المسجّل: {span_fmt} / {req_lbl}")
+                            } else {
+                                format!("Recorded: {span_fmt} / {req_lbl} (earlier unavailable)")
+                            },
+                        ),
+                        _ => (
+                            SeverityTone::Ok,
+                            if lang == Language::Arabic {
+                                format!("المدى الفعلي: {span_fmt}")
+                            } else {
+                                format!("Recorded Span: {span_fmt}")
+                            },
+                        ),
+                    };
+                    rtl::pill(ui, lang, cov_tone, &cov_text);
+
+                    let db_size_str = if db_health.file_size_kb >= 1024 {
+                        format!("{:.1} MiB", db_health.file_size_kb as f64 / 1024.0)
+                    } else {
+                        format!("{} KB", db_health.file_size_kb)
+                    };
                     rtl::pill(
                         ui,
                         lang,
                         SeverityTone::Neutral,
                         &format!(
-                            "{}: {} KB",
-                            tr_logical(lang, "Database", "قاعدة البيانات"),
-                            db_size_kb
+                            "{}: {} ({} {})",
+                            tr_logical(lang, "DB", "القاعدة"),
+                            db_size_str,
+                            db_health.row_count,
+                            tr_logical(lang, "rows", "سجل")
                         ),
                     );
+                    if gap_count > 0 {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            &format!("{}: {}", TextKey::LiveRecordingGap.logical(lang), gap_count),
+                        );
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -7136,22 +7286,9 @@ impl PcDetectiveApp {
                         &mut self.hist_show_storage,
                         tr_logical(lang, "Storage MB/s", "التخزين MB/s"),
                     );
-                    if gap_count > 0 {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            SeverityTone::Warn,
-                            &format!("{}: {}", TextKey::LiveRecordingGap.logical(lang), gap_count),
-                        );
-                    }
                 });
             });
         });
-
-        if self.hist_range != prev_range {
-            hist_secs = range_to_secs(self.hist_range);
-            let _ = self.refresh_timeline_cache_if_needed(hist_secs);
-        }
 
         let max_gap_secs = if self.hist_range == HistTimeRange::FifteenMinutes {
             15.0
@@ -7161,7 +7298,7 @@ impl PcDetectiveApp {
         let slice = self
             .cached_timeline_frames
             .as_ref()
-            .map(|(_, _, _, f)| f.as_slice())
+            .map(|(_, _, _, _, f)| f.as_slice())
             .unwrap_or(&[]);
         let visible_frames = filter_frames_by_window(slice, hist_secs);
         let recording_gaps = detect_time_gaps(visible_frames, max_gap_secs);
@@ -7292,26 +7429,46 @@ impl PcDetectiveApp {
             },
         ];
 
+        let range_salt = self.hist_range as u8;
+        let link_id = egui::Id::new(("hist_timeline_axis", range_salt));
+        let cursor_id = egui::Id::new(("hist_timeline_cursor", range_salt));
+        let use_datetime_axis = (effective_max_x - effective_min_x) >= 18.0 * 3600.0;
+
         for spec in plots {
             if !spec.visible {
                 continue;
             }
+            let data_max_y = spec
+                .segs
+                .iter()
+                .flat_map(|s| s.iter().map(|pt| pt[1]))
+                .fold(0.0_f64, f64::max);
+            let y_upper = if spec.y_100 {
+                100.0
+            } else {
+                compute_non_negative_y_upper(data_max_y, 10.0)
+            };
             section_spacer(ui);
             card_frame().show(ui, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
                     rtl::subheading(ui, lang, spec.title, spec.color);
                 });
-                let mut plot = Plot::new(spec.id)
+                let plot = Plot::new(egui::Id::new((spec.id, range_salt)))
                     .height(132.0)
                     .include_x(effective_min_x)
                     .include_x(effective_max_x)
                     .include_y(0.0)
-                    .link_axis("hist_timeline_axis", true, false)
-                    .link_cursor("hist_timeline_cursor", true, false)
-                    .x_axis_formatter(|mark, _| format_local_timestamp(mark.value));
-                if spec.y_100 {
-                    plot = plot.include_y(100.0);
-                }
+                    .include_y(y_upper)
+                    .set_margin_fraction(egui::vec2(0.02, 0.0))
+                    .link_axis(link_id, true, false)
+                    .link_cursor(cursor_id, true, false)
+                    .x_axis_formatter(move |mark, _| {
+                        if use_datetime_axis {
+                            format_local_short_datetime(mark.value)
+                        } else {
+                            format_local_timestamp(mark.value)
+                        }
+                    });
                 plot.show(ui, |plot_ui| {
                     for (idx, seg) in spec.segs.into_iter().enumerate() {
                         let line = Line::new(seg).color(spec.color);
@@ -8627,7 +8784,7 @@ impl PcDetectiveApp {
             }
         }
 
-        let (db_kb, db_rows) = self.store.health_stats();
+        let db_health = self.store.health_details();
         let policy = RetentionPolicy::from_settings(&self.settings);
         let sess_stats = self.session_store.storage_stats(policy);
         let custom_pm_exists = !self.settings.presentmon_exe_path.trim().is_empty()
@@ -8644,8 +8801,9 @@ impl PcDetectiveApp {
             etw_permitted: etw_ok,
             live_capture_state: cap_state,
             latest_frame: self.history.back(),
-            telemetry_db_size_kb: db_kb,
-            telemetry_db_rows: db_rows,
+            telemetry_db_size_kb: db_health.file_size_kb,
+            telemetry_db_rows: db_health.row_count,
+            telemetry_db_coverage_hours: db_health.coverage_hours,
             session_count: sess_stats.total_sessions,
             session_max_count: sess_stats.max_sessions,
             session_used_bytes: sess_stats.total_bytes,

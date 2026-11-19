@@ -92,6 +92,18 @@ pub fn format_local_timestamp(secs: f64) -> String {
         .unwrap_or_else(|| format!("{secs:.0}s"))
 }
 
+/// Formats a Unix timestamp (seconds) into compact local date and time `MM-DD HH:MM` for 24h+ axes.
+pub fn format_local_short_datetime(secs: f64) -> String {
+    let s = secs.floor() as i64;
+    DateTime::from_timestamp(s, 0)
+        .map(|utc| {
+            DateTime::<Local>::from(utc)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| format!("{secs:.0}s"))
+}
+
 /// Formats a Unix timestamp (seconds) into local date and time `YYYY-MM-DD HH:MM:SS`.
 pub fn format_local_datetime(secs: f64) -> String {
     let s = secs.floor() as i64;

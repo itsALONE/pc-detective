@@ -24,6 +24,16 @@ pub const RECENT_FULL_RES_DB_ROWS: usize = 1_200;
 /// `MAX_TELEMETRY_DB_ROWS` (3,600) to span >30 hours for 6-hour and 24-hour System Timeline views.
 pub const HISTORICAL_MIN_SPACING_MS: i64 = 45_000;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TelemetryDbHealth {
+    pub file_size_kb: u64,
+    pub row_count: usize,
+    pub oldest_ts_ms: Option<i64>,
+    pub newest_ts_ms: Option<i64>,
+    pub coverage_hours: f64,
+    pub pruning_pending: bool,
+}
+
 pub struct TelemetryStore {
     db: Database,
     path: PathBuf,
@@ -231,14 +241,26 @@ impl TelemetryStore {
             let cutoff_ms = max_ts.saturating_sub((secs as i64).saturating_mul(1_000));
             if let Ok(iter) = table.range(cutoff_ms..) {
                 for (_, val) in iter.take(MAX_TELEMETRY_DB_ROWS).flatten() {
-                    if let Ok(frame) = bincode::deserialize::<TelemetryFrame>(val.value()) {
+                    if let Ok(mut frame) = bincode::deserialize::<TelemetryFrame>(val.value()) {
+                        frame.top_processes.clear();
+                        frame.top_processes.shrink_to_fit();
+                        frame.storage_health.clear();
+                        frame.storage_health.shrink_to_fit();
+                        frame.cpu_per_core_pct.clear();
+                        frame.cpu_per_core_pct.shrink_to_fit();
                         out.push(frame);
                     }
                 }
             }
         } else if let Ok(iter) = table.iter() {
             for (_, val) in iter.take(MAX_TELEMETRY_DB_ROWS).flatten() {
-                if let Ok(frame) = bincode::deserialize::<TelemetryFrame>(val.value()) {
+                if let Ok(mut frame) = bincode::deserialize::<TelemetryFrame>(val.value()) {
+                    frame.top_processes.clear();
+                    frame.top_processes.shrink_to_fit();
+                    frame.storage_health.clear();
+                    frame.storage_health.shrink_to_fit();
+                    frame.cpu_per_core_pct.clear();
+                    frame.cpu_per_core_pct.shrink_to_fit();
                     out.push(frame);
                 }
             }
@@ -323,5 +345,44 @@ impl TelemetryStore {
             .map(|n| n as usize)
             .unwrap_or(0);
         (kb, rows)
+    }
+
+    /// Lightweight O(log N) read-only health check distinguishing physical `.redb` allocation
+    /// from logical row count and recorded history span.
+    pub fn health_details(&self) -> TelemetryDbHealth {
+        let file_size_kb = self.file_size_kb();
+        let mut row_count = 0usize;
+        let mut oldest_ts_ms = None;
+        let mut newest_ts_ms = None;
+
+        if let Ok(tx) = self.db.begin_read() {
+            if let Ok(table) = tx.open_table(TELEMETRY_TABLE) {
+                row_count = table.len().map(|n| n as usize).unwrap_or(0);
+                if let Ok(mut it) = table.iter() {
+                    if let Some(Ok((k, _))) = it.next() {
+                        oldest_ts_ms = Some(k.value());
+                    }
+                }
+                if let Ok(mut it) = table.iter() {
+                    if let Some(Ok((k, _))) = it.next_back() {
+                        newest_ts_ms = Some(k.value());
+                    }
+                }
+            }
+        }
+
+        let coverage_hours = match (oldest_ts_ms, newest_ts_ms) {
+            (Some(a), Some(b)) if b > a => (b - a) as f64 / 3_600_000.0,
+            _ => 0.0,
+        };
+
+        TelemetryDbHealth {
+            file_size_kb,
+            row_count,
+            oldest_ts_ms,
+            newest_ts_ms,
+            coverage_hours,
+            pruning_pending: row_count > MAX_TELEMETRY_DB_ROWS,
+        }
     }
 }

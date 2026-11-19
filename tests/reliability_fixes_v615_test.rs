@@ -1,7 +1,7 @@
 mod common;
 
 use common::IsolatedDataDirGuard;
-use pc_detective_x::app::PcDetectiveApp;
+use pc_detective_x::app::{HistTimeRange, PcDetectiveApp};
 use pc_detective_x::collectors::{
     spawn_collector_worker, CollectorCommand, GpuTelemetry, ProcessLeakAssessment,
     ProcessTelemetry, SelfResourceMetrics, TelemetryFrame, TrackedGameIdentity,
@@ -12,10 +12,10 @@ use pc_detective_x::diagnostics::game_perf::{
     classify_spike_cause_candidate, correlate_episodes_with_telemetry,
     correlate_spikes_with_telemetry, diagnose_game_session_with_meta,
     filter_focused_gameplay_samples, summarize_frames_with_thresholds, AnalysisScope,
-    FocusTimeline, FrameCaptureStatus, FrameSample, FrameSpikeEvent, FrameSpikeThresholds,
-    GameDiagnosticInput, GameFocusState, GameSession, GameTelemetryAggregates, LiveCaptureState,
-    PlainDiagnosticVerdict, SelfCheckState, SpikeCorrelationStatus, StartupSelfCheckInput,
-    StutterCauseCandidate,
+    AnomalyWindowKind, FocusTimeline, FrameCaptureStatus, FrameSample, FrameSpikeEvent,
+    FrameSpikeThresholds, GameDiagnosticInput, GameFocusState, GameSession,
+    GameTelemetryAggregates, LiveCaptureState, PlainDiagnosticVerdict, SelfCheckState,
+    SpikeCorrelationStatus, StartupSelfCheckInput, StutterCauseCandidate,
 };
 use pc_detective_x::diagnostics::stutter_evidence::{
     build_session_stutter_diagnosis_summary, evaluate_spike_forensics, EvidenceStrength,
@@ -29,14 +29,16 @@ use pc_detective_x::storage::blackbox::BlackBox;
 use pc_detective_x::storage::game_sessions::{
     build_summary_for_record, compare_saved_sessions, default_game_sessions_dir, make_session_id,
     CleanupTrigger, ComparisonScopeMode, GameSessionStore, RetentionPolicy, SavedDataOrigin,
-    SavedGameSessionRecord, SavedSessionStatus, GAME_SESSION_SCHEMA_VERSION,
+    SavedGameSessionRecord, SavedSessionStatus, SessionTriggerKind, GAME_SESSION_SCHEMA_VERSION,
 };
 use pc_detective_x::storage::{TelemetryStore, MAX_TELEMETRY_DB_ROWS, RECENT_FULL_RES_DB_ROWS};
 use pc_detective_x::ui::i18n::{shape_arabic_for_egui, wrap_and_shape_arabic_with_measurer};
 use pc_detective_x::ui::screens_game::{GameSubPage, SpikeFilterMode, SpikeSortField};
 use pc_detective_x::ui::spike_explorer::filter_and_sort_spike_rows;
 use pc_detective_x::ui::{configure_workstation_theme_and_fonts, ScreenTab};
-use pc_detective_x::windows::{SensorAvailability, SourcedMetric, SystemMemoryDetails};
+use pc_detective_x::windows::{
+    SensorAvailability, SourcedMetric, StorageSmartHealth, SystemMemoryDetails,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1163,6 +1165,7 @@ fn v6152_telemetry_redb_bounded_row_cap_and_startup_self_check_states() {
         latest_frame: Some(&full_frame),
         telemetry_db_size_kb: 512,
         telemetry_db_rows: 100,
+        telemetry_db_coverage_hours: 1.5,
         session_count: 2,
         session_max_count: 20,
         session_used_bytes: 10 * 1024 * 1024,
@@ -1189,6 +1192,7 @@ fn v6152_telemetry_redb_bounded_row_cap_and_startup_self_check_states() {
         latest_frame: Some(&full_frame),
         telemetry_db_size_kb: 512,
         telemetry_db_rows: 100,
+        telemetry_db_coverage_hours: 1.5,
         session_count: 2,
         session_max_count: 20,
         session_used_bytes: 10 * 1024 * 1024,
@@ -1210,6 +1214,7 @@ fn v6152_telemetry_redb_bounded_row_cap_and_startup_self_check_states() {
         latest_frame: None,
         telemetry_db_size_kb: 0,
         telemetry_db_rows: 0,
+        telemetry_db_coverage_hours: 0.0,
         session_count: 0,
         session_max_count: 20,
         session_used_bytes: 0,
@@ -1313,7 +1318,8 @@ fn v6152_packaging_script_rejects_stale_or_incomplete_binaries_and_verifies_hash
         "game_session_retention_hours|",
         "game_session_max_storage_mib|",
         "settings.json.corrupt_backup.|",
-        "telemetry database lock held by an active instance"
+        "telemetry database lock held by an active instance|",
+        "logical rows"
     );
     valid_buf[..markers.len()].copy_from_slice(markers.as_bytes());
     fs::write(&valid_exe, &valid_buf).expect("write synthetic complete binary");
@@ -1583,5 +1589,480 @@ fn v6153_two_tier_redb_pruning_preserves_6h_and_24h_timeline_and_blocks_startup_
     assert!(
         !app.session_store_for_test().list_summaries().is_empty(),
         "Natural game exit must preserve the completed session in GameSessionStore"
+    );
+}
+
+fn collect_text_rects(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+    fn walk(shape: &egui::epaint::Shape, dst: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                let rect = t.galley.rect.translate(t.pos.to_vec2());
+                if rect.is_finite() {
+                    dst.push((strip_isolates(&t.galley.job.text), rect));
+                }
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for c in children {
+                    walk(c, dst);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut dst = Vec::new();
+    for cs in &out.shapes {
+        walk(&cs.shape, &mut dst);
+    }
+    dst
+}
+
+fn step_headless_ui(
+    ctx: &egui::Context,
+    app: &mut PcDetectiveApp,
+    click: Option<egui::Pos2>,
+) -> egui::FullOutput {
+    let mut events = Vec::new();
+    if let Some(pos) = click {
+        events.push(egui::Event::PointerMoved(pos));
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 920.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    ctx.run(raw, |c| app.render_ui_frame_for_test(c))
+}
+
+fn build_26h_realistic_timeline_batch(now_ms: i64) -> Vec<TelemetryFrame> {
+    let mut frames = Vec::with_capacity(2_600);
+    let gap_start_ms = now_ms - 3 * 3_600_000 - 1_200_000; // T - 3h20m
+    let gap_end_ms = now_ms - 3 * 3_600_000; // T - 3h00m (20 min gap)
+
+    // Older two-tier segment: 45s spacing from T-26h up to T-40m
+    let start_26h_ms = now_ms - 26 * 3_600_000;
+    let recent_start_ms = now_ms - 40 * 60_000;
+    let mut ts = start_26h_ms;
+    let mut idx = 0usize;
+    while ts < recent_start_ms {
+        if ts < gap_start_ms || ts > gap_end_ms {
+            let phase = idx as f32 * 0.14;
+            let mut f = make_sample_telemetry(ts, 12_200 + (idx % 12) as u64 * 180, 32_768);
+            f.cpu_total_pct = (28.0 + 36.0 * (phase.sin() * 0.5 + 0.5)).clamp(5.0, 98.0);
+            f.gpu.utilization_pct = SourcedMetric::available(
+                (22 + ((phase * 1.3).cos() * 34.0 + 36.0) as u32).min(99),
+                "NVML",
+            );
+            f.gpu.temperature_c = SourcedMetric::available(44 + ((idx % 18) as u32), "NVML");
+            f.disk_total_read_mbps = 18.0 + (idx % 9) as f64 * 14.5;
+            f.disk_total_write_mbps = 6.0 + (idx % 5) as f64 * 8.0;
+            f.storage_health = vec![StorageSmartHealth {
+                drive_index: 0,
+                model: "NVMe0".to_owned(),
+                serial_redacted: "VOL-0".to_owned(),
+                capacity_gb: 1000,
+                used_gb: 580,
+                available_gb: 420,
+                temperature_c: SourcedMetric::available(39, "SMART"),
+                remaining_life_pct: SourcedMetric::available(99, "SMART"),
+                predicted_failure: SourcedMetric::available(false, "SMART"),
+                unsafe_shutdowns: SourcedMetric::available(2, "SMART"),
+                media_errors: SourcedMetric::available(0, "SMART"),
+            }];
+            frames.push(f);
+        }
+        ts += 45_000;
+        idx += 1;
+    }
+
+    // Recent full-res 2s window (~40 min = 1,200 rows)
+    for r in 0..RECENT_FULL_RES_DB_ROWS {
+        let r_ts = recent_start_ms + (r as i64 * 2_000);
+        let phase = r as f32 * 0.08;
+        let mut f = make_sample_telemetry(r_ts, 13_400 + (r % 15) as u64 * 120, 32_768);
+        f.cpu_total_pct = (42.0 + 28.0 * (phase.sin() * 0.5 + 0.5)).clamp(8.0, 99.0);
+        f.gpu.utilization_pct = SourcedMetric::available(
+            (55 + ((phase * 0.9).cos() * 20.0 + 20.0) as u32).min(99),
+            "NVML",
+        );
+        f.gpu.temperature_c = SourcedMetric::available(52 + ((r % 12) as u32), "NVML");
+        f.disk_total_read_mbps = 12.0 + (r % 7) as f64 * 9.0;
+        f.disk_total_write_mbps = 14.0 + (r % 6) as f64 * 11.0;
+        f.storage_health = vec![StorageSmartHealth {
+            drive_index: 0,
+            model: "NVMe0".to_owned(),
+            serial_redacted: "VOL-0".to_owned(),
+            capacity_gb: 1000,
+            used_gb: 580,
+            available_gb: 420,
+            temperature_c: SourcedMetric::available(41, "SMART"),
+            remaining_life_pct: SourcedMetric::available(99, "SMART"),
+            predicted_failure: SourcedMetric::available(false, "SMART"),
+            unsafe_shutdowns: SourcedMetric::available(2, "SMART"),
+            media_errors: SourcedMetric::available(0, "SMART"),
+        }];
+        frames.push(f);
+    }
+    frames
+}
+
+#[test]
+fn v6154_system_timeline_range_clicks_and_24h_gap_accuracy() {
+    let _iso = IsolatedDataDirGuard::new("timeline_clicks_v6154");
+    let dir = TempTestDir::new("timeline_26h");
+    let store = Arc::new(
+        TelemetryStore::open(&dir.path().join("telemetry.redb")).expect("open temp telemetry.redb"),
+    );
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let seeded = build_26h_realistic_timeline_batch(now_ms);
+    for chunk in seeded.chunks(600) {
+        store.append_batch(chunk, 48).expect("seed 26h batch");
+    }
+
+    let frames_1h = store.load_timeline_frames(Some(3_600));
+    let frames_6h = store.load_timeline_frames(Some(21_600));
+    let frames_24h = store.load_timeline_frames(Some(86_400));
+    let frames_all = store.load_timeline_frames(None);
+
+    assert!(frames_1h.len() > 1_000);
+    assert!(frames_6h.len() > frames_1h.len() + 200);
+    assert!(frames_24h.len() > frames_6h.len() + 1_000);
+    assert!(frames_all.len() > frames_24h.len() + 50);
+
+    // Stripped unused vectors cut RAM while keeping all 5 plotted telemetry series intact.
+    for sample in [&frames_1h[0], frames_24h.last().unwrap()] {
+        assert!(sample.top_processes.is_empty());
+        assert!(sample.storage_health.is_empty());
+        assert!(sample.cpu_per_core_pct.is_empty());
+        assert!(sample.cpu_total_pct > 0.0);
+        assert!(sample.gpu.utilization_pct.value.is_some());
+        assert!(sample.memory.in_use_physical_mb > 0);
+        assert!(sample.memory.commit_total_mb.value.is_some());
+    }
+
+    let settings = AppSettings {
+        language: Language::English,
+        ..Default::default()
+    };
+    let (mut app, _frame_tx, _events_tx) = PcDetectiveApp::new_headless_with_channels_for_test(
+        Arc::clone(&store),
+        settings,
+        Vec::new(),
+        Vec::new(),
+        None,
+        ScreenTab::HistoricalTimeline,
+    );
+    let ctx = egui::Context::default();
+    configure_workstation_theme_and_fonts(&ctx);
+
+    let out_initial = step_headless_ui(&ctx, &mut app, None);
+    assert_eq!(app.hist_range_for_test(), HistTimeRange::OneHour);
+    assert!(app.has_cached_timeline_for_test());
+
+    let click_range = |ctx: &egui::Context, app: &mut PcDetectiveApp, label: &str| {
+        let out = step_headless_ui(ctx, app, None);
+        let texts = collect_text_rects(&out);
+        let pos = texts
+            .iter()
+            .find(|(t, r)| t.trim() == label && r.min.x > 220.0 && r.min.y < 260.0)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("Timeline range button '{label}' not found"));
+        step_headless_ui(ctx, app, Some(pos))
+    };
+
+    let texts_init = collect_text_rects(&out_initial);
+    assert!(texts_init
+        .iter()
+        .any(|(t, _)| t.contains("Frames:") && t.contains(&frames_1h.len().to_string())));
+
+    let out_6h = click_range(&ctx, &mut app, "6 Hours");
+    assert_eq!(app.hist_range_for_test(), HistTimeRange::SixHours);
+    let texts_6h: String = collect_text_rects(&out_6h)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        texts_6h.contains(&format!("Frames: {}", frames_6h.len())),
+        "Header pill must immediately reflect 6h frame count ({}), got:\n{}",
+        frames_6h.len(),
+        &texts_6h[..texts_6h.len().min(600)]
+    );
+    assert!(
+        texts_6h.contains("Recording Gap: 1") || texts_6h.contains("Gap"),
+        "6h timeline must detect and display the intentional 20m recording gap"
+    );
+
+    let out_24h = click_range(&ctx, &mut app, "24 Hours");
+    assert_eq!(app.hist_range_for_test(), HistTimeRange::TwentyFourHours);
+    let texts_24h: String = collect_text_rects(&out_24h)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(texts_24h.contains(&format!("Frames: {}", frames_24h.len())));
+    assert!(texts_24h.contains("24.0h"));
+
+    let out_all = click_range(&ctx, &mut app, "All");
+    assert_eq!(app.hist_range_for_test(), HistTimeRange::All);
+    let texts_all: String = collect_text_rects(&out_all)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(texts_all.contains(&format!("Frames: {}", frames_all.len())));
+
+    let _ = click_range(&ctx, &mut app, "1 Hour");
+    assert_eq!(app.hist_range_for_test(), HistTimeRange::OneHour);
+
+    // Leaving Tab 11 releases cached timeline frames immediately
+    app.set_active_tab_for_test(ScreenTab::CommandCenter);
+    let _ = step_headless_ui(&ctx, &mut app, None);
+    assert!(
+        !app.has_cached_timeline_for_test(),
+        "Timeline cache must be released immediately after navigating away from Tab 11"
+    );
+}
+
+#[test]
+fn v6154_smart_auto_suppresses_sub5s_empty_restart_duplicates_while_preserving_real_sessions() {
+    let _iso = IsolatedDataDirGuard::new("smart_auto_sub5s_v6154");
+    let ctx = egui::Context::default();
+    configure_workstation_theme_and_fonts(&ctx);
+
+    let attach_smart_auto_game =
+        |base_ms: i64, elapsed_ms: i64, with_anomaly: bool, is_auto: bool| {
+            let dir = TempTestDir::new("sub5s_case");
+            let store = Arc::new(TelemetryStore::open(&dir.path().join("t.redb")).unwrap());
+            let settings = AppSettings {
+                smart_auto_capture_enabled: is_auto,
+                smart_auto_save_lightweight_normal: true,
+                presentmon_live_capture_enabled: true,
+                ..Default::default()
+            };
+            let (mut app, frame_tx, _) = PcDetectiveApp::new_headless_with_channels_for_test(
+                store,
+                settings,
+                Vec::new(),
+                Vec::new(),
+                None,
+                ScreenTab::GamePerformanceDetective,
+            );
+            let identity = TrackedGameIdentity {
+                pid: 29096,
+                name: "ROB RUN.exe".to_owned(),
+                start_time_secs: 1_795_090_000,
+                exe_path: r"C:\Games\RobRun\ROB RUN.exe".to_owned(),
+            };
+            {
+                let gd = app.game_detective_mut_for_test();
+                gd.active_session = Some(GameSession::start(identity.clone(), base_ms));
+                gd.smart_auto.active_run_is_auto = is_auto;
+                if with_anomaly {
+                    gd.smart_auto.anomaly_detected_current = true;
+                    gd.rolling_windows.record_anomaly_event(
+                        base_ms + 1_000,
+                        base_ms + 1_200,
+                        AnomalyWindowKind::StutterEpisode,
+                        Some(120.0),
+                        "Test spike".to_owned(),
+                    );
+                }
+            }
+            let mut f = make_sample_telemetry(base_ms + elapsed_ms, 12_000, 32_768);
+            f.top_processes = vec![ProcessTelemetry {
+                pid: identity.pid,
+                name: identity.name.clone(),
+                start_time_secs: identity.start_time_secs,
+                exe_path: identity.exe_path.clone(),
+                cpu_pct: 25.0,
+                working_set_mb: 3900,
+                private_bytes_mb: SourcedMetric::available(3900, "test"),
+                disk_read_kbps: 0,
+                disk_write_kbps: 0,
+                growth_rate_mb_per_min: 0.0,
+                r_squared: 0.0,
+                sample_count: 2,
+                observation_duration_mins: 0.1,
+                leak_assessment: ProcessLeakAssessment::Stable,
+            }];
+            frame_tx.send(f).expect("send frame");
+            let _ = step_headless_ui(&ctx, &mut app, None);
+            app.sync_game_session_persistence_for_test(true);
+            app.session_store_for_test().list_summaries().to_vec()
+        };
+
+    let base_ms = 1_795_092_200_000;
+    // Case 1 & 2: <5s empty Smart Auto restart artifacts must NOT be persisted
+    assert!(attach_smart_auto_game(base_ms, 16, false, true).is_empty());
+    assert!(attach_smart_auto_game(base_ms, 4_000, false, true).is_empty());
+
+    // Case 3: <5s Smart Auto session WITH confirmed anomaly MUST still be preserved
+    let anomaly_saved = attach_smart_auto_game(base_ms, 2_000, true, true);
+    assert_eq!(anomaly_saved.len(), 1);
+    assert_eq!(
+        anomaly_saved[0].trigger_kind,
+        SessionTriggerKind::SmartAutoAnomaly
+    );
+
+    // Case 4: >=5s genuine Smart Auto session without anomaly MUST be preserved
+    let normal_saved = attach_smart_auto_game(base_ms, 8_000, false, true);
+    assert_eq!(normal_saved.len(), 1);
+    assert_eq!(
+        normal_saved[0].trigger_kind,
+        SessionTriggerKind::SmartAutoNormal
+    );
+
+    // Case 5: Manual user session even <5s MUST always be preserved
+    let manual_saved = attach_smart_auto_game(base_ms, 1_000, false, false);
+    assert_eq!(manual_saved.len(), 1);
+    assert_eq!(manual_saved[0].trigger_kind, SessionTriggerKind::ManualUser);
+}
+
+#[test]
+fn v6154_telemetry_db_health_details_and_self_check_honesty() {
+    let _iso = IsolatedDataDirGuard::new("db_health_v6154");
+    let dir = TempTestDir::new("db_health");
+    let db_path = dir.path().join("telemetry.redb");
+    let store = TelemetryStore::open(&db_path).expect("open temp telemetry.redb");
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let batch: Vec<TelemetryFrame> = (0..120)
+        .map(|i| {
+            let mut f = make_sample_telemetry(now_ms - ((120 - i) as i64) * 60_000, 12_000, 32_768);
+            f.top_processes.clear();
+            f
+        })
+        .collect();
+    store.append_batch(&batch, 48).expect("append 2h batch");
+
+    let details = store.health_details();
+    assert_eq!(details.row_count, 120);
+    assert!(!details.pruning_pending);
+    assert!(
+        details.coverage_hours >= 1.9 && details.coverage_hours <= 2.1,
+        "Expected ~2h coverage, got {}",
+        details.coverage_hours
+    );
+
+    // Simultaneous second open must return DatabaseAlreadyOpen safely without corrupting primary handle
+    assert!(matches!(
+        TelemetryStore::open_resilient(&db_path, Duration::from_millis(60)),
+        Err(redb::Error::DatabaseAlreadyOpen)
+    ));
+    drop(store);
+
+    // Corrupted closed file must be isolated to .corrupt.<ts> cleanly
+    let corrupt_dir = TempTestDir::new("corrupt_iso");
+    let corrupt_path = corrupt_dir.path().join("telemetry.redb");
+    fs::write(&corrupt_path, b"NOT_A_VALID_REDB_FILE").expect("write damaged redb bytes");
+    let (recovered_store, note) =
+        TelemetryStore::open_resilient(&corrupt_path, Duration::from_millis(50))
+            .expect("recover from damaged file");
+    assert!(note.is_some());
+    assert_eq!(recovered_store.health_details().row_count, 0);
+    let backups: Vec<_> = fs::read_dir(corrupt_dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+        .collect();
+    assert_eq!(backups.len(), 1);
+
+    // Self-check distinguishes legacy pruning active vs pruned within cap
+    let legacy_pruning = build_startup_self_check_report(&StartupSelfCheckInput {
+        safe_mode: false,
+        presentmon_live_opt_in: true,
+        smart_auto_enabled: true,
+        presentmon_provider: None,
+        presentmon_candidate_exists: true,
+        etw_permitted: true,
+        live_capture_state: LiveCaptureState::Ready,
+        latest_frame: None,
+        telemetry_db_size_kb: 526_860,
+        telemetry_db_rows: 22_021,
+        telemetry_db_coverage_hours: 26.4,
+        session_count: 10,
+        session_max_count: 20,
+        session_used_bytes: 50 * 1024 * 1024,
+        session_max_bytes: 500 * 1024 * 1024,
+        session_retention_hours: 72,
+        session_storage_halted: false,
+        session_corrupted_count: 0,
+    });
+    let db_item_a = legacy_pruning
+        .items
+        .iter()
+        .find(|i| i.id == "telemetry_db")
+        .unwrap();
+    assert_eq!(db_item_a.state, SelfCheckState::Limited);
+    assert!(db_item_a.detail_en.contains("incremental pruning active"));
+    assert!(db_item_a.detail_en.contains("26.4h span"));
+
+    let legacy_pruned = build_startup_self_check_report(&StartupSelfCheckInput {
+        safe_mode: false,
+        presentmon_live_opt_in: true,
+        smart_auto_enabled: true,
+        presentmon_provider: None,
+        presentmon_candidate_exists: true,
+        etw_permitted: true,
+        live_capture_state: LiveCaptureState::Ready,
+        latest_frame: None,
+        telemetry_db_size_kb: 526_860,
+        telemetry_db_rows: MAX_TELEMETRY_DB_ROWS,
+        telemetry_db_coverage_hours: 30.2,
+        session_count: 10,
+        session_max_count: 20,
+        session_used_bytes: 50 * 1024 * 1024,
+        session_max_bytes: 500 * 1024 * 1024,
+        session_retention_hours: 72,
+        session_storage_halted: false,
+        session_corrupted_count: 0,
+    });
+    let db_item_b = legacy_pruned
+        .items
+        .iter()
+        .find(|i| i.id == "telemetry_db")
+        .unwrap();
+    assert_eq!(db_item_b.state, SelfCheckState::Limited);
+    assert!(db_item_b.detail_en.contains("within 3600 cap"));
+    assert!(db_item_b.detail_ar.contains("ضمن حد 3600"));
+}
+
+#[test]
+#[ignore = "Helper utility invoked explicitly during isolated visual audit screenshot seeding"]
+fn seed_isolated_24h_timeline_db_for_visual_audit() {
+    let out_dir =
+        std::env::var("PCDX_SEED_DB_OUT_DIR").expect("PCDX_SEED_DB_OUT_DIR must be set explicitly");
+    assert!(
+        !out_dir.to_ascii_lowercase().contains("appdata"),
+        "Refusing to write seeded DB inside AppData: {out_dir}"
+    );
+    let out_path = PathBuf::from(&out_dir);
+    fs::create_dir_all(&out_path).expect("create visual audit data dir");
+    let store = TelemetryStore::open(&out_path.join("telemetry.redb")).expect("open seed redb");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let batch = build_26h_realistic_timeline_batch(now_ms);
+    for chunk in batch.chunks(600) {
+        store.append_batch(chunk, 48).expect("append seed batch");
+    }
+    let health = store.health_details();
+    println!(
+        "SEEDED_DB rows={} size_kb={} span_h={:.2}",
+        health.row_count, health.file_size_kb, health.coverage_hours
     );
 }

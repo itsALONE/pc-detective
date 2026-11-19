@@ -9,12 +9,12 @@
          cargo build --release
       2. Package into new versioned directory:
          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 `
-           -OutDir C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_V6153
+           -OutDir C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_V6154
 #>
 param(
     [string]$ExePath = "",
     [string]$OutDir = "",
-    [string]$ReleaseVersion = "V6.15.3",
+    [string]$ReleaseVersion = "V6.15.4",
     [switch]$AllowOlderBinary
 )
 
@@ -27,7 +27,7 @@ if ([string]::IsNullOrWhiteSpace($ExePath)) {
     $ExePath = $CanonicalReleaseExe
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $RepoRoot "dist\PCDetectiveX_V6153"
+    $OutDir = Join-Path $RepoRoot "dist\PCDetectiveX_V6154"
 }
 
 if (!(Test-Path $ExePath -PathType Leaf)) {
@@ -86,7 +86,8 @@ $RequiredMarkers = @(
     "game_session_retention_hours",
     "game_session_max_storage_mib",
     "settings.json.corrupt_backup.",
-    "telemetry database lock held by an active instance"
+    "telemetry database lock held by an active instance",
+    "logical rows"
 )
 $exeBytes = [System.IO.File]::ReadAllBytes($ResolvedExePath)
 $exeText = [System.Text.Encoding]::UTF8.GetString($exeBytes)
