@@ -20,8 +20,9 @@ use crate::reports::{
 use crate::settings::{AppSettings, Language, PerformanceMode, UiViewMode};
 use crate::storage::blackbox::RecoveredSample;
 use crate::storage::game_sessions::{
-    default_game_sessions_dir, CleanupTrigger, GameSessionStore, RetentionPolicy,
-    SavedGameSessionRecord, SavedSessionDetailLevel, SavedSessionStatus, SessionTriggerKind,
+    default_game_sessions_dir, AsyncCheckpointWriteOutcome, CleanupTrigger, GameSessionStore,
+    RetentionPolicy, SavedGameSessionRecord, SavedSessionDetailLevel, SavedSessionStatus,
+    SessionTriggerKind,
 };
 use crate::storage::{TelemetryDbHealth, TelemetryStore};
 use crate::ui::charts::{
@@ -45,6 +46,7 @@ use crate::ui::theme::{
 };
 use crate::ui::{ScreenTab, SidebarGroup};
 use crate::windows::classify::{group_bursts, EventKind};
+use crate::windows::disk_latency::DiskLatencySample;
 use crate::windows::{
     HardwareInventory, SensorAvailability, SourcedMetric, SystemMemoryDetails,
     WindowsEventQueryMetadata, WindowsSystemEvent,
@@ -53,10 +55,145 @@ use crossbeam_channel::{Receiver, Sender};
 use egui::{Align, Color32, Layout, RichText, ScrollArea, Ui};
 use egui_plot::{Line, Plot, PlotPoints, Polygon, VLine};
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const MAX_IN_MEMORY_FRAMES: usize = 900; // Bounded ring buffer (30 mins at 2s interval)
+
+struct AsyncCheckpointJob {
+    root_dir: PathBuf,
+    record: SavedGameSessionRecord,
+    disk_latency: Vec<DiskLatencySample>,
+    other_bytes: u64,
+    other_count: usize,
+    policy: RetentionPolicy,
+}
+
+#[derive(Default)]
+struct CheckpointSlot {
+    pending: Option<AsyncCheckpointJob>,
+    in_flight: bool,
+    shutdown: bool,
+}
+
+struct AsyncCheckpointWriter {
+    state: Arc<(Mutex<CheckpointSlot>, Condvar)>,
+    done_rx: Receiver<AsyncCheckpointWriteOutcome>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncCheckpointWriter {
+    fn new() -> Self {
+        let state = Arc::new((Mutex::new(CheckpointSlot::default()), Condvar::new()));
+        let state_bg = Arc::clone(&state);
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<AsyncCheckpointWriteOutcome>(16);
+        let worker = std::thread::Builder::new()
+            .name("pcdx_sess_ckpt".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*state_bg;
+                loop {
+                    let job = {
+                        let mut slot = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while slot.pending.is_none() && !slot.shutdown {
+                            slot = match cvar.wait(slot) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if slot.shutdown && slot.pending.is_none() {
+                            return;
+                        }
+                        let taken = slot.pending.take();
+                        if taken.is_some() {
+                            slot.in_flight = true;
+                        }
+                        taken
+                    };
+
+                    if let Some(job) = job {
+                        let outcome = GameSessionStore::encode_and_write_checkpoint_off_thread(
+                            &job.root_dir,
+                            job.record,
+                            job.disk_latency,
+                            job.other_bytes,
+                            job.other_count,
+                            job.policy,
+                        );
+                        let _ = done_tx.try_send(outcome);
+                        let mut slot = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        slot.in_flight = false;
+                        cvar.notify_all();
+                        if slot.shutdown && slot.pending.is_none() {
+                            return;
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            state,
+            done_rx,
+            worker,
+        }
+    }
+
+    fn submit(&self, job: AsyncCheckpointJob) {
+        let (lock, cvar) = &*self.state;
+        let mut slot = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.pending = Some(job);
+        cvar.notify_all();
+    }
+
+    fn poll_completed(&self) -> Vec<AsyncCheckpointWriteOutcome> {
+        let mut out = Vec::new();
+        while let Ok(item) = self.done_rx.try_recv() {
+            out.push(item);
+        }
+        out
+    }
+
+    fn cancel_pending_and_wait_in_flight(&self) -> Vec<AsyncCheckpointWriteOutcome> {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut slot = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            slot.pending = None;
+            while slot.in_flight {
+                slot = match cvar.wait(slot) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        }
+        self.poll_completed()
+    }
+}
+
+impl Drop for AsyncCheckpointWriter {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut slot) = lock.lock() {
+            slot.pending = None;
+            slot.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RamSortCol {
@@ -194,6 +331,7 @@ pub struct PcDetectiveApp {
         TelemetryDbHealth,
         Vec<TelemetryFrame>,
     )>,
+    async_checkpoint_writer: AsyncCheckpointWriter,
 }
 
 fn parse_cli_or_env_tab() -> Option<ScreenTab> {
@@ -423,6 +561,7 @@ impl PcDetectiveApp {
             disk_latency_history: VecDeque::with_capacity(900),
             cached_self_check: None,
             cached_timeline_frames: None,
+            async_checkpoint_writer: AsyncCheckpointWriter::new(),
         };
         app.apply_tab15_demo_mode_if_requested();
         app.apply_v610_demo_session_history_if_requested();
@@ -1389,6 +1528,7 @@ impl PcDetectiveApp {
             disk_latency_history: VecDeque::with_capacity(900),
             cached_self_check: None,
             cached_timeline_frames: None,
+            async_checkpoint_writer: AsyncCheckpointWriter::new(),
         };
         (app, frame_tx, events_tx)
     }
@@ -1590,9 +1730,61 @@ impl PcDetectiveApp {
         self.sync_game_session_persistence(false);
     }
 
+    fn apply_async_checkpoint_outcomes(
+        &mut self,
+        outcomes: Vec<AsyncCheckpointWriteOutcome>,
+        policy: RetentionPolicy,
+        now_ms: i64,
+    ) {
+        let active_id = self
+            .game_detective
+            .active_session
+            .as_ref()
+            .filter(|s| s.is_active)
+            .and(self.game_detective.active_persist_session_id.as_deref())
+            .map(str::to_owned);
+        for outcome in outcomes {
+            match outcome {
+                AsyncCheckpointWriteOutcome::Written {
+                    summary,
+                    disk_latency,
+                } => {
+                    self.session_store
+                        .commit_prewritten_checkpoint(*summary, &disk_latency);
+                }
+                AsyncCheckpointWriteOutcome::NeedsSyncBudgetCheck {
+                    record,
+                    disk_latency,
+                } => {
+                    let saved_id = record.summary.session_id.clone();
+                    let save_out = self.session_store.upsert_session(
+                        *record,
+                        policy,
+                        now_ms,
+                        active_id.as_deref(),
+                    );
+                    if save_out.persisted && !disk_latency.is_empty() {
+                        self.session_store
+                            .save_session_disk_latency(&saved_id, &disk_latency);
+                    }
+                }
+                AsyncCheckpointWriteOutcome::Failed(err) => {
+                    tracing::warn!(error = %err, "Async game session checkpoint failed");
+                }
+            }
+        }
+    }
+
+    fn flush_async_checkpoints(&mut self, policy: RetentionPolicy, now_ms: i64) {
+        let outcomes = self
+            .async_checkpoint_writer
+            .cancel_pending_and_wait_in_flight();
+        self.apply_async_checkpoint_outcomes(outcomes, policy, now_ms);
+    }
+
     /// Persists active/completed/switched game sessions locally in `<app_data>/game_sessions`,
-    /// checkpoints in-progress sessions every ~10 seconds for crash recovery, and enforces
-    /// bounded retention cleanly without ever touching active or pinned sessions unless forced.
+    /// coalesces non-blocking async checkpoints (~60s periodic / ~15s on anomaly) off the GUI
+    /// thread, and synchronously finalizes `Completed` sessions on natural game exit or shutdown.
     fn sync_game_session_persistence(&mut self, finalize_on_shutdown: bool) {
         let now_ms = self
             .history
@@ -1601,6 +1793,12 @@ impl PcDetectiveApp {
             .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
         let policy = RetentionPolicy::from_settings(&self.settings);
 
+        let polled = self.async_checkpoint_writer.poll_completed();
+        self.apply_async_checkpoint_outcomes(polled, policy, now_ms);
+
+        if !self.game_detective.pending_finalize_queue.is_empty() {
+            self.flush_async_checkpoints(policy, now_ms);
+        }
         while let Some(mut outgoing) = self.game_detective.pending_finalize_queue.pop_front() {
             let existing_pin = self
                 .session_store
@@ -1674,17 +1872,27 @@ impl PcDetectiveApp {
                 && elapsed_ms < MIN_SMART_AUTO_NORMAL_PERSIST_MS
                 && (!natural_exit || finalize_on_shutdown);
 
+            let initial_due = existing_entry.is_none()
+                && (self.game_detective.last_session_checkpoint_ms == 0
+                    || (now_ms - self.game_detective.last_session_checkpoint_ms) >= 15_000);
+            let due_anomaly = !is_finished
+                && self.game_detective.needs_finalize_current
+                && (now_ms - self.game_detective.last_session_checkpoint_ms) >= 15_000;
+            let due_periodic =
+                !is_finished && (now_ms - self.game_detective.last_session_checkpoint_ms) >= 60_000;
+
             let should_write = if already_saved_completed || defer_trivial_smart_auto {
                 false
+            } else if is_finished || finalize_on_shutdown {
+                true
             } else {
-                finalize_on_shutdown
-                    || self.game_detective.needs_finalize_current
-                    || existing_entry.is_none()
-                    || (!is_finished
-                        && (now_ms - self.game_detective.last_session_checkpoint_ms) >= 10_000)
+                initial_due || due_anomaly || due_periodic
             };
 
             if should_write {
+                if is_finished || finalize_on_shutdown || existing_entry.is_none() {
+                    self.flush_async_checkpoints(policy, now_ms);
+                }
                 let (pinned, pinned_at) = existing_entry
                     .as_ref()
                     .map(|e| (e.pinned, e.pinned_at_unix_ms))
@@ -1711,39 +1919,58 @@ impl PcDetectiveApp {
                             .is_none_or(|s| s.frame_count == 0)
                         && (!natural_exit || finalize_on_shutdown);
                     if !suppress_empty_restart_artifact {
-                        let saved_id = rec.summary.session_id.clone();
-                        let saved_sess = rec.session.clone();
-                        let is_full =
-                            rec.summary.detail_level == SavedSessionDetailLevel::FullDiagnostic;
-                        let had_anom = matches!(
-                            rec.summary.trigger_kind,
-                            SessionTriggerKind::SmartAutoAnomaly
-                                | SessionTriggerKind::SmartAutoCrashOrHang
-                        ) || !rec.preserved_event_windows.is_empty();
-                        let active_id = if is_finished {
-                            None
+                        if is_finished || finalize_on_shutdown || existing_entry.is_none() {
+                            let saved_id = rec.summary.session_id.clone();
+                            let saved_sess = rec.session.clone();
+                            let is_full =
+                                rec.summary.detail_level == SavedSessionDetailLevel::FullDiagnostic;
+                            let had_anom = matches!(
+                                rec.summary.trigger_kind,
+                                SessionTriggerKind::SmartAutoAnomaly
+                                    | SessionTriggerKind::SmartAutoCrashOrHang
+                            ) || !rec.preserved_event_windows.is_empty();
+                            let active_id = if is_finished {
+                                None
+                            } else {
+                                self.game_detective.active_persist_session_id.as_deref()
+                            };
+                            let save_out = self
+                                .session_store
+                                .upsert_session(rec, policy, now_ms, active_id);
+                            self.game_detective.last_session_checkpoint_ms = now_ms;
+                            self.game_detective.needs_finalize_current = false;
+                            if save_out.persisted {
+                                self.session_store.save_session_disk_latency(
+                                    &saved_id,
+                                    &self.game_detective.session_disk_latency_buffer,
+                                );
+                            }
+                            if is_finished && save_out.persisted {
+                                self.game_detective.smart_auto.mark_run_finalized(
+                                    &saved_sess.identity,
+                                    &saved_id,
+                                    now_ms,
+                                    is_full,
+                                    had_anom,
+                                );
+                            }
                         } else {
-                            self.game_detective.active_persist_session_id.as_deref()
-                        };
-                        let save_out = self
-                            .session_store
-                            .upsert_session(rec, policy, now_ms, active_id);
-                        self.game_detective.last_session_checkpoint_ms = now_ms;
-                        self.game_detective.needs_finalize_current = false;
-                        if save_out.persisted {
-                            self.session_store.save_session_disk_latency(
-                                &saved_id,
-                                &self.game_detective.session_disk_latency_buffer,
-                            );
-                        }
-                        if is_finished && save_out.persisted {
-                            self.game_detective.smart_auto.mark_run_finalized(
-                                &saved_sess.identity,
-                                &saved_id,
-                                now_ms,
-                                is_full,
-                                had_anom,
-                            );
+                            let (other_bytes, other_count) = self
+                                .session_store
+                                .projected_other_usage(&rec.summary.session_id);
+                            let root_dir = self.session_store.root_dir().to_path_buf();
+                            let disk_latency =
+                                self.game_detective.session_disk_latency_buffer.clone();
+                            self.async_checkpoint_writer.submit(AsyncCheckpointJob {
+                                root_dir,
+                                record: rec,
+                                disk_latency,
+                                other_bytes,
+                                other_count,
+                                policy,
+                            });
+                            self.game_detective.last_session_checkpoint_ms = now_ms;
+                            self.game_detective.needs_finalize_current = false;
                         }
                     }
                 }
@@ -1752,6 +1979,7 @@ impl PcDetectiveApp {
 
         if (now_ms - self.last_periodic_retention_ms) >= 60_000 {
             self.last_periodic_retention_ms = now_ms;
+            self.flush_async_checkpoints(policy, now_ms);
             let active_id = self
                 .game_detective
                 .active_session
@@ -2359,7 +2587,12 @@ impl PcDetectiveApp {
         let intervals = self.settings.active_intervals();
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if is_minimized && self.settings.suspend_ui_when_minimized {
-            ctx.request_repaint_after(intervals.ui_repaint_minimized);
+            let wakeup = if self.game_detective.live_capture_handle.is_some() {
+                std::time::Duration::from_millis(250).min(intervals.ui_repaint_minimized)
+            } else {
+                intervals.ui_repaint_minimized
+            };
+            ctx.request_repaint_after(wakeup);
             return;
         } else {
             let repaint_dur = if self.game_detective.live_capture_handle.is_some() {
@@ -8396,6 +8629,7 @@ impl PcDetectiveApp {
                     .clicked()
                     {
                         self.settings_confirm_delete_all_unpinned = false;
+                        self.flush_async_checkpoints(cur_policy, now_ms);
                         let outcome = self.session_store.enforce_retention(
                             cur_policy,
                             now_ms,
@@ -8421,6 +8655,7 @@ impl PcDetectiveApp {
                         .clicked()
                         {
                             self.settings_confirm_delete_all_unpinned = false;
+                            self.flush_async_checkpoints(cur_policy, now_ms);
                             let outcome = self.session_store.delete_all_unpinned(
                                 now_ms,
                                 active_id.as_deref(),

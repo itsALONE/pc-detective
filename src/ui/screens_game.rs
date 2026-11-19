@@ -62,6 +62,127 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_VISIBLE_EPISODE_CAP: usize = 60;
+const FOCUSED_STAGING_HOLD_S: f64 = 0.65;
+
+/// Compacts a `TelemetryFrame` for session storage/correlation while retaining 100% of fields used
+/// by `summarize_telemetry_slice` (`external_ram_leader_*`, `external_cpu_leader_*`,
+/// `competing_process_count_mem`, game process telemetry, GPU/CPU/RAM/commit metrics).
+pub fn compact_session_telemetry_frame(
+    frame: &TelemetryFrame,
+    tracked: Option<&TrackedGameIdentity>,
+) -> TelemetryFrame {
+    let mut compacted = Vec::with_capacity(10);
+    let mut seen: HashSet<(u32, u64)> = HashSet::with_capacity(12);
+
+    let mut push_unique = |p: &ProcessTelemetry| {
+        if seen.insert((p.pid, p.start_time_secs)) {
+            compacted.push(p.clone());
+        }
+    };
+
+    let is_tracked = |p: &ProcessTelemetry| -> bool {
+        tracked.is_some_and(|id| p.pid == id.pid || p.name.eq_ignore_ascii_case(&id.name))
+    };
+
+    // 1. Tracked game process(es)
+    for p in &frame.top_processes {
+        if is_tracked(p) {
+            push_unique(p);
+        }
+    }
+
+    // 2. All heavy non-game memory holders (>= 1024 MB, capped at 12) for exact competing count
+    let mut heavy_mem: Vec<&ProcessTelemetry> = frame
+        .top_processes
+        .iter()
+        .filter(|p| !is_tracked(p) && p.working_set_mb >= 1024)
+        .collect();
+    heavy_mem.sort_by(|a, b| b.working_set_mb.cmp(&a.working_set_mb));
+    for p in heavy_mem.into_iter().take(12) {
+        push_unique(p);
+    }
+
+    // 3. Top non-game RAM consumers (preserving external_ram_leader_* even if self_pid excluded)
+    let mut by_ram: Vec<&ProcessTelemetry> = frame
+        .top_processes
+        .iter()
+        .filter(|p| !is_tracked(p))
+        .collect();
+    by_ram.sort_by(|a, b| b.working_set_mb.cmp(&a.working_set_mb));
+    for p in by_ram.into_iter().take(4) {
+        push_unique(p);
+    }
+
+    // 4. Top non-game CPU consumers (preserving external_cpu_leader_* even if self_pid excluded)
+    let mut by_cpu: Vec<&ProcessTelemetry> = frame
+        .top_processes
+        .iter()
+        .filter(|p| !is_tracked(p))
+        .collect();
+    by_cpu.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct));
+    for p in by_cpu.into_iter().take(3) {
+        push_unique(p);
+    }
+
+    let mut out = frame.clone();
+    out.top_processes = compacted;
+    out.storage_health.clear();
+    out
+}
+
+fn downsample_live_deque_for_plot(
+    deque: &VecDeque<FrameSample>,
+    max_points: usize,
+) -> Vec<FrameSample> {
+    let n = deque.len();
+    if max_points == 0 || n == 0 {
+        return Vec::new();
+    }
+    if n <= max_points {
+        return deque.iter().cloned().collect();
+    }
+    if max_points == 1 {
+        return deque.front().cloned().into_iter().collect();
+    }
+    if max_points == 2 {
+        return vec![deque[0].clone(), deque[n - 1].clone()];
+    }
+
+    let mut chosen = Vec::with_capacity(max_points + 2);
+    chosen.push(0);
+    chosen.push(n - 1);
+
+    let bucket_slots = (max_points - 2) / 2;
+    let bucket_count = bucket_slots.max(1);
+    for b in 0..bucket_count {
+        let start = (b * n) / bucket_count;
+        let end = (((b + 1) * n) / bucket_count).max(start + 1).min(n);
+        if start < end {
+            chosen.push(start);
+            let mut peak_idx = start;
+            let mut peak_ft = deque[start].frame_time_ms;
+            for (offset, s) in deque.range(start..end).enumerate() {
+                let ft = s.frame_time_ms;
+                if ft.is_finite() && ft > peak_ft {
+                    peak_ft = ft;
+                    peak_idx = start + offset;
+                }
+            }
+            chosen.push(peak_idx);
+        }
+    }
+
+    chosen.sort_unstable();
+    chosen.dedup();
+    if chosen.len() > max_points {
+        let keep_last = *chosen.last().unwrap_or(&0);
+        chosen.truncate(max_points - 1);
+        if chosen.last().copied() != Some(keep_last) {
+            chosen.push(keep_last);
+        }
+    }
+    chosen.into_iter().map(|idx| deque[idx].clone()).collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpikeSortField {
@@ -742,6 +863,11 @@ pub struct GameDetectiveState {
     pub saved_spike_table_expanded: bool,
     pub saved_spike_inspector_collapsed: bool,
     pub calibration_done_for_run: bool,
+    pub focused_staging_frames: VecDeque<FrameSample>,
+    pub focused_staging_has_dropped: bool,
+    pub live_dropped_batches: u64,
+    pub live_dropped_frames: u64,
+    pub last_recorded_episode_id: usize,
 }
 
 impl Default for GameDetectiveState {
@@ -845,6 +971,11 @@ impl Default for GameDetectiveState {
             saved_spike_table_expanded: false,
             saved_spike_inspector_collapsed: false,
             calibration_done_for_run: false,
+            focused_staging_frames: VecDeque::with_capacity(256),
+            focused_staging_has_dropped: false,
+            live_dropped_batches: 0,
+            live_dropped_frames: 0,
+            last_recorded_episode_id: 0,
         }
     }
 }
@@ -1090,7 +1221,8 @@ impl GameDetectiveState {
         {
             return;
         }
-        self.session_telemetry_buffer.push(frame.clone());
+        self.session_telemetry_buffer
+            .push(compact_session_telemetry_frame(frame, Some(&sess.identity)));
         // Bound long sessions conservatively while retaining dense recent history; final export
         // applies episode/incident-preserving downsampling via `downsample_telemetry_frames`.
         if self.session_telemetry_buffer.len() > 2_400 {
@@ -1452,12 +1584,21 @@ impl GameDetectiveState {
             plot_samples.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
             plot_samples.dedup_by(|a, b| (a.time_s - b.time_s).abs() < 1e-6);
         }
-        let mut telemetry_frames =
-            downsample_telemetry_frames(&combined_frames, &priority_ts, MAX_SAVED_TELEMETRY_FRAMES);
+        let mut telemetry_frames: Vec<TelemetryFrame> =
+            downsample_telemetry_frames(&combined_frames, &priority_ts, MAX_SAVED_TELEMETRY_FRAMES)
+                .into_iter()
+                .map(|f| compact_session_telemetry_frame(&f, Some(&session.identity)))
+                .collect();
         diagnosis.timeline.sort_by_key(|t| t.timestamp_unix_ms);
 
         let mut methodology_notes = Vec::new();
         let mut capture_limitations = Vec::new();
+        if self.live_dropped_frames > 0 || self.live_dropped_batches > 0 {
+            capture_limitations.push(format!(
+                "PresentMon event queue saturated: {} batch(es) / {} frame(s) dropped to preserve UI responsiveness.",
+                self.live_dropped_batches, self.live_dropped_frames
+            ));
+        }
         if let Some(ref full) = full_summary {
             if !has_dropped_column {
                 capture_limitations.push(
@@ -1482,6 +1623,12 @@ impl GameDetectiveState {
                     foc.excluded_background_time_s,
                     foc.transition_frames_excluded,
                     foc.excluded_transition_time_s
+                ));
+            }
+            if foc.unknown_focus_frames_excluded > 0 {
+                methodology_notes.push(format!(
+                    "Excluded {} Unknown-focus frames ({:.1}s) conservatively from Focused Gameplay.",
+                    foc.unknown_focus_frames_excluded, foc.excluded_unknown_time_s
                 ));
             }
         }
@@ -1589,6 +1736,11 @@ impl GameDetectiveState {
         self.full_aggregator.reset();
         self.gameplay_aggregator.reset();
         self.focused_aggregator.reset();
+        self.focused_staging_frames.clear();
+        self.focused_staging_has_dropped = false;
+        self.live_dropped_batches = 0;
+        self.live_dropped_frames = 0;
+        self.last_recorded_episode_id = 0;
         let cooldown_s = self.focus_timeline.cooldown_s;
         self.focus_timeline.reset_for_identity(None, cooldown_s);
         self.gameplay_segment = None;
@@ -1797,6 +1949,11 @@ impl GameDetectiveState {
         self.full_aggregator.reset();
         self.gameplay_aggregator.reset();
         self.focused_aggregator.reset();
+        self.focused_staging_frames.clear();
+        self.focused_staging_has_dropped = false;
+        self.live_dropped_batches = 0;
+        self.live_dropped_frames = 0;
+        self.last_recorded_episode_id = 0;
         self.gameplay_segment = None;
         self.gameplay_summary_cache = None;
         self.focused_summary_cache = None;
@@ -1855,13 +2012,67 @@ impl GameDetectiveState {
         self.stop_live_capture();
     }
 
-    fn push_live_batch_to_aggregators(
+    /// Flushes staged samples older than `FOCUSED_STAGING_HOLD_S` (or all samples when `force_all`)
+    /// into `focused_aggregator`, applying retroactive pre-transition focus reclassification BEFORE
+    /// pushing to the streaming Focused Gameplay aggregator so evicted rings remain uncontaminated.
+    pub fn flush_mature_focused_staging(
+        &mut self,
+        thresholds: FrameSpikeThresholds,
+        force_all: bool,
+    ) {
+        let Some(latest_t) = self.focused_staging_frames.back().map(|s| s.time_s) else {
+            return;
+        };
+        let has_tracking = self.focus_timeline.has_verified_focus_tracking();
+        while let Some(front) = self.focused_staging_frames.front() {
+            if !force_all && (latest_t - front.time_s) < FOCUSED_STAGING_HOLD_S {
+                break;
+            }
+            let Some(mut s) = self.focused_staging_frames.pop_front() else {
+                break;
+            };
+            if has_tracking {
+                s.focus_state = self.focus_timeline.classify_sample_time(s.time_s);
+            }
+            let dt_s = if s.frame_time_ms.is_finite() && s.frame_time_ms > 0.0 {
+                s.frame_time_ms / 1000.0
+            } else {
+                0.0
+            };
+            match s.focus_state {
+                GameFocusState::TransitionCooldown => {
+                    self.focused_aggregator.record_transition_excluded(1, dt_s);
+                }
+                GameFocusState::Background => {
+                    self.focused_aggregator.record_background_excluded(1, dt_s);
+                }
+                GameFocusState::Unknown => {
+                    if has_tracking {
+                        self.focused_aggregator.record_unknown_excluded(1, dt_s);
+                    } else {
+                        self.focused_aggregator.push(
+                            &s,
+                            self.focused_staging_has_dropped,
+                            thresholds,
+                        );
+                    }
+                }
+                GameFocusState::Foreground => {
+                    self.focused_aggregator
+                        .push(&s, self.focused_staging_has_dropped, thresholds);
+                }
+            }
+        }
+    }
+
+    pub fn push_live_batch_to_aggregators(
         &mut self,
         samples: &mut [FrameSample],
         has_dropped_column: bool,
         thresholds: FrameSpikeThresholds,
     ) {
         self.focus_timeline.annotate_samples(samples);
+        self.focused_staging_has_dropped |= has_dropped_column;
         for s in samples.iter() {
             self.full_aggregator.push(s, has_dropped_column, thresholds);
 
@@ -1882,30 +2093,59 @@ impl GameDetectiveState {
                 }
             }
 
-            // V6.5: Focused Gameplay is strictly the automatic focus-aware scope over the whole
-            // session. It is never intersected with the manual gameplay segment, so the
-            // Full Session, Manual Segment, and Focused Gameplay scopes stay independent.
-            match s.focus_state {
-                GameFocusState::TransitionCooldown => {
-                    self.focused_aggregator.record_transition_excluded(1, dt_s);
-                }
-                GameFocusState::Background => {
-                    self.focused_aggregator.record_background_excluded(1, dt_s);
-                }
-                GameFocusState::Foreground | GameFocusState::Unknown => {
-                    self.focused_aggregator
-                        .push(s, has_dropped_column, thresholds);
-                }
-            }
+            // V6.5/V6.15.5: Focused Gameplay stages samples for FOCUSED_STAGING_HOLD_S (0.65s)
+            // before pushing into `focused_aggregator`, guaranteeing pre-transition frames before
+            // Alt+Tab or UAC/Unknown focus loss are caught even after ring eviction.
+            self.focused_staging_frames.push_back(s.clone());
         }
+        self.flush_mature_focused_staging(thresholds, false);
     }
 
     fn stop_live_capture_with_reason(&mut self, final_state: LiveCaptureState, reason: &str) {
         if let Some(mut handle) = self.live_capture_handle.take() {
             self.live_capture_state = LiveCaptureState::Stopping;
-            handle.stop();
+            let drained = handle.stop_and_drain();
+            let (db, df) = handle.dropped_event_counts();
+            self.live_dropped_batches = db;
+            self.live_dropped_frames = df;
+            let focus_samples = handle.drain_focus_samples();
+            let focus_target = handle.target_identity.clone();
+            if !self.calibration_done_for_run {
+                if let Some(LiveCaptureEvent::FramesBatch {
+                    samples,
+                    batch_received_unix_ms,
+                    ..
+                }) = drained
+                    .iter()
+                    .find(|ev| matches!(ev, LiveCaptureEvent::FramesBatch { samples, .. } if !samples.is_empty()))
+                {
+                    self.calibration_done_for_run = true;
+                    let last_t_ms =
+                        (samples.last().unwrap().time_s.max(0.0) * 1000.0).round() as i64;
+                    let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
+                    if self
+                        .live_capture_started_unix_ms
+                        .is_none_or(|s| (estimated_anchor - s).abs() > 1_500)
+                    {
+                        self.live_capture_started_unix_ms = Some(estimated_anchor);
+                        self.focus_timeline
+                            .set_capture_anchor_unix_ms(estimated_anchor);
+                    }
+                }
+            }
+            if self.demo_foreground_focused.is_none() {
+                for (ts_ms, fg_pid) in focus_samples {
+                    self.focus_timeline.observe_foreground_pid(
+                        &focus_target,
+                        true,
+                        fg_pid,
+                        ts_ms,
+                        self.live_capture_started_unix_ms,
+                    );
+                }
+            }
             let thresholds = self.last_applied_thresholds.unwrap_or_default();
-            while let Ok(ev) = handle.rx.try_recv() {
+            for ev in drained {
                 if let LiveCaptureEvent::FramesBatch {
                     mut samples,
                     has_dropped_column,
@@ -1928,6 +2168,7 @@ impl GameDetectiveState {
                     self.live_dirty_frames = true;
                 }
             }
+            self.flush_mature_focused_staging(thresholds, true);
             self.live_capture_state = final_state;
             self.live_capture_detail = reason.to_owned();
             if self.live_dirty_frames && !self.live_frames.is_empty() {
@@ -1936,6 +2177,8 @@ impl GameDetectiveState {
             }
             self.needs_finalize_current = true;
         } else if self.live_capture_state.is_active_pipeline() {
+            let thresholds = self.last_applied_thresholds.unwrap_or_default();
+            self.flush_mature_focused_staging(thresholds, true);
             self.live_capture_state = final_state;
             self.live_capture_detail = reason.to_owned();
             self.needs_finalize_current = true;
@@ -1948,18 +2191,26 @@ impl GameDetectiveState {
         if self.live_frames.is_empty() {
             return;
         }
-        let mut slice: Vec<FrameSample> = self.live_frames.iter().cloned().collect();
-        self.focus_timeline.annotate_samples(&mut slice);
-        let mut summary = if self.full_aggregator.frame_count() > slice.len() {
-            self.full_aggregator.summary(thresholds)
+        self.flush_mature_focused_staging(thresholds, self.live_capture_handle.is_none());
+        let ring_evicted = self.full_aggregator.frame_count() > self.live_frames.len();
+        let (plot_samples, mut summary) = if ring_evicted {
+            let mut downsampled = downsample_live_deque_for_plot(&self.live_frames, 2_400);
+            self.focus_timeline.annotate_samples(&mut downsampled);
+            let sum = self.full_aggregator.summary(thresholds);
+            self.recompute_gameplay_summary(thresholds, None);
+            (downsampled, sum)
         } else {
-            summarize_frames_with_thresholds(&slice, self.live_has_dropped_column, thresholds)
+            let mut slice: Vec<FrameSample> = self.live_frames.iter().cloned().collect();
+            self.focus_timeline.annotate_samples(&mut slice);
+            let sum =
+                summarize_frames_with_thresholds(&slice, self.live_has_dropped_column, thresholds);
+            self.recompute_gameplay_summary(thresholds, Some(&slice));
+            (slice, sum)
         };
         summary.distinct_swap_chains = self
             .live_distinct_swap_chains
             .max(summary.distinct_swap_chains);
         summary.secondary_swapchain_frames_filtered = self.live_secondary_swapchain_filtered;
-        self.recompute_gameplay_summary(thresholds, Some(&slice));
         let eff_episodes: Vec<StutterEpisode> = self
             .focused_summary_cache
             .as_ref()
@@ -1969,7 +2220,13 @@ impl GameDetectiveState {
             .clone();
         if !eff_episodes.is_empty() {
             let a_ms = self.live_capture_started_unix_ms.unwrap_or(now_ms);
+            let mut new_episode_recorded = false;
             for ep in &eff_episodes {
+                if ep.episode_id <= self.last_recorded_episode_id {
+                    continue;
+                }
+                self.last_recorded_episode_id = ep.episode_id;
+                new_episode_recorded = true;
                 let ev_start = a_ms + (ep.start_time_s * 1000.0).round() as i64;
                 let ev_end = a_ms + (ep.end_time_s * 1000.0).round() as i64;
                 self.rolling_windows.record_anomaly_event(
@@ -1983,8 +2240,10 @@ impl GameDetectiveState {
                     ),
                 );
             }
-            self.smart_auto.anomaly_detected_current = true;
-            self.needs_finalize_current = true;
+            if new_episode_recorded {
+                self.smart_auto.anomaly_detected_current = true;
+                self.needs_finalize_current = true;
+            }
         }
         let src_name = self
             .validated_provider
@@ -2002,7 +2261,7 @@ impl GameDetectiveState {
             .unwrap_or_else(|| "Live PresentMon Console".to_owned());
         self.frame_capture = FrameCaptureStatus::Available {
             source_name: src_name,
-            samples: slice,
+            samples: plot_samples,
             summary: Box::new(summary),
             has_dropped_column: self.live_has_dropped_column,
         };
@@ -2042,6 +2301,8 @@ impl GameDetectiveState {
         let mut started_or_received_frames = false;
         let mut started_identity: Option<TrackedGameIdentity> = None;
         let mut queued_batches: Vec<(Vec<FrameSample>, bool, usize, usize, i64)> = Vec::new();
+        let mut focus_samples: Vec<(i64, Option<u32>)> = Vec::new();
+        let mut focus_target: Option<TrackedGameIdentity> = None;
         if let Some(handle) = self.live_capture_handle.as_mut() {
             while let Ok(ev) = handle.rx.try_recv() {
                 match ev {
@@ -2085,6 +2346,11 @@ impl GameDetectiveState {
                     }
                 }
             }
+            let (db, df) = handle.dropped_event_counts();
+            self.live_dropped_batches = db;
+            self.live_dropped_frames = df;
+            focus_samples = handle.drain_focus_samples();
+            focus_target = Some(handle.target_identity.clone());
             child_exit_code = handle.try_poll_exit_status();
             // Avoid a tiny pipe-EOF vs kernel-exit race so `reclassify_exit_with_code` always
             // observes PresentMon's real exit code instead of treating pipe close as unexpected.
@@ -2105,21 +2371,10 @@ impl GameDetectiveState {
             self.smart_auto.status_reason = None;
         }
 
-        let baseline_median_ms = self
-            .focused_summary_cache
-            .as_ref()
-            .filter(|s| s.frame_count > 0 && s.median_frame_time_ms > 0.0)
-            .map(|s| s.median_frame_time_ms);
-        let mut anchor_ms = self.live_capture_started_unix_ms;
-        for (
-            mut samples,
-            has_dropped_column,
-            distinct_swap_chains,
-            secondary_swapchain_filtered,
-            batch_received_unix_ms,
-        ) in queued_batches
-        {
-            if !self.calibration_done_for_run && !samples.is_empty() {
+        if !self.calibration_done_for_run {
+            if let Some((samples, _, _, _, batch_received_unix_ms)) =
+                queued_batches.iter().find(|b| !b.0.is_empty())
+            {
                 self.calibration_done_for_run = true;
                 let last_t_ms = (samples.last().unwrap().time_s.max(0.0) * 1000.0).round() as i64;
                 let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
@@ -2130,9 +2385,37 @@ impl GameDetectiveState {
                     self.live_capture_started_unix_ms = Some(estimated_anchor);
                     self.focus_timeline
                         .set_capture_anchor_unix_ms(estimated_anchor);
-                    anchor_ms = Some(estimated_anchor);
                 }
             }
+        }
+        if self.demo_foreground_focused.is_none() {
+            if let Some(ref target) = focus_target {
+                for (ts_ms, fg_pid) in focus_samples {
+                    self.focus_timeline.observe_foreground_pid(
+                        target,
+                        true,
+                        fg_pid,
+                        ts_ms,
+                        self.live_capture_started_unix_ms,
+                    );
+                }
+            }
+        }
+
+        let baseline_median_ms = self
+            .focused_summary_cache
+            .as_ref()
+            .filter(|s| s.frame_count > 0 && s.median_frame_time_ms > 0.0)
+            .map(|s| s.median_frame_time_ms);
+        let anchor_ms = self.live_capture_started_unix_ms;
+        for (
+            mut samples,
+            has_dropped_column,
+            distinct_swap_chains,
+            secondary_swapchain_filtered,
+            _batch_received_unix_ms,
+        ) in queued_batches
+        {
             self.push_live_batch_to_aggregators(&mut samples, has_dropped_column, thresholds);
             if self
                 .rolling_windows
@@ -2168,6 +2451,7 @@ impl GameDetectiveState {
             self.live_capture_handle = None;
             self.live_capture_state = resolved_state;
             self.live_capture_detail = resolved_detail;
+            self.flush_mature_focused_staging(thresholds, true);
             self.live_dirty_frames = true;
         } else if let Some(code) = child_exit_code {
             let (resolved_state, resolved_detail) = reclassify_exit_with_code(
@@ -2182,13 +2466,14 @@ impl GameDetectiveState {
             self.live_capture_handle = None;
             self.live_capture_state = resolved_state;
             self.live_capture_detail = resolved_detail;
+            self.flush_mature_focused_staging(thresholds, true);
             self.live_dirty_frames = true;
         }
 
         if self.live_dirty_frames
             && !self.live_frames.is_empty()
             && (self.live_capture_handle.is_none()
-                || (now_ms - self.last_live_summary_recompute_ms) >= 250)
+                || (now_ms - self.last_live_summary_recompute_ms) >= 500)
         {
             self.recompute_live_summaries_now(thresholds, now_ms);
         }
@@ -2654,6 +2939,13 @@ impl GameDetectiveState {
             fsum.excluded_transition_time_s = filtered.excluded_transition_time_s;
             fsum.background_frames_excluded = filtered.background_frames_excluded;
             fsum.excluded_background_time_s = filtered.excluded_background_time_s;
+            fsum.unknown_focus_frames_excluded =
+                if self.focus_timeline.has_verified_focus_tracking() {
+                    filtered.unknown_focus_frames
+                } else {
+                    0
+                };
+            fsum.excluded_unknown_time_s = filtered.excluded_unknown_time_s;
             fsum.distinct_swap_chains = self
                 .live_distinct_swap_chains
                 .max(fsum.distinct_swap_chains);
@@ -2743,6 +3035,11 @@ impl GameDetectiveState {
         self.full_aggregator.reset();
         self.gameplay_aggregator.reset();
         self.focused_aggregator.reset();
+        self.focused_staging_frames.clear();
+        self.focused_staging_has_dropped = false;
+        self.live_dropped_batches = 0;
+        self.live_dropped_frames = 0;
+        self.last_recorded_episode_id = 0;
         let cooldown_s = self.focus_timeline.cooldown_s;
         self.focus_timeline.reset_for_identity(None, cooldown_s);
         self.gameplay_segment = None;

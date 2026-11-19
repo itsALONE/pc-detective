@@ -503,6 +503,19 @@ pub struct SessionSaveOutcome {
     pub warning_ar: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum AsyncCheckpointWriteOutcome {
+    Written {
+        summary: Box<SavedSessionSummary>,
+        disk_latency: Vec<DiskLatencySample>,
+    },
+    NeedsSyncBudgetCheck {
+        record: Box<SavedGameSessionRecord>,
+        disk_latency: Vec<DiskLatencySample>,
+    },
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStorageStats {
     pub storage_dir: PathBuf,
@@ -1622,8 +1635,8 @@ impl GameSessionStore {
             }
         }
 
-        // Encode first to know exact byte cost including file_size_bytes approximation
-        let pre_bytes = match encode_session_container(&record) {
+        // Encode once to determine exact byte size (`load_session_from_dir` sets exact disk length on read).
+        let encoded = match encode_session_container(&record) {
             Ok(b) => b,
             Err(e) => {
                 return SessionSaveOutcome {
@@ -1635,12 +1648,6 @@ impl GameSessionStore {
                     warning_ar: Some(format!("تعذر ترميز بيانات الجلسة: {e}")),
                 };
             }
-        };
-        let encoded_len = pre_bytes.len() as u64;
-        record.summary.file_size_bytes = encoded_len;
-        let encoded = match encode_session_container(&record) {
-            Ok(b) => b,
-            Err(_) => pre_bytes,
         };
         let final_len = encoded.len() as u64;
         record.summary.file_size_bytes = final_len;
@@ -1752,6 +1759,113 @@ impl GameSessionStore {
             warning_en: None,
             warning_ar: None,
         }
+    }
+
+    pub fn projected_other_usage(&self, session_id: &str) -> (u64, usize) {
+        let other_bytes: u64 = self
+            .entries
+            .iter()
+            .filter(|e| e.session_id != session_id)
+            .map(|e| e.file_size_bytes)
+            .sum();
+        let other_count = self
+            .entries
+            .iter()
+            .filter(|e| e.session_id != session_id)
+            .count();
+        (other_bytes, other_count)
+    }
+
+    /// Encodes and atomically writes a `.pcdxs` checkpoint off the GUI thread when within the
+    /// configured storage budget; falls back to synchronous retention cleanup if budget is exceeded.
+    pub fn encode_and_write_checkpoint_off_thread(
+        root_dir: &Path,
+        mut record: SavedGameSessionRecord,
+        disk_latency: Vec<DiskLatencySample>,
+        other_bytes: u64,
+        other_count: usize,
+        policy: RetentionPolicy,
+    ) -> AsyncCheckpointWriteOutcome {
+        let policy = policy.sanitized();
+        if !is_valid_session_id(&record.summary.session_id) {
+            return AsyncCheckpointWriteOutcome::Failed(
+                "Invalid game session identifier".to_owned(),
+            );
+        }
+        record.schema_version = GAME_SESSION_SCHEMA_VERSION;
+        record.summary.schema_version = GAME_SESSION_SCHEMA_VERSION;
+        record.summary.file_name =
+            format!("{}.{}", record.summary.session_id, SESSION_FILE_EXTENSION);
+
+        if let Err(e) = validate_managed_child_path(root_dir, &record.summary.file_name) {
+            return AsyncCheckpointWriteOutcome::Failed(format!("Unsafe checkpoint path: {e:?}"));
+        }
+
+        let encoded = match encode_session_container(&record) {
+            Ok(b) => b,
+            Err(e) => {
+                return AsyncCheckpointWriteOutcome::Failed(format!(
+                    "Failed to encode session checkpoint: {e}"
+                ));
+            }
+        };
+        let final_len = encoded.len() as u64;
+        if other_bytes.saturating_add(final_len) > policy.max_storage_bytes
+            || other_count.saturating_add(1) > policy.max_sessions
+        {
+            record.summary.file_size_bytes = final_len;
+            return AsyncCheckpointWriteOutcome::NeedsSyncBudgetCheck {
+                record: Box::new(record),
+                disk_latency,
+            };
+        }
+
+        record.summary.file_size_bytes = final_len;
+        if let Err(e) = write_atomic_bytes(root_dir, &record.summary.file_name, &encoded) {
+            return AsyncCheckpointWriteOutcome::Failed(format!(
+                "Failed writing async session checkpoint: {e}"
+            ));
+        }
+
+        AsyncCheckpointWriteOutcome::Written {
+            summary: Box::new(record.summary),
+            disk_latency,
+        }
+    }
+
+    /// Commits a prewritten `.pcdxs` checkpoint summary into the manifest on the owning GUI thread.
+    pub fn commit_prewritten_checkpoint(
+        &mut self,
+        mut summary: SavedSessionSummary,
+        disk_latency: &[DiskLatencySample],
+    ) -> bool {
+        if !is_valid_session_id(&summary.session_id) {
+            return false;
+        }
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|e| e.session_id == summary.session_id)
+        {
+            if existing.pinned {
+                summary.pinned = true;
+                summary.pinned_at_unix_ms = existing.pinned_at_unix_ms;
+            }
+        }
+        let sid = summary.session_id.clone();
+        if let Some(pos) = self.entries.iter().position(|e| e.session_id == sid) {
+            self.entries[pos] = summary;
+        } else {
+            self.entries.push(summary);
+        }
+        self.recording_halted_due_to_storage = false;
+        self.storage_halt_warning_en = None;
+        self.storage_halt_warning_ar = None;
+        let ok = self.save_manifest_atomic(None).is_ok();
+        if !disk_latency.is_empty() {
+            self.save_session_disk_latency(&sid, disk_latency);
+        }
+        ok
     }
 
     pub fn load_session(

@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,12 +354,7 @@ impl FocusTimeline {
             let Some(t_rel) = tr.relative_time_s else {
                 continue;
             };
-            if i == 0
-                && matches!(
-                    tr.from_state,
-                    GameFocusState::Foreground | GameFocusState::Background
-                )
-            {
+            if i == 0 {
                 self.intervals.push(FocusInterval {
                     start_time_s: f64::NEG_INFINITY,
                     end_time_s: t_rel,
@@ -381,7 +376,15 @@ impl FocusTimeline {
         }
     }
 
-    /// Observes a Win32 foreground PID reading for `identity`, handling PID reuse and cooldowns.
+    /// Returns true once focus tracking is actively anchored to a tracked game session.
+    pub fn has_verified_focus_tracking(&self) -> bool {
+        self.tracked_identity.is_some()
+            || !self.intervals.is_empty()
+            || !self.transitions.is_empty()
+    }
+
+    /// Observes a Win32 foreground PID reading for `identity`, handling PID reuse, UAC/lock-screen
+    /// `Unknown` windows, and transition cooldowns conservatively.
     pub fn observe_foreground_pid(
         &mut self,
         identity: &TrackedGameIdentity,
@@ -404,34 +407,36 @@ impl FocusTimeline {
         self.last_poll_unix_ms = Some(now_unix_ms);
         self.last_foreground_pid = foreground_pid;
 
-        if !identity_verified_alive {
-            self.current_state = GameFocusState::Unknown;
-            return GameFocusState::Unknown;
-        }
-
-        let raw_state = match foreground_pid {
-            Some(fg) if fg == identity.pid => GameFocusState::Foreground,
-            Some(_) => GameFocusState::Background,
-            None => GameFocusState::Unknown,
+        let raw_state = if !identity_verified_alive {
+            GameFocusState::Unknown
+        } else {
+            match foreground_pid {
+                Some(fg) if fg == identity.pid => GameFocusState::Foreground,
+                Some(_) => GameFocusState::Background,
+                None => GameFocusState::Unknown,
+            }
         };
 
         let cooldown_ms = (Self::sanitize_cooldown(self.cooldown_s) * 1000.0).round() as i64;
-        if raw_state != GameFocusState::Unknown {
-            let anchor = self.capture_anchor_unix_ms;
-            let rel_s = anchor.map(|a| (now_unix_ms - a) as f64 / 1000.0);
-            if self.last_raw_state == GameFocusState::Unknown {
-                self.last_raw_state = raw_state;
-                if self.intervals.is_empty() {
-                    self.intervals.push(FocusInterval {
-                        start_time_s: f64::NEG_INFINITY,
-                        end_time_s: f64::INFINITY,
-                        state: raw_state,
-                    });
-                }
-            } else if raw_state != self.last_raw_state {
-                let prev = self.last_raw_state;
-                self.last_raw_state = raw_state;
+        let anchor = self.capture_anchor_unix_ms;
+        let rel_s = anchor.map(|a| (now_unix_ms - a) as f64 / 1000.0);
+
+        if self.intervals.is_empty() && raw_state != GameFocusState::Unknown {
+            self.last_raw_state = raw_state;
+            self.intervals.push(FocusInterval {
+                start_time_s: f64::NEG_INFINITY,
+                end_time_s: f64::INFINITY,
+                state: raw_state,
+            });
+        } else if raw_state != self.last_raw_state {
+            let prev = self.last_raw_state;
+            self.last_raw_state = raw_state;
+            // Enter transition cooldown on any state change involving real focus windows
+            // (including returning from lock-screen / UAC Unknown or switching to Background).
+            if raw_state != GameFocusState::Unknown {
                 self.last_transition_unix_ms = Some(now_unix_ms);
+            }
+            if prev != GameFocusState::Unknown || !self.intervals.is_empty() {
                 if self.transitions.len() >= Self::MAX_TRANSITIONS {
                     self.transitions.remove(0);
                 }
@@ -442,19 +447,19 @@ impl FocusTimeline {
                     to_state: raw_state,
                     foreground_pid,
                 });
-                if let Some(t_rel) = rel_s {
-                    if let Some(last) = self.intervals.last_mut() {
-                        last.end_time_s = t_rel;
-                    }
-                    if self.intervals.len() >= Self::MAX_INTERVALS {
-                        self.intervals.remove(0);
-                    }
-                    self.intervals.push(FocusInterval {
-                        start_time_s: t_rel,
-                        end_time_s: f64::INFINITY,
-                        state: raw_state,
-                    });
+            }
+            if let Some(t_rel) = rel_s {
+                if let Some(last) = self.intervals.last_mut() {
+                    last.end_time_s = t_rel;
                 }
+                if self.intervals.len() >= Self::MAX_INTERVALS {
+                    self.intervals.remove(0);
+                }
+                self.intervals.push(FocusInterval {
+                    start_time_s: t_rel,
+                    end_time_s: f64::INFINITY,
+                    state: raw_state,
+                });
             }
         }
 
@@ -580,7 +585,7 @@ impl FocusTimeline {
         }
         for s in samples {
             let st = self.classify_sample_time(s.time_s);
-            if st != GameFocusState::Unknown {
+            if st != GameFocusState::Unknown || !self.intervals.is_empty() {
                 s.focus_state = st;
             }
         }
@@ -595,11 +600,12 @@ pub struct FocusFilterResult {
     pub background_frames_excluded: usize,
     pub excluded_background_time_s: f64,
     pub unknown_focus_frames: usize,
+    pub excluded_unknown_time_s: f64,
 }
 
 /// Filters `samples` to Focused Gameplay by excluding Background and TransitionCooldown frames
-/// (and honoring an active manual `GameplaySegmentWindow` if provided), returning kept frames plus
-/// exact excluded frame counts and durations.
+/// (plus Unknown frames whenever active focus tracking is present, while keeping offline CSV fallback
+/// intact when no focus timeline exists), returning kept frames and exact excluded counts/durations.
 pub fn filter_focused_gameplay_samples(
     samples: &[FrameSample],
     timeline: Option<&FocusTimeline>,
@@ -607,6 +613,7 @@ pub fn filter_focused_gameplay_samples(
 ) -> FocusFilterResult {
     let mut out = FocusFilterResult::default();
     let use_manual = manual_window.filter(|w| w.active);
+    let has_active_tracking = timeline.is_some_and(|tl| tl.has_verified_focus_tracking());
     for s in samples {
         let dt_s = if s.frame_time_ms.is_finite() && s.frame_time_ms > 0.0 {
             s.frame_time_ms / 1000.0
@@ -665,7 +672,11 @@ pub fn filter_focused_gameplay_samples(
             }
             GameFocusState::Unknown => {
                 out.unknown_focus_frames += 1;
-                out.kept_samples.push(s.clone());
+                if has_active_tracking {
+                    out.excluded_unknown_time_s += dt_s;
+                } else {
+                    out.kept_samples.push(s.clone());
+                }
             }
         }
     }
@@ -1028,6 +1039,10 @@ pub struct FrameStatsSummary {
     pub background_frames_excluded: usize,
     #[serde(default)]
     pub excluded_background_time_s: f64,
+    #[serde(default)]
+    pub unknown_focus_frames_excluded: usize,
+    #[serde(default)]
+    pub excluded_unknown_time_s: f64,
     /// `Some(count)` ONLY when the capture source actually contains a `Dropped` column.
     pub verified_display_drop_count: Option<usize>,
     #[serde(default)]
@@ -2239,6 +2254,8 @@ pub fn summarize_frames_with_thresholds(
         excluded_transition_time_s: 0.0,
         background_frames_excluded: 0,
         excluded_background_time_s: 0.0,
+        unknown_focus_frames_excluded: 0,
+        excluded_unknown_time_s: 0.0,
         verified_display_drop_count: if has_dropped_column {
             Some(dropped_count)
         } else {
@@ -2754,9 +2771,13 @@ pub struct StreamingFrameAggregator {
     excluded_transition_time_s: f64,
     background_frames_excluded: usize,
     excluded_background_time_s: f64,
+    unknown_focus_frames_excluded: usize,
+    excluded_unknown_time_s: f64,
     trailing_frames: VecDeque<(f64, f64)>,
     bin_counts: Vec<u32>,
     bin_sums_ms: Vec<f64>,
+    cached_median_ft_ms: f64,
+    frames_since_median_refresh: u32,
     tracker: AdaptiveStutterTracker,
     spikes: Vec<FrameSpikeEvent>,
 }
@@ -2800,6 +2821,13 @@ impl StreamingFrameAggregator {
         self.background_frames_excluded += count;
         if duration_s.is_finite() && duration_s > 0.0 {
             self.excluded_background_time_s += duration_s;
+        }
+    }
+
+    pub fn record_unknown_excluded(&mut self, count: usize, duration_s: f64) {
+        self.unknown_focus_frames_excluded += count;
+        if duration_s.is_finite() && duration_s > 0.0 {
+            self.excluded_unknown_time_s += duration_s;
         }
     }
 
@@ -2907,7 +2935,15 @@ impl StreamingFrameAggregator {
 
         self.tracker.feed(sample, thresholds);
 
-        let local_med = self.percentile(0.50);
+        // Refresh P50 baseline every 64 frames after initial warmup instead of scanning all
+        // 3,801 histogram bins on every single frame (preserves spike detection accuracy).
+        if self.frame_count <= 128 || self.frames_since_median_refresh >= 64 {
+            self.cached_median_ft_ms = self.percentile(0.50);
+            self.frames_since_median_refresh = 0;
+        } else {
+            self.frames_since_median_refresh = self.frames_since_median_refresh.saturating_add(1);
+        }
+        let local_med = self.cached_median_ft_ms;
         let spike_thresh = sanitized_fixed_spike_threshold(local_med, thresholds);
         if ft >= spike_thresh {
             let ev = FrameSpikeEvent {
@@ -3006,6 +3042,8 @@ impl StreamingFrameAggregator {
                 excluded_transition_time_s: self.excluded_transition_time_s,
                 background_frames_excluded: self.background_frames_excluded,
                 excluded_background_time_s: self.excluded_background_time_s,
+                unknown_focus_frames_excluded: self.unknown_focus_frames_excluded,
+                excluded_unknown_time_s: self.excluded_unknown_time_s,
                 overall_stutter_classification: StutterClassification::InsufficientEvidence,
                 pacing_regime: FramePacingRegime::InsufficientData,
                 ..Default::default()
@@ -3124,6 +3162,8 @@ impl StreamingFrameAggregator {
             excluded_transition_time_s: self.excluded_transition_time_s,
             background_frames_excluded: self.background_frames_excluded,
             excluded_background_time_s: self.excluded_background_time_s,
+            unknown_focus_frames_excluded: self.unknown_focus_frames_excluded,
+            excluded_unknown_time_s: self.excluded_unknown_time_s,
             verified_display_drop_count: if self.has_dropped_column {
                 Some(self.verified_display_drop_count)
             } else {
@@ -6926,7 +6966,54 @@ pub enum LiveCaptureEvent {
     },
 }
 
-/// Owns a child PresentMon console process and bounded stdout CSV streaming thread.
+/// Bounded non-deadlocking event send helper for PresentMon streaming:
+/// attempts `try_send`, retries up to 100ms in 10ms slices checking `stop_flag`, and explicitly
+/// records any dropped batch/frame counts rather than blocking shutdown forever.
+pub fn send_live_capture_event_bounded(
+    tx: &crossbeam_channel::Sender<LiveCaptureEvent>,
+    ev: LiveCaptureEvent,
+    stop_flag: &AtomicBool,
+    dropped_batches: &AtomicU64,
+    dropped_frames: &AtomicU64,
+) -> bool {
+    if stop_flag.load(Ordering::Acquire) {
+        return false;
+    }
+    match tx.try_send(ev) {
+        Ok(()) => true,
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
+        Err(crossbeam_channel::TrySendError::Full(mut pending)) => {
+            for _ in 0..10 {
+                if stop_flag.load(Ordering::Acquire) {
+                    return false;
+                }
+                match tx.send_timeout(pending, std::time::Duration::from_millis(10)) {
+                    Ok(()) => return true,
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(ret)) => {
+                        pending = ret;
+                    }
+                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+                }
+            }
+            if let LiveCaptureEvent::FramesBatch { ref samples, .. } = pending {
+                dropped_frames.fetch_add(samples.len() as u64, Ordering::Relaxed);
+            }
+            let total_b = dropped_batches.fetch_add(1, Ordering::Relaxed) + 1;
+            if total_b <= 3 || total_b.is_multiple_of(50) {
+                tracing::warn!(
+                    dropped_batches = total_b,
+                    "PresentMon bounded event queue saturated; dropped batch after 100ms wait"
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Owns a child PresentMon console process, bounded stdout CSV streaming thread, and
+/// non-intrusive 100ms Win32 foreground-PID observer thread.
+type FocusSampleQueue = Arc<Mutex<VecDeque<(i64, Option<u32>)>>>;
+
 pub struct LivePresentMonCaptureHandle {
     pub provider_path: PathBuf,
     pub session_name: String,
@@ -6935,8 +7022,12 @@ pub struct LivePresentMonCaptureHandle {
     supports_session_name: bool,
     supports_terminate_existing_session: bool,
     stop_requested: Arc<AtomicBool>,
+    dropped_batches: Arc<AtomicU64>,
+    dropped_frames: Arc<AtomicU64>,
+    focus_samples: FocusSampleQueue,
     child: Option<Child>,
     worker: Option<JoinHandle<()>>,
+    focus_worker: Option<JoinHandle<()>>,
     pub rx: Receiver<LiveCaptureEvent>,
 }
 
@@ -7049,13 +7140,20 @@ impl LivePresentMonCaptureHandle {
         })?;
         let stderr = child.stderr.take();
 
-        let (tx, rx) = bounded::<LiveCaptureEvent>(64);
+        let (tx, rx) = bounded::<LiveCaptureEvent>(256);
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop_requested);
+        let dropped_batches = Arc::new(AtomicU64::new(0));
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let db_clone = Arc::clone(&dropped_batches);
+        let df_clone = Arc::clone(&dropped_frames);
+        let focus_samples = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+        let fs_clone = Arc::clone(&focus_samples);
+        let focus_stop = Arc::clone(&stop_requested);
         let target_clone = target.clone();
         let elevated = crate::windows::is_process_elevated();
 
-        let worker = std::thread::Builder::new()
+        let worker_spawn = std::thread::Builder::new()
             .name(format!("pcdx_pmon_{}", target.pid))
             .spawn(move || {
                 let stderr_handle = stderr.map(|err_pipe| {
@@ -7074,7 +7172,7 @@ impl LivePresentMonCaptureHandle {
                 let mut line_buf = String::new();
 
                 loop {
-                    if stop_flag.load(Ordering::Relaxed) {
+                    if stop_flag.load(Ordering::Acquire) {
                         break;
                     }
                     line_buf.clear();
@@ -7094,15 +7192,22 @@ impl LivePresentMonCaptureHandle {
                                     || last_flush.elapsed() >= std::time::Duration::from_millis(50))
                             {
                                 let samples = std::mem::take(&mut pending_batch);
-                                let _ = tx.send(LiveCaptureEvent::FramesBatch {
-                                    samples,
-                                    has_dropped_column: parser.has_dropped_column,
-                                    distinct_swap_chains: parser.swap_filter.distinct_count(),
-                                    secondary_swapchain_filtered: parser
-                                        .swap_filter
-                                        .secondary_frames_filtered,
-                                    batch_received_unix_ms: chrono::Utc::now().timestamp_millis(),
-                                });
+                                let _ = send_live_capture_event_bounded(
+                                    &tx,
+                                    LiveCaptureEvent::FramesBatch {
+                                        samples,
+                                        has_dropped_column: parser.has_dropped_column,
+                                        distinct_swap_chains: parser.swap_filter.distinct_count(),
+                                        secondary_swapchain_filtered: parser
+                                            .swap_filter
+                                            .secondary_frames_filtered,
+                                        batch_received_unix_ms: chrono::Utc::now()
+                                            .timestamp_millis(),
+                                    },
+                                    &stop_flag,
+                                    &db_clone,
+                                    &df_clone,
+                                );
                                 last_flush = std::time::Instant::now();
                             }
                         }
@@ -7110,14 +7215,22 @@ impl LivePresentMonCaptureHandle {
                     }
                 }
 
-                if !pending_batch.is_empty() {
-                    let _ = tx.send(LiveCaptureEvent::FramesBatch {
-                        samples: pending_batch,
-                        has_dropped_column: parser.has_dropped_column,
-                        distinct_swap_chains: parser.swap_filter.distinct_count(),
-                        secondary_swapchain_filtered: parser.swap_filter.secondary_frames_filtered,
-                        batch_received_unix_ms: chrono::Utc::now().timestamp_millis(),
-                    });
+                if !pending_batch.is_empty() && !stop_flag.load(Ordering::Acquire) {
+                    let _ = send_live_capture_event_bounded(
+                        &tx,
+                        LiveCaptureEvent::FramesBatch {
+                            samples: pending_batch,
+                            has_dropped_column: parser.has_dropped_column,
+                            distinct_swap_chains: parser.swap_filter.distinct_count(),
+                            secondary_swapchain_filtered: parser
+                                .swap_filter
+                                .secondary_frames_filtered,
+                            batch_received_unix_ms: chrono::Utc::now().timestamp_millis(),
+                        },
+                        &stop_flag,
+                        &db_clone,
+                        &df_clone,
+                    );
                 }
 
                 let stderr_tail = stderr_handle
@@ -7128,7 +7241,7 @@ impl LivePresentMonCaptureHandle {
                     &stderr_tail,
                     parser.rows_accepted,
                     parser.header_detected(),
-                    stop_flag.load(Ordering::Relaxed),
+                    stop_flag.load(Ordering::Acquire),
                     elevated,
                 );
                 let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
@@ -7136,12 +7249,49 @@ impl LivePresentMonCaptureHandle {
                     detail,
                     stderr_tail,
                 });
-            })
-            .map_err(|e| {
+            });
+
+        let worker = match worker_spawn {
+            Ok(w) => w,
+            Err(e) => {
+                stop_requested.store(true, Ordering::SeqCst);
                 let _ = child.kill();
                 let _ = child.wait();
-                (LiveCaptureState::Error, e.to_string())
-            })?;
+                return Err((LiveCaptureState::Error, e.to_string()));
+            }
+        };
+
+        let focus_worker = std::thread::Builder::new()
+            .name(format!("pcdx_focus_{}", target.pid))
+            .spawn(move || {
+                let mut last_pid: Option<Option<u32>> = None;
+                let mut last_push_at = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
+                while !focus_stop.load(Ordering::Acquire) {
+                    let cur_pid = crate::windows::query_foreground_process_id();
+                    if last_pid != Some(cur_pid)
+                        || last_push_at.elapsed() >= std::time::Duration::from_millis(500)
+                    {
+                        last_pid = Some(cur_pid);
+                        last_push_at = std::time::Instant::now();
+                        let ts_ms = chrono::Utc::now().timestamp_millis();
+                        if let Ok(mut guard) = fs_clone.lock() {
+                            if guard.len() >= 256 {
+                                guard.pop_front();
+                            }
+                            guard.push_back((ts_ms, cur_pid));
+                        }
+                    }
+                    for _ in 0..4 {
+                        if focus_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            })
+            .ok();
 
         Ok(Self {
             provider_path: provider.path.clone(),
@@ -7151,10 +7301,58 @@ impl LivePresentMonCaptureHandle {
             supports_session_name: provider.supports_session_name,
             supports_terminate_existing_session: provider.supports_terminate_existing_session,
             stop_requested,
+            dropped_batches,
+            dropped_frames,
+            focus_samples,
             child: Some(child),
             worker: Some(worker),
+            focus_worker,
             rx,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_for_test(
+        target: TrackedGameIdentity,
+        capture_start_unix_ms: i64,
+        stop_requested: Arc<AtomicBool>,
+        dropped_batches: Arc<AtomicU64>,
+        dropped_frames: Arc<AtomicU64>,
+        child: Option<Child>,
+        worker: Option<JoinHandle<()>>,
+        rx: Receiver<LiveCaptureEvent>,
+    ) -> Self {
+        Self {
+            provider_path: PathBuf::new(),
+            session_name: "PCDX_Test".to_owned(),
+            target_identity: target,
+            capture_start_unix_ms,
+            supports_session_name: false,
+            supports_terminate_existing_session: false,
+            stop_requested,
+            dropped_batches,
+            dropped_frames,
+            focus_samples: Arc::new(Mutex::new(VecDeque::new())),
+            child,
+            worker,
+            focus_worker: None,
+            rx,
+        }
+    }
+
+    pub fn dropped_event_counts(&self) -> (u64, u64) {
+        (
+            self.dropped_batches.load(Ordering::Relaxed),
+            self.dropped_frames.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn drain_focus_samples(&self) -> Vec<(i64, Option<u32>)> {
+        if let Ok(mut guard) = self.focus_samples.lock() {
+            guard.drain(..).collect()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn try_poll_exit_status(&mut self) -> Option<i32> {
@@ -7169,8 +7367,14 @@ impl LivePresentMonCaptureHandle {
         }
     }
 
-    pub fn stop(&mut self) {
-        self.stop_requested.store(true, Ordering::Relaxed);
+    /// Signals stop, drains any queued events BEFORE joining threads so saturated producers can
+    /// never deadlock on exit, terminates owned PresentMon cleanly, and returns drained events.
+    pub fn stop_and_drain(&mut self) -> Vec<LiveCaptureEvent> {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        let mut drained = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            drained.push(ev);
+        }
         let was_killed_while_running = if let Some(mut child) = self.child.take() {
             match child.try_wait() {
                 Ok(Some(_)) => false,
@@ -7183,11 +7387,18 @@ impl LivePresentMonCaptureHandle {
         } else {
             false
         };
+        if let Some(fw) = self.focus_worker.take() {
+            let _ = fw.join();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        while let Ok(ev) = self.rx.try_recv() {
+            drained.push(ev);
+        }
         // Only terminate the dedicated session name owned by PC DETECTIVE X if we killed an active capture.
         if was_killed_while_running
+            && !self.provider_path.as_os_str().is_empty()
             && self.supports_session_name
             && self.supports_terminate_existing_session
         {
@@ -7209,7 +7420,7 @@ impl LivePresentMonCaptureHandle {
             if let Ok(mut c) = cleanup.spawn() {
                 for _ in 0..10 {
                     if matches!(c.try_wait(), Ok(Some(_))) {
-                        return;
+                        return drained;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
@@ -7217,6 +7428,11 @@ impl LivePresentMonCaptureHandle {
                 let _ = c.wait();
             }
         }
+        drained
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.stop_and_drain();
     }
 }
 

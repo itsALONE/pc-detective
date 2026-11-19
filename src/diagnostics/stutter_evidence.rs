@@ -843,7 +843,23 @@ pub fn build_session_stutter_diagnosis_summary(
         let next = correlated_episodes
             .iter()
             .filter(|c| c.episode.classification.is_confirmed_gameplay_stutter())
-            .find_map(|c| c.evidence.as_ref().map(|e| e.safe_next_step.clone()))
+            .filter_map(|c| {
+                let ev = c.evidence.as_ref()?;
+                let peak = c.episode.peak_frame_time_ms.round().max(0.0) as u32;
+                if let Some(cand) = ev
+                    .ranked_candidates
+                    .iter()
+                    .find(|cand| cand.category == top_cat)
+                {
+                    return Some((cand.strength, cand.score, peak, cand.safe_next_action.clone()));
+                }
+                if ev.primary_category == top_cat {
+                    return Some((ev.primary_strength, 0u16, peak, ev.safe_next_step.clone()));
+                }
+                None
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)))
+            .map(|(_, _, _, step)| step)
             .unwrap_or_else(|| {
                 BilingualText::new(
                     "Inspect individual episodes below to compare Before/During/After telemetry deltas.",
@@ -860,6 +876,22 @@ pub fn build_session_stutter_diagnosis_summary(
             next,
         )
     } else {
+        let next = if coverage_pct >= 80.0 && hw.gpu_util_avg_pct.is_some() {
+            BilingualText::new(
+                "Synchronized CPU, GPU, and RAM telemetry stayed within normal margins across confirmed stutters (suggesting game-engine, shader, or single-thread frame spikes); inspect individual episodes below and compare in-game shader/streaming settings.",
+                "بقيت قياسات المعالج والبطاقة والذاكرة المتزامنة ضمن الحدود الطبيعية خلال النوبات المؤكدة (ما يرجّح تقطيع محرك اللعبة أو تجميع الشيدر أو عنق خيط واحد)؛ راجع النوبات الفردية أدناه وقارن إعدادات الشيدر/البث.",
+            )
+        } else if coverage_pct >= 80.0 {
+            BilingualText::new(
+                "Synchronized CPU/RAM telemetry stayed within normal margins while GPU sensors were unavailable in this capture; inspect individual episodes below or capture with GPU sensors enabled to rule out GPU bottlenecks.",
+                "بقيت قياسات المعالج والرام المتزامنة ضمن الحدود الطبيعية مع عدم توفر مستشعر البطاقة في هذا التسجيل؛ راجع النوبات الفردية أو فعّل مستشعرات البطاقة لاستبعاد عنق GPU.",
+            )
+        } else {
+            BilingualText::new(
+                "Telemetry inside some stutter windows was missing or unaligned; inspect matched episodes below or keep capture running continuously during active gameplay.",
+                "كانت بعض القياسات المتزامنة مفقودة أو غير محاذية؛ راجع النوبات المطابقة أدناه أو واصل التسجيل باستمرار أثناء اللعب الفعلي.",
+            )
+        };
         (
             DiagnosticCandidateCategory::UnknownUndetermined,
             EvidenceStrength::Insufficient,
@@ -870,10 +902,7 @@ pub fn build_session_stutter_diagnosis_summary(
                 format!("{confirmed_count} نوبة تقطيع: {UNDETERMINED_ANOMALY_AR}"),
             ),
             BilingualText::new("Verified frame-time anomaly", "شذوذ زمن إطار موثق"),
-            BilingualText::new(
-                "Telemetry inside stutter windows was missing, unaligned, or within normal hardware margins. Ensure Safe Mode telemetry constraints are understood and re-capture an active match.",
-                "القياسات المتزامنة كانت مفقودة أو غير محاذية أو ضمن الحدود الطبيعية. أعد القياس أثناء اللعب الفعلي وراجع قيود الوضع الآمن.",
-            ),
+            next,
         )
     };
 
@@ -1949,6 +1978,30 @@ fn build_undetermined_candidate(
             "الأدلة المتاحة غير كافية لربط الحدث بضغط عتادي.",
         )
     };
+    let safe_mode_or_unaligned = matches!(
+        freshness,
+        TelemetryFreshness::Unavailable | TelemetryFreshness::StaleNearestFallback { .. }
+    ) || missing.iter().any(|m| {
+        m.en.contains("Safe Mode")
+            || m.en.contains("GPU utilization/clock telemetry unavailable")
+            || m.en.contains("timestamps")
+    });
+    let safe_next_action = if safe_mode_or_unaligned {
+        BilingualText::new(
+            "Check whether GPU/memory sensors were hidden or PresentMon timestamps were unaligned; capture a clean active gameplay run.",
+            "تحقق مما إذا كانت بعض قياسات البطاقة/الذاكرة محجوبة أو غير متوائمة زمنياً، وسجّل جلسة لعب نشطة.",
+        )
+    } else if !is_anomaly_confirmed {
+        BilingualText::new(
+            "Observed hardware sensors remained within normal bounds; no hardware remediation indicated.",
+            "بقيت قياسات العتاد المرصودة ضمن الحدود الطبيعية؛ لا يوجد إجراء عتادي مطلوب.",
+        )
+    } else {
+        BilingualText::new(
+            "Hardware sensors stayed within normal margins during this spike (possible game-engine, shader, or single-thread hitch); compare in-game shader/streaming settings or OS events.",
+            "بقيت قراءات العتاد ضمن الحدود الطبيعية أثناء هذه القفزة (احتمال تقطيع محرك لعبة أو تجميع شيدر أو خيط واحد)؛ قارن إعدادات الشيدر/البث داخل اللعبة أو أحداث النظام.",
+        )
+    };
     DiagnosticCandidate {
         category: DiagnosticCandidateCategory::UnknownUndetermined,
         strength: if os_events.is_empty() {
@@ -1975,10 +2028,7 @@ fn build_undetermined_candidate(
         contradictory_or_absent: missing.to_vec(),
         before_during_after_notes: Vec::new(),
         explanation,
-        safe_next_action: BilingualText::new(
-            "Check if Safe Mode hid GPU/memory sensors or if PresentMon timestamps were unaligned; capture a longer in-match run cleanly.",
-            "تحقق مما إذا كان الوضع الآمن حجب قراءات GPU/الذاكرة أو كانت التوقيتات غير متوائمة، وسجّل جلسة لعب أطول.",
-        ),
+        safe_next_action,
         score: 0,
     }
 }
