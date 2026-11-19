@@ -6000,12 +6000,8 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                     ),
                     accent,
                 );
-                rtl::pill(
-                    ui,
-                    lang,
-                    evidence_tone_to_severity(summary.dominant_evidence_strength.tone()),
-                    summary.dominant_evidence_strength.label(lang),
-                );
+                let (badge_tone, badge_label) = summary.header_badge(lang);
+                rtl::pill(ui, lang, evidence_tone_to_severity(badge_tone), badge_label);
                 let cov_pill = if lang == Language::Arabic {
                     format!("تغطية القياس: {:.0}%", summary.telemetry_coverage_pct)
                 } else {

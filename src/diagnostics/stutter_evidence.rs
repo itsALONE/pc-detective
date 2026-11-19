@@ -352,6 +352,29 @@ pub struct SessionStutterDiagnosisSummary {
     pub evidence_status_phrase: BilingualText,
 }
 
+impl SessionStutterDiagnosisSummary {
+    /// Returns the status badge tone and text for the Stutter Diagnosis Summary header,
+    /// guaranteeing that a zero-stutter session never displays a misleading "Strong correlation"
+    /// warning badge.
+    pub fn header_badge(&self, lang: Language) -> (EvidenceTone, &str) {
+        if self.confirmed_anomaly_count == 0 {
+            if self.evidence_status_phrase.en == "Insufficient evidence" {
+                (
+                    EvidenceTone::Neutral,
+                    self.evidence_status_phrase.text(lang),
+                )
+            } else {
+                (EvidenceTone::Ok, self.evidence_status_phrase.text(lang))
+            }
+        } else {
+            (
+                self.dominant_evidence_strength.tone(),
+                self.dominant_evidence_strength.label(lang),
+            )
+        }
+    }
+}
+
 /// Evaluates an individual clustered PresentMon episode with synchronized
 /// Before / During / After hardware slices and nearby Windows fault events.
 #[allow(clippy::too_many_arguments)]
@@ -740,7 +763,7 @@ pub fn build_session_stutter_diagnosis_summary(
         {
             (
                 DiagnosticCandidateCategory::FocusMenuLoadingOrFrameCap,
-                EvidenceStrength::Strong,
+                EvidenceStrength::Insufficient,
                 false,
                 Vec::new(),
                 BilingualText::new(
@@ -764,7 +787,7 @@ pub fn build_session_stutter_diagnosis_summary(
                 .unwrap_or("");
             (
                 DiagnosticCandidateCategory::UnknownUndetermined,
-                EvidenceStrength::Strong,
+                EvidenceStrength::Insufficient,
                 false,
                 Vec::new(),
                 BilingualText::new(

@@ -10,9 +10,19 @@ const BLACKBOX_RECOVERY_TABLE: TableDefinition<i64, &[u8]> =
 
 const TELEMETRY_TABLE: TableDefinition<i64, &[u8]> = TableDefinition::new("telemetry_history_v3");
 
-/// Hard row ceiling for persisted `telemetry_history_v3` (~2 hours at 2s intervals, 6x the
-/// maximum `load_recent_frames(600)` scan window) to prevent multi-hundred-MB `.redb` bloat.
+/// Hard row ceiling for persisted `telemetry_history_v3` (~2,400 sparse historical frames at
+/// 45s+ spacing + 1,200 recent 2-second frames = >30 hours spanning 6h/24h Timeline views while
+/// preventing multi-hundred-MB `.redb` bloat).
 pub const MAX_TELEMETRY_DB_ROWS: usize = 3_600;
+
+/// Recent high-resolution window preserved at raw 2-second sampling (~40 minutes, 2x the
+/// 600-frame Deep Scan / Freeze Detective lookback window).
+pub const RECENT_FULL_RES_DB_ROWS: usize = 1_200;
+
+/// Minimum spacing (45 seconds) applied when thinning historical rows older than
+/// `RECENT_FULL_RES_DB_ROWS`, allowing the remaining 2,400 row budget under
+/// `MAX_TELEMETRY_DB_ROWS` (3,600) to span >30 hours for 6-hour and 24-hour System Timeline views.
+pub const HISTORICAL_MIN_SPACING_MS: i64 = 45_000;
 
 pub struct TelemetryStore {
     db: Database,
@@ -114,8 +124,13 @@ impl TelemetryStore {
         retention_hours: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let clamped_hours = retention_hours.clamp(1, 720);
-        let cutoff_ms =
-            chrono::Utc::now().timestamp_millis() - (clamped_hours as i64 * 3600 * 1000);
+        let reference_now_ms = frames
+            .iter()
+            .map(|f| f.timestamp_unix_ms)
+            .max()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
+            .max(chrono::Utc::now().timestamp_millis());
+        let cutoff_ms = reference_now_ms - (clamped_hours as i64 * 3600 * 1000);
 
         let write_txn = self.db.begin_write()?;
         {
@@ -145,22 +160,90 @@ impl TelemetryStore {
                 let _ = table.remove(k);
             }
 
-            // Incremental row ceiling enforcement so `telemetry.redb` stays compact even if the
-            // user configures multi-week retention windows without truncating recent history.
+            // Two-tier incremental ceiling enforcement (`<= 256` removals per batch):
+            // 1) Preserve the newest `RECENT_FULL_RES_DB_ROWS` (1,200 = ~40m) at raw 2s cadence.
+            // 2) Thin older rows toward >= `HISTORICAL_MIN_SPACING_MS` (45s) so up to 2,400
+            //    historical anchors span >30h for 6-hour and 24-hour System Timeline views.
+            // 3) Fall back to oldest-first removal only if >30h of sparse rows still exceed cap.
             let current_len = table.len()? as usize;
             if current_len > MAX_TELEMETRY_DB_ROWS {
-                let drop_count = (current_len - MAX_TELEMETRY_DB_ROWS).min(256);
-                let mut oldest_keys = Vec::with_capacity(drop_count);
-                for (k, _) in table.iter()?.take(drop_count).flatten() {
-                    oldest_keys.push(k.value());
+                let target_drop = (current_len - MAX_TELEMETRY_DB_ROWS).min(256);
+                let older_bound = current_len.saturating_sub(RECENT_FULL_RES_DB_ROWS);
+                let mut keys_to_remove = Vec::with_capacity(target_drop);
+                let mut last_kept_ts: Option<i64> = None;
+
+                for (k, _) in table.iter()?.take(older_bound).flatten() {
+                    let ts = k.value();
+                    if let Some(prev_ts) = last_kept_ts {
+                        if ts.saturating_sub(prev_ts) < HISTORICAL_MIN_SPACING_MS {
+                            keys_to_remove.push(ts);
+                            if keys_to_remove.len() >= target_drop {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    last_kept_ts = Some(ts);
                 }
-                for k in oldest_keys {
+
+                if keys_to_remove.len() < target_drop {
+                    for (k, _) in table.iter()?.flatten() {
+                        let ts = k.value();
+                        if !keys_to_remove.contains(&ts) {
+                            keys_to_remove.push(ts);
+                            if keys_to_remove.len() >= target_drop {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                for k in keys_to_remove {
                     let _ = table.remove(k);
                 }
             }
         }
         write_txn.commit()?;
         Ok(())
+    }
+
+    /// Loads persisted telemetry frames within `window_secs` of the latest persisted timestamp
+    /// (or all persisted frames up to `MAX_TELEMETRY_DB_ROWS` when `window_secs` is `None`),
+    /// ordered oldest-to-newest for 1-hour, 6-hour, and 24-hour System Timeline views.
+    pub fn load_timeline_frames(&self, window_secs: Option<u64>) -> Vec<TelemetryFrame> {
+        let Ok(read_txn) = self.db.begin_read() else {
+            return Vec::new();
+        };
+        let Ok(table) = read_txn.open_table(TELEMETRY_TABLE) else {
+            return Vec::new();
+        };
+        let latest_ts = table
+            .iter()
+            .ok()
+            .and_then(|mut it| it.next_back())
+            .and_then(|r| r.ok())
+            .map(|(k, _)| k.value());
+        let Some(max_ts) = latest_ts else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(secs) = window_secs {
+            let cutoff_ms = max_ts.saturating_sub((secs as i64).saturating_mul(1_000));
+            if let Ok(iter) = table.range(cutoff_ms..) {
+                for (_, val) in iter.take(MAX_TELEMETRY_DB_ROWS).flatten() {
+                    if let Ok(frame) = bincode::deserialize::<TelemetryFrame>(val.value()) {
+                        out.push(frame);
+                    }
+                }
+            }
+        } else if let Ok(iter) = table.iter() {
+            for (_, val) in iter.take(MAX_TELEMETRY_DB_ROWS).flatten() {
+                if let Ok(frame) = bincode::deserialize::<TelemetryFrame>(val.value()) {
+                    out.push(frame);
+                }
+            }
+        }
+        out
     }
 
     /// Loads up to `limit` most recent persisted frames (used by Freeze Detective after reboot)

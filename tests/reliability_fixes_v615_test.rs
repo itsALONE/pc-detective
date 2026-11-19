@@ -18,8 +18,8 @@ use pc_detective_x::diagnostics::game_perf::{
     StutterCauseCandidate,
 };
 use pc_detective_x::diagnostics::stutter_evidence::{
-    build_session_stutter_diagnosis_summary, evaluate_spike_forensics, HonestSpikeSeverity,
-    SpikeEvidenceCategory,
+    build_session_stutter_diagnosis_summary, evaluate_spike_forensics, EvidenceStrength,
+    EvidenceTone, HonestSpikeSeverity, SpikeEvidenceCategory,
 };
 use pc_detective_x::diagnostics::{DiagnosticFinding, EvidenceStatus};
 use pc_detective_x::settings::{
@@ -31,7 +31,7 @@ use pc_detective_x::storage::game_sessions::{
     CleanupTrigger, ComparisonScopeMode, GameSessionStore, RetentionPolicy, SavedDataOrigin,
     SavedGameSessionRecord, SavedSessionStatus, GAME_SESSION_SCHEMA_VERSION,
 };
-use pc_detective_x::storage::{TelemetryStore, MAX_TELEMETRY_DB_ROWS};
+use pc_detective_x::storage::{TelemetryStore, MAX_TELEMETRY_DB_ROWS, RECENT_FULL_RES_DB_ROWS};
 use pc_detective_x::ui::i18n::{shape_arabic_for_egui, wrap_and_shape_arabic_with_measurer};
 use pc_detective_x::ui::screens_game::{GameSubPage, SpikeFilterMode, SpikeSortField};
 use pc_detective_x::ui::spike_explorer::filter_and_sort_spike_rows;
@@ -998,9 +998,20 @@ fn v6152_zero_focused_duration_with_background_spikes_never_claims_gameplay_stut
     );
 
     // 3. Stutter Diagnosis Summary must not surface background spikes under Confirmed Anomalies
+    //    or display a misleading "Strong correlation" amber warning badge when stutters == 0.
     let stutter_sum = build_session_stutter_diagnosis_summary(&full_sum, &corr_eps, &hw_agg, false);
     assert_eq!(stutter_sum.confirmed_anomaly_count, 0);
     assert_eq!(stutter_sum.isolated_spike_count, 0);
+    assert_ne!(
+        stutter_sum.dominant_evidence_strength,
+        EvidenceStrength::Strong
+    );
+    let (badge_tone_en, badge_en) = stutter_sum.header_badge(Language::English);
+    let (badge_tone_ar, badge_ar) = stutter_sum.header_badge(Language::Arabic);
+    assert_eq!(badge_tone_en, EvidenceTone::Ok);
+    assert_eq!(badge_tone_ar, EvidenceTone::Ok);
+    assert_ne!(badge_en, "Strong correlation");
+    assert_ne!(badge_ar, "ارتباط قوي");
 
     // 4. Spike Explorer & Spike Forensics Inspector must classify background spikes as Informational & non-SSD fault
     let rows = filter_and_sort_spike_rows(
@@ -1335,4 +1346,242 @@ fn v6152_packaging_script_rejects_stale_or_incomplete_binaries_and_verifies_hash
         .join("PresentMon-2.6.0-x64.exe")
         .is_file());
     assert!(out_ok.join("RELEASE_MANIFEST.json").is_file());
+}
+
+#[test]
+fn v6153_two_tier_redb_pruning_preserves_6h_and_24h_timeline_and_blocks_startup_stale_phantom_session(
+) {
+    let _iso = IsolatedDataDirGuard::new("audit_v6153");
+    let dir = TempTestDir::new("redb_22k_24h");
+    let db_path = dir.path().join("telemetry.redb");
+    let store = TelemetryStore::open(&db_path).expect("open temp telemetry.redb");
+
+    // 1. Seed a legacy-scale 22,021-row database spanning 24 hours (~3.92s average interval,
+    //    including full-density 2s recent samples over the last 40 minutes) and verify
+    //    incremental bounded pruning converges cleanly to <= 3,600 rows while preserving
+    //    6-hour, 24-hour, and recent 600-frame windows.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let total_legacy = 22_021_usize;
+    let recent_window_rows = RECENT_FULL_RES_DB_ROWS; // 1,200 @ 2s = 2,400s (40 mins)
+    let older_rows = total_legacy - recent_window_rows; // 20,821 spanning previous 23h 20m (~4.03s step)
+    let start_24h_ms = now_ms - 86_400_000;
+    let older_span_ms = 86_400_000 - (recent_window_rows as i64 * 2_000);
+
+    let mut legacy_seed = Vec::with_capacity(total_legacy);
+    for i in 0..older_rows {
+        let ts = start_24h_ms + ((i as i64 * older_span_ms) / older_rows as i64);
+        let mut f = make_sample_telemetry(ts, 12_000, 32_768);
+        f.top_processes.clear(); // lean synthetic row to keep unit test fast
+        legacy_seed.push(f);
+    }
+    let recent_start_ms = now_ms - (recent_window_rows as i64 * 2_000);
+    for i in 0..recent_window_rows {
+        let ts = recent_start_ms + (i as i64 * 2_000);
+        let mut f = make_sample_telemetry(ts, 12_000, 32_768);
+        f.top_processes.clear();
+        legacy_seed.push(f);
+    }
+
+    // Seed in 2 large batches -> >21,500 persisted rows before incremental loop begins.
+    store
+        .append_batch(&legacy_seed[..11_011], 72)
+        .expect("seed batch 1");
+    store
+        .append_batch(&legacy_seed[11_011..], 72)
+        .expect("seed batch 2");
+
+    let (_, rows_before) = store.health_stats();
+    assert!(
+        rows_before > 20_000,
+        "Expected >20,000 legacy seeded rows, got {rows_before}"
+    );
+
+    // Simulate regular 15-second live flushes of 7 new frames each and verify bounded progress
+    let mut prev_rows = rows_before;
+    let mut step_ts = now_ms + 2_000;
+    for _tick in 0..85 {
+        let mut live_batch = Vec::with_capacity(7);
+        for _ in 0..7 {
+            let mut f = make_sample_telemetry(step_ts, 12_000, 32_768);
+            f.top_processes.clear();
+            live_batch.push(f);
+            step_ts += 2_000;
+        }
+        store
+            .append_batch(&live_batch, 72)
+            .expect("incremental batch append");
+        let (_, cur_rows) = store.health_stats();
+        if prev_rows > MAX_TELEMETRY_DB_ROWS {
+            let net_drop = (prev_rows + 7).saturating_sub(cur_rows);
+            assert!(
+                net_drop <= 256,
+                "Per-batch pruning must never exceed 256 rows (dropped {net_drop})"
+            );
+        }
+        prev_rows = cur_rows;
+        if cur_rows <= MAX_TELEMETRY_DB_ROWS {
+            break;
+        }
+    }
+
+    let (_, final_rows) = store.health_stats();
+    assert!(
+        final_rows <= MAX_TELEMETRY_DB_ROWS,
+        "Database did not converge to <= {MAX_TELEMETRY_DB_ROWS} rows (got {final_rows})"
+    );
+
+    let recent_600 = store.load_recent_frames(600);
+    assert_eq!(recent_600.len(), 600);
+
+    let win_6h = store.load_timeline_frames(Some(21_600));
+    assert!(!win_6h.is_empty());
+    let span_6h_s = (win_6h.last().unwrap().timestamp_unix_ms
+        - win_6h.first().unwrap().timestamp_unix_ms)
+        / 1000;
+    assert!(
+        span_6h_s >= 21_000,
+        "6-hour System Timeline must preserve >=21,000s span after pruning, got {span_6h_s}s ({} frames)",
+        win_6h.len()
+    );
+
+    let win_24h = store.load_timeline_frames(Some(86_400));
+    assert!(!win_24h.is_empty());
+    let span_24h_s = (win_24h.last().unwrap().timestamp_unix_ms
+        - win_24h.first().unwrap().timestamp_unix_ms)
+        / 1000;
+    assert!(
+        span_24h_s >= 84_600,
+        "24-hour System Timeline must preserve >=84,600s span after pruning, got {span_24h_s}s ({} frames)",
+        win_24h.len()
+    );
+
+    // 2. Smooth 0-stutter foreground session summary must NEVER emit a "Strong correlation" badge
+    let smooth_samples: Vec<FrameSample> = (0..120)
+        .map(|i| FrameSample {
+            time_s: i as f64 * (1.0 / 120.0),
+            frame_time_ms: 8.33,
+            fps: 120.0,
+            display_latency_ms: None,
+            gpu_active_ms: None,
+            dropped: Some(false),
+            application: "ROB RUN.exe".to_owned(),
+            process_id: Some(23624),
+            swap_chain_address: None,
+            present_mode: None,
+            displayed_time_ms: None,
+            focus_state: GameFocusState::Foreground,
+        })
+        .collect();
+    let smooth_sum =
+        summarize_frames_with_thresholds(&smooth_samples, true, FrameSpikeThresholds::default());
+    let smooth_hw = GameTelemetryAggregates::from_telemetry_frames(&recent_600[..10]);
+    let smooth_diag = build_session_stutter_diagnosis_summary(&smooth_sum, &[], &smooth_hw, false);
+    assert_eq!(smooth_diag.confirmed_anomaly_count, 0);
+    assert_ne!(
+        smooth_diag.dominant_evidence_strength,
+        EvidenceStrength::Strong
+    );
+    let (smooth_tone_en, smooth_badge_en) = smooth_diag.header_badge(Language::English);
+    let (smooth_tone_ar, smooth_badge_ar) = smooth_diag.header_badge(Language::Arabic);
+    assert_eq!(smooth_tone_en, EvidenceTone::Ok);
+    assert_eq!(smooth_tone_ar, EvidenceTone::Ok);
+    assert_eq!(smooth_badge_en, "Normal & steady frame pacing");
+    assert_eq!(smooth_badge_ar, "انتظام سليم ومستقر");
+
+    // 3. Startup phantom-session guard + natural exit lifecycle:
+    //    Historical DB frames seeded into `app.history` listing `ROB RUN.exe` MUST NOT trigger a
+    //    0-FPS Smart Auto Capture session when `events_rx` fires before the first live frame.
+    let app_dir = TempTestDir::new("startup_phantom_guard");
+    let app_store = Arc::new(
+        TelemetryStore::open(&app_dir.path().join("telemetry.redb")).expect("open app redb"),
+    );
+    let mut stale_frame = make_sample_telemetry(now_ms - 18_000_000, 12_000, 32_768);
+    let rob_proc = ProcessTelemetry {
+        pid: 23624,
+        name: "ROB RUN.exe".to_owned(),
+        start_time_secs: 1_794_995_220,
+        exe_path: r"C:\Program Files (x86)\Steam\steamapps\common\Rob Run\ROB RUN.exe".to_owned(),
+        cpu_pct: 18.0,
+        working_set_mb: 3400,
+        private_bytes_mb: SourcedMetric::available(3400, "test"),
+        disk_read_kbps: 0,
+        disk_write_kbps: 0,
+        growth_rate_mb_per_min: 0.0,
+        r_squared: 0.0,
+        sample_count: 10,
+        observation_duration_mins: 1.0,
+        leak_assessment: ProcessLeakAssessment::Stable,
+    };
+    stale_frame.top_processes = vec![rob_proc.clone()];
+
+    let settings = AppSettings {
+        language: Language::English,
+        view_mode: UiViewMode::Simple,
+        presentmon_live_capture_enabled: true,
+        smart_auto_capture_enabled: true,
+        smart_auto_save_lightweight_normal: true,
+        ..Default::default()
+    };
+    let (mut app, frame_tx, events_tx) = PcDetectiveApp::new_headless_with_channels_for_test(
+        app_store,
+        settings,
+        vec![stale_frame],
+        Vec::new(),
+        None,
+        ScreenTab::GamePerformanceDetective,
+    );
+    let ctx = egui::Context::default();
+    configure_workstation_theme_and_fonts(&ctx);
+
+    // Send startup events BEFORE any live telemetry frame (`live_samples_received == 0`)
+    events_tx.send(Vec::new()).expect("send startup events");
+    let _ = ctx.run(Default::default(), |c| app.render_ui_frame_for_test(c));
+    assert!(
+        app.game_detective_mut_for_test().active_session.is_none(),
+        "Startup events before live telemetry must NEVER create a phantom Smart Auto session from stale DB history"
+    );
+
+    // Now send live telemetry without ROB RUN (confirms clean idle), then with ROB RUN, then natural exit
+    let mut idle_live = make_sample_telemetry(now_ms, 10_000, 32_768);
+    idle_live.top_processes.clear();
+    frame_tx.send(idle_live).expect("send idle live frame");
+    let _ = ctx.run(Default::default(), |c| app.render_ui_frame_for_test(c));
+    assert!(app.game_detective_mut_for_test().active_session.is_none());
+
+    let mut live_with_game = make_sample_telemetry(now_ms + 2_000, 12_000, 32_768);
+    live_with_game.top_processes = vec![rob_proc];
+    app.game_detective_mut_for_test().demo_foreground_focused = Some(true);
+    frame_tx.send(live_with_game).expect("send game live frame");
+    let _ = ctx.run(Default::default(), |c| app.render_ui_frame_for_test(c));
+    assert!(
+        app.game_detective_mut_for_test()
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.is_active
+                && s.identity.name == "ROB RUN.exe"
+                && s.identity.pid == 23624),
+        "Live frame containing active ROB RUN.exe must attach Smart Auto session cleanly"
+    );
+
+    // Simulate natural game exit (2 consecutive polls without ROB RUN.exe)
+    for step in 1..=2_i64 {
+        let mut exited_live = make_sample_telemetry(now_ms + 2_000 + step * 5_000, 10_000, 32_768);
+        exited_live.top_processes.clear();
+        frame_tx
+            .send(exited_live)
+            .expect("send post-exit live frame");
+        let _ = ctx.run(Default::default(), |c| app.render_ui_frame_for_test(c));
+    }
+    let finalized_sess = app
+        .game_detective_mut_for_test()
+        .active_session
+        .as_ref()
+        .expect("session preserved after natural exit");
+    assert!(!finalized_sess.is_active);
+    assert!(finalized_sess.observed_process_exit);
+    assert!(finalized_sess.ended_at_unix_ms.is_some());
+    assert!(
+        !app.session_store_for_test().list_summaries().is_empty(),
+        "Natural game exit must preserve the completed session in GameSessionStore"
+    );
 }

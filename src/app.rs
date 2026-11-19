@@ -186,6 +186,12 @@ pub struct PcDetectiveApp {
         LiveCaptureState,
         StartupSelfCheckReport,
     )>,
+    cached_timeline_frames: Option<(
+        std::time::Instant,
+        HistTimeRange,
+        usize,
+        Vec<TelemetryFrame>,
+    )>,
 }
 
 fn parse_cli_or_env_tab() -> Option<ScreenTab> {
@@ -397,6 +403,7 @@ impl PcDetectiveApp {
             last_periodic_retention_ms: now_init_ms,
             disk_latency_history: VecDeque::with_capacity(900),
             cached_self_check: None,
+            cached_timeline_frames: None,
         };
         app.apply_tab15_demo_mode_if_requested();
         app.apply_v610_demo_session_history_if_requested();
@@ -1362,6 +1369,7 @@ impl PcDetectiveApp {
             last_periodic_retention_ms: now_init_ms,
             disk_latency_history: VecDeque::with_capacity(900),
             cached_self_check: None,
+            cached_timeline_frames: None,
         };
         (app, frame_tx, events_tx)
     }
@@ -1502,7 +1510,11 @@ impl PcDetectiveApp {
             .map(|f| f.timestamp_unix_ms)
             .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
 
-        if updated || self.game_detective.live_capture_handle.is_some() {
+        // Never trigger Smart Auto Attach on startup stale DB history frames before the first
+        // live telemetry sample arrives from the collector worker.
+        if (updated || self.game_detective.live_capture_handle.is_some())
+            && self.live_samples_received > 0
+        {
             let latest_procs = self
                 .history
                 .back()
@@ -6974,24 +6986,69 @@ impl PcDetectiveApp {
     // ------------------------------------------------------------------------
     // TAB 11: HISTORICAL TIMELINE (Priority 2: Separate, Aligned, Linked Plots)
     // ------------------------------------------------------------------------
+    fn refresh_timeline_cache_if_needed(&mut self, hist_secs: Option<u64>) -> (usize, usize) {
+        let max_gap_secs = if self.hist_range == HistTimeRange::FifteenMinutes {
+            15.0
+        } else {
+            120.0
+        };
+        let needs_rebuild = match &self.cached_timeline_frames {
+            Some((ts, cached_range, cached_live, cached_frames)) => {
+                *cached_range != self.hist_range
+                    || ts.elapsed() >= Duration::from_secs(5)
+                    || *cached_live != self.live_samples_received
+                    || (cached_frames.is_empty() && !self.history.is_empty())
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let mut merged = self.store.load_timeline_frames(hist_secs);
+            let last_db_ts = merged.last().map(|f| f.timestamp_unix_ms);
+            for f in &self.history {
+                if last_db_ts.is_none_or(|ts| f.timestamp_unix_ms > ts) {
+                    merged.push(f.clone());
+                }
+            }
+            merged.sort_by_key(|f| f.timestamp_unix_ms);
+            merged.dedup_by_key(|f| f.timestamp_unix_ms);
+            let visible = filter_frames_by_window(&merged, hist_secs);
+            let visible_count = visible.len();
+            let gap_count = detect_time_gaps(visible, max_gap_secs).len();
+            self.cached_timeline_frames = Some((
+                std::time::Instant::now(),
+                self.hist_range,
+                self.live_samples_received,
+                merged,
+            ));
+            return (visible_count, gap_count);
+        }
+        let frames = self
+            .cached_timeline_frames
+            .as_ref()
+            .map(|(_, _, _, f)| f.as_slice())
+            .unwrap_or(&[]);
+        let visible = filter_frames_by_window(frames, hist_secs);
+        (visible.len(), detect_time_gaps(visible, max_gap_secs).len())
+    }
+
     fn render_historical_timeline(&mut self, ui: &mut Ui) {
         let lang = self.settings.language;
         self.render_tab_v65_header_and_guide(ui, ScreenTab::HistoricalTimeline);
 
-        let hist_secs = match self.hist_range {
-            HistTimeRange::FifteenMinutes => Some(900),
-            HistTimeRange::OneHour => Some(3600),
-            HistTimeRange::SixHours => Some(21600),
-            HistTimeRange::TwentyFourHours => Some(86400),
-            HistTimeRange::All => None,
+        let range_to_secs = |range: HistTimeRange| -> Option<u64> {
+            match range {
+                HistTimeRange::FifteenMinutes => Some(900),
+                HistTimeRange::OneHour => Some(3600),
+                HistTimeRange::SixHours => Some(21600),
+                HistTimeRange::TwentyFourHours => Some(86400),
+                HistTimeRange::All => None,
+            }
         };
 
-        let history_len = self.history.len();
+        let mut hist_secs = range_to_secs(self.hist_range);
         let db_size_kb = self.store.file_size_kb();
-        let slice = self.history.make_contiguous();
-        let visible_frames = filter_frames_by_window(slice, hist_secs);
-        let max_gap_secs = 15.0; // 15 seconds threshold for historical gaps
-        let recording_gaps = detect_time_gaps(visible_frames, max_gap_secs);
+        let (history_len, gap_count) = self.refresh_timeline_cache_if_needed(hist_secs);
+        let prev_range = self.hist_range;
 
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
@@ -7079,21 +7136,35 @@ impl PcDetectiveApp {
                         &mut self.hist_show_storage,
                         tr_logical(lang, "Storage MB/s", "التخزين MB/s"),
                     );
-                    if !recording_gaps.is_empty() {
+                    if gap_count > 0 {
                         rtl::pill(
                             ui,
                             lang,
                             SeverityTone::Warn,
-                            &format!(
-                                "{}: {}",
-                                TextKey::LiveRecordingGap.logical(lang),
-                                recording_gaps.len()
-                            ),
+                            &format!("{}: {}", TextKey::LiveRecordingGap.logical(lang), gap_count),
                         );
                     }
                 });
             });
         });
+
+        if self.hist_range != prev_range {
+            hist_secs = range_to_secs(self.hist_range);
+            let _ = self.refresh_timeline_cache_if_needed(hist_secs);
+        }
+
+        let max_gap_secs = if self.hist_range == HistTimeRange::FifteenMinutes {
+            15.0
+        } else {
+            120.0
+        };
+        let slice = self
+            .cached_timeline_frames
+            .as_ref()
+            .map(|(_, _, _, f)| f.as_slice())
+            .unwrap_or(&[]);
+        let visible_frames = filter_frames_by_window(slice, hist_secs);
+        let recording_gaps = detect_time_gaps(visible_frames, max_gap_secs);
 
         if visible_frames.is_empty() {
             section_spacer(ui);
