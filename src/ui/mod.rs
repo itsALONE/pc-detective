@@ -1,4 +1,5 @@
 pub mod charts;
+pub mod dashboard;
 pub mod i18n;
 pub mod locale_catalog;
 pub mod rtl;

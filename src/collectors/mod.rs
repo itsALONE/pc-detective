@@ -1,6 +1,7 @@
 use crate::settings::AppSettings;
 use crate::storage::TelemetryStore;
 use crate::windows::disk_latency::DiskLatencySample;
+use crate::windows::network::{NetworkTelemetrySample, WindowsNetworkSampler};
 use crate::windows::{
     is_process_elevated, query_motherboard_and_bios, query_private_bytes,
     query_recent_windows_events_with_meta, query_windows_memory_details, HardwareInventory,
@@ -272,6 +273,7 @@ pub struct TelemetryFrame {
     pub self_overhead: SelfResourceMetrics,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum CollectorCommand {
     UpdateSettings(AppSettings),
     TrackGameProcess(Option<TrackedGameIdentity>),
@@ -283,6 +285,7 @@ pub enum CollectorCommand {
 pub struct CollectorChannels {
     pub frame_rx: Receiver<TelemetryFrame>,
     pub disk_latency_rx: Receiver<DiskLatencySample>,
+    pub network_rx: Receiver<NetworkTelemetrySample>,
     pub events_rx: Receiver<Vec<WindowsSystemEvent>>,
     pub event_meta_rx: Receiver<WindowsEventQueryMetadata>,
     pub inventory_rx: Receiver<HardwareInventory>,
@@ -404,6 +407,7 @@ pub fn spawn_collector_worker(
 ) -> CollectorChannels {
     let (frame_tx, frame_rx) = crossbeam_channel::bounded::<TelemetryFrame>(64);
     let (disk_latency_tx, disk_latency_rx) = crossbeam_channel::bounded::<DiskLatencySample>(128);
+    let (network_tx, network_rx) = crossbeam_channel::bounded::<NetworkTelemetrySample>(32);
     let (events_tx, events_rx) = crossbeam_channel::bounded::<Vec<WindowsSystemEvent>>(2);
     let (event_meta_tx, event_meta_rx) = crossbeam_channel::bounded::<WindowsEventQueryMetadata>(2);
     let (inv_tx, inventory_rx) = crossbeam_channel::bounded::<HardwareInventory>(2);
@@ -421,6 +425,10 @@ pub fn spawn_collector_worker(
             let self_pid = Pid::from_u32(std::process::id());
             let mut self_cpu_meter = crate::windows::SelfCpuMeter::new();
             let mut disk_latency_sampler = crate::windows::disk_latency::DiskResponsePdhSampler::new();
+            let mut network_sampler = WindowsNetworkSampler::new();
+            // Prime passive OS interface counter baseline once at startup (read-only GetIfTable2, zero traffic).
+            let initial_net = network_sampler.sample(chrono::Utc::now().timestamp_millis());
+            let _ = network_tx.try_send(initial_net);
 
             let mut settings = initial_settings;
             let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -462,6 +470,7 @@ pub fn spawn_collector_worker(
             let mut last_temp_poll = Instant::now() - Duration::from_secs(60);
             let mut last_disk_proc_poll = Instant::now() - Duration::from_secs(60);
             let mut last_disk_latency_poll = Instant::now() - Duration::from_secs(60);
+            let mut last_network_poll = Instant::now() - Duration::from_secs(60);
             let mut last_db_flush = Instant::now();
             let mut cached_cpu_temp = SourcedMetric::unavailable(
                 SensorAvailability::UnsupportedByHardware,
@@ -764,6 +773,17 @@ pub fn spawn_collector_worker(
                     last_disk_latency_poll = Instant::now();
                 }
 
+                // Passive read-only Windows interface throughput poll (1-2s cadence in Balanced/Deep, 5s in Eco).
+                // Works even in Safe Mode: pure local GetIfTable2 kernel read, zero sockets, zero outbound traffic.
+                let net_interval = intervals
+                    .cpu_ram_gpu
+                    .clamp(Duration::from_secs(1), Duration::from_secs(5));
+                if last_network_poll.elapsed() >= net_interval {
+                    let net_sample = network_sampler.sample(frame.timestamp_unix_ms);
+                    let _ = network_tx.try_send(net_sample);
+                    last_network_poll = Instant::now();
+                }
+
                 let _ = frame_tx.try_send(frame);
 
                 // Sleep until next sample or command
@@ -807,6 +827,7 @@ pub fn spawn_collector_worker(
     CollectorChannels {
         frame_rx,
         disk_latency_rx,
+        network_rx,
         events_rx,
         event_meta_rx,
         inventory_rx,

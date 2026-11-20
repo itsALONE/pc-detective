@@ -171,9 +171,20 @@ pub struct AppSettings {
     /// when a smart-monitored game session finishes normally without anomalies or crashes.
     #[serde(default = "default_smart_auto_save_lightweight_normal")]
     pub smart_auto_save_lightweight_normal: bool,
+    /// V6.15.7 Opt-in manual ICMP Ping & Packet-Loss check. Off by default; blocked in Safe Mode;
+    /// never runs automatically on startup or in background polling.
+    #[serde(default)]
+    pub network_ping_test_enabled: bool,
+    /// V6.15.7 Explicit IPv4 destination used ONLY when the user opts in and triggers a manual Ping test.
+    #[serde(default = "default_network_ping_target")]
+    pub network_ping_target: String,
     /// Ephemeral override from `--safe-mode` / `PCDX_SAFE_MODE` CLI/env; never persisted into settings.json.
     #[serde(skip)]
     pub runtime_safe_mode_override: bool,
+}
+
+fn default_network_ping_target() -> String {
+    String::from("1.1.1.1")
 }
 
 fn default_game_session_retention_hours() -> u32 {
@@ -248,6 +259,8 @@ impl Default for AppSettings {
             game_session_auto_cleanup: default_game_session_auto_cleanup(),
             smart_auto_capture_enabled: false,
             smart_auto_save_lightweight_normal: default_smart_auto_save_lightweight_normal(),
+            network_ping_test_enabled: false,
+            network_ping_target: default_network_ping_target(),
             runtime_safe_mode_override: false,
         }
     }
@@ -316,6 +329,10 @@ impl AppSettings {
 
     pub fn allows_ai_network(&self) -> bool {
         self.ai_assistant_enabled && !self.effective_safe_mode()
+    }
+
+    pub fn allows_network_ping_test(&self) -> bool {
+        self.network_ping_test_enabled && !self.effective_safe_mode()
     }
 
     pub fn allows_registry_autostart(&self) -> bool {
@@ -523,6 +540,9 @@ impl AppSettings {
         if self.ai_model.trim().is_empty() {
             self.ai_model = default_ai_model();
         }
+        if self.network_ping_target.trim().is_empty() {
+            self.network_ping_target = default_network_ping_target();
+        }
         self.retention_hours = self.effective_retention_hours();
         self.game_session_retention_hours = self.effective_game_session_retention_hours();
         self.game_session_max_storage_mib = self.effective_game_session_max_storage_mib();
@@ -722,6 +742,18 @@ impl AppSettings {
                 &map,
                 "smart_auto_save_lightweight_normal",
                 &mut recovered.smart_auto_save_lightweight_normal,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
+                "network_ping_test_enabled",
+                &mut recovered.network_ping_test_enabled,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
+                "network_ping_target",
+                &mut recovered.network_ping_target,
                 &mut bad_keys,
             );
             recovered.sanitize_bounds();

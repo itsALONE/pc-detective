@@ -4,6 +4,24 @@ All notable releases verified with automated regression tests, Clippy/fmt checks
 
 ---
 
+## V6.15.7 (2026-11-20) — Professional 6-Card Overview Dashboard & Safe Read-Only Network Monitor
+
+- **Executable:** `dist\PCDetectiveX_V6157\pc-detective-x.exe` (`14,104,064 bytes`, SHA-256: `116AEF8B7D2DC4608749F318CC1E4492FE4AC333F61C93226FA6BF7746075DC9`)
+- **Bundled PresentMon:** `tools\PresentMon\PresentMon-2.6.0-x64.exe` (SHA-256: `B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF`)
+- **Verification Suite:** `220 passed, 0 failed, 1 ignored` (`cargo test --release`, preserving all 213 V6.15.6 baseline tests + 7 new tests in `tests\dashboard_and_network_v6157_test.rs`), `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean.
+
+### Added & Improved
+1. **Professional 6-Card Overview Dashboard (`src\ui\dashboard.rs`, `src\app.rs`):**
+   - Redesigned Command Center (`Overview`) into six compact, balanced workstation cards (**CPU, GPU, RAM, SSD, Gaming, Network**) arranged in a responsive `3x2` grid (`1280x800`, `1440x900`, `1920x1080`) with sleek 24-segment horizontal bar meters instead of oversized semicircular gauges, full English LTR and Arabic RTL mirroring, and preserved `Advanced View` + all 15 diagnostic tabs.
+   - Unified the top area into one prominent **System Health Interpretation** summary plus at most **one highest-priority actionable warning** with plain-language explanation and direct next action.
+   - Eliminated exaggerated SSD capacity warnings when substantial free space remains (e.g., `240 GB` free at `87.1%` reports calm `Ample Space`), added plain-language severe RAM pressure guidance, kept GPU warnings strictly thermal-based, and surfaced honest `Live` / `Last Session` / `No Data` Gaming state without inventing FPS or missing CPU sensors.
+2. **Safe Read-Only Native Windows Network Monitor (`src\windows\network.rs`, `src\collectors\mod.rs`, `src\settings\mod.rs`):**
+   - Uses native read-only Windows `GetIfTable2` / `FreeMibTable` (`iphlpapi.dll`) on a 1–2 second passive polling cadence (`5s` in Eco Mode) with zero outbound network traffic, zero sockets, zero elevation required, and zero changes to `TelemetryFrame` or `telemetry.redb`.
+   - Filters out loopback, NDIS filters, virtual/hypervisor adapters (`Hyper-V`, `VirtualBox`, `VMware`, `WAN Miniport`), and VPN tunnels (`Tailscale`, `WireGuard`, `OpenVPN`, `TAP-Windows`), metering the single primary physical Ethernet/Wi-Fi adapter to eliminate double-counting, with counter-reset, LUID-switch, sleep/wake gap, and link-speed anomaly guards.
+   - Added strictly **opt-in** manual 4-probe ICMP Ping & Packet-Loss testing via native `IcmpSendEcho` (OFF by default, blocked in Safe Mode, explicit IPv4 target validation, clearly disclaims that generic ping is not game-server latency, never blames network traffic for game stutters).
+
+---
+
 ## V6.15.6 (2026-11-20) — Smart Auto Game Process Selection & Launcher Promotion Fix
 
 - **Executable:** `dist\PCDetectiveX_V6156\pc-detective-x.exe` (`13,989,888 bytes`, SHA-256: `3C44A8CB9D93263D7B46CD57302EDFCB4465ECF8A63EC7603F901C6A5334397B`)

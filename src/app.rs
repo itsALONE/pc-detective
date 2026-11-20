@@ -47,6 +47,10 @@ use crate::ui::theme::{
 use crate::ui::{ScreenTab, SidebarGroup};
 use crate::windows::classify::{group_bursts, EventKind};
 use crate::windows::disk_latency::DiskLatencySample;
+use crate::windows::network::{
+    run_opt_in_ping_test, sanitize_ping_target_ipv4, NetworkTelemetrySample, PingTestResult,
+    MAX_NETWORK_HISTORY_SAMPLES, MAX_PING_HISTORY_ENTRIES,
+};
 use crate::windows::{
     HardwareInventory, SensorAvailability, SourcedMetric, SystemMemoryDetails,
     WindowsEventQueryMetadata, WindowsSystemEvent,
@@ -316,6 +320,12 @@ pub struct PcDetectiveApp {
     settings_recovery_warning: Option<(String, String)>,
     last_periodic_retention_ms: i64,
     disk_latency_history: VecDeque<crate::windows::disk_latency::DiskLatencySample>,
+    // V6.15.7 Passive read-only network telemetry & strictly opt-in manual Ping state
+    network_history: VecDeque<NetworkTelemetrySample>,
+    ping_history: VecDeque<PingTestResult>,
+    ping_result_rx: Option<Receiver<Result<PingTestResult, String>>>,
+    ping_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ping_error: Option<String>,
     cached_self_check: Option<(
         std::time::Instant,
         bool,
@@ -559,6 +569,11 @@ impl PcDetectiveApp {
             settings_recovery_warning,
             last_periodic_retention_ms: now_init_ms,
             disk_latency_history: VecDeque::with_capacity(900),
+            network_history: VecDeque::with_capacity(MAX_NETWORK_HISTORY_SAMPLES),
+            ping_history: VecDeque::with_capacity(MAX_PING_HISTORY_ENTRIES),
+            ping_result_rx: None,
+            ping_cancel: None,
+            ping_error: None,
             cached_self_check: None,
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
@@ -1413,6 +1428,7 @@ impl PcDetectiveApp {
     ) {
         let (frame_tx, frame_rx) = crossbeam_channel::bounded(64);
         let (_disk_lat_tx, disk_latency_rx) = crossbeam_channel::bounded(128);
+        let (_network_tx, network_rx) = crossbeam_channel::bounded(32);
         let (events_tx, events_rx) = crossbeam_channel::bounded(16);
         let (_event_meta_tx, event_meta_rx) = crossbeam_channel::bounded(1);
         let (_inventory_tx, inventory_rx) = crossbeam_channel::bounded(1);
@@ -1421,6 +1437,7 @@ impl PcDetectiveApp {
         let channels = CollectorChannels {
             frame_rx,
             disk_latency_rx,
+            network_rx,
             events_rx,
             event_meta_rx,
             inventory_rx,
@@ -1526,6 +1543,11 @@ impl PcDetectiveApp {
             settings_recovery_warning: None,
             last_periodic_retention_ms: now_init_ms,
             disk_latency_history: VecDeque::with_capacity(900),
+            network_history: VecDeque::with_capacity(MAX_NETWORK_HISTORY_SAMPLES),
+            ping_history: VecDeque::with_capacity(MAX_PING_HISTORY_ENTRIES),
+            ping_result_rx: None,
+            ping_cancel: None,
+            ping_error: None,
             cached_self_check: None,
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
@@ -1558,6 +1580,10 @@ impl PcDetectiveApp {
         self.deep_scan_report = report;
     }
 
+    pub fn game_detective_for_test(&self) -> &GameDetectiveState {
+        &self.game_detective
+    }
+
     pub fn game_detective_mut_for_test(&mut self) -> &mut GameDetectiveState {
         &mut self.game_detective
     }
@@ -1574,8 +1600,88 @@ impl PcDetectiveApp {
         self.sync_game_session_persistence(finalize_on_shutdown);
     }
 
+    pub fn push_network_sample_for_test(&mut self, sample: NetworkTelemetrySample) {
+        if self.network_history.len() >= MAX_NETWORK_HISTORY_SAMPLES {
+            self.network_history.pop_front();
+        }
+        self.network_history.push_back(sample);
+    }
+
+    pub fn set_ping_result_for_test(&mut self, result: Option<PingTestResult>) {
+        self.ping_history.clear();
+        if let Some(r) = result {
+            self.ping_history.push_back(r);
+        }
+        self.ping_error = None;
+    }
+
+    fn trigger_opt_in_ping_test(&mut self) {
+        if !self.settings.allows_network_ping_test() {
+            self.ping_error = Some(
+                tr_logical(
+                    self.settings.language,
+                    "Enable Ping opt-in (disabled in Safe Mode) to run a check.",
+                    "فعّل خيار اختبار Ping (معطّل في الوضع الآمن) لتشغيل الفحص.",
+                )
+                .to_owned(),
+            );
+            return;
+        }
+        if self.ping_result_rx.is_some() {
+            return;
+        }
+        let target = self.settings.network_ping_target.trim().to_owned();
+        if let Err(msg) = sanitize_ping_target_ipv4(&target) {
+            self.ping_error = Some(msg);
+            return;
+        }
+        self.ping_error = None;
+        let (tx, rx) = crossbeam_channel::bounded::<Result<PingTestResult, String>>(1);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let safe_mode = self.settings.effective_safe_mode();
+        let opt_in = self.settings.network_ping_test_enabled;
+        if std::thread::Builder::new()
+            .name("pcdx-optin-ping".into())
+            .spawn(move || {
+                let res = run_opt_in_ping_test(&target, opt_in, safe_mode, Some(&cancel_bg));
+                let _ = tx.try_send(res);
+            })
+            .is_ok()
+        {
+            self.ping_result_rx = Some(rx);
+            self.ping_cancel = Some(cancel);
+        } else {
+            self.ping_error = Some("Failed to spawn ping worker thread.".to_owned());
+        }
+    }
+
     fn drain_incoming_channels(&mut self) {
         let lang = self.settings.language;
+        if let Some(receiver) = &self.ping_result_rx {
+            if let Ok(result) = receiver.try_recv() {
+                match result {
+                    Ok(res) => {
+                        self.ping_error = res.error_note.clone();
+                        if self.ping_history.len() >= MAX_PING_HISTORY_ENTRIES {
+                            self.ping_history.pop_front();
+                        }
+                        self.ping_history.push_back(res);
+                    }
+                    Err(e) => {
+                        self.ping_error = Some(e);
+                    }
+                }
+                self.ping_result_rx = None;
+                self.ping_cancel = None;
+            }
+        }
+        while let Ok(net) = self.channels.network_rx.try_recv() {
+            if self.network_history.len() >= MAX_NETWORK_HISTORY_SAMPLES {
+                self.network_history.pop_front();
+            }
+            self.network_history.push_back(net);
+        }
         if let Some(receiver) = &self.ai_result {
             if let Ok(result) = receiver.try_recv() {
                 self.ai_response = match result {
@@ -3214,6 +3320,7 @@ impl eframe::App for PcDetectiveApp {
                 let pass = ctx.cumulative_pass_nr();
                 if (self.live_samples_received == 0
                     || self.inventory.is_none()
+                    || (self.network_history.is_empty() && pass < 40)
                     || self.game_detective.session_async_loader.is_loading_any())
                     && pass < 150
                 {
@@ -3238,103 +3345,62 @@ impl PcDetectiveApp {
     // TAB 1: COMMAND CENTER
     // ------------------------------------------------------------------------
     fn render_command_center(&mut self, ui: &mut Ui) {
+        use crate::ui::dashboard::{
+            build_gaming_dashboard_snapshot, evaluate_gpu_dashboard_state,
+            evaluate_ram_dashboard_state, evaluate_ssd_dashboard_state,
+            render_compact_hardware_card, render_gaming_dashboard_card,
+            render_network_dashboard_card, render_overview_health_header,
+            select_top_priority_warning, CompactHardwareCardSpec, NetworkCardAction,
+        };
+
         let lang = self.settings.language;
         let is_ar = lang == Language::Arabic;
-        self.render_tab_v65_header_and_guide(ui, ScreenTab::CommandCenter);
-
-        if let Some(inv) = &self.inventory {
-            crate::ui::theme::status_strip_frame().show(ui, |ui| {
-                rtl::card_scope(ui, lang, |ui| {
-                    rtl::row_wrapped(ui, lang, |ui| {
-                        rtl::strong(
-                            ui,
-                            lang,
-                            &format!("{}: {}", tr_logical(lang, "Host", "الجهاز"), inv.hostname),
-                            Palette::TEXT_PRIMARY,
-                        );
-                        ui.separator();
-                        rtl::small(
-                            ui,
-                            lang,
-                            &format!("{}: {}", tr_logical(lang, "OS", "النظام"), inv.os_version),
-                            Palette::TEXT_SECONDARY,
-                        );
-                        ui.separator();
-                        rtl::small(
-                            ui,
-                            lang,
-                            &format!(
-                                "{}: {} {} (BIOS {})",
-                                tr_logical(lang, "Board", "اللوحة"),
-                                inv.motherboard_vendor,
-                                inv.motherboard_product,
-                                inv.bios_version
-                            ),
-                            Palette::TEXT_SECONDARY,
-                        );
-                        ui.separator();
-                        let elevated = crate::windows::is_process_elevated();
-                        let (elev_key, elev_tone) = if elevated {
-                            (TextKey::CmdElevationAdmin, SeverityTone::Ok)
-                        } else {
-                            (TextKey::CmdElevationStandard, SeverityTone::Neutral)
-                        };
-                        rtl::pill(ui, lang, elev_tone, elev_key.logical(lang));
-                        if self.settings.effective_safe_mode() {
-                            rtl::pill(
-                                ui,
-                                lang,
-                                SeverityTone::Ok,
-                                TextKey::SafeModeOn.logical(lang),
-                            );
-                        }
-                    });
-                });
-            });
-            ui.add_space(6.0);
-        }
+        let safe_mode = self.settings.effective_safe_mode();
 
         let overview_diag =
             crate::diagnostics::game_perf::build_plain_system_health_diagnosis_for_findings(
                 self.history.back(),
                 &self.findings,
             );
-        crate::ui::screens_game::render_plain_diagnostic_card(
+        let top_warning = select_top_priority_warning(self.history.back(), &self.findings);
+
+        let (clicked_deep_scan, clicked_games, warn_nav_tab) = render_overview_health_header(
             ui,
             lang,
-            self.settings.view_mode,
+            self.inventory.as_ref(),
+            safe_mode,
             &overview_diag,
-            Some(("System Health Interpretation", "التفسير الذكي لحالة النظام")),
+            top_warning.as_ref(),
+            self.findings.len(),
         );
+        if clicked_deep_scan {
+            let _ = self.channels.cmd_tx.send(CollectorCommand::RunDeepScan);
+            self.status_banner = tr_logical(
+                lang,
+                "Deep Scan requested in background thread",
+                "تم إرسال طلب الفحص العميق للعمل في الخلفية",
+            )
+            .into();
+        }
+        if clicked_games {
+            self.active_tab = ScreenTab::GamePerformanceDetective;
+        }
+        if let Some(tab) = warn_nav_tab {
+            self.active_tab = tab;
+        }
         ui.add_space(6.0);
 
         if let Some(latest) = self.history.back().cloned() {
             let mut next_tab: Option<ScreenTab> = None;
-            let is_stale = self.is_latest_sample_stale(&latest);
+            let mut net_action = NetworkCardAction::default();
+            let action_txt = tr_logical(lang, "View Details →", "← عرض التفاصيل");
 
-            // 1. CPU Gauge Spec (prominent model, utilization %, clock, peak thread, temp)
+            // --- 1. CPU CARD DATA ---
             let cpu_model = self
                 .inventory
                 .as_ref()
                 .map(|i| i.cpu_brand.clone())
                 .unwrap_or_else(|| tr_logical(lang, "System Processor", "معالج النظام").to_owned());
-            let cpu_subtitle = self
-                .inventory
-                .as_ref()
-                .map(|i| {
-                    if is_ar {
-                        format!("{} نواة / {} خيط", i.physical_cores, i.logical_cores)
-                    } else {
-                        format!("{} Cores / {} Threads", i.physical_cores, i.logical_cores)
-                    }
-                })
-                .unwrap_or_else(|| {
-                    if is_ar {
-                        format!("{} خيوط منطقية", latest.cpu_per_core_pct.len())
-                    } else {
-                        format!("{} Logical Threads", latest.cpu_per_core_pct.len())
-                    }
-                });
             let cpu_val = latest.cpu_total_pct.clamp(0.0, 100.0);
             let cpu_display = format!("{cpu_val:.1}%");
             let peak_thread = latest
@@ -3348,212 +3414,273 @@ impl PcDetectiveApp {
             } else {
                 tr_logical(lang, "N/A", "غير متاح").to_owned()
             };
-            let cpu_temp_txt = match latest.cpu_temp_c.value {
-                Some(t) => format!("{t:.0}°C"),
-                None => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            let (cpu_temp_txt, cpu_temp_col) = match latest.cpu_temp_c.value {
+                Some(t) => (
+                    format!("{t:.0}°C"),
+                    if t >= 88.0 {
+                        Palette::ACCENT_AMBER
+                    } else {
+                        Palette::TEXT_PRIMARY
+                    },
+                ),
+                None => (
+                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                    Palette::TEXT_MUTED,
+                ),
             };
-            let cpu_secondary = vec![
-                (tr_logical(lang, "Clock", "التردد"), cpu_clock_txt),
+            let cpu_topology = self
+                .inventory
+                .as_ref()
+                .map(|i| {
+                    format!(
+                        "{peak_thread:.0}% ({}C/{}T)",
+                        i.physical_cores, i.logical_cores
+                    )
+                })
+                .unwrap_or_else(|| format!("{peak_thread:.0}%"));
+            let cpu_bar_tone =
+                if latest.cpu_temp_c.value.is_some_and(|t| t >= 88.0) || cpu_val >= 85.0 {
+                    SeverityTone::Warn
+                } else {
+                    SeverityTone::Ok
+                };
+            let cpu_badge = if latest.cpu_temp_c.value.is_some_and(|t| t >= 88.0) {
+                Some((
+                    tr_logical(lang, "High Temp", "حرارة مرتفعة"),
+                    SeverityTone::Warn,
+                ))
+            } else {
+                None
+            };
+            let cpu_rows = vec![
+                (
+                    tr_logical(lang, "Temp", "الحرارة"),
+                    cpu_temp_txt,
+                    cpu_temp_col,
+                ),
+                (
+                    tr_logical(lang, "Clock", "التردد"),
+                    cpu_clock_txt,
+                    Palette::TEXT_PRIMARY,
+                ),
                 (
                     tr_logical(lang, "Peak Thread", "أعلى خيط"),
-                    format!("{peak_thread:.0}%"),
+                    cpu_topology,
+                    Palette::TEXT_SECONDARY,
                 ),
-                (tr_logical(lang, "Temp", "الحرارة"), cpu_temp_txt),
             ];
-            let cpu_tip = tr_logical(
-                lang,
-                "Live CPU utilization %, core clock speed, peak thread load, and verified OS temperature when exposed cleanly without kernel drivers. Click to open CPU Detective.",
-                "استهلاك المعالج الفعلي والتردد وأعلى خيط وحرارة النظام عند التوفر بأمان دون تعريفات نواة. انقر لفتح تفاصيل المعالج.",
-            );
+            let cpu_note_txt = if latest.cpu_temp_c.value.is_none() {
+                Some((
+                    tr_logical(
+                        lang,
+                        "Temp omitted (safe read-only, no kernel driver)",
+                        "الحرارة غير مقروءة (قراءة آمنة بدون تعريف نواة)",
+                    ),
+                    Palette::TEXT_MUTED,
+                ))
+            } else {
+                None
+            };
+            let cpu_quiet_status = if cpu_val < 40.0 {
+                tr_logical(lang, "Routine Load", "حمل اعتيادي")
+            } else if cpu_val < 70.0 {
+                tr_logical(lang, "Moderate Load", "حمل متوسط")
+            } else if cpu_val < 90.0 {
+                tr_logical(lang, "High Load", "حمل مرتفع")
+            } else {
+                tr_logical(lang, "Heavy Load", "حمل كثيف")
+            };
+            let cpu_spec = CompactHardwareCardSpec {
+                id_source: "cmd_card_cpu",
+                tag: tr_logical(lang, "CPU", "المعالج (CPU)"),
+                model: &cpu_model,
+                primary_value: &cpu_display,
+                primary_caption: tr_logical(lang, "CPU Usage", "استهلاك المعالج"),
+                quiet_status: Some(cpu_quiet_status),
+                bar_fraction: Some(cpu_val / 100.0),
+                bar_tone: cpu_bar_tone,
+                card_tone: cpu_bar_tone,
+                badge: cpu_badge,
+                rows: &cpu_rows,
+                note: cpu_note_txt,
+                action_label: action_txt,
+            };
 
-            // 2. GPU Gauge Spec (GPU Utilization % primary when available, Temp / VRAM / Power secondary)
-            let gpu_subtitle = match latest.gpu.vram_total_mb.value {
-                Some(tot) => {
-                    let gb = tot as f32 / 1024.0;
-                    if is_ar {
-                        format!("{gb:.1} GB ذاكرة فيديو مخصصة (VRAM)")
+            // --- 2. GPU CARD DATA ---
+            let gpu_eval = evaluate_gpu_dashboard_state(&latest.gpu);
+            let gpu_display = tr_logical(
+                lang,
+                &gpu_eval.primary_display_en,
+                &gpu_eval.primary_display_ar,
+            );
+            let gpu_caption = tr_logical(
+                lang,
+                gpu_eval.primary_caption_en,
+                gpu_eval.primary_caption_ar,
+            );
+            let (gpu_temp_txt, gpu_temp_col) = match latest.gpu.temperature_c.value {
+                Some(t) => (
+                    format!("{t}°C"),
+                    if t >= 90 {
+                        Palette::ACCENT_ROSE
+                    } else if t >= 85 {
+                        Palette::ACCENT_AMBER
                     } else {
-                        format!("{gb:.1} GB Dedicated VRAM")
-                    }
-                }
-                None => tr_logical(lang, "OS Display Adapter", "محول العرض في النظام").to_owned(),
+                        Palette::TEXT_PRIMARY
+                    },
+                ),
+                None => (
+                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                    Palette::TEXT_MUTED,
+                ),
             };
             let gpu_vram_txt = match (
                 latest.gpu.vram_used_mb.value,
                 latest.gpu.vram_total_mb.value,
             ) {
                 (Some(u), Some(tot)) => {
-                    format!("{:.1}/{:.1} GB", u as f32 / 1024.0, tot as f32 / 1024.0)
+                    format!("{:.1} / {:.1} GB", u as f32 / 1024.0, tot as f32 / 1024.0)
                 }
                 _ => match latest.gpu.dxgi_process_vram_mb.value {
                     Some(self_mb) => format!("Self {self_mb} MB"),
                     None => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
                 },
             };
-            let gpu_power_or_clk = if let Some(w) = latest.gpu.power_draw_w.value {
-                format!("{w:.0} W")
+            let (gpu_extra_lbl, gpu_extra_val) = if let Some(w) = latest.gpu.power_draw_w.value {
+                (tr_logical(lang, "Power", "الطاقة"), format!("{w:.0} W"))
             } else if let Some(clk) = latest.gpu.core_clock_mhz.value {
-                format!("{clk} MHz")
+                (tr_logical(lang, "Clock", "التردد"), format!("{clk} MHz"))
             } else {
-                tr_logical(lang, "Unavailable", "غير متاح").to_owned()
+                (
+                    tr_logical(lang, "Power", "الطاقة"),
+                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                )
             };
-            let gpu_temp_txt = match latest.gpu.temperature_c.value {
-                Some(t) => format!("{t}°C"),
-                None => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            let gpu_rows = vec![
+                (
+                    tr_logical(lang, "Temp", "الحرارة"),
+                    gpu_temp_txt,
+                    gpu_temp_col,
+                ),
+                ("VRAM", gpu_vram_txt, Palette::TEXT_PRIMARY),
+                (gpu_extra_lbl, gpu_extra_val, Palette::TEXT_SECONDARY),
+            ];
+            let gpu_badge = match (gpu_eval.badge_en, gpu_eval.badge_ar) {
+                (Some(en), Some(ar)) => Some((tr_logical(lang, en, ar), gpu_eval.badge_tone)),
+                _ => None,
             };
-
-            let (gpu_kind, gpu_val, gpu_display, gpu_unit, gpu_caption, gpu_secondary) =
-                if let Some(util_pct) = latest.gpu.utilization_pct.value {
-                    (
-                        rtl::GaugeMetricKind::GpuUtilization,
-                        Some((util_pct as f32).clamp(0.0, 100.0)),
-                        format!("{util_pct}%"),
-                        "%",
-                        tr_logical(lang, "GPU Usage", "استهلاك الرسوميات").to_owned(),
-                        vec![
-                            (tr_logical(lang, "Temp", "الحرارة"), gpu_temp_txt),
-                            ("VRAM", gpu_vram_txt),
-                            (
-                                if latest.gpu.power_draw_w.value.is_some() {
-                                    tr_logical(lang, "Power", "الطاقة")
-                                } else {
-                                    tr_logical(lang, "Clock", "التردد")
-                                },
-                                gpu_power_or_clk,
-                            ),
-                        ],
-                    )
-                } else if let Some(temp_c) = latest.gpu.temperature_c.value {
-                    (
-                        rtl::GaugeMetricKind::GpuTemperature,
-                        Some((temp_c as f32).clamp(0.0, 100.0)),
-                        format!("{temp_c}°C"),
-                        "°C",
-                        tr_logical(lang, "GPU Temperature", "حرارة الرسوميات").to_owned(),
-                        vec![
-                            (
-                                tr_logical(lang, "Usage", "الاستهلاك"),
-                                tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
-                            ),
-                            ("VRAM", gpu_vram_txt),
-                            (
-                                if latest.gpu.power_draw_w.value.is_some() {
-                                    tr_logical(lang, "Power", "الطاقة")
-                                } else {
-                                    tr_logical(lang, "Clock", "التردد")
-                                },
-                                gpu_power_or_clk,
-                            ),
-                        ],
-                    )
+            let gpu_note = if gpu_eval.thermal_warning {
+                Some((
+                    if gpu_eval.status_en == "Fully Utilized" {
+                        tr_logical(
+                            lang,
+                            "Fully Utilized — GPU running hot; check cooling.",
+                            "استغلال كامل — حرارة البطاقة مرتفعة؛ راجع التبريد.",
+                        )
+                    } else {
+                        tr_logical(
+                            lang,
+                            "GPU running hot — check fan curve and airflow.",
+                            "حرارة البطاقة مرتفعة — راجع المراوح وتدفق الهواء.",
+                        )
+                    },
+                    gpu_eval.bar_tone.color(),
+                ))
+            } else {
+                None
+            };
+            let gpu_quiet = if gpu_eval.status_en.is_empty() {
+                None
+            } else {
+                Some(tr_logical(lang, gpu_eval.status_en, gpu_eval.status_ar))
+            };
+            let gpu_spec = CompactHardwareCardSpec {
+                id_source: "cmd_card_gpu",
+                tag: tr_logical(lang, "GPU", "الرسوميات (GPU)"),
+                model: &latest.gpu.model_name,
+                primary_value: gpu_display,
+                primary_caption: gpu_caption,
+                quiet_status: gpu_quiet,
+                bar_fraction: gpu_eval.primary_value.map(|v| v / 100.0),
+                bar_tone: gpu_eval.bar_tone,
+                card_tone: if gpu_eval.thermal_warning {
+                    gpu_eval.bar_tone
                 } else {
-                    (
-                        rtl::GaugeMetricKind::GpuUtilization,
-                        None,
-                        tr_logical(lang, "Sensor N/A", "الحساس غير متاح").to_owned(),
-                        "",
-                        tr_logical(lang, "GPU Usage", "استهلاك الرسوميات").to_owned(),
-                        vec![
-                            (tr_logical(lang, "Temp", "الحرارة"), gpu_temp_txt),
-                            ("VRAM", gpu_vram_txt),
-                            (tr_logical(lang, "Power", "الطاقة"), gpu_power_or_clk),
-                        ],
-                    )
-                };
-            let gpu_tip = tr_logical(
-                lang,
-                "Shows real measured GPU utilization (%), temperature, VRAM, and board power when exposed cleanly by NVML/DXGI without inventing unavailable readings.",
-                "يعرض الاستهلاك الفعلي لبطاقة الرسوميات (%) والحرارة وذاكرة الفيديو والطاقة عند التوفر دون أي أرقام مصطنعة.",
-            );
+                    SeverityTone::Info
+                },
+                badge: gpu_badge,
+                rows: &gpu_rows,
+                note: gpu_note,
+                action_label: action_txt,
+            };
 
-            // 3. RAM Gauge Spec (physical memory % + used/free/commit)
-            let ram_pct = (latest.memory.in_use_physical_mb as f32
-                / latest.memory.total_physical_mb.max(1) as f32
-                * 100.0)
-                .clamp(0.0, 100.0);
-            let ram_display = format!("{ram_pct:.1}%");
-            let ram_used_gb = latest.memory.in_use_physical_mb as f64 / 1024.0;
-            let ram_avail_gb = latest.memory.available_physical_mb as f64 / 1024.0;
-            let ram_total_gb = latest.memory.total_physical_mb as f64 / 1024.0;
-            let ram_model = format!(
-                "{ram_total_gb:.1} GB {}",
-                tr_logical(lang, "Physical RAM", "ذاكرة عشوائية فعلية")
-            );
-            let commit_pct_txt = match (
+            // --- 3. RAM CARD DATA ---
+            let ram_eval = evaluate_ram_dashboard_state(
+                latest.memory.in_use_physical_mb,
+                latest.memory.available_physical_mb,
+                latest.memory.total_physical_mb,
                 latest.memory.commit_total_mb.value,
                 latest.memory.commit_limit_mb.value,
-            ) {
-                (Some(u), Some(l)) if l > 0 => format!("{:.0}%", (u as f64 / l as f64) * 100.0),
-                _ => tr_logical(lang, "N/A", "غير متاح").to_owned(),
-            };
-            let ram_subtitle = match latest.memory.commit_limit_mb.value {
-                Some(l) if l > 0 => {
-                    let lgb = l as f64 / 1024.0;
-                    if is_ar {
-                        format!("حد الالتزام الافتراضي: {lgb:.1} GB")
-                    } else {
-                        format!("Commit Limit: {lgb:.1} GB")
-                    }
-                }
-                _ => {
-                    tr_logical(lang, "Windows Physical Memory", "الذاكرة الفعلية للنظام").to_owned()
-                }
-            };
-            let ram_secondary = vec![
-                (
-                    tr_logical(lang, "Used", "المستخدم"),
-                    format!("{ram_used_gb:.1}/{ram_total_gb:.1} GB"),
-                ),
-                (
-                    tr_logical(lang, "Free", "المتاح"),
-                    format!("{ram_avail_gb:.1} GB"),
-                ),
-                (tr_logical(lang, "Commit", "الالتزام"), commit_pct_txt),
-            ];
-            let ram_tip = tr_logical(
-                lang,
-                "Physical RAM allocation and commit pressure via Windows GlobalMemoryStatusEx. Click to inspect per-process memory growth.",
-                "استهلاك الذاكرة الفعلية والالتزام الافتراضي في ويندوز. انقر لعرض اتجاهات العمليات.",
             );
+            let ram_display = format!("{:.1}%", ram_eval.used_pct);
+            let ram_model = format!(
+                "{:.1} GB {}",
+                ram_eval.total_gb,
+                tr_logical(lang, "Physical RAM", "ذاكرة عشوائية فعلية")
+            );
+            let ram_avail_col = if ram_eval.is_severe_pressure {
+                Palette::ACCENT_ROSE
+            } else if ram_eval.tone == SeverityTone::Warn {
+                Palette::ACCENT_AMBER
+            } else {
+                Palette::ACCENT_EMERALD
+            };
+            let ram_rows = vec![
+                (
+                    tr_logical(lang, "Used / Total", "المستخدم / الكلي"),
+                    format!("{:.1} / {:.1} GB", ram_eval.used_gb, ram_eval.total_gb),
+                    Palette::TEXT_PRIMARY,
+                ),
+                (
+                    tr_logical(lang, "Available", "المتاح"),
+                    format!("{:.1} GB", ram_eval.avail_gb),
+                    ram_avail_col,
+                ),
+            ];
+            let ram_badge = match (ram_eval.badge_en, ram_eval.badge_ar) {
+                (Some(en), Some(ar)) => Some((tr_logical(lang, en, ar), ram_eval.tone)),
+                _ => None,
+            };
+            let ram_note_col = if ram_eval.is_severe_pressure {
+                Palette::ACCENT_ROSE
+            } else if ram_eval.tone == SeverityTone::Warn {
+                Palette::ACCENT_AMBER
+            } else {
+                Palette::TEXT_MUTED
+            };
+            let ram_spec = CompactHardwareCardSpec {
+                id_source: "cmd_card_ram",
+                tag: tr_logical(lang, "RAM", "الذاكرة (RAM)"),
+                model: &ram_model,
+                primary_value: &ram_display,
+                primary_caption: tr_logical(lang, "RAM Used", "الذاكرة المستخدمة"),
+                quiet_status: Some(tr_logical(lang, ram_eval.status_en, ram_eval.status_ar)),
+                bar_fraction: Some(ram_eval.used_pct / 100.0),
+                bar_tone: ram_eval.tone,
+                card_tone: ram_eval.tone,
+                badge: ram_badge,
+                rows: &ram_rows,
+                note: Some((
+                    tr_logical(lang, &ram_eval.note_en, &ram_eval.note_ar),
+                    ram_note_col,
+                )),
+                action_label: action_txt,
+            };
 
-            // 4. Storage Gauge Spec (real hardware drive model + space used % strictly separate from SMART health)
+            // --- 4. SSD / STORAGE CARD DATA ---
             let total_cap_gb: u64 = latest.storage_health.iter().map(|d| d.capacity_gb).sum();
             let total_used_gb: u64 = latest.storage_health.iter().map(|d| d.used_gb).sum();
             let total_avail_gb: u64 = latest.storage_health.iter().map(|d| d.available_gb).sum();
-            let has_capacity_stats = total_cap_gb > 0 && (total_used_gb > 0 || total_avail_gb > 0);
-            let (storage_val, storage_display) = if has_capacity_stats {
-                let pct = ((total_used_gb as f32 / total_cap_gb as f32) * 100.0).clamp(0.0, 100.0);
-                (Some(pct), format!("{pct:.1}%"))
-            } else {
-                (
-                    None,
-                    tr_logical(lang, "Capacity N/A", "السعة غير متاحة").to_owned(),
-                )
-            };
-            let storage_model = match latest.storage_health.first() {
-                Some(d) => {
-                    let clean = Self::sanitize_drive_model(&d.model, 0);
-                    if latest.storage_health.len() > 1 {
-                        format!("{clean} (+{})", latest.storage_health.len() - 1)
-                    } else {
-                        clean
-                    }
-                }
-                None => {
-                    tr_logical(lang, "Local Storage Volumes", "أقراص التخزين المحلية").to_owned()
-                }
-            };
-            let storage_subtitle = if is_ar {
-                format!(
-                    "{} قرص/وحدة | السعة الإجمالية: {total_cap_gb} GB",
-                    latest.storage_health.len()
-                )
-            } else {
-                format!(
-                    "{} Volume(s) | Total Capacity: {total_cap_gb} GB",
-                    latest.storage_health.len()
-                )
-            };
             let any_smart_fail = latest
                 .storage_health
                 .iter()
@@ -3566,243 +3693,220 @@ impl PcDetectiveApp {
                 .storage_health
                 .iter()
                 .find_map(|d| d.temperature_c.value);
-            let smart_chip_val = if any_smart_fail {
-                match first_temp {
-                    Some(t) => format!("SMART Warning • {t}°C"),
-                    None => "SMART Warning".to_owned(),
-                }
-            } else if any_smart_ok {
-                match first_temp {
-                    Some(t) => format!("SMART Healthy • {t}°C"),
-                    None => "SMART Healthy".to_owned(),
-                }
-            } else {
-                match first_temp {
-                    Some(t) => format!("{t}°C • SMART N/A"),
-                    None => tr_logical(lang, "SMART Unavailable", "SMART غير متاح").to_owned(),
-                }
-            };
-            let storage_secondary = vec![
-                (
-                    tr_logical(lang, "Used", "المستخدم"),
-                    if has_capacity_stats {
-                        format!("{total_used_gb}/{total_cap_gb} GB")
-                    } else {
-                        "N/A".to_owned()
-                    },
-                ),
-                (
-                    tr_logical(lang, "Free", "المتاح"),
-                    if has_capacity_stats {
-                        format!("{total_avail_gb} GB")
-                    } else {
-                        "N/A".to_owned()
-                    },
-                ),
-                (tr_logical(lang, "Drive", "القرص"), smart_chip_val),
-            ];
-            let storage_tip = tr_logical(
-                lang,
-                "Shows disk space used (%) strictly separate from SSD wear/SMART health. Click to inspect drive temperature and I/O throughput.",
-                "يعرض نسبة المساحة المستخدمة فقط بمعزل تام عن صحة/تآكل SMART. انقر لعرض حرارة القرص وسرعات الإدخال.",
+            let ssd_eval = evaluate_ssd_dashboard_state(
+                total_used_gb,
+                total_avail_gb,
+                total_cap_gb,
+                any_smart_fail,
+                any_smart_ok,
+                first_temp,
             );
-
-            let action_txt = tr_logical(lang, "View Details →", "← عرض التفاصيل");
-            let cpu_title = tr_logical(lang, "CPU", "المعالج (CPU)");
-            let gpu_title = tr_logical(lang, "GPU", "الرسوميات (GPU)");
-            let ram_title = tr_logical(lang, "Memory (RAM)", "الذاكرة (RAM)");
-            let storage_title = tr_logical(lang, "Storage", "التخزين");
-
-            let cpu_spec = rtl::HardwareGaugeCard {
-                id_source: "cmd_gauge_cpu",
-                category_icon: "[CPU]",
-                title: cpu_title,
-                hardware_model: &cpu_model,
-                hardware_subtitle: &cpu_subtitle,
-                metric_kind: rtl::GaugeMetricKind::CpuUtilization,
-                value: Some(cpu_val),
-                min_value: 0.0,
-                max_value: 100.0,
-                display_value: &cpu_display,
-                unit_label: "%",
-                metric_caption: tr_logical(lang, "CPU Usage", "استهلاك المعالج"),
-                secondary_metrics: &cpu_secondary,
-                is_stale,
-                action_label: Some(action_txt),
-                interactive: true,
-                ..Default::default()
-            };
-            let gpu_spec = rtl::HardwareGaugeCard {
-                id_source: "cmd_gauge_gpu",
-                category_icon: "[GPU]",
-                title: gpu_title,
-                hardware_model: &latest.gpu.model_name,
-                hardware_subtitle: &gpu_subtitle,
-                metric_kind: gpu_kind,
-                value: gpu_val,
-                min_value: 0.0,
-                max_value: 100.0,
-                display_value: &gpu_display,
-                unit_label: gpu_unit,
-                metric_caption: &gpu_caption,
-                secondary_metrics: &gpu_secondary,
-                is_stale,
-                action_label: Some(action_txt),
-                interactive: true,
-                ..Default::default()
-            };
-            let ram_spec = rtl::HardwareGaugeCard {
-                id_source: "cmd_gauge_ram",
-                category_icon: "[RAM]",
-                title: ram_title,
-                hardware_model: &ram_model,
-                hardware_subtitle: &ram_subtitle,
-                metric_kind: rtl::GaugeMetricKind::PhysicalRamUsage,
-                value: Some(ram_pct),
-                min_value: 0.0,
-                max_value: 100.0,
-                display_value: &ram_display,
-                unit_label: "%",
-                metric_caption: tr_logical(lang, "RAM Used", "الذاكرة المستخدمة"),
-                secondary_metrics: &ram_secondary,
-                is_stale,
-                action_label: Some(action_txt),
-                interactive: true,
-                ..Default::default()
-            };
-            let storage_spec = rtl::HardwareGaugeCard {
-                id_source: "cmd_gauge_storage",
-                category_icon: "[DISK]",
-                title: storage_title,
-                hardware_model: &storage_model,
-                hardware_subtitle: &storage_subtitle,
-                metric_kind: rtl::GaugeMetricKind::StorageCapacityUsed,
-                value: storage_val,
-                min_value: 0.0,
-                max_value: 100.0,
-                display_value: &storage_display,
-                unit_label: "%",
-                metric_caption: tr_logical(lang, "Disk Space Used", "المساحة المستخدمة"),
-                secondary_metrics: &storage_secondary,
-                is_stale,
-                action_label: Some(action_txt),
-                interactive: true,
-                ..Default::default()
-            };
-
-            let render_spec_card =
-                |ui: &mut Ui,
-                 spec: &rtl::HardwareGaugeCard<'_>,
-                 _tip: &str,
-                 target: ScreenTab,
-                 next_tab: &mut Option<ScreenTab>| {
-                    let r = rtl::hardware_gauge_card(ui, lang, spec);
-                    if r.clicked {
-                        *next_tab = Some(target);
+            let ssd_model = match latest.storage_health.first() {
+                Some(d) => {
+                    let clean = Self::sanitize_drive_model(&d.model, 0);
+                    if latest.storage_health.len() > 1 {
+                        format!("{clean} (+{})", latest.storage_health.len() - 1)
+                    } else {
+                        clean
                     }
-                };
-
-            let grid_cols = if ui.available_width() >= 500.0 { 2 } else { 1 };
-            if grid_cols == 2 {
-                let (first_idx, second_idx) = if lang == Language::Arabic {
-                    (1, 0)
-                } else {
-                    (0, 1)
-                };
-                ui.columns(2, |cols| {
-                    render_spec_card(
-                        &mut cols[first_idx],
-                        &cpu_spec,
-                        cpu_tip,
-                        ScreenTab::CpuDetective,
-                        &mut next_tab,
-                    );
-                    render_spec_card(
-                        &mut cols[second_idx],
-                        &gpu_spec,
-                        gpu_tip,
-                        ScreenTab::GpuDetective,
-                        &mut next_tab,
-                    );
-                });
-                ui.add_space(8.0);
-                ui.columns(2, |cols| {
-                    render_spec_card(
-                        &mut cols[first_idx],
-                        &ram_spec,
-                        ram_tip,
-                        ScreenTab::RamDetective,
-                        &mut next_tab,
-                    );
-                    render_spec_card(
-                        &mut cols[second_idx],
-                        &storage_spec,
-                        storage_tip,
-                        ScreenTab::SsdStorageHealth,
-                        &mut next_tab,
-                    );
-                });
+                }
+                None => {
+                    tr_logical(lang, "Local Storage Volumes", "أقراص التخزين المحلية").to_owned()
+                }
+            };
+            let ssd_display = match ssd_eval.used_pct {
+                Some(pct) => format!("{pct:.1}%"),
+                None => tr_logical(lang, "Capacity N/A", "السعة غير متاحة").to_owned(),
+            };
+            let ssd_free_txt = if ssd_eval.has_capacity {
+                format!("{total_avail_gb} / {total_cap_gb} GB")
             } else {
-                render_spec_card(
-                    ui,
-                    &cpu_spec,
-                    cpu_tip,
-                    ScreenTab::CpuDetective,
-                    &mut next_tab,
-                );
+                tr_logical(lang, "N/A", "غير متاح").to_owned()
+            };
+            let ssd_health_txt =
+                tr_logical(lang, &ssd_eval.health_en, &ssd_eval.health_ar).to_owned();
+            let ssd_health_col = if any_smart_fail {
+                Palette::ACCENT_ROSE
+            } else if any_smart_ok {
+                Palette::ACCENT_EMERALD
+            } else {
+                Palette::TEXT_SECONDARY
+            };
+            let ssd_rows = vec![
+                (
+                    tr_logical(lang, "Free / Total", "المتاح / الكلي"),
+                    ssd_free_txt,
+                    Palette::TEXT_PRIMARY,
+                ),
+                (
+                    tr_logical(lang, "Health", "الصحة"),
+                    ssd_health_txt,
+                    ssd_health_col,
+                ),
+            ];
+            let ssd_badge = match (ssd_eval.badge_en, ssd_eval.badge_ar) {
+                (Some(en), Some(ar)) => Some((tr_logical(lang, en, ar), ssd_eval.tone)),
+                _ => None,
+            };
+            let ssd_note_col = if ssd_eval.is_actionable_warning {
+                ssd_eval.tone.color()
+            } else {
+                Palette::TEXT_MUTED
+            };
+            let ssd_spec = CompactHardwareCardSpec {
+                id_source: "cmd_card_ssd",
+                tag: tr_logical(lang, "SSD", "التخزين (SSD)"),
+                model: &ssd_model,
+                primary_value: &ssd_display,
+                primary_caption: tr_logical(lang, "Disk Space Used", "المساحة المستخدمة"),
+                quiet_status: Some(tr_logical(lang, ssd_eval.status_en, ssd_eval.status_ar)),
+                bar_fraction: ssd_eval.used_pct.map(|p| p / 100.0),
+                bar_tone: ssd_eval.tone,
+                card_tone: ssd_eval.tone,
+                badge: ssd_badge,
+                rows: &ssd_rows,
+                note: Some((
+                    tr_logical(lang, &ssd_eval.note_en, &ssd_eval.note_ar),
+                    ssd_note_col,
+                )),
+                action_label: action_txt,
+            };
+
+            // --- 5. GAMING CARD DATA ---
+            let gaming_snap =
+                build_gaming_dashboard_snapshot(&self.game_detective, &self.session_store);
+
+            // --- 6. NETWORK CARD DATA ---
+            let latest_net = self.network_history.back().cloned();
+            let latest_ping = self.ping_history.back().cloned();
+            let ping_in_flight = self.ping_result_rx.is_some();
+            let ping_enabled = self.settings.network_ping_test_enabled;
+            let ping_target = self.settings.network_ping_target.clone();
+            let ping_err = self.ping_error.clone();
+
+            // Render 6 compact cards in responsive 3x2 (1280x800+), 2x3, or 1x6 grid
+            let avail_w = ui.available_width();
+            let grid_cols = if avail_w >= 900.0 {
+                3
+            } else if avail_w >= 540.0 {
+                2
+            } else {
+                1
+            };
+
+            let draw_card = |ui: &mut Ui,
+                             idx: usize,
+                             next_tab: &mut Option<ScreenTab>,
+                             net_action: &mut NetworkCardAction| {
+                match idx {
+                    0 => {
+                        if render_compact_hardware_card(ui, lang, &cpu_spec) {
+                            *next_tab = Some(ScreenTab::CpuDetective);
+                        }
+                    }
+                    1 => {
+                        if render_compact_hardware_card(ui, lang, &gpu_spec) {
+                            *next_tab = Some(ScreenTab::GpuDetective);
+                        }
+                    }
+                    2 => {
+                        if render_compact_hardware_card(ui, lang, &ram_spec) {
+                            *next_tab = Some(ScreenTab::RamDetective);
+                        }
+                    }
+                    3 => {
+                        if render_compact_hardware_card(ui, lang, &ssd_spec) {
+                            *next_tab = Some(ScreenTab::SsdStorageHealth);
+                        }
+                    }
+                    4 => {
+                        if render_gaming_dashboard_card(ui, lang, &gaming_snap) {
+                            *next_tab = Some(ScreenTab::GamePerformanceDetective);
+                        }
+                    }
+                    _ => {
+                        *net_action = render_network_dashboard_card(
+                            ui,
+                            lang,
+                            latest_net.as_ref(),
+                            ping_enabled,
+                            safe_mode,
+                            &ping_target,
+                            ping_in_flight,
+                            latest_ping.as_ref(),
+                            ping_err.as_deref(),
+                        );
+                    }
+                }
+            };
+
+            if grid_cols == 3 {
+                let order: [usize; 3] = if is_ar { [2, 1, 0] } else { [0, 1, 2] };
+                ui.columns(3, |cols| {
+                    for (slot, &card_offset) in order.iter().enumerate() {
+                        draw_card(&mut cols[slot], card_offset, &mut next_tab, &mut net_action);
+                    }
+                });
                 ui.add_space(8.0);
-                render_spec_card(
-                    ui,
-                    &gpu_spec,
-                    gpu_tip,
-                    ScreenTab::GpuDetective,
-                    &mut next_tab,
-                );
-                ui.add_space(8.0);
-                render_spec_card(
-                    ui,
-                    &ram_spec,
-                    ram_tip,
-                    ScreenTab::RamDetective,
-                    &mut next_tab,
-                );
-                ui.add_space(8.0);
-                render_spec_card(
-                    ui,
-                    &storage_spec,
-                    storage_tip,
-                    ScreenTab::SsdStorageHealth,
-                    &mut next_tab,
-                );
+                ui.columns(3, |cols| {
+                    for (slot, &card_offset) in order.iter().enumerate() {
+                        draw_card(
+                            &mut cols[slot],
+                            3 + card_offset,
+                            &mut next_tab,
+                            &mut net_action,
+                        );
+                    }
+                });
+            } else if grid_cols == 2 {
+                let order: [usize; 2] = if is_ar { [1, 0] } else { [0, 1] };
+                for row in 0..3 {
+                    if row > 0 {
+                        ui.add_space(8.0);
+                    }
+                    ui.columns(2, |cols| {
+                        for (slot, &card_offset) in order.iter().enumerate() {
+                            draw_card(
+                                &mut cols[slot],
+                                row * 2 + card_offset,
+                                &mut next_tab,
+                                &mut net_action,
+                            );
+                        }
+                    });
+                }
+            } else {
+                for idx in 0..6 {
+                    if idx > 0 {
+                        ui.add_space(8.0);
+                    }
+                    draw_card(ui, idx, &mut next_tab, &mut net_action);
+                }
             }
 
+            // Apply card navigation & opt-in Ping actions
+            if net_action.toggle_ping_opt_in && !safe_mode {
+                self.settings.network_ping_test_enabled = !self.settings.network_ping_test_enabled;
+                if !self.settings.network_ping_test_enabled {
+                    self.ping_error = None;
+                }
+            }
+            if net_action.run_ping_now {
+                self.trigger_opt_in_ping_test();
+            }
+            if net_action.open_network_settings {
+                next_tab = Some(ScreenTab::SettingsAndPerformance);
+            }
             if let Some(tab) = next_tab {
                 self.active_tab = tab;
             }
 
-            // Brief Overall System Status & Quick Actions Strip
+            // Compact BlackBox & Telemetry Status Footer
             ui.add_space(8.0);
             crate::ui::theme::status_strip_frame().show(ui, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
                     let oh = &latest.self_overhead;
                     rtl::row_wrapped(ui, lang, |ui| {
-                        let (overall_tone, overall_badge) = if self.findings.is_empty() {
-                            (
-                                SeverityTone::Ok,
-                                tr_logical(lang, "No Active Findings", "لا توجد نتائج نشطة")
-                                    .to_owned(),
-                            )
-                        } else {
-                            (
-                                SeverityTone::Warn,
-                                if is_ar {
-                                    format!("ملاحظات للمراجعة: {}", self.findings.len())
-                                } else {
-                                    format!("Items to Review: {}", self.findings.len())
-                                },
-                            )
-                        };
-                        rtl::pill(ui, lang, overall_tone, &overall_badge);
                         rtl::pill(
                             ui,
                             lang,
@@ -3813,130 +3917,122 @@ impl PcDetectiveApp {
                             ui,
                             lang,
                             &format!(
-                                "{}: {} | {}: {}",
+                                "{}: {}  •  {}: {}  •  App CPU {:.2}%  •  RAM {:.0} MB",
                                 TextKey::FreezeSessionRecords.logical(lang),
                                 oh.blackbox_session_records,
                                 TextKey::FreezeCrashRecovery.logical(lang),
-                                self.recovered_blackbox.len()
+                                self.recovered_blackbox.len(),
+                                oh.app_cpu_pct,
+                                oh.app_working_set_mb
                             ),
                             Palette::TEXT_MUTED,
                         );
-                        if rtl::button(ui, lang, TextKey::BtnRunDeepScan.logical(lang)).clicked() {
-                            let _ = self.channels.cmd_tx.send(CollectorCommand::RunDeepScan);
-                            self.status_banner = tr_logical(
-                                lang,
-                                "Deep Scan requested in background thread",
-                                "تم إرسال طلب الفحص العميق للعمل في الخلفية",
-                            )
-                            .into();
-                        }
-                        if rtl::button(ui, lang, TextKey::BtnOpenGameDetective.logical(lang))
-                            .clicked()
-                        {
-                            self.active_tab = ScreenTab::GamePerformanceDetective;
-                        }
                     });
                 });
             });
 
-            // Optional Mini Live Trends
-            if self.history.len() >= 2 {
-                ui.add_space(8.0);
-                card_frame().show(ui, |ui| {
-                    rtl::card_scope(ui, lang, |ui| {
-                        rtl::subheading(
-                            ui,
-                            lang,
-                            TextKey::CmdLiveTrendsHeading.logical(lang),
-                            Palette::ACCENT_CYAN,
-                        );
-                        let slice = self.history.make_contiguous();
-                        let visible = filter_frames_by_window(slice, Some(180));
-                        let cpu_segs =
-                            extract_segments(visible, 8.0, |f| Some(f.cpu_total_pct as f64));
-                        let gpu_segs = extract_segments(visible, 8.0, |f| {
-                            f.gpu.utilization_pct.value.map(|u| u as f64)
-                        });
-                        let ram_segs = extract_segments(visible, 8.0, |f| {
-                            Some(
-                                (f.memory.in_use_physical_mb as f64
-                                    / f.memory.total_physical_mb.max(1) as f64)
-                                    * 100.0,
-                            )
-                        });
-                        let chart_cols = responsive_cols(ui, 260.0, 3);
-                        ui.columns(chart_cols, |cols| {
-                            Plot::new("cmd_mini_cpu")
-                                .height(88.0)
-                                .include_y(0.0)
-                                .include_y(100.0)
-                                .show_axes([false, true])
-                                .allow_drag(false)
-                                .allow_zoom(false)
-                                .show(&mut cols[0], |plot_ui| {
-                                    for seg in cpu_segs {
-                                        plot_ui.line(
-                                            Line::new(seg)
-                                                .name(rtl::visual_str(
-                                                    lang,
-                                                    tr_logical(lang, "CPU %", "المعالج %"),
-                                                ))
-                                                .color(Palette::ACCENT_CYAN)
-                                                .width(1.8),
-                                        );
-                                    }
-                                });
-                            if chart_cols >= 2 {
-                                Plot::new("cmd_mini_gpu")
+            // Advanced View preserves live trend charts (only when >= 2 samples exist; zero empty graphs)
+            // and top consumer process table.
+            if self.settings.view_mode.is_advanced() {
+                if self.history.len() >= 2 {
+                    ui.add_space(8.0);
+                    card_frame().show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::subheading(
+                                ui,
+                                lang,
+                                TextKey::CmdLiveTrendsHeading.logical(lang),
+                                Palette::ACCENT_CYAN,
+                            );
+                            let slice = self.history.make_contiguous();
+                            let visible = filter_frames_by_window(slice, Some(180));
+                            let cpu_segs =
+                                extract_segments(visible, 8.0, |f| Some(f.cpu_total_pct as f64));
+                            let gpu_segs = extract_segments(visible, 8.0, |f| {
+                                f.gpu.utilization_pct.value.map(|u| u as f64)
+                            });
+                            let ram_segs = extract_segments(visible, 8.0, |f| {
+                                Some(
+                                    (f.memory.in_use_physical_mb as f64
+                                        / f.memory.total_physical_mb.max(1) as f64)
+                                        * 100.0,
+                                )
+                            });
+                            let chart_cols = responsive_cols(ui, 260.0, 3);
+                            ui.columns(chart_cols, |cols| {
+                                Plot::new("cmd_mini_cpu")
                                     .height(88.0)
                                     .include_y(0.0)
                                     .include_y(100.0)
                                     .show_axes([false, true])
                                     .allow_drag(false)
                                     .allow_zoom(false)
-                                    .show(&mut cols[1], |plot_ui| {
-                                        for seg in gpu_segs {
+                                    .show(&mut cols[0], |plot_ui| {
+                                        for seg in cpu_segs {
                                             plot_ui.line(
                                                 Line::new(seg)
                                                     .name(rtl::visual_str(
                                                         lang,
-                                                        tr_logical(lang, "GPU %", "الرسوميات %"),
+                                                        tr_logical(lang, "CPU %", "المعالج %"),
                                                     ))
-                                                    .color(Palette::ACCENT_EMERALD)
+                                                    .color(Palette::ACCENT_CYAN)
                                                     .width(1.8),
                                             );
                                         }
                                     });
-                            }
-                            if chart_cols >= 3 {
-                                Plot::new("cmd_mini_ram")
-                                    .height(88.0)
-                                    .include_y(0.0)
-                                    .include_y(100.0)
-                                    .show_axes([false, true])
-                                    .allow_drag(false)
-                                    .allow_zoom(false)
-                                    .show(&mut cols[2], |plot_ui| {
-                                        for seg in ram_segs {
-                                            plot_ui.line(
-                                                Line::new(seg)
-                                                    .name(rtl::visual_str(
-                                                        lang,
-                                                        tr_logical(lang, "RAM %", "الذاكرة %"),
-                                                    ))
-                                                    .color(Palette::ACCENT_VIOLET)
-                                                    .width(1.8),
-                                            );
-                                        }
-                                    });
-                            }
+                                if chart_cols >= 2 {
+                                    Plot::new("cmd_mini_gpu")
+                                        .height(88.0)
+                                        .include_y(0.0)
+                                        .include_y(100.0)
+                                        .show_axes([false, true])
+                                        .allow_drag(false)
+                                        .allow_zoom(false)
+                                        .show(&mut cols[1], |plot_ui| {
+                                            for seg in gpu_segs {
+                                                plot_ui.line(
+                                                    Line::new(seg)
+                                                        .name(rtl::visual_str(
+                                                            lang,
+                                                            tr_logical(
+                                                                lang,
+                                                                "GPU %",
+                                                                "الرسوميات %",
+                                                            ),
+                                                        ))
+                                                        .color(Palette::ACCENT_EMERALD)
+                                                        .width(1.8),
+                                                );
+                                            }
+                                        });
+                                }
+                                if chart_cols >= 3 {
+                                    Plot::new("cmd_mini_ram")
+                                        .height(88.0)
+                                        .include_y(0.0)
+                                        .include_y(100.0)
+                                        .show_axes([false, true])
+                                        .allow_drag(false)
+                                        .allow_zoom(false)
+                                        .show(&mut cols[2], |plot_ui| {
+                                            for seg in ram_segs {
+                                                plot_ui.line(
+                                                    Line::new(seg)
+                                                        .name(rtl::visual_str(
+                                                            lang,
+                                                            tr_logical(lang, "RAM %", "الذاكرة %"),
+                                                        ))
+                                                        .color(Palette::ACCENT_VIOLET)
+                                                        .width(1.8),
+                                                );
+                                            }
+                                        });
+                                }
+                            });
                         });
                     });
-                });
-            }
+                }
 
-            // Full process table on Advanced View only
-            if self.settings.view_mode.is_advanced() {
                 let mut open_procs = false;
                 ui.add_space(8.0);
                 card_frame().show(ui, |ui| {
@@ -4042,6 +4138,8 @@ impl PcDetectiveApp {
             );
         }
 
+        // Below the 6-card above-the-fold dashboard: show consolidated Prioritized Findings
+        // cleanly (Simple View consolidates repeated KP41/RADAR events into 1 card) plus Self-Check.
         ui.add_space(10.0);
         rtl::subheading(
             ui,
@@ -8457,6 +8555,97 @@ impl PcDetectiveApp {
                     lang,
                     tr_logical(
                         lang,
+                        "Network Monitor & Optional Ping Test",
+                        "مراقبة الشبكة واختبار Ping الاختياري",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Live download/upload monitoring reads native Windows GetIfTable2 counters locally (read-only, zero outbound traffic, no admin needed, excludes VPN/virtual interfaces from double-counting).",
+                        "تقرأ مراقبة التنزيل والرفع عدادات نظام Windows الأصلية (GetIfTable2) محلياً للقراءة فقط، بدون أي اتصال خارجي أو صلاحيات مسؤول، مع استبعاد محولات VPN والافتراضية لتجنب الحساب المزدوج.",
+                    ),
+                    Palette::TEXT_SECONDARY,
+                );
+                ui.add_space(4.0);
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.network_ping_test_enabled,
+                    tr_logical(
+                        lang,
+                        "Allow manual ICMP Ping & Packet-Loss test (opt-in only; never runs automatically)",
+                        "السماح باختبار Ping وفقدان الحزم يدوياً (اختياري فقط؛ لا يعمل تلقائياً أبداً)",
+                    ),
+                );
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Ping Target IPv4:", "عنوان هدف Ping (IPv4):"),
+                    );
+                    ui.add_enabled(
+                        !safe_mode && self.settings.network_ping_test_enabled,
+                        egui::TextEdit::singleline(&mut self.settings.network_ping_target)
+                            .desired_width(140.0)
+                            .hint_text("1.1.1.1"),
+                    );
+                    for (ip, label) in [
+                        ("1.1.1.1", "1.1.1.1 (Cloudflare)"),
+                        ("8.8.8.8", "8.8.8.8 (Google)"),
+                        ("9.9.9.9", "9.9.9.9 (Quad9)"),
+                    ] {
+                        let sel = self.settings.network_ping_target.trim() == ip;
+                        if ui
+                            .add_enabled(
+                                !safe_mode && self.settings.network_ping_test_enabled,
+                                egui::SelectableLabel::new(sel, label),
+                            )
+                            .clicked()
+                        {
+                            self.settings.network_ping_target = ip.to_owned();
+                            self.ping_error = None;
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            self.settings.allows_network_ping_test()
+                                && self.ping_result_rx.is_none(),
+                            egui::Button::new(rtl::visual_str(
+                                lang,
+                                tr_logical(lang, "Run 4-Probe Ping Now", "تشغيل اختبار Ping (4 حزم)"),
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_opt_in_ping_test();
+                    }
+                });
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Note: Generic ICMP ping to a public IP measures general internet reachability only — it does NOT represent game-server latency, and network traffic is never blamed for game stutters without evidence.",
+                        "ملاحظة: يقيس اختبار Ping العام الاستجابة العامة للإنترنت فقط ولا يمثل زمن استجابة خادم اللعبة، ولا يتم ربط تقطيع الألعاب بالشبكة دون دليل مؤكد.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
                         "Game Session History & Storage",
                         "سجل جلسات الألعاب والتخزين",
                     ),
@@ -9136,6 +9325,9 @@ fn report_path(file: &str) -> std::path::PathBuf {
 
 impl Drop for PcDetectiveApp {
     fn drop(&mut self) {
+        if let Some(cancel) = self.ping_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.game_detective.stop_live_capture();
         self.sync_game_session_persistence(true);
         if !self.headless_test_mode
