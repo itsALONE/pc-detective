@@ -23,6 +23,196 @@ pub const MSR_IA32_PACKAGE_THERM_STATUS: u32 = 0x0000_01B1;
 /// Intel architectural per-core `IA32_THERM_STATUS` (bit 31 = Reading Valid, bits 22:16 = Digital Readout delta).
 pub const MSR_IA32_THERM_STATUS: u32 = 0x0000_019C;
 
+/// Strict read-only thermal MSR allowlist enforced by PC DETECTIVE X before every driver IOCTL.
+/// Any MSR outside this 3-element thermal read set is rejected in user mode and never sent to PawnIO.
+pub const ALLOWED_READONLY_THERMAL_MSRS: [u32; 3] = [
+    MSR_TEMPERATURE_TARGET,
+    MSR_IA32_PACKAGE_THERM_STATUS,
+    MSR_IA32_THERM_STATUS,
+];
+
+/// Returns `true` ONLY for the 3 Intel architectural thermal MSRs needed to read CPU temperature.
+pub const fn is_allowed_readonly_thermal_msr(msr: u32) -> bool {
+    matches!(
+        msr,
+        MSR_TEMPERATURE_TARGET | MSR_IA32_PACKAGE_THERM_STATUS | MSR_IA32_THERM_STATUS
+    )
+}
+
+/// Hardcoded PawnIO read-only IOCTL export name. Only read operations exist in this module;
+/// write IOCTLs are intentionally never referenced, exposed, or callable from PC DETECTIVE X.
+const PAWNIO_READ_MSR_IOCTL: &[u8] = b"ioctl_read_msr\0";
+
+/// Verified official `namazso/PawnIO.Setup` release version and SHA-256 (verified 2026-11-21).
+pub const OFFICIAL_PAWNIO_SETUP_VERSION: &str = "2.2.0";
+pub const OFFICIAL_PAWNIO_SETUP_SHA256: &str =
+    "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032";
+
+/// Verified official `namazso/PawnIO.Modules` `IntelMSR.bin` version and SHA-256 (verified 2026-11-21).
+pub const OFFICIAL_INTEL_MSR_BIN_VERSION: &str = "0.2.12";
+pub const OFFICIAL_INTEL_MSR_BIN_SHA256: &str =
+    "30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12";
+
+/// Formats a packed PawnIOLib version (`(major << 16) | (minor << 8) | patch`) as `major.minor.patch`.
+pub fn format_pawnio_version(packed: u32) -> String {
+    format!(
+        "{}.{}.{}",
+        (packed >> 16) & 0xFF,
+        (packed >> 8) & 0xFF,
+        packed & 0xFF
+    )
+}
+
+/// Zero-dependency pure-Rust FIPS 180-4 SHA-256 (uppercase hex) for pinning `IntelMSR.bin` integrity.
+pub fn compute_sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let off = i * 4;
+            *word =
+                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08X}");
+    }
+    out
+}
+
+/// Verifies a file's SHA-256 matches `expected_hex` (case-insensitive) and returns the computed hex.
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, NativeCpuSensorError> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        NativeCpuSensorError::ModuleLoadFailed(format!(
+            "Failed to read '{}' for SHA-256 verification: {e}",
+            path.display()
+        ))
+    })?;
+    let actual = compute_sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(NativeCpuSensorError::ModuleHashMismatch {
+            expected: expected_hex.to_ascii_uppercase(),
+            actual,
+        });
+    }
+    Ok(actual)
+}
+
+/// Read-only guard checking whether any known anti-cheat or game process is currently running.
+/// Used by the isolated probe tool to guarantee kernel-driver tests never run alongside games or anti-cheat.
+pub fn detect_running_games_or_anticheat() -> Vec<String> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+    const BLOCKED_SUBSTRINGS: &[&str] = &[
+        "vgc.exe",
+        "vgtray.exe",
+        "faceitclient",
+        "faceitservice",
+        "faceit.exe",
+        "easyanticheat",
+        "beservice",
+        "bedaisy",
+        "battleye",
+        "esportal",
+        "eseaclient",
+        "ricochet",
+        "vanguard",
+        "rob run.exe",
+        "cs2.exe",
+        "valorant",
+        "overwatch.exe",
+        "cod.exe",
+        "r5apex.exe",
+        "fortniteclient",
+        "pubg",
+        "eldenring.exe",
+        "cyberpunk2077.exe",
+    ];
+
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+
+    let mut found = Vec::new();
+    for (pid, proc_info) in sys.processes() {
+        let name = proc_info.name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        if BLOCKED_SUBSTRINGS
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            found.push(format!("{name} (PID {})", pid.as_u32()));
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Plausible Intel TjMax range in °C (`70°C..=125°C`).
 pub const INTEL_TJMAX_MIN_C: i32 = 70;
 pub const INTEL_TJMAX_MAX_C: i32 = 125;
@@ -114,6 +304,8 @@ pub enum NativeCpuSensorError {
     AdminPrivilegeRequired,
     DriverOpenFailed(String),
     ModuleLoadFailed(String),
+    ModuleHashMismatch { expected: String, actual: String },
+    MsrNotAllowed(u32),
     MsrReadFailed { msr: u32, detail: String },
     InvalidReading(String),
 }
@@ -398,9 +590,23 @@ const HRESULT_ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
 
 #[cfg(target_os = "windows")]
 impl PawnIoIntelMsrClient {
-    /// Opens an already-installed signed PawnIO driver via `PawnIOLib.dll` and loads signed `IntelMSR.bin`.
+    /// Opens an already-installed signed PawnIO driver via `PawnIOLib.dll` and loads `IntelMSR.bin`
+    /// ONLY AFTER verifying its SHA-256 matches `expected_module_sha256` (if provided).
+    /// Never installs, extracts, or starts a driver, and exposes zero MSR-write methods.
+    pub fn open_verified(
+        dll_path: &Path,
+        intel_msr_bin_path: &Path,
+        expected_module_sha256: Option<&str>,
+    ) -> Result<Self, NativeCpuSensorError> {
+        if let Some(expected) = expected_module_sha256 {
+            let _ = verify_file_sha256(intel_msr_bin_path, expected)?;
+        }
+        Self::open(dll_path, intel_msr_bin_path)
+    }
+
+    /// Internal opener invoked strictly through `open_verified`.
     /// Never installs or starts a driver.
-    pub fn open(dll_path: &Path, intel_msr_bin_path: &Path) -> Result<Self, NativeCpuSensorError> {
+    fn open(dll_path: &Path, intel_msr_bin_path: &Path) -> Result<Self, NativeCpuSensorError> {
         use std::ffi::CStr;
         use windows::core::{PCSTR, PCWSTR};
         use windows::Win32::Foundation::FreeLibrary;
@@ -528,14 +734,16 @@ impl PawnIoIntelMsrClient {
 #[cfg(target_os = "windows")]
 impl MsrReader for PawnIoIntelMsrClient {
     fn read_msr(&mut self, msr: u32) -> Result<u64, NativeCpuSensorError> {
-        let fn_name = b"ioctl_read_msr\0";
+        if !is_allowed_readonly_thermal_msr(msr) {
+            return Err(NativeCpuSensorError::MsrNotAllowed(msr));
+        }
         let input = [u64::from(msr)];
         let mut output = [0u64; 1];
         let mut return_size: usize = 0;
         let hr = unsafe {
             (self.fn_execute)(
                 self.driver_handle,
-                fn_name.as_ptr() as *const i8,
+                PAWNIO_READ_MSR_IOCTL.as_ptr() as *const i8,
                 input.as_ptr(),
                 input.len(),
                 output.as_mut_ptr(),
@@ -789,7 +997,11 @@ impl NativeCpuTempProvider {
                     };
                 };
                 let dll_path = self.env.library_dll_path.as_ref().unwrap();
-                match PawnIoIntelMsrClient::open(dll_path, module_path) {
+                match PawnIoIntelMsrClient::open_verified(
+                    dll_path,
+                    module_path,
+                    Some(OFFICIAL_INTEL_MSR_BIN_SHA256),
+                ) {
                     Ok(client) => self.client = Some(client),
                     Err(NativeCpuSensorError::AdminPrivilegeRequired) => {
                         return NativeCpuPollResult {

@@ -1,11 +1,12 @@
 use pc_detective_x::settings::AppSettings;
 use pc_detective_x::windows::native_cpu_sensor::{
-    decode_intel_core_dts, decode_intel_package_dts, decode_intel_tjmax_from_msr_1a2,
-    detect_cpu_thermal_capabilities, detect_pawnio_environment, read_intel_package_temp_via_reader,
-    select_preferred_cpu_temp_metric, CpuThermalCapabilities, MsrReader, NativeCpuPollResult,
-    NativeCpuSensorError, NativeCpuSensorState, NativeCpuSensorStatusSnapshot,
-    NativeCpuTempProvider, MSR_IA32_PACKAGE_THERM_STATUS, MSR_IA32_THERM_STATUS,
-    MSR_TEMPERATURE_TARGET,
+    compute_sha256_hex, decode_intel_core_dts, decode_intel_package_dts,
+    decode_intel_tjmax_from_msr_1a2, detect_cpu_thermal_capabilities, detect_pawnio_environment,
+    format_pawnio_version, is_allowed_readonly_thermal_msr, read_intel_package_temp_via_reader,
+    select_preferred_cpu_temp_metric, verify_file_sha256, CpuThermalCapabilities, MsrReader,
+    NativeCpuPollResult, NativeCpuSensorError, NativeCpuSensorState, NativeCpuSensorStatusSnapshot,
+    NativeCpuTempProvider, ALLOWED_READONLY_THERMAL_MSRS, MSR_IA32_PACKAGE_THERM_STATUS,
+    MSR_IA32_THERM_STATUS, MSR_TEMPERATURE_TARGET, OFFICIAL_INTEL_MSR_BIN_SHA256,
 };
 use pc_detective_x::windows::{SensorAvailability, SourcedMetric};
 use std::collections::HashMap;
@@ -251,4 +252,79 @@ fn native_poc_settings_backwards_compat_and_safe_mode_gate() {
     safe.safe_mode = true;
     assert!(!safe.allows_native_cpu_temp());
     assert!(!safe.allows_hwinfo_cpu_temp());
+}
+
+#[test]
+fn native_poc_strict_readonly_msr_allowlist_blocks_all_writeable_and_other_msrs() {
+    assert_eq!(ALLOWED_READONLY_THERMAL_MSRS, [0x1A2, 0x1B1, 0x19C]);
+    for allowed in ALLOWED_READONLY_THERMAL_MSRS {
+        assert!(is_allowed_readonly_thermal_msr(allowed));
+    }
+    // Every writeable MSR exposed in official IntelMSR.p plus sensitive architectural MSRs MUST be rejected
+    let forbidden_msrs: &[u32] = &[
+        0x150,      // MSR_OC_MAILBOX
+        0x199,      // IA32_PERF_CTL
+        0x1A4,      // MSR_MISC_FEATURE_CONTROL
+        0x1AD,      // MSR_TURBO_RATIO_LIMIT
+        0x601,      // MSR_VR_CURRENT_CONFIG
+        0x607,      // MSR_VR_MAILBOX_INTERFACE
+        0x608,      // MSR_VR_MAILBOX_DATA
+        0x610,      // MSR_PKG_POWER_LIMIT
+        0x620,      // MSR_UNCORE_RATIO_LIMIT
+        0x650,      // MSR_SECONDARY_TURBO_RATIO_LIMIT
+        0xC0000082, // IA32_LSTAR
+        0x00000000,
+    ];
+    for &msr in forbidden_msrs {
+        assert!(
+            !is_allowed_readonly_thermal_msr(msr),
+            "MSR 0x{msr:X} must NOT be in read-only thermal allowlist"
+        );
+    }
+}
+
+#[test]
+fn native_poc_source_audit_confirms_zero_write_msr_ioctl_references() {
+    let src = std::fs::read_to_string("src/windows/native_cpu_sensor.rs")
+        .expect("read src/windows/native_cpu_sensor.rs for security audit");
+    assert!(
+        !src.contains("ioctl_write_msr"),
+        "native_cpu_sensor.rs must NEVER reference ioctl_write_msr"
+    );
+    assert!(
+        !src.contains("msr_write"),
+        "native_cpu_sensor.rs must NEVER contain msr_write"
+    );
+    assert!(
+        !src.contains("fn write_msr"),
+        "native_cpu_sensor.rs must NEVER expose write_msr"
+    );
+    assert!(
+        src.contains("b\"ioctl_read_msr\\0\""),
+        "native_cpu_sensor.rs must hardcode read-only ioctl_read_msr"
+    );
+}
+
+#[test]
+fn native_poc_sha256_pinning_verifies_standard_vectors_and_rejects_mismatch() {
+    // NIST FIPS 180-4 test vectors
+    assert_eq!(
+        compute_sha256_hex(b""),
+        "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+    );
+    assert_eq!(
+        compute_sha256_hex(b"abc"),
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    );
+    assert_eq!(format_pawnio_version(0x0002_0200), "2.2.0");
+
+    // Verify rejection of mismatched IntelMSR.bin blob
+    let tmp = std::env::temp_dir().join("pcdx_fake_intelmsr_test.bin");
+    std::fs::write(&tmp, b"tampered-module-bytes").unwrap();
+    let err = verify_file_sha256(&tmp, OFFICIAL_INTEL_MSR_BIN_SHA256).unwrap_err();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(matches!(
+        err,
+        NativeCpuSensorError::ModuleHashMismatch { .. }
+    ));
 }
