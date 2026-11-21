@@ -396,6 +396,17 @@ pub fn app_data_directory() -> std::path::PathBuf {
     if let Some(dir) = std::env::var_os("PCDX_DATA_DIR").filter(|v| !v.is_empty()) {
         return std::path::PathBuf::from(dir);
     }
+    // Portable isolated test mode: if `portable_data_dir.marker` exists next to the executable,
+    // route all telemetry, logs, sessions, and settings into `<exe_dir>\test_data` so a portable
+    // test build never touches or locks the user's real `%LOCALAPPDATA%\PCDetectiveX\data`.
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    {
+        if exe_dir.join("portable_data_dir.marker").is_file() {
+            return exe_dir.join("test_data");
+        }
+    }
     directories::ProjectDirs::from("", "", "PCDetectiveX")
         .map(|p| p.data_local_dir().to_path_buf())
         .unwrap_or_else(|| std::env::temp_dir().join("PCDetectiveX"))
