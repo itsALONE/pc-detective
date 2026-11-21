@@ -4,6 +4,26 @@ All notable releases verified with automated regression tests, Clippy/fmt checks
 
 ---
 
+## V6.15.8 (2026-11-21) — Permanent Native HWiNFO64 Shared Memory CPU Temperature Integration
+
+- **Executable:** `dist\PCDetectiveX_V6158\pc-detective-x.exe` (`14,159,872 bytes`, SHA-256: `EFDE919A6ACAB89F42B01F44855903F827C3A1936539CE8F2258CD4DA338A4A6`)
+- **Bundled PresentMon:** `tools\PresentMon\PresentMon-2.6.0-x64.exe` (SHA-256: `B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF`)
+- **Verification Suite:** `228 passed, 0 failed, 2 ignored` (`cargo test --release`, preserving all 221 V6.15.7 baseline tests + 7 new tests in `tests\hwinfo_cpu_temp_v6158_test.rs`) + live host smoke test `v6158_live_hwinfo_sm2_host_smoke` (`1 passed`), `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean.
+- **Live Hardware Validation:** Verified against live running **HWiNFO64 v8.60** (`Global\HWiNFO_SENS_SM2` v2.1, `FILE_MAP_READ` as standard user) on **Intel Core i9-14900KF**, reading real `CPU [#0]: Intel Core i9-14900KF: DTS — CPU Package` (`58–64°C` during steady live polling, `70–71°C` during startup burst) while strictly rejecting `ASUS PRIME B760-PLUS (Nuvoton NCT6798D)` SuperIO and ACPI sensors.
+
+### Added & Improved
+1. **Native Read-Only HWiNFO64 Shared Memory Reader (`src\windows\hwinfo_shm.rs`, `src\collectors\mod.rs`):**
+   - Automatically detects and reads `Global\HWiNFO_SENS_SM2` strictly via `FILE_MAP_READ` (zero bundled third-party binaries, zero kernel drivers loaded by PC DETECTIVE X, works as read-only standard user without admin rights).
+   - Supports HWiNFO v2.x extended layouts (`offset=48`, dynamic `dwSizeOfSensorElement` >= 264, `dwSizeOfReadingElement` >= 316) with bounded 25ms `HWiNFO_SM2_MUTEX` synchronization and double-read `poll_time` tear-free fallback.
+   - Strict CPU Package identity ranking (`CPU Package (DTS)` > `CPU Package (Enhanced)` > `CPU (Tctl/Tdie)` > `CPU Package`), strict rejection of motherboard SuperIO/ACPI/GPU/NVMe/VRM/PCH/throttling/Distance-to-TjMAX sensors, strict `°C`/`°F` unit and `[5°C, 125°C]` validation, and `>15s` freshness / `"DEAD"` expiry guard (respecting HWiNFO Free 12-hour Shared Memory session limits without displaying stale or fabricated values).
+   - Automatically reconnects on temperature polling cadence whenever HWiNFO restarts; completely blocked in **Safe Mode**.
+2. **Unified Telemetry, Diagnostics, Reports & UI Integration (`src\settings\mod.rs`, `src\diagnostics\mod.rs`, `src\diagnostics\game_perf.rs`, `src\reports\mod.rs`, `src\ui\dashboard.rs`, `src\app.rs`):**
+   - Reuses existing `TelemetryFrame.cpu_temp_c` and `telemetry.redb` schema unchanged across **Overview**, **CPU Detective**, **Live Monitor**, **Historical Timeline**, **Startup Self-Check**, **Plain-Language Diagnosis**, **Priority Warnings** (`>=88°C` Warn, `>=95°C` Critical), and **CSV Export** (`cpu_temp_c` column).
+   - Persists `hwinfo_cpu_temp_enabled` (default `true`, backwards-compatible with V6.15.7 `settings.json` and partial-JSON recovery).
+   - Added bilingual one-time **CPU Temperature Sensor (HWiNFO64 Shared Memory)** setup card in **Settings** showing live status, verified sensor identity, `HWiNFO64.INI` detection (`SensorsOnly` / `SensorsSM`), manual recheck, HWiNFO licensing/12-hour notice, and an optional explicit-consent **Launch Installed HWiNFO64** button (never launched or elevated silently).
+
+---
+
 ## V6.15.7 (2026-11-20) — Professional 6-Card Overview Dashboard & Safe Read-Only Network Monitor
 
 - **Executable:** `dist\PCDetectiveX_V6157\pc-detective-x.exe` (`14,104,064 bytes`, SHA-256: `116AEF8B7D2DC4608749F318CC1E4492FE4AC333F61C93226FA6BF7746075DC9`)

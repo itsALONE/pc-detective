@@ -765,12 +765,26 @@ pub fn select_top_priority_warning(
             });
         }
         if let Some(t) = frame.cpu_temp_c.value.filter(|&t| t >= 88.0) {
+            let crit = t >= 95.0;
             return Some(PriorityWarning {
-                tone: SeverityTone::Warn,
+                tone: if crit {
+                    SeverityTone::Critical
+                } else {
+                    SeverityTone::Warn
+                },
                 title_en: format!("CPU Temperature Elevated ({t:.0}°C)"),
                 title_ar: format!("ارتفاع حرارة المعالج ({t:.0}°C)"),
-                explanation_en: "Processor temperature is high under current workload.".to_owned(),
-                explanation_ar: "حرارة المعالج مرتفعة تحت الحمل الحالي.".to_owned(),
+                explanation_en: if crit {
+                    "Processor is approaching thermal throttling limits under current workload."
+                        .to_owned()
+                } else {
+                    "Processor temperature is high under current workload.".to_owned()
+                },
+                explanation_ar: if crit {
+                    "المعالج قريب من حد الاختناق الحراري تحت الحمل الحالي.".to_owned()
+                } else {
+                    "حرارة المعالج مرتفعة تحت الحمل الحالي.".to_owned()
+                },
                 next_action_en:
                     "Check cooler contact, pump/fan speeds, and per-core load in CPU Detective."
                         .to_owned(),

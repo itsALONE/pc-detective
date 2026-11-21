@@ -178,9 +178,17 @@ pub struct AppSettings {
     /// V6.15.7 Explicit IPv4 destination used ONLY when the user opts in and triggers a manual Ping test.
     #[serde(default = "default_network_ping_target")]
     pub network_ping_target: String,
+    /// V6.15.8 Permanent read-only HWiNFO64 Shared Memory CPU Package temperature integration.
+    /// Automatically detects HWiNFO64 Shared Memory (`FILE_MAP_READ` only) when enabled; blocked in Safe Mode.
+    #[serde(default = "default_hwinfo_cpu_temp_enabled")]
+    pub hwinfo_cpu_temp_enabled: bool,
     /// Ephemeral override from `--safe-mode` / `PCDX_SAFE_MODE` CLI/env; never persisted into settings.json.
     #[serde(skip)]
     pub runtime_safe_mode_override: bool,
+}
+
+fn default_hwinfo_cpu_temp_enabled() -> bool {
+    true
 }
 
 fn default_network_ping_target() -> String {
@@ -261,6 +269,7 @@ impl Default for AppSettings {
             smart_auto_save_lightweight_normal: default_smart_auto_save_lightweight_normal(),
             network_ping_test_enabled: false,
             network_ping_target: default_network_ping_target(),
+            hwinfo_cpu_temp_enabled: default_hwinfo_cpu_temp_enabled(),
             runtime_safe_mode_override: false,
         }
     }
@@ -333,6 +342,10 @@ impl AppSettings {
 
     pub fn allows_network_ping_test(&self) -> bool {
         self.network_ping_test_enabled && !self.effective_safe_mode()
+    }
+
+    pub fn allows_hwinfo_cpu_temp(&self) -> bool {
+        self.hwinfo_cpu_temp_enabled && !self.effective_safe_mode()
     }
 
     pub fn allows_registry_autostart(&self) -> bool {
@@ -756,6 +769,12 @@ impl AppSettings {
                 &mut recovered.network_ping_target,
                 &mut bad_keys,
             );
+            decode_map_field(
+                &map,
+                "hwinfo_cpu_temp_enabled",
+                &mut recovered.hwinfo_cpu_temp_enabled,
+                &mut bad_keys,
+            );
             recovered.sanitize_bounds();
             let (warn_en, warn_ar) = if bad_keys.is_empty() {
                 (None, None)
@@ -803,6 +822,9 @@ impl AppSettings {
         }
         if let Some(b) = extract_raw_bool(clean, "sidebar_compact") {
             recovered.sidebar_compact = b;
+        }
+        if let Some(b) = extract_raw_bool(clean, "hwinfo_cpu_temp_enabled") {
+            recovered.hwinfo_cpu_temp_enabled = b;
         }
         if let Some(s) = extract_raw_string(clean, "presentmon_exe_path") {
             recovered.presentmon_exe_path = s;

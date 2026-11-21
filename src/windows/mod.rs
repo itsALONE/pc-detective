@@ -2,6 +2,7 @@ pub mod classify;
 pub mod credentials;
 pub mod disk_latency;
 pub mod dxgi;
+pub mod hwinfo_shm;
 pub mod network;
 pub mod startup_tray;
 pub mod storage_io;
@@ -37,11 +38,27 @@ impl<T> SourcedMetric<T> {
         }
     }
 
+    pub fn available_owned(val: T, source: String) -> Self {
+        Self {
+            value: Some(val),
+            status: SensorAvailability::Available,
+            source,
+        }
+    }
+
     pub fn unavailable(status: SensorAvailability, source: &'static str) -> Self {
         Self {
             value: None,
             status,
             source: source.to_string(),
+        }
+    }
+
+    pub fn unavailable_owned(status: SensorAvailability, source: String) -> Self {
+        Self {
+            value: None,
+            status,
+            source,
         }
     }
 }

@@ -47,6 +47,9 @@ use crate::ui::theme::{
 use crate::ui::{ScreenTab, SidebarGroup};
 use crate::windows::classify::{group_bursts, EventKind};
 use crate::windows::disk_latency::DiskLatencySample;
+use crate::windows::hwinfo_shm::{
+    launch_installed_hwinfo_with_consent, HwinfoProviderState, HwinfoStatusSnapshot,
+};
 use crate::windows::network::{
     run_opt_in_ping_test, sanitize_ping_target_ipv4, NetworkTelemetrySample, PingTestResult,
     MAX_NETWORK_HISTORY_SAMPLES, MAX_PING_HISTORY_ENTRIES,
@@ -326,6 +329,9 @@ pub struct PcDetectiveApp {
     ping_result_rx: Option<Receiver<Result<PingTestResult, String>>>,
     ping_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ping_error: Option<String>,
+    // V6.15.8 Permanent read-only HWiNFO64 Shared Memory CPU Package temperature status
+    hwinfo_status: HwinfoStatusSnapshot,
+    hwinfo_launch_feedback: Option<(String, bool)>,
     cached_self_check: Option<(
         std::time::Instant,
         bool,
@@ -574,6 +580,8 @@ impl PcDetectiveApp {
             ping_result_rx: None,
             ping_cancel: None,
             ping_error: None,
+            hwinfo_status: HwinfoStatusSnapshot::default(),
+            hwinfo_launch_feedback: None,
             cached_self_check: None,
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
@@ -1429,6 +1437,7 @@ impl PcDetectiveApp {
         let (frame_tx, frame_rx) = crossbeam_channel::bounded(64);
         let (_disk_lat_tx, disk_latency_rx) = crossbeam_channel::bounded(128);
         let (_network_tx, network_rx) = crossbeam_channel::bounded(32);
+        let (_hwinfo_status_tx, hwinfo_status_rx) = crossbeam_channel::bounded(8);
         let (events_tx, events_rx) = crossbeam_channel::bounded(16);
         let (_event_meta_tx, event_meta_rx) = crossbeam_channel::bounded(1);
         let (_inventory_tx, inventory_rx) = crossbeam_channel::bounded(1);
@@ -1438,6 +1447,7 @@ impl PcDetectiveApp {
             frame_rx,
             disk_latency_rx,
             network_rx,
+            hwinfo_status_rx,
             events_rx,
             event_meta_rx,
             inventory_rx,
@@ -1548,6 +1558,8 @@ impl PcDetectiveApp {
             ping_result_rx: None,
             ping_cancel: None,
             ping_error: None,
+            hwinfo_status: HwinfoStatusSnapshot::default(),
+            hwinfo_launch_feedback: None,
             cached_self_check: None,
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
@@ -1578,6 +1590,10 @@ impl PcDetectiveApp {
 
     pub fn set_deep_scan_for_test(&mut self, report: Option<DeepScanReport>) {
         self.deep_scan_report = report;
+    }
+
+    pub fn set_hwinfo_status_for_test(&mut self, status: HwinfoStatusSnapshot) {
+        self.hwinfo_status = status;
     }
 
     pub fn game_detective_for_test(&self) -> &GameDetectiveState {
@@ -1681,6 +1697,9 @@ impl PcDetectiveApp {
                 self.network_history.pop_front();
             }
             self.network_history.push_back(net);
+        }
+        while let Ok(hw_st) = self.channels.hwinfo_status_rx.try_recv() {
+            self.hwinfo_status = hw_st;
         }
         if let Some(receiver) = &self.ai_result {
             if let Ok(result) = receiver.try_recv() {
@@ -3417,7 +3436,9 @@ impl PcDetectiveApp {
             let (cpu_temp_txt, cpu_temp_col) = match latest.cpu_temp_c.value {
                 Some(t) => (
                     format!("{t:.0}°C"),
-                    if t >= 88.0 {
+                    if t >= 95.0 {
+                        Palette::ACCENT_ROSE
+                    } else if t >= 88.0 {
                         Palette::ACCENT_AMBER
                     } else {
                         Palette::TEXT_PRIMARY
@@ -3438,13 +3459,19 @@ impl PcDetectiveApp {
                     )
                 })
                 .unwrap_or_else(|| format!("{peak_thread:.0}%"));
-            let cpu_bar_tone =
-                if latest.cpu_temp_c.value.is_some_and(|t| t >= 88.0) || cpu_val >= 85.0 {
-                    SeverityTone::Warn
-                } else {
-                    SeverityTone::Ok
-                };
-            let cpu_badge = if latest.cpu_temp_c.value.is_some_and(|t| t >= 88.0) {
+            let cpu_bar_tone = if latest.cpu_temp_c.value.is_some_and(|t| t >= 95.0) {
+                SeverityTone::Critical
+            } else if latest.cpu_temp_c.value.is_some_and(|t| t >= 88.0) || cpu_val >= 85.0 {
+                SeverityTone::Warn
+            } else {
+                SeverityTone::Ok
+            };
+            let cpu_badge = if latest.cpu_temp_c.value.is_some_and(|t| t >= 95.0) {
+                Some((
+                    tr_logical(lang, "Thermal Limit", "حد الحرارة"),
+                    SeverityTone::Critical,
+                ))
+            } else if latest.cpu_temp_c.value.is_some_and(|t| t >= 88.0) {
                 Some((
                     tr_logical(lang, "High Temp", "حرارة مرتفعة"),
                     SeverityTone::Warn,
@@ -3469,17 +3496,49 @@ impl PcDetectiveApp {
                     Palette::TEXT_SECONDARY,
                 ),
             ];
-            let cpu_note_txt = if latest.cpu_temp_c.value.is_none() {
-                Some((
+            let cpu_note_txt = if latest.cpu_temp_c.value.is_some() {
+                let src_label = if latest.cpu_temp_c.source.contains("HWiNFO") {
                     tr_logical(
                         lang,
-                        "Temp omitted (safe read-only, no kernel driver)",
-                        "الحرارة غير مقروءة (قراءة آمنة بدون تعريف نواة)",
-                    ),
-                    Palette::TEXT_MUTED,
-                ))
+                        "CPU Package via HWiNFO64 Shared Memory (read-only)",
+                        "حرارة حزمة المعالج عبر ذاكرة HWiNFO64 (قراءة فقط)",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "CPU thermal sensor active (read-only)",
+                        "مستشعر حرارة المعالج نشط (قراءة فقط)",
+                    )
+                };
+                Some((src_label, Palette::TEXT_MUTED))
             } else {
-                None
+                let reason = match self.hwinfo_status.state {
+                    HwinfoProviderState::StaleOrSessionExpired => tr_logical(
+                        lang,
+                        "HWiNFO sensor paused/expired (reopen HWiNFO)",
+                        "قراءة HWiNFO متوقفة أو منتهية (أعد فتح HWiNFO)",
+                    ),
+                    HwinfoProviderState::DisabledBySafeMode => tr_logical(
+                        lang,
+                        "Temp disabled in Safe Mode (read-only)",
+                        "الحرارة معطّلة في الوضع الآمن (قراءة فقط)",
+                    ),
+                    HwinfoProviderState::NotRunningOrSharedMemoryDisabled
+                        if self.hwinfo_status.install.exe_path.is_some() =>
+                    {
+                        tr_logical(
+                            lang,
+                            "HWiNFO64 not running — open it or check Settings",
+                            "HWiNFO64 غير مشغّل — افتحه أو راجع الإعدادات",
+                        )
+                    }
+                    _ => tr_logical(
+                        lang,
+                        "Temp unavailable (enable HWiNFO64 in Settings)",
+                        "الحرارة غير متاحة (فعّل HWiNFO64 من الإعدادات)",
+                    ),
+                };
+                Some((reason, Palette::TEXT_MUTED))
             };
             let cpu_quiet_status = if cpu_val < 40.0 {
                 tr_logical(lang, "Routine Load", "حمل اعتيادي")
@@ -4530,14 +4589,62 @@ impl PcDetectiveApp {
                 is_stale,
                 lang,
             );
+            let cpu_temp_note = if latest.cpu_temp_c.value.is_some() {
+                if latest.cpu_temp_c.source.contains("HWiNFO") {
+                    tr_logical(
+                        lang,
+                        "Verified CPU Package temperature read passively from HWiNFO64 Shared Memory (read-only, zero kernel drivers loaded by PC DETECTIVE X).",
+                        "حرارة حزمة المعالج الحقيقية تُقرأ بشكل سلبي من ذاكرة HWiNFO64 المشتركة (قراءة فقط، دون تحميل أي تعريف نواة داخل PC DETECTIVE X).",
+                    )
+                } else {
+                    TextKey::CpuSensorHonestyNote.logical(lang)
+                }
+            } else {
+                match self.hwinfo_status.state {
+                    HwinfoProviderState::StaleOrSessionExpired => tr_logical(
+                        lang,
+                        "HWiNFO64 Shared Memory stopped updating (paused or 12-hour Free session limit reached). Re-enable Shared Memory or restart HWiNFO64; stale values are never shown.",
+                        "توقّف تحديث ذاكرة HWiNFO64 المشتركة (متوقف مؤقتاً أو انتهت مهلة 12 ساعة للنسخة المجانية). أعد تفعيل الذاكرة المشتركة أو شغّل HWiNFO64؛ لا يتم عرض قيم قديمة أبداً.",
+                    ),
+                    HwinfoProviderState::DisabledBySafeMode => tr_logical(
+                        lang,
+                        "HWiNFO64 Shared Memory CPU temperature is disabled while Safe Mode is active.",
+                        "قراءة حرارة المعالج عبر ذاكرة HWiNFO64 معطّلة أثناء تفعيل الوضع الآمن.",
+                    ),
+                    _ => TextKey::CpuSensorHonestyNote.logical(lang),
+                }
+            };
             rtl::compact_status_action_card(
                 ui,
                 lang,
-                SeverityTone::Info,
+                if latest.cpu_temp_c.value.is_some_and(|t| t >= 88.0) {
+                    SeverityTone::Warn
+                } else {
+                    SeverityTone::Info
+                },
                 &cpu_eval.status_text,
                 &cpu_eval.status_explanation,
-                Some(TextKey::CpuSensorHonestyNote.logical(lang)),
+                Some(cpu_temp_note),
             );
+            if latest.cpu_temp_c.value.is_none() {
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Configure HWiNFO64 Sensor in Settings →",
+                            "← إعداد مستشعر HWiNFO64 في الإعدادات",
+                        ),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.active_tab = ScreenTab::SettingsAndPerformance;
+                    }
+                });
+            }
 
             ui.add_space(8.0);
             rtl::subheading(
@@ -8909,6 +9016,265 @@ impl PcDetectiveApp {
                         },
                     );
                 }
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "CPU Temperature Sensor (HWiNFO64 Shared Memory)",
+                        "مستشعر حرارة المعالج (ذاكرة HWiNFO64 المشتركة)",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Reads verified CPU Package temperature passively via HWiNFO64 Shared Memory (read-only FILE_MAP_READ). Never bundles HWiNFO, never loads kernel drivers, never substitutes motherboard/ACPI temps, and automatically reconnects if HWiNFO restarts.",
+                        "يقرأ حرارة حزمة المعالج الحقيقية بشكل سلبي من ذاكرة HWiNFO64 المشتركة (للقراءة فقط FILE_MAP_READ). لا يدمج ملفات HWiNFO ولا يحمّل تعريفات نواة ولا يستبدل حرارة اللوحة أو ACPI، ويعيد الاتصال تلقائياً عند إعادة تشغيل HWiNFO.",
+                    ),
+                    Palette::TEXT_SECONDARY,
+                );
+                ui.add_space(4.0);
+
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.hwinfo_cpu_temp_enabled,
+                    tr_logical(
+                        lang,
+                        "Automatically read CPU Package temperature from HWiNFO64 Shared Memory (persists across launches)",
+                        "قراءة حرارة حزمة المعالج تلقائياً من ذاكرة HWiNFO64 المشتركة (يُحفظ بين مرات التشغيل)",
+                    ),
+                );
+
+                let (hw_badge_text, hw_badge_tone) = match self.hwinfo_status.state {
+                    HwinfoProviderState::Connected => {
+                        let t_txt = self
+                            .hwinfo_status
+                            .reading
+                            .as_ref()
+                            .map(|r| format!("{:.1}°C", r.temp_c))
+                            .unwrap_or_else(|| "Live".into());
+                        (
+                            if lang == Language::Arabic {
+                                format!("متصل — {t_txt}")
+                            } else {
+                                format!("Connected — {t_txt}")
+                            },
+                            SeverityTone::Ok,
+                        )
+                    }
+                    HwinfoProviderState::DisabledBySafeMode => (
+                        tr_logical(lang, "Disabled in Safe Mode", "معطّل في الوضع الآمن").to_owned(),
+                        SeverityTone::Neutral,
+                    ),
+                    HwinfoProviderState::DisabledByUser => (
+                        tr_logical(lang, "Disabled in Settings", "معطّل من الإعدادات").to_owned(),
+                        SeverityTone::Neutral,
+                    ),
+                    HwinfoProviderState::StaleOrSessionExpired => (
+                        tr_logical(
+                            lang,
+                            "Session Expired / Stale",
+                            "انتهت الجلسة / قراءة قديمة",
+                        )
+                        .to_owned(),
+                        SeverityTone::Warn,
+                    ),
+                    HwinfoProviderState::SharedMemoryClosed => (
+                        tr_logical(lang, "Shared Memory Closed", "الذاكرة المشتركة مغلقة")
+                            .to_owned(),
+                        SeverityTone::Warn,
+                    ),
+                    HwinfoProviderState::CpuPackageSensorNotFound => (
+                        tr_logical(
+                            lang,
+                            "CPU Package Sensor Missing",
+                            "لم يُعثر على حساس حزمة المعالج",
+                        )
+                        .to_owned(),
+                        SeverityTone::Warn,
+                    ),
+                    HwinfoProviderState::InvalidLayout => (
+                        tr_logical(lang, "Invalid Shared Memory Layout", "بنية ذاكرة غير صالحة")
+                            .to_owned(),
+                        SeverityTone::Warn,
+                    ),
+                    HwinfoProviderState::NotRunningOrSharedMemoryDisabled => (
+                        tr_logical(
+                            lang,
+                            "Provider Unavailable (Not Running / SM Off)",
+                            "المزوّد غير متاح (غير مشغّل أو الذاكرة المشتركة متوقفة)",
+                        )
+                        .to_owned(),
+                        SeverityTone::Info,
+                    ),
+                };
+
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label(ui, lang, tr_logical(lang, "Status:", "الحالة:"));
+                    rtl::pill(ui, lang, hw_badge_tone, &hw_badge_text);
+                    if let Some(ref reading) = self.hwinfo_status.reading {
+                        let sensor_info = if lang == Language::Arabic {
+                            format!(
+                                "الحساس: {} — {} (آخر تحديث منذ {}ث)",
+                                reading.sensor_name, reading.reading_label, reading.age_secs
+                            )
+                        } else {
+                            format!(
+                                "Sensor: {} — {} (updated {}s ago)",
+                                reading.sensor_name, reading.reading_label, reading.age_secs
+                            )
+                        };
+                        rtl::small(ui, lang, &sensor_info, Palette::TEXT_SECONDARY);
+                    } else if let Some(age) = self.hwinfo_status.stale_age_secs {
+                        let stale_info = if lang == Language::Arabic {
+                            format!("توقّف التحديث منذ {age} ثانية — لم يتم عرض قيم قديمة.")
+                        } else {
+                            format!("Stopped updating {age}s ago — stale values are never shown.")
+                        };
+                        rtl::small(ui, lang, &stale_info, Palette::ACCENT_AMBER);
+                    }
+                });
+
+                if let Some(ref exe) = self.hwinfo_status.install.exe_path {
+                    let ini_note = match (
+                        self.hwinfo_status.install.ini_sensors_sm_enabled,
+                        self.hwinfo_status.install.ini_sensors_only,
+                    ) {
+                        (Some(true), Some(true)) => tr_logical(
+                            lang,
+                            "INI verified: Sensors-Only + Shared Memory Support enabled",
+                            "تم التحقق من INI: وضع الحساسات فقط + الذاكرة المشتركة مفعّلان",
+                        ),
+                        (Some(true), _) => tr_logical(
+                            lang,
+                            "INI verified: Shared Memory Support enabled",
+                            "تم التحقق من INI: دعم الذاكرة المشتركة مفعّل",
+                        ),
+                        (Some(false), _) => tr_logical(
+                            lang,
+                            "INI note: enable Shared Memory Support inside HWiNFO Settings",
+                            "ملاحظة INI: فعّل Shared Memory Support من إعدادات HWiNFO",
+                        ),
+                        _ => tr_logical(
+                            lang,
+                            "HWiNFO64 installation detected",
+                            "تم اكتشاف تثبيت HWiNFO64",
+                        ),
+                    };
+                    let path_line = format!("{exe}  •  {ini_note}");
+                    rtl::small(ui, lang, &path_line, Palette::TEXT_MUTED);
+                }
+
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "One-time setup: (1) Open HWiNFO64 in Sensors-Only mode, (2) Enable 'Shared Memory Support' & 'Minimize on Close' in HWiNFO Settings, (3) Leave HWiNFO minimized in the system tray — PC DETECTIVE X connects automatically.",
+                        "إعداد لمرة واحدة: (1) افتح HWiNFO64 بوضع Sensors-Only، (2) فعّل Shared Memory Support و Minimize on Close في إعدادات HWiNFO، (3) اتركه مصغّراً في شريط النظام — وسيتصل PC DETECTIVE X تلقائياً.",
+                    ),
+                    Palette::TEXT_SECONDARY,
+                );
+
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Recheck Sensor Now", "إعادة فحص الحساس الآن"),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        let _ = self
+                            .channels
+                            .cmd_tx
+                            .try_send(CollectorCommand::RefreshHwinfoSensor);
+                        self.hwinfo_launch_feedback = None;
+                    }
+
+                    if let Some(exe_path) = self.hwinfo_status.install.exe_path.clone() {
+                        let can_launch = !safe_mode
+                            && self.settings.hwinfo_cpu_temp_enabled
+                            && self.hwinfo_status.state != HwinfoProviderState::Connected;
+                        if ui
+                            .add_enabled(
+                                can_launch,
+                                egui::Button::new(rtl::visual_str(
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Launch Installed HWiNFO64 (User Consent)",
+                                        "تشغيل HWiNFO64 المثبّت (بموافقتك)",
+                                    ),
+                                )),
+                            )
+                            .clicked()
+                        {
+                            match launch_installed_hwinfo_with_consent(
+                                std::path::Path::new(&exe_path),
+                                safe_mode,
+                            ) {
+                                Ok(()) => {
+                                    let _ = self
+                                        .channels
+                                        .cmd_tx
+                                        .try_send(CollectorCommand::RefreshHwinfoSensor);
+                                    self.hwinfo_launch_feedback = Some((
+                                        tr_logical(
+                                            lang,
+                                            "Launch requested for installed HWiNFO64. Once running with Shared Memory enabled, CPU temperature will connect automatically.",
+                                            "تم طلب تشغيل HWiNFO64 المثبّت. بمجرد تشغيله مع تفعيل الذاكرة المشتركة ستتصل حرارة المعالج تلقائياً.",
+                                        )
+                                        .to_owned(),
+                                        true,
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.hwinfo_launch_feedback = Some((err, false));
+                                }
+                            }
+                        }
+                    }
+                });
+
+                if let Some((ref msg, ok)) = self.hwinfo_launch_feedback {
+                    ui.add_space(2.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        msg,
+                        if ok {
+                            Palette::ACCENT_EMERALD
+                        } else {
+                            Palette::ACCENT_AMBER
+                        },
+                    );
+                }
+
+                ui.add_space(2.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Licensing & Session Notice: HWiNFO Free is for personal/non-commercial use and limits Shared Memory to 12 continuous hours per session (HWiNFO Pro removes this limit). PC DETECTIVE X never launches or elevates HWiNFO silently.",
+                        "تنويه الترخيص والمدة: نسخة HWiNFO المجانية للاستخدام الشخصي غير التجاري وتحدد الذاكرة المشتركة بـ 12 ساعة متواصلة لكل جلسة (نسخة Pro تزيل القيد). لا يقوم PC DETECTIVE X بتشغيل أو رفع صلاحيات HWiNFO بالخفاء أبداً.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
             });
         });
 

@@ -315,6 +315,48 @@ pub fn analyze_system_state(
             });
         }
 
+        // 3b. Verified High CPU Package Temperature Warning (e.g. via HWiNFO64 Shared Memory)
+        if let Some(cpu_t) = latest
+            .cpu_temp_c
+            .value
+            .filter(|t| t.is_finite() && *t >= 90.0)
+        {
+            findings.push(DiagnosticFinding {
+                id: "cpu-temp-high".into(),
+                title_en: format!("Elevated CPU Package Temperature ({cpu_t:.1}°C)"),
+                title_ar: format!("ارتفاع حرارة حزمة المعالج ({cpu_t:.1}°C)"),
+                status: EvidenceStatus::VerifiedObservation,
+                facts_observed_en: vec![
+                    format!(
+                        "Verified Observation: CPU Package temperature measured at {cpu_t:.1}°C (Source: {}).",
+                        latest.cpu_temp_c.source
+                    ),
+                    format!("CPU total load at sample: {:.1}%.", latest.cpu_total_pct),
+                ],
+                facts_observed_ar: vec![
+                    format!(
+                        "ملاحظة مؤكدة: حرارة حزمة المعالج وصلت إلى {cpu_t:.1}°C (المصدر: {}).",
+                        latest.cpu_temp_c.source
+                    ),
+                    format!("استهلاك المعالج الكلي وقت العينة: {:.1}%.", latest.cpu_total_pct),
+                ],
+                root_cause_explanation_en: "Sustained CPU Package temperatures at or above 90°C can trigger thermal throttling, reducing clock speeds and causing game frame-time spikes.".into(),
+                root_cause_explanation_ar: "استمرار حرارة حزمة المعالج عند 90°C فأكثر قد يفعّل الاختناق الحراري ويخفض الترددات ويسبب تقطيعاً في الألعاب.".into(),
+                remediation_steps_en: vec![
+                    "Check CPU cooler fan/pump speed, radiator dust, and thermal paste contact.".into(),
+                    "Inspect per-core load and thermal trend in CPU Detective.".into(),
+                ],
+                remediation_steps_ar: vec![
+                    "تحقق من سرعة مراوح/مضخة المشتت وتنظيف الغبار وتلامس المعجون الحراري.".into(),
+                    "راجع توزيع حمل الأنوية واتجاه الحرارة في تبويب المعالج.".into(),
+                ],
+                incident_timestamp_ms: Some(latest.timestamp_unix_ms),
+                source: latest.cpu_temp_c.source.clone(),
+                missing_evidence_en: vec![],
+                missing_evidence_ar: vec![],
+            });
+        }
+
         // 4. Windows RADAR Heuristic Pre-Leak Events (WER 1001)
         for radar in events
             .iter()

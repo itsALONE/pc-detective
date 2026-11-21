@@ -109,11 +109,11 @@ pub fn export_json_report_with_game(
 
 pub fn export_csv_telemetry(path: &Path, history: &[TelemetryFrame]) -> std::io::Result<()> {
     let mut out = String::from(
-        "timestamp_ms,cpu_total_pct,cpu_freq_mhz,gpu_util_pct,gpu_temp_c,ram_used_mb,commit_total_mb,app_self_cpu_pct,app_self_ram_mb\n",
+        "timestamp_ms,cpu_total_pct,cpu_freq_mhz,gpu_util_pct,gpu_temp_c,ram_used_mb,commit_total_mb,app_self_cpu_pct,app_self_ram_mb,cpu_temp_c\n",
     );
     for f in history {
         out.push_str(&format!(
-            "{},{:.2},{},{},{},{},{},{:.2},{:.2}\n",
+            "{},{:.2},{},{},{},{},{},{:.2},{:.2},{}\n",
             f.timestamp_unix_ms,
             f.cpu_total_pct,
             f.cpu_frequency_mhz,
@@ -135,6 +135,10 @@ pub fn export_csv_telemetry(path: &Path, history: &[TelemetryFrame]) -> std::io:
                 .unwrap_or_default(),
             f.self_overhead.app_cpu_pct,
             f.self_overhead.app_working_set_mb,
+            f.cpu_temp_c
+                .value
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_default(),
         ));
     }
     std::fs::write(path, out)

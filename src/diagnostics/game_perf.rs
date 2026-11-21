@@ -9097,7 +9097,42 @@ fn build_plain_system_health_diagnosis_detailed(
         }
     }
 
-    if f.cpu_temp_c.value.is_none() {
+    if let Some(t) = f.cpu_temp_c.value.filter(|v| v.is_finite()) {
+        if t >= 95.0 {
+            has_critical = true;
+            crit_thermal = true;
+            push_evidence_item(
+                &mut evidence,
+                EvidenceStatus::VerifiedObservation,
+                false,
+                true,
+                format!("CPU Package thermal limit warning ({t:.0}°C)."),
+                format!("تحذير حراري لحزمة المعالج ({t:.0}°C)."),
+            );
+        } else if t >= 88.0 {
+            has_caution = true;
+            push_evidence_item(
+                &mut evidence,
+                EvidenceStatus::VerifiedObservation,
+                true,
+                false,
+                format!("CPU Package temperature is elevated ({t:.0}°C)."),
+                format!("حرارة حزمة المعالج مرتفعة نسبياً ({t:.0}°C)."),
+            );
+        } else {
+            push_evidence_item(
+                &mut evidence,
+                EvidenceStatus::VerifiedObservation,
+                false,
+                false,
+                format!(
+                    "CPU Package temperature at {t:.0}°C ({}).",
+                    f.cpu_temp_c.source
+                ),
+                format!("حرارة حزمة المعالج {t:.0}°C ({}).", f.cpu_temp_c.source),
+            );
+        }
+    } else {
         push_evidence_item(
             &mut evidence,
             EvidenceStatus::InsufficientEvidence,
