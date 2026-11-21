@@ -1599,6 +1599,10 @@ impl PcDetectiveApp {
         self.deep_scan_report = report;
     }
 
+    pub fn set_native_cpu_status_for_test(&mut self, status: NativeCpuSensorStatusSnapshot) {
+        self.native_cpu_status = status;
+    }
+
     pub fn set_hwinfo_status_for_test(&mut self, status: HwinfoStatusSnapshot) {
         self.hwinfo_status = status;
     }
@@ -3507,7 +3511,13 @@ impl PcDetectiveApp {
                 ),
             ];
             let cpu_note_txt = if latest.cpu_temp_c.value.is_some() {
-                let src_label = if latest.cpu_temp_c.source.contains("HWiNFO") {
+                let src_label = if latest.cpu_temp_c.source.contains("Native Intel DTS") {
+                    tr_logical(
+                        lang,
+                        "CPU Package via Native Intel DTS (read-only MSR)",
+                        "حرارة حزمة المعالج عبر Intel DTS الأصلي (قراءة فقط)",
+                    )
+                } else if latest.cpu_temp_c.source.contains("HWiNFO") {
                     tr_logical(
                         lang,
                         "CPU Package via HWiNFO64 Shared Memory (read-only)",
@@ -3522,31 +3532,48 @@ impl PcDetectiveApp {
                 };
                 Some((src_label, Palette::TEXT_MUTED))
             } else {
-                let reason = match self.hwinfo_status.state {
-                    HwinfoProviderState::StaleOrSessionExpired => tr_logical(
-                        lang,
-                        "HWiNFO sensor paused/expired (reopen HWiNFO)",
-                        "قراءة HWiNFO متوقفة أو منتهية (أعد فتح HWiNFO)",
-                    ),
-                    HwinfoProviderState::DisabledBySafeMode => tr_logical(
+                let reason = match self.native_cpu_status.state {
+                    NativeCpuSensorState::DisabledBySafeMode => tr_logical(
                         lang,
                         "Temp disabled in Safe Mode (read-only)",
                         "الحرارة معطّلة في الوضع الآمن (قراءة فقط)",
                     ),
-                    HwinfoProviderState::NotRunningOrSharedMemoryDisabled
-                        if self.hwinfo_status.install.exe_path.is_some() =>
-                    {
-                        tr_logical(
-                            lang,
-                            "HWiNFO64 not running — open it or check Settings",
-                            "HWiNFO64 غير مشغّل — افتحه أو راجع الإعدادات",
-                        )
-                    }
-                    _ => tr_logical(
+                    NativeCpuSensorState::AdminPrivilegeRequired => tr_logical(
                         lang,
-                        "Temp unavailable (enable HWiNFO64 in Settings)",
-                        "الحرارة غير متاحة (فعّل HWiNFO64 من الإعدادات)",
+                        "Native DTS needs Admin UAC (or check Settings)",
+                        "مستشعر DTS الأصلي يتطلب صلاحية المسؤول (راجع الإعدادات)",
                     ),
+                    NativeCpuSensorState::ModuleMissing => tr_logical(
+                        lang,
+                        "Signed IntelMSR.bin missing — check Settings",
+                        "ملف IntelMSR.bin مفقود — راجع الإعدادات",
+                    ),
+                    _ => match self.hwinfo_status.state {
+                        HwinfoProviderState::StaleOrSessionExpired => tr_logical(
+                            lang,
+                            "HWiNFO sensor paused/expired (reopen HWiNFO)",
+                            "قراءة HWiNFO متوقفة أو منتهية (أعد فتح HWiNFO)",
+                        ),
+                        HwinfoProviderState::DisabledBySafeMode => tr_logical(
+                            lang,
+                            "Temp disabled in Safe Mode (read-only)",
+                            "الحرارة معطّلة في الوضع الآمن (قراءة فقط)",
+                        ),
+                        HwinfoProviderState::NotRunningOrSharedMemoryDisabled
+                            if self.hwinfo_status.install.exe_path.is_some() =>
+                        {
+                            tr_logical(
+                                lang,
+                                "CPU sensor inactive — configure in Settings",
+                                "مستشعر حرارة المعالج غير نشط — راجع الإعدادات",
+                            )
+                        }
+                        _ => tr_logical(
+                            lang,
+                            "Temp unavailable — configure native sensor in Settings",
+                            "الحرارة غير متاحة — راجع إعداد المستشعر الأصلي في الإعدادات",
+                        ),
+                    },
                 };
                 Some((reason, Palette::TEXT_MUTED))
             };
@@ -4600,7 +4627,13 @@ impl PcDetectiveApp {
                 lang,
             );
             let cpu_temp_note = if latest.cpu_temp_c.value.is_some() {
-                if latest.cpu_temp_c.source.contains("HWiNFO") {
+                if latest.cpu_temp_c.source.contains("Native Intel DTS") {
+                    tr_logical(
+                        lang,
+                        "Verified Intel CPU Package DTS temperature read directly via read-only MSR (0x1A2 / 0x1B1) with zero HWiNFO64 dependency.",
+                        "حرارة حزمة معالج Intel الحقيقية تُقرأ مباشرة عبر سجلّات DTS (0x1A2 / 0x1B1 للقراءة فقط) بدون أي اعتماد على HWiNFO64.",
+                    )
+                } else if latest.cpu_temp_c.source.contains("HWiNFO") {
                     tr_logical(
                         lang,
                         "Verified CPU Package temperature read passively from HWiNFO64 Shared Memory (read-only, zero kernel drivers loaded by PC DETECTIVE X).",
@@ -4610,18 +4643,35 @@ impl PcDetectiveApp {
                     TextKey::CpuSensorHonestyNote.logical(lang)
                 }
             } else {
-                match self.hwinfo_status.state {
-                    HwinfoProviderState::StaleOrSessionExpired => tr_logical(
+                match self.native_cpu_status.state {
+                    NativeCpuSensorState::DisabledBySafeMode => tr_logical(
                         lang,
-                        "HWiNFO64 Shared Memory stopped updating (paused or 12-hour Free session limit reached). Re-enable Shared Memory or restart HWiNFO64; stale values are never shown.",
-                        "توقّف تحديث ذاكرة HWiNFO64 المشتركة (متوقف مؤقتاً أو انتهت مهلة 12 ساعة للنسخة المجانية). أعد تفعيل الذاكرة المشتركة أو شغّل HWiNFO64؛ لا يتم عرض قيم قديمة أبداً.",
+                        "CPU temperature sensors are disabled while Safe Mode is active (strict OS-only telemetry).",
+                        "مستشعرات حرارة المعالج معطّلة أثناء تفعيل الوضع الآمن (قراءات نظام التشغيل فقط).",
                     ),
-                    HwinfoProviderState::DisabledBySafeMode => tr_logical(
+                    NativeCpuSensorState::AdminPrivilegeRequired => tr_logical(
                         lang,
-                        "HWiNFO64 Shared Memory CPU temperature is disabled while Safe Mode is active.",
-                        "قراءة حرارة المعالج عبر ذاكرة HWiNFO64 معطّلة أثناء تفعيل الوضع الآمن.",
+                        "Signed PawnIO is detected, but reading Intel DTS MSRs requires Administrator elevation (UAC). Stale or fake ACPI values are never shown.",
+                        "تم اكتشاف PawnIO الموقّع، لكن قراءة سجلّات Intel DTS تتطلب صلاحيات المسؤول (UAC). لا يتم عرض قيم ACPI وهمية أبداً.",
                     ),
-                    _ => TextKey::CpuSensorHonestyNote.logical(lang),
+                    NativeCpuSensorState::ModuleMissing => tr_logical(
+                        lang,
+                        "Signed PawnIO is present, but verified IntelMSR.bin was not found in tools\\PawnIO\\modules\\.",
+                        "تعريف PawnIO موجود، لكن ملف الوحدة الموقّعة IntelMSR.bin غير موجود في tools\\PawnIO\\modules\\.",
+                    ),
+                    _ => match self.hwinfo_status.state {
+                        HwinfoProviderState::StaleOrSessionExpired => tr_logical(
+                            lang,
+                            "HWiNFO64 Shared Memory stopped updating (paused or 12-hour Free session limit reached). Re-enable Shared Memory or restart HWiNFO64; stale values are never shown.",
+                            "توقّف تحديث ذاكرة HWiNFO64 المشتركة (متوقف مؤقتاً أو انتهت مهلة 12 ساعة للنسخة المجانية). أعد تفعيل الذاكرة المشتركة أو شغّل HWiNFO64؛ لا يتم عرض قيم قديمة أبداً.",
+                        ),
+                        HwinfoProviderState::DisabledBySafeMode => tr_logical(
+                            lang,
+                            "HWiNFO64 Shared Memory CPU temperature is disabled while Safe Mode is active.",
+                            "قراءة حرارة المعالج عبر ذاكرة HWiNFO64 معطّلة أثناء تفعيل الوضع الآمن.",
+                        ),
+                        _ => TextKey::CpuSensorHonestyNote.logical(lang),
+                    },
                 }
             };
             rtl::compact_status_action_card(
@@ -4644,8 +4694,8 @@ impl PcDetectiveApp {
                         lang,
                         tr_logical(
                             lang,
-                            "Configure HWiNFO64 Sensor in Settings →",
-                            "← إعداد مستشعر HWiNFO64 في الإعدادات",
+                            "Configure CPU Temperature Sensor in Settings →",
+                            "← إعداد مستشعر حرارة المعالج في الإعدادات",
                         ),
                         None,
                     )

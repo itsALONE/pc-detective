@@ -1159,3 +1159,86 @@ pub fn select_preferred_cpu_temp_metric(
     }
     hwinfo_metric
 }
+
+/// Paired or standalone sample record for validating native Intel DTS readings against HWiNFO64.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeVsHwinfoSample {
+    pub native_temp_c: f32,
+    pub hwinfo_temp_c: Option<f32>,
+    pub read_latency_us: u128,
+}
+
+/// Quantitative acceptance summary for live validation (paired vs HWiNFO64 + standalone HWiNFO-closed).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NativeValidationSummary {
+    pub total_samples: usize,
+    pub paired_samples: usize,
+    pub standalone_samples: usize,
+    pub native_min_c: f32,
+    pub native_max_c: f32,
+    pub avg_abs_delta_c: Option<f32>,
+    pub max_abs_delta_c: Option<f32>,
+    pub max_read_latency_us: u128,
+    pub parity_passed: bool,
+    pub standalone_passed: bool,
+}
+
+/// Evaluates live native Intel DTS samples against a strict acceptance bar:
+/// - All samples must be finite and within `[NATIVE_CPU_TEMP_MIN_C, NATIVE_CPU_TEMP_MAX_C]`.
+/// - Paired HWiNFO64 validation passes when `paired_samples >= min_samples` and `max_abs_delta_c <= max_allowed_delta_c`.
+/// - Standalone validation (HWiNFO64 closed) passes when `standalone_samples >= min_samples`.
+pub fn evaluate_native_validation_samples(
+    samples: &[NativeVsHwinfoSample],
+    min_samples: usize,
+    max_allowed_delta_c: f32,
+) -> Option<NativeValidationSummary> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut native_min = f32::INFINITY;
+    let mut native_max = f32::NEG_INFINITY;
+    let mut max_latency = 0u128;
+    let mut deltas = Vec::new();
+    let mut standalone = 0usize;
+
+    for s in samples {
+        if !s.native_temp_c.is_finite()
+            || !(NATIVE_CPU_TEMP_MIN_C..=NATIVE_CPU_TEMP_MAX_C).contains(&s.native_temp_c)
+        {
+            return None;
+        }
+        native_min = native_min.min(s.native_temp_c);
+        native_max = native_max.max(s.native_temp_c);
+        max_latency = max_latency.max(s.read_latency_us);
+        match s.hwinfo_temp_c {
+            Some(ht) if ht.is_finite() => deltas.push((s.native_temp_c - ht).abs()),
+            _ => standalone += 1,
+        }
+    }
+
+    let paired = deltas.len();
+    let (avg_delta, max_delta) = if paired > 0 {
+        let sum: f32 = deltas.iter().sum();
+        let max_d = deltas.iter().copied().fold(0.0f32, f32::max);
+        (Some(sum / paired as f32), Some(max_d))
+    } else {
+        (None, None)
+    };
+
+    let parity_passed =
+        paired >= min_samples && max_delta.is_some_and(|d| d <= max_allowed_delta_c);
+    let standalone_passed = standalone >= min_samples;
+
+    Some(NativeValidationSummary {
+        total_samples: samples.len(),
+        paired_samples: paired,
+        standalone_samples: standalone,
+        native_min_c: native_min,
+        native_max_c: native_max,
+        avg_abs_delta_c: avg_delta,
+        max_abs_delta_c: max_delta,
+        max_read_latency_us: max_latency,
+        parity_passed,
+        standalone_passed,
+    })
+}

@@ -19,8 +19,9 @@ use pc_detective_x::windows::is_process_elevated;
 use pc_detective_x::windows::native_cpu_sensor::PawnIoIntelMsrClient;
 use pc_detective_x::windows::native_cpu_sensor::{
     detect_cpu_thermal_capabilities, detect_pawnio_environment, detect_running_games_or_anticheat,
-    format_pawnio_version, read_intel_package_temp_via_reader, verify_file_sha256,
-    OFFICIAL_INTEL_MSR_BIN_SHA256, OFFICIAL_INTEL_MSR_BIN_VERSION, OFFICIAL_PAWNIO_SETUP_VERSION,
+    evaluate_native_validation_samples, format_pawnio_version, read_intel_package_temp_via_reader,
+    verify_file_sha256, NativeVsHwinfoSample, OFFICIAL_INTEL_MSR_BIN_SHA256,
+    OFFICIAL_INTEL_MSR_BIN_VERSION, OFFICIAL_PAWNIO_SETUP_VERSION,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -223,7 +224,7 @@ fn main() {
         );
 
         let mut cached_1a2 = None;
-        let mut deltas: Vec<f32> = Vec::new();
+        let mut recorded: Vec<NativeVsHwinfoSample> = Vec::with_capacity(args.samples);
         for idx in 1..=args.samples {
             let t0 = Instant::now();
             let native_res =
@@ -243,10 +244,14 @@ fn main() {
 
             match native_res {
                 Ok(sample) => {
+                    recorded.push(NativeVsHwinfoSample {
+                        native_temp_c: sample.temp_c,
+                        hwinfo_temp_c: hw_temp,
+                        read_latency_us: elapsed_us,
+                    });
                     let cmp = match hw_temp {
                         Some(ht) => {
                             let diff = (sample.temp_c - ht).abs();
-                            deltas.push(diff);
                             format!("HWiNFO={ht:.1}°C | |Δ|={diff:.1}°C")
                         }
                         None => {
@@ -274,19 +279,39 @@ fn main() {
             }
         }
 
-        if !deltas.is_empty() {
-            let avg_d = deltas.iter().sum::<f32>() / deltas.len() as f32;
-            let max_d = deltas.iter().copied().fold(0.0f32, f32::max);
+        if let Some(summary) =
+            evaluate_native_validation_samples(&recorded, args.samples.min(5), 2.5)
+        {
             println!(
-                "SUMMARY       : {} paired HWiNFO64 samples | avg |Δ| = {:.2}°C | max |Δ| = {:.2}°C",
-                deltas.len(),
-                avg_d,
-                max_d
+                "SUMMARY       : total={} | paired={} | standalone={} | range={:.1}..{:.1}°C | max_read={}µs",
+                summary.total_samples,
+                summary.paired_samples,
+                summary.standalone_samples,
+                summary.native_min_c,
+                summary.native_max_c,
+                summary.max_read_latency_us
             );
-        } else {
-            println!(
-                "SUMMARY       : Standalone native verification completed with HWiNFO64 stopped."
-            );
+            if let (Some(avg_d), Some(max_d)) = (summary.avg_abs_delta_c, summary.max_abs_delta_c) {
+                println!(
+                    "HWINFO PARITY : avg |Δ|={avg_d:.2}°C | max |Δ|={max_d:.2}°C | verdict={}",
+                    if summary.parity_passed {
+                        "PASS"
+                    } else {
+                        "REVIEW_DELTA"
+                    }
+                );
+            }
+            if summary.standalone_samples > 0 {
+                println!(
+                    "STANDALONE    : {} samples with HWiNFO64 stopped | verdict={}",
+                    summary.standalone_samples,
+                    if summary.standalone_passed {
+                        "PASS"
+                    } else {
+                        "INSUFFICIENT_SAMPLES"
+                    }
+                );
+            }
         }
     }
 }

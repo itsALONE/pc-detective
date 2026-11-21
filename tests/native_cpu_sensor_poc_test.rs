@@ -1,15 +1,30 @@
-use pc_detective_x::settings::AppSettings;
+use pc_detective_x::app::PcDetectiveApp;
+use pc_detective_x::collectors::{GpuTelemetry, SelfResourceMetrics, TelemetryFrame};
+use pc_detective_x::diagnostics::analyze_system_state;
+use pc_detective_x::diagnostics::game_perf::{
+    build_plain_system_health_diagnosis, build_startup_self_check_report, LiveCaptureState,
+    SelfCheckState, StartupSelfCheckInput,
+};
+use pc_detective_x::reports::export_csv_telemetry;
+use pc_detective_x::settings::{AppSettings, Language};
+use pc_detective_x::storage::TelemetryStore;
+use pc_detective_x::ui::ScreenTab;
+use pc_detective_x::windows::hwinfo_shm::{HwinfoProviderState, HwinfoStatusSnapshot};
 use pc_detective_x::windows::native_cpu_sensor::{
     compute_sha256_hex, decode_intel_core_dts, decode_intel_package_dts,
     decode_intel_tjmax_from_msr_1a2, detect_cpu_thermal_capabilities, detect_pawnio_environment,
-    format_pawnio_version, is_allowed_readonly_thermal_msr, read_intel_package_temp_via_reader,
-    select_preferred_cpu_temp_metric, verify_file_sha256, CpuThermalCapabilities, MsrReader,
-    NativeCpuPollResult, NativeCpuSensorError, NativeCpuSensorState, NativeCpuSensorStatusSnapshot,
-    NativeCpuTempProvider, ALLOWED_READONLY_THERMAL_MSRS, MSR_IA32_PACKAGE_THERM_STATUS,
+    evaluate_native_validation_samples, format_pawnio_version, is_allowed_readonly_thermal_msr,
+    read_intel_package_temp_via_reader, select_preferred_cpu_temp_metric, verify_file_sha256,
+    CpuThermalCapabilities, IntelDtsSample, MsrReader, NativeCpuPollResult, NativeCpuSensorError,
+    NativeCpuSensorState, NativeCpuSensorStatusSnapshot, NativeCpuTempProvider,
+    NativeVsHwinfoSample, ALLOWED_READONLY_THERMAL_MSRS, MSR_IA32_PACKAGE_THERM_STATUS,
     MSR_IA32_THERM_STATUS, MSR_TEMPERATURE_TARGET, OFFICIAL_INTEL_MSR_BIN_SHA256,
 };
-use pc_detective_x::windows::{SensorAvailability, SourcedMetric};
+use pc_detective_x::windows::{
+    HardwareInventory, SensorAvailability, SourcedMetric, SystemMemoryDetails,
+};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 struct MockIntelMsrReader {
     registers: HashMap<u32, Result<u64, NativeCpuSensorError>>,
@@ -327,4 +342,307 @@ fn native_poc_sha256_pinning_verifies_standard_vectors_and_rejects_mismatch() {
         err,
         NativeCpuSensorError::ModuleHashMismatch { .. }
     ));
+}
+
+#[test]
+fn native_poc_validation_parity_evaluator_checks_tolerance_and_standalone_mode() {
+    // 1. Paired samples within <= 2.5°C tolerance pass parity
+    let paired = vec![
+        NativeVsHwinfoSample {
+            native_temp_c: 62.0,
+            hwinfo_temp_c: Some(62.0),
+            read_latency_us: 18,
+        },
+        NativeVsHwinfoSample {
+            native_temp_c: 63.0,
+            hwinfo_temp_c: Some(62.0),
+            read_latency_us: 22,
+        },
+        NativeVsHwinfoSample {
+            native_temp_c: 61.0,
+            hwinfo_temp_c: Some(62.0),
+            read_latency_us: 15,
+        },
+        NativeVsHwinfoSample {
+            native_temp_c: 64.0,
+            hwinfo_temp_c: Some(63.0),
+            read_latency_us: 25,
+        },
+        NativeVsHwinfoSample {
+            native_temp_c: 63.0,
+            hwinfo_temp_c: Some(63.0),
+            read_latency_us: 19,
+        },
+    ];
+    let sum = evaluate_native_validation_samples(&paired, 5, 2.5).unwrap();
+    assert!(sum.parity_passed);
+    assert!(!sum.standalone_passed);
+    assert_eq!(sum.paired_samples, 5);
+    assert!((sum.max_abs_delta_c.unwrap() - 1.0).abs() < 0.01);
+    assert_eq!(sum.max_read_latency_us, 25);
+
+    // 2. Large drift fails parity cleanly
+    let drifted = vec![
+        NativeVsHwinfoSample {
+            native_temp_c: 63.0,
+            hwinfo_temp_c: Some(27.85), // fake ACPI comparison!
+            read_latency_us: 12,
+        };
+        5
+    ];
+    let drift_sum = evaluate_native_validation_samples(&drifted, 5, 2.5).unwrap();
+    assert!(!drift_sum.parity_passed);
+
+    // 3. Standalone mode with HWiNFO64 fully stopped passes standalone acceptance
+    let standalone = vec![
+        NativeVsHwinfoSample {
+            native_temp_c: 60.0,
+            hwinfo_temp_c: None,
+            read_latency_us: 14,
+        };
+        5
+    ];
+    let st_sum = evaluate_native_validation_samples(&standalone, 5, 2.5).unwrap();
+    assert!(!st_sum.parity_passed);
+    assert!(st_sum.standalone_passed);
+    assert_eq!(st_sum.standalone_samples, 5);
+
+    // 4. Out-of-range / NaN reading is rejected
+    let invalid = vec![NativeVsHwinfoSample {
+        native_temp_c: f32::NAN,
+        hwinfo_temp_c: None,
+        read_latency_us: 10,
+    }];
+    assert!(evaluate_native_validation_samples(&invalid, 1, 2.5).is_none());
+}
+
+#[test]
+fn native_poc_end_to_end_headless_ui_diagnostics_self_check_and_csv_without_hwinfo() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "pcdx_native_e2e_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("telemetry.redb");
+    let store = Arc::new(TelemetryStore::open(&db_path).expect("open temp store"));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let build_frame = |cpu_temp: SourcedMetric<f32>| TelemetryFrame {
+        timestamp_unix_ms: now_ms,
+        uptime_secs: 7_200,
+        cpu_total_pct: 32.5,
+        cpu_per_core_pct: vec![28.0; 32],
+        cpu_frequency_mhz: 5_400,
+        cpu_temp_c: cpu_temp,
+        gpu: GpuTelemetry {
+            model_name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+            utilization_pct: SourcedMetric::available(24, "NVML"),
+            temperature_c: SourcedMetric::available(36, "NVML Thermal Sensor"),
+            vram_used_mb: SourcedMetric::available(4_096, "NVML"),
+            dxgi_process_vram_mb: SourcedMetric::unavailable(
+                SensorAvailability::ApiUnavailable,
+                "DXGI",
+            ),
+            vram_total_mb: SourcedMetric::available(16_384, "NVML"),
+            power_draw_w: SourcedMetric::available(48.0, "NVML"),
+            core_clock_mhz: SourcedMetric::available(2_100, "NVML"),
+        },
+        memory: SystemMemoryDetails {
+            total_physical_mb: 32_768,
+            available_physical_mb: 16_384,
+            in_use_physical_mb: 16_384,
+            standby_cached_mb: SourcedMetric::available(4_096, "Win32"),
+            commit_total_mb: SourcedMetric::available(18_000, "Win32"),
+            commit_limit_mb: SourcedMetric::available(36_000, "Win32"),
+            page_faults_per_sec: SourcedMetric::available(120.0, "Win32"),
+        },
+        disk_total_read_mbps: 1.2,
+        disk_total_write_mbps: 0.5,
+        top_processes: Vec::new(),
+        storage_health: Vec::new(),
+        self_overhead: SelfResourceMetrics {
+            app_cpu_pct: 0.1,
+            app_working_set_mb: 168.0,
+            app_private_mb: 205.0,
+            db_size_kb: 2048,
+            db_writes_total: 1,
+            collection_duration_us: 450,
+            blackbox_records_total: 10,
+            blackbox_session_records: 10,
+            blackbox_session_start_ms: now_ms - 60_000,
+            blackbox_last_sample_ms: now_ms,
+        },
+    };
+
+    let inventory = HardwareInventory {
+        hostname: "TEST-WORKSTATION".into(),
+        os_version: "Windows 11 Pro (26200)".into(),
+        cpu_brand: "Intel(R) Core(TM) i9-14900KF".into(),
+        physical_cores: 24,
+        logical_cores: 32,
+        motherboard_vendor: "ASUSTeK COMPUTER INC.".into(),
+        motherboard_product: "PRIME B760-PLUS".into(),
+        bios_version: "1825".into(),
+        bios_release_date: "2025-10-01".into(),
+        is_elevated_admin: false,
+    };
+
+    // 1. Live Native Intel DTS reading (HWiNFO64 completely stopped!) -> Diagnostics, Self-Check, CSV
+    let native_frame = build_frame(SourcedMetric::available_owned(
+        63.0,
+        "Native Intel DTS (PawnIO IntelMSR) (0x1B1, TjMax=100°C)".into(),
+    ));
+    let hot_native_frame = build_frame(SourcedMetric::available_owned(
+        93.0,
+        "Native Intel DTS (PawnIO IntelMSR) (0x1B1, TjMax=100°C)".into(),
+    ));
+    let findings = analyze_system_state(std::slice::from_ref(&hot_native_frame), &[]);
+    let cpu_finding = findings
+        .iter()
+        .find(|f| f.id == "cpu-temp-high")
+        .expect("High CPU temperature finding must fire for native Intel DTS >= 90°C");
+    assert!(cpu_finding.source.contains("Native Intel DTS"));
+
+    let diag = build_plain_system_health_diagnosis(Some(&native_frame), 0, 0);
+    assert!(
+        diag.evidence
+            .iter()
+            .any(|e| e.label_en.contains("63°C") && e.label_en.contains("Native Intel DTS")),
+        "Expected live Native Intel DTS CPU temp evidence item, got: {:?}",
+        diag.evidence
+    );
+
+    let self_check = build_startup_self_check_report(&StartupSelfCheckInput {
+        safe_mode: false,
+        presentmon_live_opt_in: false,
+        smart_auto_enabled: false,
+        presentmon_provider: None,
+        presentmon_candidate_exists: true,
+        etw_permitted: false,
+        live_capture_state: LiveCaptureState::Ready,
+        latest_frame: Some(&native_frame),
+        telemetry_db_size_kb: 4,
+        telemetry_db_rows: 1,
+        telemetry_db_coverage_hours: 0.1,
+        session_count: 0,
+        session_max_count: 100,
+        session_used_bytes: 0,
+        session_max_bytes: 256 * 1024 * 1024,
+        session_retention_hours: 168,
+        session_storage_halted: false,
+        session_corrupted_count: 0,
+    });
+    let sens = self_check
+        .items
+        .iter()
+        .find(|i| i.id == "sensors")
+        .expect("sensors self-check item");
+    assert_eq!(sens.state, SelfCheckState::Ready);
+
+    let csv_path = tmp_dir.join("native_export.csv");
+    export_csv_telemetry(&csv_path, std::slice::from_ref(&native_frame)).expect("export csv");
+    let csv_text = std::fs::read_to_string(&csv_path).expect("read csv");
+    assert!(csv_text.lines().next().unwrap().ends_with(",cpu_temp_c"));
+    assert!(csv_text.contains(",63.0\n"));
+
+    // 2. Render Overview, CPU Detective, and Settings in EN (LTR) & AR (RTL) across all 3 native states
+    //    with HWiNFO64 completely stopped!
+    let hwinfo_stopped = HwinfoStatusSnapshot {
+        state: HwinfoProviderState::NotRunningOrSharedMemoryDisabled,
+        ..Default::default()
+    };
+
+    let states_to_render = [
+        (
+            native_frame,
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::Connected,
+                cpu_caps: intel_package_caps(),
+                sample: Some(IntelDtsSample {
+                    temp_c: 63.0,
+                    tj_max_c: 100,
+                    tcc_offset_c: 0,
+                    digital_readout_delta_c: 37,
+                    thermal_throttle_active: false,
+                    prochot_active: false,
+                    msr_source: MSR_IA32_PACKAGE_THERM_STATUS,
+                }),
+                detail: "Live Native Intel DTS".into(),
+                pawnio_version: Some(0x0002_0200),
+                ..Default::default()
+            },
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::KernelDriverRequired,
+                "Native Intel DTS (PawnIO not installed)",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::DriverNotInstalled,
+                cpu_caps: intel_package_caps(),
+                ..Default::default()
+            },
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::AdminPrivilegeRequired,
+                "Native Intel DTS (PawnIO requires Admin UAC)",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::AdminPrivilegeRequired,
+                cpu_caps: intel_package_caps(),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (frame, native_status) in states_to_render {
+        for lang in [Language::English, Language::Arabic] {
+            let settings = AppSettings {
+                language: lang,
+                ..Default::default()
+            };
+            let mut app = PcDetectiveApp::new_headless_for_test(
+                Arc::clone(&store),
+                settings,
+                vec![frame.clone()],
+                Vec::new(),
+                Some(inventory.clone()),
+                ScreenTab::CommandCenter,
+            );
+            app.set_hwinfo_status_for_test(hwinfo_stopped.clone());
+            app.set_native_cpu_status_for_test(native_status.clone());
+
+            let ctx = egui::Context::default();
+            for tab in [
+                ScreenTab::CommandCenter,
+                ScreenTab::CpuDetective,
+                ScreenTab::SettingsAndPerformance,
+            ] {
+                app.set_active_tab_for_test(tab);
+                for dims in [[1440.0, 900.0], [1280.0, 800.0]] {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(dims[0], dims[1]),
+                        )),
+                        ..Default::default()
+                    };
+                    let output = ctx.run(input, |c| {
+                        app.render_ui_frame_for_test(c);
+                    });
+                    assert!(
+                        !output.shapes.is_empty(),
+                        "Expected rendered UI shapes for {:?} / {tab:?} / {lang:?} @ {}x{}",
+                        native_status.state,
+                        dims[0],
+                        dims[1]
+                    );
+                }
+            }
+        }
+    }
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
