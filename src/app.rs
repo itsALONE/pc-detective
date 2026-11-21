@@ -50,6 +50,7 @@ use crate::windows::disk_latency::DiskLatencySample;
 use crate::windows::hwinfo_shm::{
     launch_installed_hwinfo_with_consent, HwinfoProviderState, HwinfoStatusSnapshot,
 };
+use crate::windows::native_cpu_sensor::{NativeCpuSensorState, NativeCpuSensorStatusSnapshot};
 use crate::windows::network::{
     run_opt_in_ping_test, sanitize_ping_target_ipv4, NetworkTelemetrySample, PingTestResult,
     MAX_NETWORK_HISTORY_SAMPLES, MAX_PING_HISTORY_ENTRIES,
@@ -329,6 +330,8 @@ pub struct PcDetectiveApp {
     ping_result_rx: Option<Receiver<Result<PingTestResult, String>>>,
     ping_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ping_error: Option<String>,
+    // Native Rust Intel DTS sensor status (signed PawnIO IntelMSR when installed; zero HWiNFO dependency)
+    native_cpu_status: NativeCpuSensorStatusSnapshot,
     // V6.15.8 Permanent read-only HWiNFO64 Shared Memory CPU Package temperature status
     hwinfo_status: HwinfoStatusSnapshot,
     hwinfo_launch_feedback: Option<(String, bool)>,
@@ -580,6 +583,7 @@ impl PcDetectiveApp {
             ping_result_rx: None,
             ping_cancel: None,
             ping_error: None,
+            native_cpu_status: NativeCpuSensorStatusSnapshot::default(),
             hwinfo_status: HwinfoStatusSnapshot::default(),
             hwinfo_launch_feedback: None,
             cached_self_check: None,
@@ -1437,6 +1441,7 @@ impl PcDetectiveApp {
         let (frame_tx, frame_rx) = crossbeam_channel::bounded(64);
         let (_disk_lat_tx, disk_latency_rx) = crossbeam_channel::bounded(128);
         let (_network_tx, network_rx) = crossbeam_channel::bounded(32);
+        let (_native_cpu_status_tx, native_cpu_status_rx) = crossbeam_channel::bounded(8);
         let (_hwinfo_status_tx, hwinfo_status_rx) = crossbeam_channel::bounded(8);
         let (events_tx, events_rx) = crossbeam_channel::bounded(16);
         let (_event_meta_tx, event_meta_rx) = crossbeam_channel::bounded(1);
@@ -1447,6 +1452,7 @@ impl PcDetectiveApp {
             frame_rx,
             disk_latency_rx,
             network_rx,
+            native_cpu_status_rx,
             hwinfo_status_rx,
             events_rx,
             event_meta_rx,
@@ -1558,6 +1564,7 @@ impl PcDetectiveApp {
             ping_result_rx: None,
             ping_cancel: None,
             ping_error: None,
+            native_cpu_status: NativeCpuSensorStatusSnapshot::default(),
             hwinfo_status: HwinfoStatusSnapshot::default(),
             hwinfo_launch_feedback: None,
             cached_self_check: None,
@@ -1697,6 +1704,9 @@ impl PcDetectiveApp {
                 self.network_history.pop_front();
             }
             self.network_history.push_back(net);
+        }
+        while let Ok(nat_st) = self.channels.native_cpu_status_rx.try_recv() {
+            self.native_cpu_status = nat_st;
         }
         while let Ok(hw_st) = self.channels.hwinfo_status_rx.try_recv() {
             self.hwinfo_status = hw_st;
@@ -9016,6 +9026,143 @@ impl PcDetectiveApp {
                         },
                     );
                 }
+            });
+        });
+
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Native CPU Package Sensor (Intel DTS via Signed PawnIO)",
+                        "مستشعر حرارة المعالج الأصلي (Intel DTS عبر PawnIO الموقّع)",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Reads real Intel CPU Package DTS registers (MSR 0x1A2 / 0x1B1) directly inside PC DETECTIVE X without HWiNFO64. Uses dynamic PawnIOLib.dll + signed IntelMSR.bin when approved and installed; never auto-installs drivers and stays disabled in Safe Mode. Note: requires Administrator UAC and may conflict with FACEIT Anti-Cheat.",
+                        "يقرأ سجلّات حرارة حزمة Intel الحقيقية (MSR 0x1A2 / 0x1B1) مباشرة داخل PC DETECTIVE X بدون الحاجة لتشغيل HWiNFO64. يحمّل PawnIOLib.dll وIntelMSR.bin الموقّع ديناميكياً بعد موافقتك وتثبيته فقط؛ لا يثبّت أي تعريف بصمت ويتوقف تلقائياً في الوضع الآمن. ملاحظة: يتطلب صلاحية مسؤول UAC وقد يتعارض مع FACEIT Anti-Cheat.",
+                    ),
+                    Palette::TEXT_SECONDARY,
+                );
+                ui.add_space(4.0);
+
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.native_cpu_temp_enabled,
+                    tr_logical(
+                        lang,
+                        "Prefer native Intel DTS CPU Package sensor (PawnIO IntelMSR) when installed",
+                        "استخدام مستشعر حرارة المعالج الأصلي (PawnIO IntelMSR) أولاً عند توفره",
+                    ),
+                );
+
+                let (nat_badge_text, nat_badge_tone) = match self.native_cpu_status.state {
+                    NativeCpuSensorState::Connected => {
+                        let t_txt = self
+                            .native_cpu_status
+                            .sample
+                            .as_ref()
+                            .map(|s| format!("{:.1}°C (TjMax {}°C)", s.temp_c, s.tj_max_c))
+                            .unwrap_or_else(|| "Live".into());
+                        (
+                            if lang == Language::Arabic {
+                                format!("متصل أصلياً — {t_txt}")
+                            } else {
+                                format!("Native Live — {t_txt}")
+                            },
+                            SeverityTone::Ok,
+                        )
+                    }
+                    NativeCpuSensorState::DisabledBySafeMode => (
+                        tr_logical(lang, "Disabled in Safe Mode", "معطّل في الوضع الآمن").to_owned(),
+                        SeverityTone::Neutral,
+                    ),
+                    NativeCpuSensorState::DisabledByUser => (
+                        tr_logical(lang, "Disabled in Settings", "معطّل من الإعدادات").to_owned(),
+                        SeverityTone::Neutral,
+                    ),
+                    NativeCpuSensorState::DriverNotInstalled => (
+                        tr_logical(
+                            lang,
+                            "Signed PawnIO Driver Not Installed (Approval Required)",
+                            "تعريف PawnIO الموقّع غير مثبّت (يتطلب موافقتك)",
+                        )
+                        .to_owned(),
+                        SeverityTone::Warn,
+                    ),
+                    NativeCpuSensorState::ModuleMissing => (
+                        tr_logical(
+                            lang,
+                            "IntelMSR.bin Module Missing",
+                            "ملف الوحدة IntelMSR.bin غير موجود",
+                        )
+                        .to_owned(),
+                        SeverityTone::Warn,
+                    ),
+                    NativeCpuSensorState::AdminPrivilegeRequired => (
+                        tr_logical(
+                            lang,
+                            "Administrator UAC Required for MSR Access",
+                            "يتطلب صلاحيات المسؤول (UAC) لقراءة MSR",
+                        )
+                        .to_owned(),
+                        SeverityTone::Warn,
+                    ),
+                    NativeCpuSensorState::UnsupportedCpu => (
+                        tr_logical(
+                            lang,
+                            "Non-Intel CPU / DTS Unsupported",
+                            "معالج غير Intel أو لا يدعم DTS",
+                        )
+                        .to_owned(),
+                        SeverityTone::Neutral,
+                    ),
+                    NativeCpuSensorState::Error => (
+                        tr_logical(lang, "Native Sensor Error", "خطأ في المستشعر الأصلي")
+                            .to_owned(),
+                        SeverityTone::Warn,
+                    ),
+                };
+
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::pill(ui, lang, nat_badge_tone, &nat_badge_text);
+                    if self.native_cpu_status.cpu_caps.supports_package_dts {
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "CPUID.06H Package DTS: Supported",
+                                "دعم CPUID.06H Package DTS: مدعوم",
+                            ),
+                            Palette::TEXT_SECONDARY,
+                        );
+                    }
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Recheck Native Sensor", "إعادة فحص المستشعر الأصلي"),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        let _ = self
+                            .channels
+                            .cmd_tx
+                            .try_send(CollectorCommand::RefreshNativeCpuSensor);
+                    }
+                });
             });
         });
 

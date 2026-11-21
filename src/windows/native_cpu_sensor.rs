@@ -1,0 +1,949 @@
+//! Native Rust Intel CPU Package DTS temperature sensor provider using signed PawnIO (`IntelMSR.bin`).
+//!
+//! Safety & legal design principles:
+//! - NEVER bundles, drops, downloads, installs, or silently loads any kernel driver.
+//! - NEVER uses vulnerable or Microsoft-blocklisted drivers (`WinRing0`, `RTCore64`, etc.).
+//! - Dynamically loads an already-installed signed `PawnIOLib.dll` at runtime (`LoadLibraryW`),
+//!   avoiding static GPL linkage into `pc-detective-x.exe`.
+//! - Reads ONLY Intel architectural thermal MSRs (`0x1A2` `MSR_TEMPERATURE_TARGET` and
+//!   `0x1B1` `IA32_PACKAGE_THERM_STATUS`, with `0x19C` fallback) via signed `IntelMSR.bin`
+//!   (`ioctl_read_msr`) — strictly read-only, never writes MSRs.
+//! - Completely disabled in Safe Mode; honestly reports `KernelDriverRequired` or
+//!   `AdminPrivilegeRequired` instead of fabricating values or falling back to static ACPI zones.
+
+use crate::windows::{is_process_elevated, SensorAvailability, SourcedMetric};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Intel architectural `MSR_TEMPERATURE_TARGET` (`TjMax` in bits 23:16, TCC offset in bits 29:24).
+pub const MSR_TEMPERATURE_TARGET: u32 = 0x0000_01A2;
+/// Intel architectural `IA32_PACKAGE_THERM_STATUS` (Digital Readout delta in bits 22:16).
+/// Note: Per Intel SDM Vol. 4, bit 31 is reserved (reads 0) on `0x1B1`; availability is advertised by `CPUID.06H:EAX[bit 6]`.
+pub const MSR_IA32_PACKAGE_THERM_STATUS: u32 = 0x0000_01B1;
+/// Intel architectural per-core `IA32_THERM_STATUS` (bit 31 = Reading Valid, bits 22:16 = Digital Readout delta).
+pub const MSR_IA32_THERM_STATUS: u32 = 0x0000_019C;
+
+/// Plausible Intel TjMax range in °C (`70°C..=125°C`).
+pub const INTEL_TJMAX_MIN_C: i32 = 70;
+pub const INTEL_TJMAX_MAX_C: i32 = 125;
+
+/// Plausible real CPU package temperature range in °C (`5°C..=125°C`).
+pub const NATIVE_CPU_TEMP_MIN_C: f32 = 5.0;
+pub const NATIVE_CPU_TEMP_MAX_C: f32 = 125.0;
+
+/// Ring-3 CPUID thermal capability summary (requires zero driver or elevation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CpuThermalCapabilities {
+    pub vendor_id: String,
+    pub is_intel: bool,
+    /// `CPUID.06H:EAX[bit 0]` — Digital Temperature Sensor supported.
+    pub supports_core_dts: bool,
+    /// `CPUID.06H:EAX[bit 6]` — Package Thermal Management (`MSR 0x1B1`) supported.
+    pub supports_package_dts: bool,
+    /// `CPUID.01H:ECX[bit 8]` — Thermal Monitor 2 supported.
+    pub supports_tm2: bool,
+}
+
+/// Queries x86_64 CPUID leaves `0x00`, `0x01`, and `0x06` safely in user mode (Ring 3).
+pub fn detect_cpu_thermal_capabilities() -> CpuThermalCapabilities {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::__cpuid;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::__cpuid;
+
+        let leaf0 = __cpuid(0);
+        let max_leaf = leaf0.eax;
+        let mut vendor_bytes = [0u8; 12];
+        vendor_bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+        vendor_bytes[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+        vendor_bytes[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+        let vendor_id = String::from_utf8_lossy(&vendor_bytes).to_string();
+        let is_intel = vendor_id == "GenuineIntel";
+
+        let supports_tm2 = if max_leaf >= 1 {
+            let leaf1 = __cpuid(1);
+            (leaf1.ecx & (1 << 8)) != 0
+        } else {
+            false
+        };
+
+        let (supports_core_dts, supports_package_dts) = if max_leaf >= 6 {
+            let leaf6 = __cpuid(6);
+            ((leaf6.eax & (1 << 0)) != 0, (leaf6.eax & (1 << 6)) != 0)
+        } else {
+            (false, false)
+        };
+
+        CpuThermalCapabilities {
+            vendor_id,
+            is_intel,
+            supports_core_dts,
+            supports_package_dts,
+            supports_tm2,
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        CpuThermalCapabilities::default()
+    }
+}
+
+/// Decoded Intel Digital Thermal Sensor (DTS) reading.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntelDtsSample {
+    pub temp_c: f32,
+    pub tj_max_c: i32,
+    pub tcc_offset_c: i32,
+    pub digital_readout_delta_c: i32,
+    pub thermal_throttle_active: bool,
+    pub prochot_active: bool,
+    pub msr_source: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeCpuSensorError {
+    DisabledBySafeMode,
+    DisabledByUser,
+    UnsupportedCpu(String),
+    DriverNotInstalled,
+    LibraryNotFound,
+    ModuleNotFound,
+    AdminPrivilegeRequired,
+    DriverOpenFailed(String),
+    ModuleLoadFailed(String),
+    MsrReadFailed { msr: u32, detail: String },
+    InvalidReading(String),
+}
+
+/// Decodes Intel `MSR_TEMPERATURE_TARGET` (`0x1A2`) -> `(tj_max_c, tcc_offset_c)`.
+pub fn decode_intel_tjmax_from_msr_1a2(msr_1a2: u64) -> Result<(i32, i32), NativeCpuSensorError> {
+    let tj_max_c = ((msr_1a2 >> 16) & 0xFF) as i32;
+    let tcc_offset_c = ((msr_1a2 >> 24) & 0x3F) as i32;
+    if !(INTEL_TJMAX_MIN_C..=INTEL_TJMAX_MAX_C).contains(&tj_max_c) {
+        return Err(NativeCpuSensorError::InvalidReading(format!(
+            "MSR 0x1A2 returned implausible TjMax={tj_max_c}°C (raw=0x{msr_1a2:016X})"
+        )));
+    }
+    Ok((tj_max_c, tcc_offset_c))
+}
+
+/// Decodes Intel `IA32_PACKAGE_THERM_STATUS` (`0x1B1`) against `MSR_TEMPERATURE_TARGET` (`0x1A2`).
+///
+/// Intel SDM Vol. 4:
+/// - `0x1A2` bits `[23:16]` = `TjMax` (°C)
+/// - `0x1B1` bits `[22:16]` = Digital Readout (7-bit delta below `TjMax`)
+/// - `0x1B1` bit `0` = Package Thermal Status (throttling)
+/// - `0x1B1` bit `2` = Package PROCHOT# / FORCEPR# event
+/// - `0x1B1` bit `31` is reserved (reads `0` on Intel CPUs including Raptor Lake); do not gate on bit 31.
+pub fn decode_intel_package_dts(
+    msr_1a2: u64,
+    msr_1b1: u64,
+) -> Result<IntelDtsSample, NativeCpuSensorError> {
+    let (tj_max_c, tcc_offset_c) = decode_intel_tjmax_from_msr_1a2(msr_1a2)?;
+    let delta_c = ((msr_1b1 >> 16) & 0x7F) as i32;
+    let temp_c = (tj_max_c - delta_c) as f32;
+
+    if !(NATIVE_CPU_TEMP_MIN_C..=NATIVE_CPU_TEMP_MAX_C).contains(&temp_c) {
+        return Err(NativeCpuSensorError::InvalidReading(format!(
+            "MSR 0x1B1 decoded out-of-range package temp {temp_c:.1}°C (TjMax={tj_max_c}, delta={delta_c}, raw=0x{msr_1b1:016X})"
+        )));
+    }
+
+    Ok(IntelDtsSample {
+        temp_c,
+        tj_max_c,
+        tcc_offset_c,
+        digital_readout_delta_c: delta_c,
+        thermal_throttle_active: (msr_1b1 & 0x1) != 0,
+        prochot_active: (msr_1b1 & 0x4) != 0,
+        msr_source: MSR_IA32_PACKAGE_THERM_STATUS,
+    })
+}
+
+/// Decodes Intel per-core `IA32_THERM_STATUS` (`0x19C`) fallback when `CPUID.06H:EAX[bit 6]` is absent.
+/// Unlike `0x1B1`, per-core `0x19C` defines bit `31` as `Reading Valid` and requires it to be `1`.
+pub fn decode_intel_core_dts(
+    msr_1a2: u64,
+    msr_19c: u64,
+) -> Result<IntelDtsSample, NativeCpuSensorError> {
+    let reading_valid = (msr_19c & (1u64 << 31)) != 0;
+    if !reading_valid {
+        return Err(NativeCpuSensorError::InvalidReading(format!(
+            "MSR 0x19C Reading Valid bit (31) is 0 (raw=0x{msr_19c:016X})"
+        )));
+    }
+    let (tj_max_c, tcc_offset_c) = decode_intel_tjmax_from_msr_1a2(msr_1a2)?;
+    let delta_c = ((msr_19c >> 16) & 0x7F) as i32;
+    let temp_c = (tj_max_c - delta_c) as f32;
+
+    if !(NATIVE_CPU_TEMP_MIN_C..=NATIVE_CPU_TEMP_MAX_C).contains(&temp_c) {
+        return Err(NativeCpuSensorError::InvalidReading(format!(
+            "MSR 0x19C decoded out-of-range core temp {temp_c:.1}°C (TjMax={tj_max_c}, delta={delta_c})"
+        )));
+    }
+
+    Ok(IntelDtsSample {
+        temp_c,
+        tj_max_c,
+        tcc_offset_c,
+        digital_readout_delta_c: delta_c,
+        thermal_throttle_active: (msr_19c & 0x1) != 0,
+        prochot_active: (msr_19c & 0x4) != 0,
+        msr_source: MSR_IA32_THERM_STATUS,
+    })
+}
+
+/// Read-only inventory of PawnIO installation state on the local Windows host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PawnIoEnvironmentInfo {
+    pub driver_sys_path: Option<PathBuf>,
+    pub library_dll_path: Option<PathBuf>,
+    pub intel_msr_module_path: Option<PathBuf>,
+    pub process_is_elevated: bool,
+}
+
+impl PawnIoEnvironmentInfo {
+    pub fn is_driver_present(&self) -> bool {
+        self.driver_sys_path.is_some()
+    }
+}
+
+/// Strictly read-only detection of already-installed signed PawnIO components.
+/// Never installs, downloads, writes, or elevates anything.
+pub fn detect_pawnio_environment() -> PawnIoEnvironmentInfo {
+    let process_is_elevated = is_process_elevated();
+    #[cfg(target_os = "windows")]
+    {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+
+        let pawnio_dir =
+            query_pawnio_install_location().unwrap_or_else(|| program_files.join("PawnIO"));
+
+        let sys_candidate = system_root
+            .join("System32")
+            .join("drivers")
+            .join("PawnIO.sys");
+        let driver_sys_path = sys_candidate.is_file().then_some(sys_candidate);
+
+        let mut dll_candidates = Vec::new();
+        if let Ok(env_dll) = std::env::var("PCDX_PAWNIO_LIB_PATH") {
+            let trimmed = env_dll.trim();
+            if !trimmed.is_empty() {
+                dll_candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        dll_candidates.push(pawnio_dir.join("PawnIOLib.dll"));
+        if let Some(ref dir) = exe_dir {
+            dll_candidates.push(dir.join("tools").join("PawnIO").join("PawnIOLib.dll"));
+            dll_candidates.push(dir.join("PawnIOLib.dll"));
+        }
+        let library_dll_path = dll_candidates.into_iter().find(|p| p.is_file());
+
+        let mut mod_candidates = Vec::new();
+        if let Ok(env_mod) = std::env::var("PCDX_PAWNIO_INTELMSR_PATH") {
+            let trimmed = env_mod.trim();
+            if !trimmed.is_empty() {
+                mod_candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(ref dir) = exe_dir {
+            mod_candidates.push(
+                dir.join("tools")
+                    .join("PawnIO")
+                    .join("modules")
+                    .join("IntelMSR.bin"),
+            );
+            mod_candidates.push(dir.join("tools").join("PawnIO").join("IntelMSR.bin"));
+        }
+        mod_candidates.push(pawnio_dir.join("modules").join("IntelMSR.bin"));
+        mod_candidates.push(pawnio_dir.join("IntelMSR.bin"));
+        let intel_msr_module_path = mod_candidates.into_iter().find(|p| p.is_file());
+
+        PawnIoEnvironmentInfo {
+            driver_sys_path,
+            library_dll_path,
+            intel_msr_module_path,
+            process_is_elevated,
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        PawnIoEnvironmentInfo {
+            process_is_elevated,
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_pawnio_install_location() -> Option<PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_VALUE_TYPE,
+    };
+
+    let subkeys = [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO",
+    ];
+    for key_path in subkeys {
+        let wide_subkey: Vec<u16> = key_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey = HKEY::default();
+        let opened = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(wide_subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_ok()
+        };
+        if !opened {
+            continue;
+        }
+        let val_name: Vec<u16> = "InstallLocation\0".encode_utf16().collect();
+        let mut buf = vec![0u16; 512];
+        let mut buf_bytes = (buf.len() * 2) as u32;
+        let mut kind = REG_VALUE_TYPE::default();
+        let ok = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut buf_bytes),
+            )
+            .is_ok()
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if ok && buf_bytes >= 2 {
+            let len = (buf_bytes as usize / 2).saturating_sub(1);
+            let s = String::from_utf16_lossy(&buf[..len])
+                .trim_matches('\0')
+                .trim()
+                .to_string();
+            if !s.is_empty() {
+                let p = PathBuf::from(s);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Abstract read-only MSR reader interface so Intel DTS decoding & provider arbitration can be
+/// exhaustively unit-tested without touching Ring 0.
+pub trait MsrReader: Send {
+    fn read_msr(&mut self, msr: u32) -> Result<u64, NativeCpuSensorError>;
+    fn backend_label(&self) -> &'static str;
+}
+
+/// Dynamic runtime client for signed `PawnIOLib.dll` + signed `IntelMSR.bin` module.
+/// Uses `LoadLibraryW` / `GetProcAddress` exclusively (zero static GPL linkage).
+#[cfg(target_os = "windows")]
+pub struct PawnIoIntelMsrClient {
+    module_handle: windows::Win32::Foundation::HMODULE,
+    driver_handle: *mut std::ffi::c_void,
+    fn_execute: PawnIoExecuteFn,
+    fn_close: PawnIoCloseFn,
+    library_version: u32,
+}
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for PawnIoIntelMsrClient {}
+
+#[cfg(target_os = "windows")]
+type PawnIoVersionFn = unsafe extern "system" fn(version: *mut u32) -> i32;
+#[cfg(target_os = "windows")]
+type PawnIoOpenFn = unsafe extern "system" fn(handle: *mut *mut std::ffi::c_void) -> i32;
+#[cfg(target_os = "windows")]
+type PawnIoLoadFn =
+    unsafe extern "system" fn(handle: *mut std::ffi::c_void, blob: *const u8, size: usize) -> i32;
+#[cfg(target_os = "windows")]
+type PawnIoExecuteFn = unsafe extern "system" fn(
+    handle: *mut std::ffi::c_void,
+    name: *const i8,
+    input: *const u64,
+    in_size: usize,
+    output: *mut u64,
+    out_size: usize,
+    return_size: *mut usize,
+) -> i32;
+#[cfg(target_os = "windows")]
+type PawnIoCloseFn = unsafe extern "system" fn(handle: *mut std::ffi::c_void) -> i32;
+
+#[cfg(target_os = "windows")]
+const HRESULT_E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+#[cfg(target_os = "windows")]
+const HRESULT_ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+
+#[cfg(target_os = "windows")]
+impl PawnIoIntelMsrClient {
+    /// Opens an already-installed signed PawnIO driver via `PawnIOLib.dll` and loads signed `IntelMSR.bin`.
+    /// Never installs or starts a driver.
+    pub fn open(dll_path: &Path, intel_msr_bin_path: &Path) -> Result<Self, NativeCpuSensorError> {
+        use std::ffi::CStr;
+        use windows::core::{PCSTR, PCWSTR};
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        let module_bytes = std::fs::read(intel_msr_bin_path).map_err(|e| {
+            NativeCpuSensorError::ModuleLoadFailed(format!(
+                "Failed to read IntelMSR module '{}': {e}",
+                intel_msr_bin_path.display()
+            ))
+        })?;
+        if module_bytes.is_empty() || module_bytes.len() > 2 * 1024 * 1024 {
+            return Err(NativeCpuSensorError::ModuleLoadFailed(format!(
+                "Unexpected IntelMSR.bin size ({} bytes)",
+                module_bytes.len()
+            )));
+        }
+
+        let wide_dll: Vec<u16> = dll_path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hmod = unsafe { LoadLibraryW(PCWSTR(wide_dll.as_ptr())) }.map_err(|e| {
+            NativeCpuSensorError::DriverOpenFailed(format!(
+                "LoadLibraryW('{}') failed: {e}",
+                dll_path.display()
+            ))
+        })?;
+
+        unsafe fn load_sym<T>(
+            hmod: windows::Win32::Foundation::HMODULE,
+            name: &'static [u8],
+        ) -> Result<T, NativeCpuSensorError> {
+            let cstr = CStr::from_bytes_with_nul(name).map_err(|_| {
+                NativeCpuSensorError::DriverOpenFailed("Invalid symbol name".into())
+            })?;
+            let proc =
+                GetProcAddress(hmod, PCSTR(cstr.as_ptr() as *const u8)).ok_or_else(|| {
+                    NativeCpuSensorError::DriverOpenFailed(format!(
+                        "Missing export '{}' in PawnIOLib.dll",
+                        cstr.to_string_lossy()
+                    ))
+                })?;
+            Ok(std::mem::transmute_copy(&proc))
+        }
+
+        let resolved: Result<
+            (
+                PawnIoVersionFn,
+                PawnIoOpenFn,
+                PawnIoLoadFn,
+                PawnIoExecuteFn,
+                PawnIoCloseFn,
+            ),
+            NativeCpuSensorError,
+        > = unsafe {
+            Ok((
+                load_sym(hmod, b"pawnio_version\0")?,
+                load_sym(hmod, b"pawnio_open\0")?,
+                load_sym(hmod, b"pawnio_load\0")?,
+                load_sym(hmod, b"pawnio_execute\0")?,
+                load_sym(hmod, b"pawnio_close\0")?,
+            ))
+        };
+
+        let (fn_version, fn_open, fn_load, fn_execute, fn_close) = match resolved {
+            Ok(fns) => fns,
+            Err(e) => {
+                unsafe {
+                    let _ = FreeLibrary(hmod);
+                }
+                return Err(e);
+            }
+        };
+
+        let mut library_version: u32 = 0;
+        let _ = unsafe { fn_version(&mut library_version) };
+
+        let mut driver_handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr_open = unsafe { fn_open(&mut driver_handle) };
+        if hr_open < 0 || driver_handle.is_null() {
+            unsafe {
+                let _ = FreeLibrary(hmod);
+            }
+            if hr_open == HRESULT_E_ACCESSDENIED {
+                return Err(NativeCpuSensorError::AdminPrivilegeRequired);
+            }
+            if hr_open == HRESULT_ERROR_FILE_NOT_FOUND {
+                return Err(NativeCpuSensorError::DriverNotInstalled);
+            }
+            return Err(NativeCpuSensorError::DriverOpenFailed(format!(
+                "pawnio_open returned HRESULT 0x{:08X}",
+                hr_open as u32
+            )));
+        }
+
+        let hr_load = unsafe { fn_load(driver_handle, module_bytes.as_ptr(), module_bytes.len()) };
+        if hr_load < 0 {
+            unsafe {
+                let _ = fn_close(driver_handle);
+                let _ = FreeLibrary(hmod);
+            }
+            return Err(NativeCpuSensorError::ModuleLoadFailed(format!(
+                "pawnio_load(IntelMSR.bin) returned HRESULT 0x{:08X}",
+                hr_load as u32
+            )));
+        }
+
+        Ok(Self {
+            module_handle: hmod,
+            driver_handle,
+            fn_execute,
+            fn_close,
+            library_version,
+        })
+    }
+
+    pub fn library_version(&self) -> u32 {
+        self.library_version
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl MsrReader for PawnIoIntelMsrClient {
+    fn read_msr(&mut self, msr: u32) -> Result<u64, NativeCpuSensorError> {
+        let fn_name = b"ioctl_read_msr\0";
+        let input = [u64::from(msr)];
+        let mut output = [0u64; 1];
+        let mut return_size: usize = 0;
+        let hr = unsafe {
+            (self.fn_execute)(
+                self.driver_handle,
+                fn_name.as_ptr() as *const i8,
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                output.len(),
+                &mut return_size,
+            )
+        };
+        if hr < 0 {
+            if hr == HRESULT_E_ACCESSDENIED {
+                return Err(NativeCpuSensorError::AdminPrivilegeRequired);
+            }
+            return Err(NativeCpuSensorError::MsrReadFailed {
+                msr,
+                detail: format!("pawnio_execute(ioctl_read_msr) HRESULT=0x{:08X}", hr as u32),
+            });
+        }
+        if return_size < 1 {
+            return Err(NativeCpuSensorError::MsrReadFailed {
+                msr,
+                detail: format!("Expected >=1 output qword, got {return_size}"),
+            });
+        }
+        Ok(output[0])
+    }
+
+    fn backend_label(&self) -> &'static str {
+        "Native Intel DTS (PawnIO IntelMSR)"
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PawnIoIntelMsrClient {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::FreeLibrary;
+        unsafe {
+            if !self.driver_handle.is_null() {
+                let _ = (self.fn_close)(self.driver_handle);
+                self.driver_handle = std::ptr::null_mut();
+            }
+            if !self.module_handle.is_invalid() {
+                let _ = FreeLibrary(self.module_handle);
+            }
+        }
+    }
+}
+
+/// High-level state of the native Rust Intel DTS sensor provider (for Settings & Diagnostics UI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NativeCpuSensorState {
+    Connected,
+    DisabledBySafeMode,
+    DisabledByUser,
+    UnsupportedCpu,
+    #[default]
+    DriverNotInstalled,
+    ModuleMissing,
+    AdminPrivilegeRequired,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NativeCpuSensorStatusSnapshot {
+    pub state: NativeCpuSensorState,
+    pub cpu_caps: CpuThermalCapabilities,
+    pub env: PawnIoEnvironmentInfo,
+    pub sample: Option<IntelDtsSample>,
+    pub detail: String,
+    pub pawnio_version: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeCpuPollResult {
+    pub metric: SourcedMetric<f32>,
+    pub status: NativeCpuSensorStatusSnapshot,
+}
+
+/// Reads real Intel CPU Package DTS temperature from any `MsrReader` (production PawnIO or test mock).
+pub fn read_intel_package_temp_via_reader<R: MsrReader>(
+    reader: &mut R,
+    caps: &CpuThermalCapabilities,
+    cached_msr_1a2: &mut Option<u64>,
+) -> Result<IntelDtsSample, NativeCpuSensorError> {
+    if !caps.is_intel {
+        return Err(NativeCpuSensorError::UnsupportedCpu(format!(
+            "CPU vendor '{}' is not Intel (IntelMSR prototype targets GenuineIntel DTS)",
+            caps.vendor_id
+        )));
+    }
+    if !caps.supports_package_dts && !caps.supports_core_dts {
+        return Err(NativeCpuSensorError::UnsupportedCpu(
+            "CPU does not advertise Intel Digital Thermal Sensor (CPUID.06H)".to_string(),
+        ));
+    }
+
+    let msr_1a2 = match *cached_msr_1a2 {
+        Some(v) => v,
+        None => {
+            let v = reader.read_msr(MSR_TEMPERATURE_TARGET)?;
+            // Validate TjMax before caching
+            let _ = decode_intel_tjmax_from_msr_1a2(v)?;
+            *cached_msr_1a2 = Some(v);
+            v
+        }
+    };
+
+    if caps.supports_package_dts {
+        let msr_1b1 = reader.read_msr(MSR_IA32_PACKAGE_THERM_STATUS)?;
+        decode_intel_package_dts(msr_1a2, msr_1b1)
+    } else {
+        let msr_19c = reader.read_msr(MSR_IA32_THERM_STATUS)?;
+        decode_intel_core_dts(msr_1a2, msr_19c)
+    }
+}
+
+/// Stateful, ultra-low-overhead native CPU Package temperature provider for the collector thread.
+/// Holds at most one open PawnIO handle when enabled and tears it down immediately in Safe Mode.
+pub struct NativeCpuTempProvider {
+    caps: CpuThermalCapabilities,
+    env: PawnIoEnvironmentInfo,
+    cached_msr_1a2: Option<u64>,
+    #[cfg(target_os = "windows")]
+    client: Option<PawnIoIntelMsrClient>,
+}
+
+impl Default for NativeCpuTempProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeCpuTempProvider {
+    pub fn new() -> Self {
+        Self {
+            caps: detect_cpu_thermal_capabilities(),
+            env: detect_pawnio_environment(),
+            cached_msr_1a2: None,
+            #[cfg(target_os = "windows")]
+            client: None,
+        }
+    }
+
+    pub fn refresh_environment(&mut self) {
+        self.env = detect_pawnio_environment();
+        self.cached_msr_1a2 = None;
+        #[cfg(target_os = "windows")]
+        {
+            self.client = None;
+        }
+    }
+
+    pub fn close_handle(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.client = None;
+        }
+    }
+
+    pub fn poll(&mut self, enabled: bool, safe_mode: bool) -> NativeCpuPollResult {
+        if safe_mode {
+            self.close_handle();
+            return NativeCpuPollResult {
+                metric: SourcedMetric::unavailable(
+                    SensorAvailability::DisabledBySafeMode,
+                    "Native Intel DTS (Safe Mode)",
+                ),
+                status: NativeCpuSensorStatusSnapshot {
+                    state: NativeCpuSensorState::DisabledBySafeMode,
+                    cpu_caps: self.caps.clone(),
+                    env: self.env.clone(),
+                    sample: None,
+                    detail: "Disabled in Safe Mode (strict OS-only telemetry).".to_string(),
+                    pawnio_version: None,
+                },
+            };
+        }
+
+        if !enabled {
+            self.close_handle();
+            return NativeCpuPollResult {
+                metric: SourcedMetric::unavailable(
+                    SensorAvailability::ApiUnavailable,
+                    "Native Intel DTS (Disabled)",
+                ),
+                status: NativeCpuSensorStatusSnapshot {
+                    state: NativeCpuSensorState::DisabledByUser,
+                    cpu_caps: self.caps.clone(),
+                    env: self.env.clone(),
+                    sample: None,
+                    detail: "Disabled in Settings.".to_string(),
+                    pawnio_version: None,
+                },
+            };
+        }
+
+        if !self.caps.is_intel || (!self.caps.supports_package_dts && !self.caps.supports_core_dts)
+        {
+            self.close_handle();
+            return NativeCpuPollResult {
+                metric: SourcedMetric::unavailable(
+                    SensorAvailability::UnsupportedByHardware,
+                    "Native Intel DTS",
+                ),
+                status: NativeCpuSensorStatusSnapshot {
+                    state: NativeCpuSensorState::UnsupportedCpu,
+                    cpu_caps: self.caps.clone(),
+                    env: self.env.clone(),
+                    sample: None,
+                    detail: format!(
+                        "Unsupported CPU vendor '{}' or missing CPUID.06H DTS.",
+                        self.caps.vendor_id
+                    ),
+                    pawnio_version: None,
+                },
+            };
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if self.client.is_none() {
+                self.env = detect_pawnio_environment();
+                if !self.env.is_driver_present() || self.env.library_dll_path.is_none() {
+                    return NativeCpuPollResult {
+                        metric: SourcedMetric::unavailable(
+                            SensorAvailability::KernelDriverRequired,
+                            "Native Intel DTS (PawnIO not installed)",
+                        ),
+                        status: NativeCpuSensorStatusSnapshot {
+                            state: NativeCpuSensorState::DriverNotInstalled,
+                            cpu_caps: self.caps.clone(),
+                            env: self.env.clone(),
+                            sample: None,
+                            detail: "Signed PawnIO driver is not installed. Explicit user approval & one-time UAC setup required.".to_string(),
+                            pawnio_version: None,
+                        },
+                    };
+                }
+                let Some(ref module_path) = self.env.intel_msr_module_path else {
+                    return NativeCpuPollResult {
+                        metric: SourcedMetric::unavailable(
+                            SensorAvailability::KernelDriverRequired,
+                            "Native Intel DTS (IntelMSR.bin missing)",
+                        ),
+                        status: NativeCpuSensorStatusSnapshot {
+                            state: NativeCpuSensorState::ModuleMissing,
+                            cpu_caps: self.caps.clone(),
+                            env: self.env.clone(),
+                            sample: None,
+                            detail: "PawnIO is present, but signed IntelMSR.bin module was not found in tools\\PawnIO\\modules\\.".to_string(),
+                            pawnio_version: None,
+                        },
+                    };
+                };
+                let dll_path = self.env.library_dll_path.as_ref().unwrap();
+                match PawnIoIntelMsrClient::open(dll_path, module_path) {
+                    Ok(client) => self.client = Some(client),
+                    Err(NativeCpuSensorError::AdminPrivilegeRequired) => {
+                        return NativeCpuPollResult {
+                            metric: SourcedMetric::unavailable(
+                                SensorAvailability::AdminPrivilegeRequired,
+                                "Native Intel DTS (PawnIO requires Admin UAC)",
+                            ),
+                            status: NativeCpuSensorStatusSnapshot {
+                                state: NativeCpuSensorState::AdminPrivilegeRequired,
+                                cpu_caps: self.caps.clone(),
+                                env: self.env.clone(),
+                                sample: None,
+                                detail: "PawnIO device SDDL requires Administrator elevation to read Intel MSRs.".to_string(),
+                                pawnio_version: None,
+                            },
+                        };
+                    }
+                    Err(NativeCpuSensorError::DriverNotInstalled) => {
+                        return NativeCpuPollResult {
+                            metric: SourcedMetric::unavailable(
+                                SensorAvailability::KernelDriverRequired,
+                                "Native Intel DTS (PawnIO service inactive)",
+                            ),
+                            status: NativeCpuSensorStatusSnapshot {
+                                state: NativeCpuSensorState::DriverNotInstalled,
+                                cpu_caps: self.caps.clone(),
+                                env: self.env.clone(),
+                                sample: None,
+                                detail: "PawnIO driver service is not running or not installed."
+                                    .to_string(),
+                                pawnio_version: None,
+                            },
+                        };
+                    }
+                    Err(err) => {
+                        return NativeCpuPollResult {
+                            metric: SourcedMetric::unavailable(
+                                SensorAvailability::TemporarilyUnavailable,
+                                "Native Intel DTS (PawnIO init error)",
+                            ),
+                            status: NativeCpuSensorStatusSnapshot {
+                                state: NativeCpuSensorState::Error,
+                                cpu_caps: self.caps.clone(),
+                                env: self.env.clone(),
+                                sample: None,
+                                detail: format!("PawnIO initialization error: {err:?}"),
+                                pawnio_version: None,
+                            },
+                        };
+                    }
+                }
+            }
+
+            if let Some(ref mut client) = self.client {
+                let ver = Some(client.library_version());
+                let label = client.backend_label();
+                match read_intel_package_temp_via_reader(
+                    client,
+                    &self.caps,
+                    &mut self.cached_msr_1a2,
+                ) {
+                    Ok(sample) => {
+                        let source = format!(
+                            "{label} (0x{:X}, TjMax={}°C)",
+                            sample.msr_source, sample.tj_max_c
+                        );
+                        return NativeCpuPollResult {
+                            metric: SourcedMetric::available_owned(sample.temp_c, source),
+                            status: NativeCpuSensorStatusSnapshot {
+                                state: NativeCpuSensorState::Connected,
+                                cpu_caps: self.caps.clone(),
+                                env: self.env.clone(),
+                                sample: Some(sample),
+                                detail: "Live Intel CPU Package DTS via signed PawnIO IntelMSR."
+                                    .to_string(),
+                                pawnio_version: ver,
+                            },
+                        };
+                    }
+                    Err(err) => {
+                        // Drop handle so the next poll cleanly reconnects if the driver restarted.
+                        self.client = None;
+                        let (state, avail) = match err {
+                            NativeCpuSensorError::AdminPrivilegeRequired => (
+                                NativeCpuSensorState::AdminPrivilegeRequired,
+                                SensorAvailability::AdminPrivilegeRequired,
+                            ),
+                            _ => (
+                                NativeCpuSensorState::Error,
+                                SensorAvailability::TemporarilyUnavailable,
+                            ),
+                        };
+                        return NativeCpuPollResult {
+                            metric: SourcedMetric::unavailable(avail, "Native Intel DTS"),
+                            status: NativeCpuSensorStatusSnapshot {
+                                state,
+                                cpu_caps: self.caps.clone(),
+                                env: self.env.clone(),
+                                sample: None,
+                                detail: format!("Native MSR read failed: {err:?}"),
+                                pawnio_version: ver,
+                            },
+                        };
+                    }
+                }
+            }
+        }
+
+        NativeCpuPollResult {
+            metric: SourcedMetric::unavailable(
+                SensorAvailability::UnsupportedByHardware,
+                "Native Intel DTS (Non-Windows)",
+            ),
+            status: NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::UnsupportedCpu,
+                cpu_caps: self.caps.clone(),
+                env: self.env.clone(),
+                sample: None,
+                detail: "Native PawnIO IntelMSR provider is Windows-only.".to_string(),
+                pawnio_version: None,
+            },
+        }
+    }
+}
+
+/// Deterministic provider priority arbitration:
+/// 1. Native Rust Intel DTS (`PawnIO IntelMSR`) when live — zero HWiNFO64 dependency.
+/// 2. HWiNFO64 Shared Memory when live (or active stale/safe-mode warning) as optional fallback.
+/// 3. Honest OS/provider unavailability status — never fabricates or substitutes fake ACPI values.
+pub fn select_preferred_cpu_temp_metric(
+    native_poll: &NativeCpuPollResult,
+    hwinfo_metric: SourcedMetric<f32>,
+    hwinfo_is_connected: bool,
+    os_fallback: SourcedMetric<f32>,
+) -> SourcedMetric<f32> {
+    if native_poll.status.state == NativeCpuSensorState::Connected
+        && native_poll.metric.value.is_some()
+    {
+        return native_poll.metric.clone();
+    }
+    if hwinfo_is_connected && hwinfo_metric.value.is_some() {
+        return hwinfo_metric;
+    }
+    if os_fallback.value.is_some() {
+        return os_fallback;
+    }
+    if matches!(
+        native_poll.status.state,
+        NativeCpuSensorState::AdminPrivilegeRequired
+            | NativeCpuSensorState::DriverNotInstalled
+            | NativeCpuSensorState::ModuleMissing
+            | NativeCpuSensorState::DisabledBySafeMode
+    ) {
+        return native_poll.metric.clone();
+    }
+    hwinfo_metric
+}

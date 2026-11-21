@@ -5,6 +5,10 @@ use crate::windows::hwinfo_shm::{
     detect_installed_hwinfo, poll_hwinfo_cpu_package_temp, HwinfoInstallInfo, HwinfoProviderState,
     HwinfoStatusSnapshot,
 };
+use crate::windows::native_cpu_sensor::{
+    select_preferred_cpu_temp_metric, NativeCpuSensorState, NativeCpuSensorStatusSnapshot,
+    NativeCpuTempProvider,
+};
 use crate::windows::network::{NetworkTelemetrySample, WindowsNetworkSampler};
 use crate::windows::{
     is_process_elevated, query_motherboard_and_bios, query_private_bytes,
@@ -283,6 +287,7 @@ pub enum CollectorCommand {
     TrackGameProcess(Option<TrackedGameIdentity>),
     RefreshEventsAndInventory,
     RefreshHwinfoSensor,
+    RefreshNativeCpuSensor,
     RunDeepScan,
     Shutdown,
 }
@@ -291,6 +296,7 @@ pub struct CollectorChannels {
     pub frame_rx: Receiver<TelemetryFrame>,
     pub disk_latency_rx: Receiver<DiskLatencySample>,
     pub network_rx: Receiver<NetworkTelemetrySample>,
+    pub native_cpu_status_rx: Receiver<NativeCpuSensorStatusSnapshot>,
     pub hwinfo_status_rx: Receiver<HwinfoStatusSnapshot>,
     pub events_rx: Receiver<Vec<WindowsSystemEvent>>,
     pub event_meta_rx: Receiver<WindowsEventQueryMetadata>,
@@ -326,13 +332,18 @@ fn handle_collector_command(
     deep_scan_in_flight: &Arc<AtomicBool>,
     last_temp_poll: &mut Instant,
     cached_hwinfo_install: &mut HwinfoInstallInfo,
+    native_cpu_provider: &mut NativeCpuTempProvider,
 ) -> ControlFlow<()> {
     match cmd {
         CollectorCommand::UpdateSettings(next) => {
-            let temp_cfg_changed = next.hwinfo_cpu_temp_enabled != settings.hwinfo_cpu_temp_enabled
+            let temp_cfg_changed = next.native_cpu_temp_enabled != settings.native_cpu_temp_enabled
+                || next.hwinfo_cpu_temp_enabled != settings.hwinfo_cpu_temp_enabled
                 || next.effective_safe_mode() != settings.effective_safe_mode();
             *settings = next;
             if temp_cfg_changed {
+                if !settings.allows_native_cpu_temp() {
+                    native_cpu_provider.close_handle();
+                }
                 *last_temp_poll = Instant::now() - Duration::from_secs(60);
             }
             ControlFlow::Continue(())
@@ -343,6 +354,11 @@ fn handle_collector_command(
         }
         CollectorCommand::RefreshHwinfoSensor => {
             *cached_hwinfo_install = detect_installed_hwinfo();
+            *last_temp_poll = Instant::now() - Duration::from_secs(60);
+            ControlFlow::Continue(())
+        }
+        CollectorCommand::RefreshNativeCpuSensor => {
+            native_cpu_provider.refresh_environment();
             *last_temp_poll = Instant::now() - Duration::from_secs(60);
             ControlFlow::Continue(())
         }
@@ -426,6 +442,8 @@ pub fn spawn_collector_worker(
     let (frame_tx, frame_rx) = crossbeam_channel::bounded::<TelemetryFrame>(64);
     let (disk_latency_tx, disk_latency_rx) = crossbeam_channel::bounded::<DiskLatencySample>(128);
     let (network_tx, network_rx) = crossbeam_channel::bounded::<NetworkTelemetrySample>(32);
+    let (native_cpu_status_tx, native_cpu_status_rx) =
+        crossbeam_channel::bounded::<NativeCpuSensorStatusSnapshot>(8);
     let (hwinfo_status_tx, hwinfo_status_rx) =
         crossbeam_channel::bounded::<HwinfoStatusSnapshot>(8);
     let (events_tx, events_rx) = crossbeam_channel::bounded::<Vec<WindowsSystemEvent>>(2);
@@ -497,6 +515,7 @@ pub fn spawn_collector_worker(
                 "WMI / ACPI ThermalZone",
             );
             let mut cached_hwinfo_install = detect_installed_hwinfo();
+            let mut native_cpu_provider = NativeCpuTempProvider::new();
             let mut last_disk_read_mbps = 0.0;
             let mut last_disk_write_mbps = 0.0;
             let mut cached_processes: Vec<ProcessTelemetry> = Vec::new();
@@ -524,6 +543,7 @@ pub fn spawn_collector_worker(
                         &deep_scan_in_flight,
                         &mut last_temp_poll,
                         &mut cached_hwinfo_install,
+                        &mut native_cpu_provider,
                     )
                     .is_break()
                     {
@@ -554,9 +574,18 @@ pub fn spawn_collector_worker(
                 // Sample self CPU meter on stable wall-clock loop interval
                 let current_self_cpu = self_cpu_meter.sample(sys.cpus().len());
 
-                // 2. Refresh Temperatures (Every 3s in Balanced Mode; lightweight read-only HWiNFO64 Shared Memory check)
+                // 2. Refresh Temperatures (Every 3s in Balanced Mode):
+                //    Priority 1: Native Rust Intel DTS (signed PawnIO IntelMSR — zero HWiNFO64 dependency)
+                //    Priority 2: Optional HWiNFO64 Shared Memory fallback (FILE_MAP_READ)
+                //    Priority 3: Honest Unavailable status (never invents fake ACPI temperatures)
                 if last_temp_poll.elapsed() >= intervals.temperatures {
                     let now_ms = chrono::Utc::now().timestamp_millis();
+                    let native_poll = native_cpu_provider.poll(
+                        settings.native_cpu_temp_enabled,
+                        safe_mode,
+                    );
+                    let _ = native_cpu_status_tx.try_send(native_poll.status.clone());
+
                     let hwinfo_poll = poll_hwinfo_cpu_package_temp(
                         settings.hwinfo_cpu_temp_enabled,
                         safe_mode,
@@ -564,30 +593,33 @@ pub fn spawn_collector_worker(
                         now_ms,
                     );
                     let _ = hwinfo_status_tx.try_send(hwinfo_poll.status.clone());
-                    cached_cpu_temp = match hwinfo_poll.status.state {
-                        HwinfoProviderState::Connected
-                        | HwinfoProviderState::DisabledBySafeMode
-                        | HwinfoProviderState::StaleOrSessionExpired
-                        | HwinfoProviderState::SharedMemoryClosed
-                        | HwinfoProviderState::CpuPackageSensorNotFound
-                        | HwinfoProviderState::InvalidLayout => hwinfo_poll.metric,
-                        HwinfoProviderState::NotRunningOrSharedMemoryDisabled
-                        | HwinfoProviderState::DisabledByUser => {
+
+                    if native_poll.status.state == NativeCpuSensorState::Connected
+                        && native_poll.metric.value.is_some()
+                    {
+                        cached_cpu_temp = native_poll.metric;
+                    } else {
+                        let os_temp = if matches!(
+                            hwinfo_poll.status.state,
+                            HwinfoProviderState::NotRunningOrSharedMemoryDisabled
+                                | HwinfoProviderState::DisabledByUser
+                        ) {
                             components.refresh();
-                            let os_temp =
-                                extract_cpu_temperature(&components, is_process_elevated());
-                            if os_temp.value.is_some() {
-                                os_temp
-                            } else if hwinfo_poll.status.state
-                                == HwinfoProviderState::NotRunningOrSharedMemoryDisabled
-                                && cached_hwinfo_install.exe_path.is_some()
-                            {
-                                hwinfo_poll.metric
-                            } else {
-                                os_temp
-                            }
-                        }
-                    };
+                            extract_cpu_temperature(&components, is_process_elevated())
+                        } else {
+                            SourcedMetric::unavailable(
+                                hwinfo_poll.metric.status,
+                                "HWiNFO64 Shared Memory",
+                            )
+                        };
+                        let hw_connected = hwinfo_poll.status.state == HwinfoProviderState::Connected;
+                        cached_cpu_temp = select_preferred_cpu_temp_metric(
+                            &native_poll,
+                            hwinfo_poll.metric,
+                            hw_connected,
+                            os_temp,
+                        );
+                    }
                     last_temp_poll = Instant::now();
                 }
 
@@ -862,6 +894,7 @@ pub fn spawn_collector_worker(
                             &deep_scan_in_flight,
                             &mut last_temp_poll,
                             &mut cached_hwinfo_install,
+                            &mut native_cpu_provider,
                         )
                         .is_break()
                         {
@@ -883,6 +916,7 @@ pub fn spawn_collector_worker(
         frame_rx,
         disk_latency_rx,
         network_rx,
+        native_cpu_status_rx,
         hwinfo_status_rx,
         events_rx,
         event_meta_rx,
