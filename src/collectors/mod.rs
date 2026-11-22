@@ -339,12 +339,15 @@ fn handle_collector_command(
     match cmd {
         CollectorCommand::UpdateSettings(next) => {
             let temp_cfg_changed = next.native_cpu_temp_enabled != settings.native_cpu_temp_enabled
+                || next.native_thermal_broker_enabled != settings.native_thermal_broker_enabled
                 || next.hwinfo_cpu_temp_enabled != settings.hwinfo_cpu_temp_enabled
                 || next.effective_safe_mode() != settings.effective_safe_mode();
             *settings = next;
             if temp_cfg_changed {
                 if !settings.allows_native_cpu_temp() {
                     native_cpu_provider.close_handle();
+                } else if !settings.allows_native_thermal_broker() {
+                    native_cpu_provider.stop_broker();
                 }
                 *last_temp_poll = Instant::now() - Duration::from_secs(60);
             }
@@ -596,8 +599,9 @@ pub fn spawn_collector_worker(
                 //    Priority 3: Honest Unavailable status (never invents fake ACPI temperatures)
                 if last_temp_poll.elapsed() >= intervals.temperatures {
                     let now_ms = chrono::Utc::now().timestamp_millis();
-                    let native_poll = native_cpu_provider.poll(
+                    let native_poll = native_cpu_provider.poll_with_broker_opt_in(
                         settings.native_cpu_temp_enabled,
+                        settings.allows_native_thermal_broker(),
                         safe_mode,
                     );
                     let _ = native_cpu_status_tx.try_send(native_poll.status.clone());

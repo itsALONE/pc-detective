@@ -1,0 +1,1193 @@
+//! Experimental Demand-Start Windows Thermal Broker IPC & Lifecycle Policy (`PcdxThermalBroker`).
+//!
+//! Security & Least-Privilege Architecture:
+//! - Main GUI (`pc-detective-x.exe`) remains 100% standard-user (`asInvoker`).
+//! - Broker runs ONLY as a `SERVICE_DEMAND_START` (`Manual`) Windows Service installed exclusively
+//!   under Administrator-writable `%ProgramFiles%\PC Detective X Thermal Broker\` (eliminating
+//!   user-writable binary replacement LPE).
+//! - Service DACL grants Interactive Users (`IU`) ONLY `SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS`
+//!   (`RPWPLC`) — NEVER `SERVICE_CHANGE_CONFIG`, `WRITE_DAC`, `WRITE_OWNER`, or `DELETE`.
+//! - Service runs with `SERVICE_SID_TYPE_RESTRICTED` and minimal privileges (`SeChangeNotifyPrivilege`).
+//! - Never weakens `\\.\PawnIO` device SDDL (`SYSTEM` & `Administrators` only).
+//! - Fixed 32-byte request / 64-byte response wire schema with ONLY `{ReadSnapshot=1, ReleaseClient=2}`:
+//!   zero MSR address parameters, zero IOCTL names, zero write operations, zero file paths.
+//! - Mutual anti-squatting authentication:
+//!   - Server creates pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` + `IU` DACL,
+//!     and verifies `GetNamedPipeClientProcessId` + interactive session (`SessionId != 0`) +
+//!     `QueryFullProcessImageNameW` (`pc-detective-x.exe` allowlist) + `CreationTime` + monotonic `seq` +
+//!     per-client rate limit (`>= 100 ms`).
+//!   - Client verifies `GetNamedPipeServerProcessId(pipe) == scm_service_pid` BEFORE sending any request.
+//! - Automatic zero-residue stop: broker immediately closes `\\.\PawnIO` and transitions to `SERVICE_STOPPED`
+//!   when the last client sends `ReleaseClient`, when all clients exit/crash, after `15s` idle, or
+//!   immediately upon detecting any active game or anti-cheat process/kernel driver.
+
+use crate::windows::native_cpu_sensor::{IntelDtsSample, MSR_IA32_PACKAGE_THERM_STATUS};
+use crate::windows::native_helper_ipc::{
+    fill_secure_random, HelperStatusCode, HelperThermalSnapshot,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Windows Service internal name for the experimental demand-start read-only thermal broker.
+pub const THERMAL_BROKER_SERVICE_NAME: &str = "PcdxThermalBroker";
+/// Human-readable Windows Service display name.
+pub const THERMAL_BROKER_DISPLAY_NAME: &str = "PC DETECTIVE X Read-Only Thermal Broker (On-Demand)";
+/// Expected Administrator-only installation folder under `%ProgramFiles%`.
+pub const THERMAL_BROKER_PROGRAMFILES_SUBDIR: &str = "PC Detective X Thermal Broker";
+/// Expected broker executable basename.
+pub const THERMAL_BROKER_EXE_NAME: &str = "pcdx-thermal-broker.exe";
+/// Allowed client executable basename (strict least-privilege allowlist).
+pub const ALLOWED_BROKER_CLIENT_EXE: &str = "pc-detective-x.exe";
+/// Fixed local Named Pipe path served by `PcdxThermalBroker`.
+pub const THERMAL_BROKER_PIPE_NAME: &str = r"\\.\pipe\pcdx_thermal_broker_v1";
+
+/// Least-privilege Windows SCM Service DACL SDDL:
+/// - `SY` (SYSTEM): full service control
+/// - `BA` (Built-in Administrators): full service control + config + delete
+/// - `IU` (Interactive Users): ONLY `RP` (START), `WP` (STOP), `LC` (QUERY_STATUS).
+///   Explicitly omits `DC` (CHANGE_CONFIG), `WD` (WRITE_DAC), `WO` (WRITE_OWNER), `SD` (DELETE).
+pub const THERMAL_BROKER_SERVICE_SDDL: &str =
+    "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;RPWPLC;;;IU)";
+
+/// Hardened Named Pipe DACL SDDL:
+/// - `SY` / `BA`: Generic All
+/// - `IU` (Locally logged-in Interactive Users): Generic Read + Generic Write ONLY.
+///   Zero anonymous, zero network, zero AppContainer access.
+pub const THERMAL_BROKER_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+
+/// Automatic idle shutdown timeout when no authenticated client polls the broker.
+pub const THERMAL_BROKER_IDLE_TIMEOUT_SECS: u64 = 15;
+/// Per-client minimum interval between consecutive `ReadSnapshot` polls (anti-DoS).
+pub const THERMAL_BROKER_MIN_POLL_INTERVAL_MS: u64 = 100;
+
+/// Fixed 32-byte broker request wire size (`PCDB` v2).
+pub const BROKER_REQUEST_BYTES: usize = 32;
+/// Fixed 64-byte broker response wire size (`PCDB` v2).
+pub const BROKER_RESPONSE_BYTES: usize = 64;
+const BROKER_WIRE_MAGIC: [u8; 4] = *b"PCDB";
+const BROKER_WIRE_VERSION: u16 = 2;
+
+/// Strict fixed read-only command set accepted by `PcdxThermalBroker`.
+/// Intentionally contains ZERO MSR addresses, ZERO IOCTL strings, ZERO write commands, and ZERO file paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum BrokerOpcode {
+    /// Request one read-only Intel CPU Package DTS temperature snapshot.
+    ReadSnapshot = 1,
+    /// Notify broker that this client is shutting down so broker can stop itself immediately if idle.
+    ReleaseClient = 2,
+}
+
+impl BrokerOpcode {
+    pub fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            1 => Some(Self::ReadSnapshot),
+            2 => Some(Self::ReleaseClient),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed 32-byte read-only request sent from standard-user `pc-detective-x.exe` to `PcdxThermalBroker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokerRequest {
+    pub opcode: BrokerOpcode,
+    pub seq: u32,
+    pub client_nonce: [u8; 16],
+}
+
+impl BrokerRequest {
+    pub fn encode(&self) -> [u8; BROKER_REQUEST_BYTES] {
+        let mut buf = [0u8; BROKER_REQUEST_BYTES];
+        buf[0..4].copy_from_slice(&BROKER_WIRE_MAGIC);
+        buf[4..6].copy_from_slice(&BROKER_WIRE_VERSION.to_le_bytes());
+        buf[6..8].copy_from_slice(&(self.opcode as u16).to_le_bytes());
+        buf[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        // bytes 12..16 reserved (must be 0)
+        buf[16..32].copy_from_slice(&self.client_nonce);
+        buf
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != BROKER_REQUEST_BYTES || buf[0..4] != BROKER_WIRE_MAGIC {
+            return None;
+        }
+        let ver = u16::from_le_bytes([buf[4], buf[5]]);
+        if ver != BROKER_WIRE_VERSION {
+            return None;
+        }
+        let opcode = BrokerOpcode::from_u16(u16::from_le_bytes([buf[6], buf[7]]))?;
+        let seq = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        // Reject non-zero reserved bytes to block smuggling arbitrary parameters
+        if buf[12..16] != [0u8; 4] {
+            return None;
+        }
+        let mut client_nonce = [0u8; 16];
+        client_nonce.copy_from_slice(&buf[16..32]);
+        Some(Self {
+            opcode,
+            seq,
+            client_nonce,
+        })
+    }
+}
+
+/// Fixed 64-byte response returned by `PcdxThermalBroker` (echoes `client_nonce` + `seq` to prevent spoofing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokerResponse {
+    pub status: HelperStatusCode,
+    pub seq: u32,
+    pub client_nonce: [u8; 16],
+    pub temp_milli_c: i32,
+    pub tj_max_c: i16,
+    pub tcc_offset_c: i16,
+    pub digital_readout_delta_c: i16,
+    pub flags: u16,
+    pub msr_source: u32,
+    pub read_latency_us: u32,
+    pub pawnio_version_packed: u32,
+    pub timestamp_unix_ms: i64,
+}
+
+impl BrokerResponse {
+    pub fn from_dts_sample(
+        seq: u32,
+        client_nonce: [u8; 16],
+        sample: &IntelDtsSample,
+        read_latency_us: u32,
+        pawnio_version_packed: u32,
+        timestamp_unix_ms: i64,
+    ) -> Self {
+        let mut flags = 0u16;
+        if sample.thermal_throttle_active {
+            flags |= 0x01;
+        }
+        if sample.prochot_active {
+            flags |= 0x02;
+        }
+        Self {
+            status: HelperStatusCode::Ok,
+            seq,
+            client_nonce,
+            temp_milli_c: (sample.temp_c * 1000.0).round() as i32,
+            tj_max_c: sample.tj_max_c as i16,
+            tcc_offset_c: sample.tcc_offset_c as i16,
+            digital_readout_delta_c: sample.digital_readout_delta_c as i16,
+            flags,
+            msr_source: sample.msr_source,
+            read_latency_us,
+            pawnio_version_packed,
+            timestamp_unix_ms,
+        }
+    }
+
+    pub fn status_only(
+        status: HelperStatusCode,
+        seq: u32,
+        client_nonce: [u8; 16],
+        timestamp_unix_ms: i64,
+    ) -> Self {
+        Self {
+            status,
+            seq,
+            client_nonce,
+            temp_milli_c: 0,
+            tj_max_c: 0,
+            tcc_offset_c: 0,
+            digital_readout_delta_c: 0,
+            flags: 0,
+            msr_source: 0,
+            read_latency_us: 0,
+            pawnio_version_packed: 0,
+            timestamp_unix_ms,
+        }
+    }
+
+    pub fn to_helper_snapshot(&self) -> HelperThermalSnapshot {
+        HelperThermalSnapshot {
+            status: self.status,
+            temp_c: self.temp_milli_c as f32 / 1000.0,
+            tj_max_c: self.tj_max_c as i32,
+            tcc_offset_c: self.tcc_offset_c as i32,
+            digital_readout_delta_c: self.digital_readout_delta_c as i32,
+            thermal_throttle_active: (self.flags & 0x01) != 0,
+            prochot_active: (self.flags & 0x02) != 0,
+            msr_source: self.msr_source,
+            read_latency_us: self.read_latency_us,
+            pawnio_version: self.pawnio_version_packed,
+            sample_seq: self.seq as u64,
+            timestamp_unix_ms: self.timestamp_unix_ms,
+        }
+    }
+
+    pub fn to_dts_sample(&self) -> Option<IntelDtsSample> {
+        if self.status != HelperStatusCode::Ok {
+            return None;
+        }
+        let temp_c = self.temp_milli_c as f32 / 1000.0;
+        if !(5.0..=125.0).contains(&temp_c) {
+            return None;
+        }
+        Some(IntelDtsSample {
+            temp_c,
+            tj_max_c: self.tj_max_c as i32,
+            tcc_offset_c: self.tcc_offset_c as i32,
+            digital_readout_delta_c: self.digital_readout_delta_c as i32,
+            thermal_throttle_active: (self.flags & 0x01) != 0,
+            prochot_active: (self.flags & 0x02) != 0,
+            msr_source: if self.msr_source == 0 {
+                MSR_IA32_PACKAGE_THERM_STATUS
+            } else {
+                self.msr_source
+            },
+        })
+    }
+
+    pub fn encode(&self) -> [u8; BROKER_RESPONSE_BYTES] {
+        let mut buf = [0u8; BROKER_RESPONSE_BYTES];
+        buf[0..4].copy_from_slice(&BROKER_WIRE_MAGIC);
+        buf[4..6].copy_from_slice(&BROKER_WIRE_VERSION.to_le_bytes());
+        buf[6..8].copy_from_slice(&(self.status as u16).to_le_bytes());
+        buf[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        buf[12..28].copy_from_slice(&self.client_nonce);
+        buf[28..32].copy_from_slice(&self.temp_milli_c.to_le_bytes());
+        buf[32..34].copy_from_slice(&self.tj_max_c.to_le_bytes());
+        buf[34..36].copy_from_slice(&self.tcc_offset_c.to_le_bytes());
+        buf[36..38].copy_from_slice(&self.digital_readout_delta_c.to_le_bytes());
+        buf[38..40].copy_from_slice(&self.flags.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.msr_source.to_le_bytes());
+        buf[44..48].copy_from_slice(&self.read_latency_us.to_le_bytes());
+        buf[48..52].copy_from_slice(&self.pawnio_version_packed.to_le_bytes());
+        buf[52..60].copy_from_slice(&self.timestamp_unix_ms.to_le_bytes());
+        // bytes 60..64 reserved zero
+        buf
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() != BROKER_RESPONSE_BYTES || buf[0..4] != BROKER_WIRE_MAGIC {
+            return None;
+        }
+        let ver = u16::from_le_bytes([buf[4], buf[5]]);
+        if ver != BROKER_WIRE_VERSION {
+            return None;
+        }
+        let status = HelperStatusCode::from_u16(u16::from_le_bytes([buf[6], buf[7]]))?;
+        let seq = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let mut client_nonce = [0u8; 16];
+        client_nonce.copy_from_slice(&buf[12..28]);
+        Some(Self {
+            status,
+            seq,
+            client_nonce,
+            temp_milli_c: i32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+            tj_max_c: i16::from_le_bytes([buf[32], buf[33]]),
+            tcc_offset_c: i16::from_le_bytes([buf[34], buf[35]]),
+            digital_readout_delta_c: i16::from_le_bytes([buf[36], buf[37]]),
+            flags: u16::from_le_bytes([buf[38], buf[39]]),
+            msr_source: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
+            read_latency_us: u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]),
+            pawnio_version_packed: u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]),
+            timestamp_unix_ms: i64::from_le_bytes([
+                buf[52], buf[53], buf[54], buf[55], buf[56], buf[57], buf[58], buf[59],
+            ]),
+        })
+    }
+}
+
+/// Validates that the broker executable path sits strictly inside Administrator-only `%ProgramFiles%\PC Detective X Thermal Broker\`.
+/// Rejects `%LOCALAPPDATA%`, `%TEMP%`, UNC paths, and `..` path traversal to prevent standard-user binary-replacement LPE.
+pub fn is_admin_only_broker_install_path(exe_path: &Path, program_files: &Path) -> bool {
+    let raw = exe_path.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.contains("..") {
+        return false;
+    }
+    let norm_exe = raw.replace('/', "\\").to_ascii_lowercase();
+    let norm_pf = program_files
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if norm_pf.is_empty() || norm_pf.starts_with(r"\\") {
+        return false;
+    }
+    let expected = format!(
+        r"{norm_pf}\{}\{}",
+        THERMAL_BROKER_PROGRAMFILES_SUBDIR.to_ascii_lowercase(),
+        THERMAL_BROKER_EXE_NAME
+    );
+    norm_exe == expected
+}
+
+/// Validates that a connecting client image path is a local executable matching the strict allowlist (`pc-detective-x.exe`).
+pub fn validate_broker_client_image(
+    client_exe: &Path,
+    allowed_exe_name: &str,
+) -> Result<(), String> {
+    let raw = client_exe.to_string_lossy();
+    if raw.is_empty() || raw.starts_with(r"\\") || raw.contains("..") {
+        return Err(format!(
+            "Rejected non-local or malformed client path '{raw}'"
+        ));
+    }
+    let file_name = client_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Client image path missing executable basename".to_string())?;
+    if !file_name.eq_ignore_ascii_case(allowed_exe_name) {
+        return Err(format!(
+            "Unauthorized broker client '{file_name}' (only '{allowed_exe_name}' is permitted)"
+        ));
+    }
+    Ok(())
+}
+
+/// Reason why the demand-start broker should immediately transition to `SERVICE_STOPPED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerAutoStopReason {
+    /// Active game or anti-cheat process/kernel driver detected.
+    GameOrAntiCheatActive,
+    /// Last registered client explicitly sent `ReleaseClient` on shutdown.
+    AllClientsReleased,
+    /// All previously connected clients exited or crashed (detected via PID liveness).
+    AllClientsExited,
+    /// No client polled within the configured idle window (`THERMAL_BROKER_IDLE_TIMEOUT_SECS`).
+    IdleTimeout,
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredBrokerClient {
+    creation_time_100ns: u64,
+    last_seq: u32,
+    last_poll: Instant,
+    last_read_snapshot: Option<Instant>,
+}
+
+/// Pure, OS-independent broker client session table, anti-replay, rate-limiter, and auto-stop state machine.
+#[derive(Debug)]
+pub struct BrokerClientRegistry {
+    clients: HashMap<u32, RegisteredBrokerClient>,
+    started_at: Instant,
+    last_activity: Instant,
+    had_any_client: bool,
+    idle_timeout: Duration,
+    min_poll_interval: Duration,
+}
+
+impl BrokerClientRegistry {
+    pub fn new(now: Instant, idle_timeout: Duration, min_poll_interval: Duration) -> Self {
+        Self {
+            clients: HashMap::new(),
+            started_at: now,
+            last_activity: now,
+            had_any_client: false,
+            idle_timeout,
+            min_poll_interval,
+        }
+    }
+
+    pub fn active_client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    /// Validates a client's `(pid, creation_time, seq)` and enforces monotonic anti-replay + rate limit.
+    /// Returns `Ok(true)` if fresh MSR read is allowed, `Ok(false)` if rate-limited (caller may return cached snapshot),
+    /// or `Err(HelperStatusCode::Unauthorized)` on replayed `seq` or PID-recycling mismatch.
+    pub fn authorize_request(
+        &mut self,
+        client_pid: u32,
+        creation_time_100ns: u64,
+        opcode: BrokerOpcode,
+        seq: u32,
+        now: Instant,
+    ) -> Result<bool, HelperStatusCode> {
+        if seq == 0 {
+            return Err(HelperStatusCode::Unauthorized);
+        }
+        self.last_activity = now;
+        self.had_any_client = true;
+
+        match opcode {
+            BrokerOpcode::ReleaseClient => {
+                if let Some(entry) = self.clients.get(&client_pid) {
+                    if entry.creation_time_100ns != creation_time_100ns || seq <= entry.last_seq {
+                        return Err(HelperStatusCode::Unauthorized);
+                    }
+                    self.clients.remove(&client_pid);
+                }
+                Ok(true)
+            }
+            BrokerOpcode::ReadSnapshot => {
+                if let Some(entry) = self.clients.get_mut(&client_pid) {
+                    if entry.creation_time_100ns != creation_time_100ns {
+                        // PID was recycled by a brand-new process; replace state cleanly only if seq == 1
+                        if seq != 1 {
+                            return Err(HelperStatusCode::Unauthorized);
+                        }
+                        *entry = RegisteredBrokerClient {
+                            creation_time_100ns,
+                            last_seq: seq,
+                            last_poll: now,
+                            last_read_snapshot: Some(now),
+                        };
+                        return Ok(true);
+                    }
+                    if seq <= entry.last_seq {
+                        return Err(HelperStatusCode::Unauthorized);
+                    }
+                    entry.last_seq = seq;
+                    entry.last_poll = now;
+                    let allow_fresh_read = entry
+                        .last_read_snapshot
+                        .map(|t| now.saturating_duration_since(t) >= self.min_poll_interval)
+                        .unwrap_or(true);
+                    if allow_fresh_read {
+                        entry.last_read_snapshot = Some(now);
+                    }
+                    Ok(allow_fresh_read)
+                } else {
+                    self.clients.insert(
+                        client_pid,
+                        RegisteredBrokerClient {
+                            creation_time_100ns,
+                            last_seq: seq,
+                            last_poll: now,
+                            last_read_snapshot: Some(now),
+                        },
+                    );
+                    Ok(true)
+                }
+            }
+        }
+    }
+
+    /// Removes clients whose PID is no longer alive (using caller-supplied liveness predicate for testability).
+    pub fn prune_dead_clients<F>(&mut self, mut is_alive: F) -> usize
+    where
+        F: FnMut(u32, u64) -> bool,
+    {
+        let before = self.clients.len();
+        self.clients
+            .retain(|&pid, entry| is_alive(pid, entry.creation_time_100ns));
+        before.saturating_sub(self.clients.len())
+    }
+
+    /// Evaluates whether the demand-start broker should stop itself immediately.
+    pub fn check_auto_stop(
+        &self,
+        now: Instant,
+        game_or_ac_active: bool,
+        pruned_last_client_dead: bool,
+    ) -> Option<BrokerAutoStopReason> {
+        if game_or_ac_active {
+            return Some(BrokerAutoStopReason::GameOrAntiCheatActive);
+        }
+        if self.had_any_client && self.clients.is_empty() {
+            return Some(if pruned_last_client_dead {
+                BrokerAutoStopReason::AllClientsExited
+            } else {
+                BrokerAutoStopReason::AllClientsReleased
+            });
+        }
+        let idle_ref = if self.had_any_client {
+            self.last_activity
+        } else {
+            self.started_at
+        };
+        if now.saturating_duration_since(idle_ref) >= self.idle_timeout {
+            return Some(BrokerAutoStopReason::IdleTimeout);
+        }
+        None
+    }
+}
+
+/// Service runtime status reported by Windows SCM (read-only query).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerServiceState {
+    NotInstalled,
+    Stopped,
+    StartPending,
+    Running { pid: u32 },
+    StopPending,
+    Other(u32),
+}
+
+/// Errors returned by the standard-user `ThermalBrokerClient`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThermalBrokerError {
+    ServiceNotInstalled,
+    StartPermissionDenied,
+    StartFailed(String),
+    GameOrAntiCheatActive(String),
+    PipeServerPidMismatch { expected_pid: u32, actual_pid: u32 },
+    PipeIo(String),
+    InvalidResponse,
+}
+
+#[cfg(target_os = "windows")]
+pub fn query_broker_service_state() -> BrokerServiceState {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS_PROCESS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    };
+
+    let Ok(scm) = (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) })
+    else {
+        return BrokerServiceState::NotInstalled;
+    };
+    let svc_w: Vec<u16> = THERMAL_BROKER_SERVICE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let Ok(svc) = (unsafe { OpenServiceW(scm, PCWSTR(svc_w.as_ptr()), SERVICE_QUERY_STATUS) })
+    else {
+        unsafe {
+            let _ = CloseServiceHandle(scm);
+        }
+        return BrokerServiceState::NotInstalled;
+    };
+
+    let mut ssp = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    let buf = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+        )
+    };
+    let ok = unsafe { QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed) };
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    if ok.is_err() {
+        return BrokerServiceState::NotInstalled;
+    }
+    match ssp.dwCurrentState {
+        SERVICE_STOPPED => BrokerServiceState::Stopped,
+        SERVICE_START_PENDING => BrokerServiceState::StartPending,
+        SERVICE_RUNNING => BrokerServiceState::Running {
+            pid: ssp.dwProcessId,
+        },
+        SERVICE_STOP_PENDING => BrokerServiceState::StopPending,
+        other => BrokerServiceState::Other(other.0),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn query_broker_service_state() -> BrokerServiceState {
+    BrokerServiceState::NotInstalled
+}
+
+#[cfg(target_os = "windows")]
+fn start_demand_broker_service_and_wait_pid(timeout_ms: u64) -> Result<u32, ThermalBrokerError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
+        SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+        SERVICE_START, SERVICE_STATUS_PROCESS,
+    };
+
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|e| ThermalBrokerError::StartFailed(format!("OpenSCManagerW failed: {e}")))?;
+    let svc_w: Vec<u16> = THERMAL_BROKER_SERVICE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let svc = unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(svc_w.as_ptr()),
+            SERVICE_START | SERVICE_QUERY_STATUS,
+        )
+    }
+    .map_err(|e| {
+        unsafe {
+            let _ = CloseServiceHandle(scm);
+        }
+        if e.code().0 as u32 == 0x8007_0005 {
+            ThermalBrokerError::StartPermissionDenied
+        } else {
+            ThermalBrokerError::ServiceNotInstalled
+        }
+    })?;
+
+    if let Err(err) = unsafe { StartServiceW(svc, None) } {
+        let already = err.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult();
+        if !already {
+            unsafe {
+                let _ = CloseServiceHandle(svc);
+                let _ = CloseServiceHandle(scm);
+            }
+            return Err(ThermalBrokerError::StartFailed(format!(
+                "StartServiceW failed: {err}"
+            )));
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut running_pid = None;
+    while Instant::now() < deadline {
+        let mut ssp = SERVICE_STATUS_PROCESS::default();
+        let mut needed = 0u32;
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+            )
+        };
+        if unsafe { QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed) }
+            .is_ok()
+            && ssp.dwCurrentState == SERVICE_RUNNING
+            && ssp.dwProcessId != 0
+        {
+            running_pid = Some(ssp.dwProcessId);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+
+    running_pid.ok_or_else(|| {
+        ThermalBrokerError::StartFailed("PcdxThermalBroker did not reach SERVICE_RUNNING".into())
+    })
+}
+
+/// Standard-user client session talking to `PcdxThermalBroker` with anti-squatting server PID pinning.
+#[cfg(target_os = "windows")]
+pub struct ThermalBrokerClient {
+    pipe_name: String,
+    expected_server_pid: u32,
+    client_nonce: [u8; 16],
+    next_seq: u32,
+    released: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ThermalBrokerClient {
+    fn drop(&mut self) {
+        if !self.released {
+            self.release_and_disconnect();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl ThermalBrokerClient {
+    /// Starts `PcdxThermalBroker` on demand (zero UAC via least-privilege `RPWPLC` DACL) and binds
+    /// to its SCM-reported server PID. Refuses to start if any game or anti-cheat is active.
+    pub fn connect_demand_start() -> Result<Self, ThermalBrokerError> {
+        let blockers = crate::windows::native_helper_ipc::detect_active_games_or_anticheat_all();
+        if !blockers.is_empty() {
+            return Err(ThermalBrokerError::GameOrAntiCheatActive(
+                blockers.join(", "),
+            ));
+        }
+        let expected_server_pid = start_demand_broker_service_and_wait_pid(4000)?;
+        let mut client_nonce = [0u8; 16];
+        fill_secure_random(&mut client_nonce)
+            .map_err(|e| ThermalBrokerError::PipeIo(format!("CSPRNG failed: {e}")))?;
+        Ok(Self {
+            pipe_name: THERMAL_BROKER_PIPE_NAME.to_string(),
+            expected_server_pid,
+            client_nonce,
+            next_seq: 1,
+            released: false,
+        })
+    }
+
+    /// Test-only constructor pointing at a local loopback broker pipe with explicit expected server PID.
+    pub fn from_loopback_for_test(pipe_name: String, expected_server_pid: u32) -> Self {
+        let mut client_nonce = [0u8; 16];
+        let _ = fill_secure_random(&mut client_nonce);
+        Self {
+            pipe_name,
+            expected_server_pid,
+            client_nonce,
+            next_seq: 1,
+            released: false,
+        }
+    }
+
+    pub fn server_pid(&self) -> u32 {
+        self.expected_server_pid
+    }
+
+    pub fn poll_snapshot(&mut self) -> Result<BrokerResponse, ThermalBrokerError> {
+        self.transact(BrokerOpcode::ReadSnapshot)
+    }
+
+    pub fn release_and_disconnect(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let _ = self.transact(BrokerOpcode::ReleaseClient);
+    }
+
+    fn transact(&mut self, opcode: BrokerOpcode) -> Result<BrokerResponse, ThermalBrokerError> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{
+            CloseHandle, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING,
+        };
+        use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
+
+        let pipe_w: Vec<u16> = self
+            .pipe_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut handle_opt = None;
+        for _ in 0..8 {
+            match unsafe {
+                CreateFileW(
+                    PCWSTR(pipe_w.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                )
+            } {
+                Ok(h) => {
+                    handle_opt = Some(h);
+                    break;
+                }
+                Err(err) if err.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 250) };
+                }
+                Err(err) => {
+                    return Err(ThermalBrokerError::PipeIo(format!(
+                        "CreateFileW('{}') failed: {err}",
+                        self.pipe_name
+                    )));
+                }
+            }
+        }
+        let h = handle_opt
+            .ok_or_else(|| ThermalBrokerError::PipeIo("Broker pipe busy after retries".into()))?;
+
+        // ANTI-SQUATTING DEFENSE: Verify kernel-reported server PID matches SCM service PID BEFORE writing!
+        let mut actual_pid = 0u32;
+        let pid_ok = unsafe { GetNamedPipeServerProcessId(h, &mut actual_pid) };
+        if pid_ok.is_err() || actual_pid != self.expected_server_pid {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err(ThermalBrokerError::PipeServerPidMismatch {
+                expected_pid: self.expected_server_pid,
+                actual_pid,
+            });
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let req = BrokerRequest {
+            opcode,
+            seq,
+            client_nonce: self.client_nonce,
+        }
+        .encode();
+
+        let mut written = 0u32;
+        let w_res = unsafe { WriteFile(h, Some(&req), Some(&mut written), None) };
+        if w_res.is_err() || written as usize != BROKER_REQUEST_BYTES {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err(ThermalBrokerError::PipeIo(
+                "Failed writing 32-byte broker request".into(),
+            ));
+        }
+
+        let mut resp_buf = [0u8; BROKER_RESPONSE_BYTES];
+        let mut read = 0u32;
+        let r_res = unsafe { ReadFile(h, Some(&mut resp_buf), Some(&mut read), None) };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        if r_res.is_err() || read as usize != BROKER_RESPONSE_BYTES {
+            return Err(ThermalBrokerError::PipeIo(
+                "Failed reading 64-byte broker response".into(),
+            ));
+        }
+
+        let resp = BrokerResponse::decode(&resp_buf).ok_or(ThermalBrokerError::InvalidResponse)?;
+        if resp.client_nonce != self.client_nonce || resp.seq != seq {
+            return Err(ThermalBrokerError::InvalidResponse);
+        }
+        Ok(resp)
+    }
+}
+
+/// Hardened Windows Named Pipe server used by `pcdx-thermal-broker.exe` (and offline loopback tests).
+#[cfg(target_os = "windows")]
+pub struct HardenedBrokerPipeServer {
+    pipe_handle: windows::Win32::Foundation::HANDLE,
+    allowed_client_exe: String,
+    require_interactive_session: bool,
+}
+
+#[cfg(target_os = "windows")]
+// SAFETY: `pipe_handle` is uniquely owned by `HardenedBrokerPipeServer` and closed in `Drop`.
+unsafe impl Send for HardenedBrokerPipeServer {}
+
+#[cfg(target_os = "windows")]
+impl Drop for HardenedBrokerPipeServer {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        unsafe {
+            let _ = CloseHandle(self.pipe_handle);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+pub struct VerifiedBrokerClient {
+    pub pid: u32,
+    pub creation_time_100ns: u64,
+    pub image_path: PathBuf,
+}
+
+#[cfg(target_os = "windows")]
+impl HardenedBrokerPipeServer {
+    /// Binds a hardened local Named Pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS`
+    /// and `THERMAL_BROKER_PIPE_SDDL` (Interactive Users RW, Admins/SYSTEM Full).
+    pub fn bind(
+        pipe_name: &str,
+        allowed_client_exe: String,
+        require_interactive_session: bool,
+    ) -> Result<Self, String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::LocalFree;
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        };
+        use windows::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+            PIPE_WAIT,
+        };
+
+        let sddl_w: Vec<u16> = THERMAL_BROKER_PIPE_SDDL
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_w.as_ptr()),
+                SDDL_REVISION_1,
+                &mut psd,
+                None,
+            )
+        }
+        .map_err(|e| format!("ConvertStringSecurityDescriptorW failed: {e}"))?;
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: psd.0,
+            bInheritHandle: false.into(),
+        };
+        let pipe_w: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pipe_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                BROKER_RESPONSE_BYTES as u32,
+                BROKER_REQUEST_BYTES as u32,
+                250,
+                Some(&sa),
+            )
+        };
+        unsafe {
+            let _ = LocalFree(windows::Win32::Foundation::HLOCAL(psd.0));
+        }
+        if handle == windows::Win32::Foundation::INVALID_HANDLE_VALUE || handle.is_invalid() {
+            return Err("CreateNamedPipeW failed (INVALID_HANDLE_VALUE)".into());
+        }
+        Ok(Self {
+            pipe_handle: handle,
+            allowed_client_exe,
+            require_interactive_session,
+        })
+    }
+
+    /// Waits up to `timeout_ms` for one client connection, strictly verifies peer PID/session/image,
+    /// parses the fixed 32-byte request, invokes `handler`, writes the 64-byte response, and disconnects.
+    pub fn accept_one_request<F>(&self, timeout_ms: u32, mut handler: F) -> Result<bool, String>
+    where
+        F: FnMut(&VerifiedBrokerClient, &BrokerRequest) -> BrokerResponse,
+    {
+        use windows::Win32::Foundation::{
+            CloseHandle, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        };
+        use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
+        use windows::Win32::System::Pipes::{
+            ConnectNamedPipe, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+        };
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+        let ev = unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+        let mut ov = OVERLAPPED {
+            hEvent: ev,
+            ..Default::default()
+        };
+        let connect_res = unsafe { ConnectNamedPipe(self.pipe_handle, Some(&mut ov)) };
+        let connected = match connect_res {
+            Ok(()) => true,
+            Err(err) if err.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+            Err(err) if err.code() == ERROR_NO_DATA.to_hresult() => {
+                unsafe {
+                    let _ = DisconnectNamedPipe(self.pipe_handle);
+                    let _ = CloseHandle(ev);
+                }
+                return Ok(false);
+            }
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                let wait = unsafe { WaitForSingleObject(ev, timeout_ms) };
+                if wait == WAIT_OBJECT_0 {
+                    let mut xfer = 0u32;
+                    unsafe { GetOverlappedResult(self.pipe_handle, &ov, &mut xfer, false).is_ok() }
+                } else {
+                    unsafe {
+                        let _ = CancelIoEx(self.pipe_handle, Some(&ov));
+                        let mut xfer = 0u32;
+                        let _ = GetOverlappedResult(self.pipe_handle, &ov, &mut xfer, true);
+                    }
+                    if wait == WAIT_TIMEOUT {
+                        unsafe {
+                            let _ = CloseHandle(ev);
+                        }
+                        return Ok(false);
+                    }
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        unsafe {
+            let _ = CloseHandle(ev);
+        }
+        if !connected {
+            return Ok(false);
+        }
+
+        // Helper for guaranteed disconnect before returning
+        struct DisconnectGuard(windows::Win32::Foundation::HANDLE);
+        impl Drop for DisconnectGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = FlushFileBuffers(self.0);
+                    let _ = DisconnectNamedPipe(self.0);
+                }
+            }
+        }
+        let _guard = DisconnectGuard(self.pipe_handle);
+
+        let mut client_pid = 0u32;
+        if unsafe { GetNamedPipeClientProcessId(self.pipe_handle, &mut client_pid) }.is_err()
+            || client_pid == 0
+        {
+            return Ok(false);
+        }
+
+        // Read fixed 32-byte request with bounded overlapped wait (1000 ms)
+        let mut req_buf = [0u8; BROKER_REQUEST_BYTES];
+        let rd_ev = unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|e| format!("CreateEventW(read) failed: {e}"))?;
+        let mut rd_ov = OVERLAPPED {
+            hEvent: rd_ev,
+            ..Default::default()
+        };
+        let mut read = 0u32;
+        let rd_ok = match unsafe {
+            ReadFile(
+                self.pipe_handle,
+                Some(&mut req_buf),
+                Some(&mut read),
+                Some(&mut rd_ov),
+            )
+        } {
+            Ok(()) => true,
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                if unsafe { WaitForSingleObject(rd_ev, 1000) } == WAIT_OBJECT_0 {
+                    unsafe {
+                        GetOverlappedResult(self.pipe_handle, &rd_ov, &mut read, false).is_ok()
+                    }
+                } else {
+                    unsafe {
+                        let _ = CancelIoEx(self.pipe_handle, Some(&rd_ov));
+                        let mut xfer = 0u32;
+                        let _ = GetOverlappedResult(self.pipe_handle, &rd_ov, &mut xfer, true);
+                    }
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        unsafe {
+            let _ = CloseHandle(rd_ev);
+        }
+        if !rd_ok || read as usize != BROKER_REQUEST_BYTES {
+            return Ok(false);
+        }
+
+        let Some(req) = BrokerRequest::decode(&req_buf) else {
+            return Ok(false);
+        };
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let resp = match query_verified_client_identity(
+            client_pid,
+            &self.allowed_client_exe,
+            self.require_interactive_session,
+        ) {
+            Ok(client) => handler(&client, &req),
+            Err(_) => BrokerResponse::status_only(
+                HelperStatusCode::Unauthorized,
+                req.seq,
+                req.client_nonce,
+                now_ms,
+            ),
+        };
+
+        let out = resp.encode();
+        let wr_ev = unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|e| format!("CreateEventW(write) failed: {e}"))?;
+        let mut wr_ov = OVERLAPPED {
+            hEvent: wr_ev,
+            ..Default::default()
+        };
+        let mut written = 0u32;
+        match unsafe {
+            WriteFile(
+                self.pipe_handle,
+                Some(&out),
+                Some(&mut written),
+                Some(&mut wr_ov),
+            )
+        } {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                let _ = unsafe { WaitForSingleObject(wr_ev, 1000) };
+                let _ =
+                    unsafe { GetOverlappedResult(self.pipe_handle, &wr_ov, &mut written, false) };
+            }
+            Err(_) => {}
+        }
+        let _ = INFINITE;
+        unsafe {
+            let _ = CloseHandle(wr_ev);
+        }
+        Ok(true)
+    }
+}
+
+/// Verifies peer client PID session, image basename allowlist, and process creation time (anti-PID-recycling).
+#[cfg(target_os = "windows")]
+pub fn query_verified_client_identity(
+    pid: u32,
+    allowed_exe_name: &str,
+    require_interactive_session: bool,
+) -> Result<VerifiedBrokerClient, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+    }
+
+    if require_interactive_session {
+        let mut session_id = 0u32;
+        if unsafe { ProcessIdToSessionId(pid, &mut session_id) } == 0 || session_id == 0 {
+            return Err("Rejected client in non-interactive Session 0".into());
+        }
+    }
+
+    let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .map_err(|e| format!("OpenProcess({pid}) failed: {e}"))?;
+
+    let mut path_buf = vec![0u16; 1024];
+    let mut len = path_buf.len() as u32;
+    let q_ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    let mut ct = FILETIME::default();
+    let mut et = FILETIME::default();
+    let mut kt = FILETIME::default();
+    let mut ut = FILETIME::default();
+    let t_ok = unsafe { GetProcessTimes(proc, &mut ct, &mut et, &mut kt, &mut ut) };
+    unsafe {
+        let _ = CloseHandle(proc);
+    }
+
+    q_ok.map_err(|e| format!("QueryFullProcessImageNameW({pid}) failed: {e}"))?;
+    t_ok.map_err(|e| format!("GetProcessTimes({pid}) failed: {e}"))?;
+
+    let image_path = PathBuf::from(String::from_utf16_lossy(&path_buf[..len as usize]));
+    validate_broker_client_image(&image_path, allowed_exe_name)?;
+    let creation_time_100ns = ((ct.dwHighDateTime as u64) << 32) | (ct.dwLowDateTime as u64);
+    Ok(VerifiedBrokerClient {
+        pid,
+        creation_time_100ns,
+        image_path,
+    })
+}
+
+/// Checks whether a previously registered client `(pid, creation_time_100ns)` is still alive.
+#[cfg(target_os = "windows")]
+pub fn is_broker_client_still_alive(pid: u32, expected_creation_time_100ns: u64) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let Ok(proc) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut exit_code = 0u32;
+    let mut ct = FILETIME::default();
+    let mut et = FILETIME::default();
+    let mut kt = FILETIME::default();
+    let mut ut = FILETIME::default();
+    let alive = unsafe { GetExitCodeProcess(proc, &mut exit_code).is_ok() }
+        && exit_code == STILL_ACTIVE.0 as u32
+        && unsafe { GetProcessTimes(proc, &mut ct, &mut et, &mut kt, &mut ut).is_ok() }
+        && (((ct.dwHighDateTime as u64) << 32) | (ct.dwLowDateTime as u64))
+            == expected_creation_time_100ns;
+    unsafe {
+        let _ = CloseHandle(proc);
+    }
+    alive
+}

@@ -80,6 +80,10 @@ path = "src/bin/native_cpu_temp_probe.rs"
 name = "pcdx-sensor-helper"
 path = "src/bin/pcdx_sensor_helper.rs"
 
+[[bin]]
+name = "pcdx-thermal-broker"
+path = "src/bin/pcdx_thermal_broker.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

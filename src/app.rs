@@ -9230,7 +9230,13 @@ impl PcDetectiveApp {
                             .as_ref()
                             .map(|s| format!("{:.1}°C (TjMax {}°C{lat_txt})", s.temp_c, s.tj_max_c))
                             .unwrap_or_else(|| "Live".into());
-                        let mode_lbl = if self.native_cpu_status.helper_active {
+                        let mode_lbl = if self.native_cpu_status.broker_active {
+                            tr_logical(
+                                lang,
+                                "Thermal Broker Live (Zero UAC)",
+                                "متصل عبر الوسيط التلقائي (بدون UAC)",
+                            )
+                        } else if self.native_cpu_status.helper_active {
                             tr_logical(lang, "Native Helper Live", "متصل عبر المساعد المعزول")
                         } else {
                             tr_logical(lang, "Native Live", "متصل أصلياً")
@@ -9386,6 +9392,13 @@ impl PcDetectiveApp {
                     }
                 });
                 let localized_detail = match self.native_cpu_status.state {
+                    NativeCpuSensorState::Connected if self.native_cpu_status.broker_active => {
+                        tr_logical(
+                            lang,
+                            "Main UI stays standard user (zero UAC); demand-start read-only PcdxThermalBroker streams Intel DTS (0x1A2 / 0x1B1) over an authenticated local pipe and stops itself automatically on app exit or game launch.",
+                            "تبقى الواجهة كمستخدم قياسي (بدون UAC)؛ يقوم الوسيط المعزول عند الطلب PcdxThermalBroker بقراءة Intel DTS (0x1A2 / 0x1B1) عبر قناة محلية موثّقة ويتوقف تلقائياً عند إغلاق التطبيق أو تشغيل أي لعبة.",
+                        )
+                    }
                     NativeCpuSensorState::Connected if self.native_cpu_status.helper_active => {
                         tr_logical(
                             lang,
@@ -9500,6 +9513,22 @@ impl PcDetectiveApp {
                 };
                 ui.add_space(3.0);
                 rtl::small(ui, lang, localized_detail, Palette::TEXT_MUTED);
+                if self.native_cpu_status.broker_installed
+                    || self.settings.native_thermal_broker_enabled
+                {
+                    ui.add_space(4.0);
+                    rtl::checkbox_enabled(
+                        ui,
+                        lang,
+                        !safe_mode && self.settings.native_cpu_temp_enabled,
+                        &mut self.settings.native_thermal_broker_enabled,
+                        tr_logical(
+                            lang,
+                            "Automatic Demand-Start Thermal Broker (zero repeated UAC; stops when app exits or game starts)",
+                            "الوسيط الحراري التلقائي عند الطلب (بدون UAC متكرر؛ يتوقف عند إغلاق التطبيق أو بدء أي لعبة)",
+                        ),
+                    );
+                }
             });
         });
 

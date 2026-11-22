@@ -182,6 +182,15 @@ pub struct AppSettings {
     /// Zero HWiNFO64 dependency; strictly disabled in Safe Mode; never installs or loads drivers silently.
     #[serde(default = "default_native_cpu_temp_enabled")]
     pub native_cpu_temp_enabled: bool,
+    /// Experimental opt-in: automatically start the least-privilege demand-start `PcdxThermalBroker`
+    /// service when installed (zero repeated UAC, stops immediately on exit or game/anti-cheat launch).
+    /// Defaults to `false` (strictly explicit opt-in).
+    #[serde(default)]
+    pub native_thermal_broker_enabled: bool,
+    /// Optional 100% driverless Windows 11 Energy Meter Interface (EMI / RAPL) CPU Package Power reader.
+    /// Measures CPU Package Power (Watts) via inbox `intelppm.sys` / `amdppm.sys`; strictly disabled in Safe Mode.
+    #[serde(default)]
+    pub emi_cpu_power_enabled: bool,
     /// V6.15.8 Permanent read-only HWiNFO64 Shared Memory CPU Package temperature integration.
     /// Automatically detects HWiNFO64 Shared Memory (`FILE_MAP_READ` only) when enabled; blocked in Safe Mode.
     #[serde(default = "default_hwinfo_cpu_temp_enabled")]
@@ -278,6 +287,8 @@ impl Default for AppSettings {
             network_ping_test_enabled: false,
             network_ping_target: default_network_ping_target(),
             native_cpu_temp_enabled: default_native_cpu_temp_enabled(),
+            native_thermal_broker_enabled: false,
+            emi_cpu_power_enabled: false,
             hwinfo_cpu_temp_enabled: default_hwinfo_cpu_temp_enabled(),
             runtime_safe_mode_override: false,
         }
@@ -355,6 +366,16 @@ impl AppSettings {
 
     pub fn allows_native_cpu_temp(&self) -> bool {
         self.native_cpu_temp_enabled && !self.effective_safe_mode()
+    }
+
+    pub fn allows_native_thermal_broker(&self) -> bool {
+        self.native_cpu_temp_enabled
+            && self.native_thermal_broker_enabled
+            && !self.effective_safe_mode()
+    }
+
+    pub fn allows_emi_cpu_power(&self) -> bool {
+        self.emi_cpu_power_enabled && !self.effective_safe_mode()
     }
 
     pub fn allows_hwinfo_cpu_temp(&self) -> bool {
@@ -801,6 +822,18 @@ impl AppSettings {
             );
             decode_map_field(
                 &map,
+                "native_thermal_broker_enabled",
+                &mut recovered.native_thermal_broker_enabled,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
+                "emi_cpu_power_enabled",
+                &mut recovered.emi_cpu_power_enabled,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
                 "hwinfo_cpu_temp_enabled",
                 &mut recovered.hwinfo_cpu_temp_enabled,
                 &mut bad_keys,
@@ -855,6 +888,12 @@ impl AppSettings {
         }
         if let Some(b) = extract_raw_bool(clean, "native_cpu_temp_enabled") {
             recovered.native_cpu_temp_enabled = b;
+        }
+        if let Some(b) = extract_raw_bool(clean, "native_thermal_broker_enabled") {
+            recovered.native_thermal_broker_enabled = b;
+        }
+        if let Some(b) = extract_raw_bool(clean, "emi_cpu_power_enabled") {
+            recovered.emi_cpu_power_enabled = b;
         }
         if let Some(b) = extract_raw_bool(clean, "hwinfo_cpu_temp_enabled") {
             recovered.hwinfo_cpu_temp_enabled = b;

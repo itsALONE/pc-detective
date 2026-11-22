@@ -1046,6 +1046,10 @@ pub struct NativeCpuSensorStatusSnapshot {
     #[serde(default)]
     pub helper_exe_available: bool,
     #[serde(default)]
+    pub broker_installed: bool,
+    #[serde(default)]
+    pub broker_active: bool,
+    #[serde(default)]
     pub last_read_latency_us: Option<u32>,
 }
 
@@ -1113,6 +1117,10 @@ pub struct NativeCpuTempProvider {
     #[cfg(target_os = "windows")]
     helper_session: Option<crate::windows::native_helper_ipc::NativeHelperSession>,
     #[cfg(target_os = "windows")]
+    broker_client: Option<crate::windows::thermal_broker_ipc::ThermalBrokerClient>,
+    #[cfg(target_os = "windows")]
+    broker_retry_after: Option<std::time::Instant>,
+    #[cfg(target_os = "windows")]
     non_elevated_access_denied: bool,
 }
 
@@ -1144,6 +1152,10 @@ impl NativeCpuTempProvider {
             #[cfg(target_os = "windows")]
             helper_session: None,
             #[cfg(target_os = "windows")]
+            broker_client: None,
+            #[cfg(target_os = "windows")]
+            broker_retry_after: None,
+            #[cfg(target_os = "windows")]
             non_elevated_access_denied: false,
         }
     }
@@ -1159,7 +1171,17 @@ impl NativeCpuTempProvider {
         #[cfg(target_os = "windows")]
         {
             self.client = None;
+            self.broker_retry_after = None;
             self.non_elevated_access_denied = false;
+        }
+    }
+
+    pub fn stop_broker(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(mut broker) = self.broker_client.take() {
+                broker.release_and_disconnect();
+            }
         }
     }
 
@@ -1169,6 +1191,9 @@ impl NativeCpuTempProvider {
             self.client = None;
             if let Some(mut sess) = self.helper_session.take() {
                 sess.request_shutdown();
+            }
+            if let Some(mut broker) = self.broker_client.take() {
+                broker.release_and_disconnect();
             }
         }
     }
@@ -1269,7 +1294,23 @@ impl NativeCpuTempProvider {
     }
 
     pub fn poll(&mut self, enabled: bool, safe_mode: bool) -> NativeCpuPollResult {
+        self.poll_with_broker_opt_in(enabled, false, safe_mode)
+    }
+
+    /// Polls native CPU Package DTS temperature, optionally using the experimental demand-start
+    /// `PcdxThermalBroker` service ONLY when `broker_opt_in == true`, `enabled == true`, `!safe_mode`,
+    /// the service is installed, PawnIO is active, and no game/anti-cheat is running.
+    pub fn poll_with_broker_opt_in(
+        &mut self,
+        enabled: bool,
+        broker_opt_in: bool,
+        safe_mode: bool,
+    ) -> NativeCpuPollResult {
         let helper_exe_available = self.helper_available();
+        let broker_installed = !matches!(
+            crate::windows::thermal_broker_ipc::query_broker_service_state(),
+            crate::windows::thermal_broker_ipc::BrokerServiceState::NotInstalled
+        );
         if safe_mode {
             self.close_handle();
             return NativeCpuPollResult {
@@ -1286,6 +1327,8 @@ impl NativeCpuTempProvider {
                     pawnio_version: None,
                     helper_active: false,
                     helper_exe_available,
+                    broker_installed,
+                    broker_active: false,
                     last_read_latency_us: None,
                 },
             };
@@ -1307,6 +1350,8 @@ impl NativeCpuTempProvider {
                     pawnio_version: None,
                     helper_active: false,
                     helper_exe_available,
+                    broker_installed,
+                    broker_active: false,
                     last_read_latency_us: None,
                 },
             };
@@ -1332,6 +1377,8 @@ impl NativeCpuTempProvider {
                     pawnio_version: None,
                     helper_active: false,
                     helper_exe_available,
+                    broker_installed,
+                    broker_active: false,
                     last_read_latency_us: None,
                 },
             };
@@ -1340,10 +1387,17 @@ impl NativeCpuTempProvider {
         #[cfg(target_os = "windows")]
         {
             use crate::windows::native_helper_ipc::HelperStatusCode;
+            use crate::windows::thermal_broker_ipc::{ThermalBrokerClient, ThermalBrokerError};
+
+            if !broker_opt_in {
+                self.stop_broker();
+            }
 
             // Requirement 11: Stop/disable native PawnIO access safely whenever any game or anti-cheat
             // process OR kernel driver is active (never interfere with games or anti-cheat).
-            let has_active_session = self.helper_session.is_some() || self.client.is_some();
+            let has_active_session = self.helper_session.is_some()
+                || self.broker_client.is_some()
+                || self.client.is_some();
             if has_active_session && !self.refresh_ac_blockers_if_due().is_empty() {
                 let list = self.cached_ac_blockers.join(", ");
                 self.close_handle();
@@ -1358,14 +1412,153 @@ impl NativeCpuTempProvider {
                         env: self.env.clone(),
                         sample: None,
                         detail: format!(
-                            "Native thermal helper safely stopped while game/anti-cheat is active: {list}"
+                            "Native thermal sensor safely stopped while game/anti-cheat is active: {list}"
                         ),
                         pawnio_version: None,
                         helper_active: false,
                         helper_exe_available,
+                        broker_installed,
+                        broker_active: false,
                         last_read_latency_us: None,
                     },
                 };
+            }
+
+            // Priority 0 (Experimental Opt-In): Demand-start `PcdxThermalBroker` service (zero repeated UAC,
+            // zero manual button, stops automatically on app exit or game/anti-cheat launch).
+            if broker_opt_in
+                && broker_installed
+                && self.helper_session.is_none()
+                && self.client.is_none()
+            {
+                if self.broker_client.is_none() {
+                    let env_stale = self
+                        .last_env_refresh
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+                    if env_stale {
+                        self.env = detect_pawnio_environment();
+                        self.last_env_refresh = Some(std::time::Instant::now());
+                    }
+                    let retry_ready = self
+                        .broker_retry_after
+                        .is_none_or(|t| std::time::Instant::now() >= t);
+                    if retry_ready && self.env.is_driver_present() {
+                        if !self.refresh_ac_blockers_if_due().is_empty() {
+                            let list = self.cached_ac_blockers.join(", ");
+                            return NativeCpuPollResult {
+                                metric: SourcedMetric::unavailable(
+                                    SensorAvailability::TemporarilyUnavailable,
+                                    "Native Intel DTS (Paused for Game/Anti-Cheat)",
+                                ),
+                                status: NativeCpuSensorStatusSnapshot {
+                                    state: NativeCpuSensorState::PausedForGameOrAntiCheat,
+                                    cpu_caps: self.caps.clone(),
+                                    env: self.env.clone(),
+                                    sample: None,
+                                    detail: format!(
+                                        "Demand-start thermal broker paused while game/anti-cheat is active: {list}"
+                                    ),
+                                    pawnio_version: None,
+                                    helper_active: false,
+                                    helper_exe_available,
+                                    broker_installed,
+                                    broker_active: false,
+                                    last_read_latency_us: None,
+                                },
+                            };
+                        }
+                        match ThermalBrokerClient::connect_demand_start() {
+                            Ok(bc) => {
+                                self.broker_client = Some(bc);
+                                self.broker_retry_after = None;
+                            }
+                            Err(ThermalBrokerError::GameOrAntiCheatActive(list)) => {
+                                self.broker_retry_after = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                                );
+                                self.last_helper_notice = Some(format!(
+                                    "Broker paused while game/anti-cheat active: {list}"
+                                ));
+                            }
+                            Err(err) => {
+                                self.broker_retry_after = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                                );
+                                self.last_helper_notice = Some(format!(
+                                    "Demand-start broker unavailable ({err:?}); fallback remains active."
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(ref mut broker) = self.broker_client {
+                    match broker.poll_snapshot() {
+                        Ok(resp) => match resp.status {
+                            HelperStatusCode::Ok => {
+                                if let Some(sample) = resp.to_dts_sample() {
+                                    let source = format!(
+                                        "Native Intel DTS (Thermal Broker) (0x{:X}, TjMax={}°C)",
+                                        sample.msr_source, sample.tj_max_c
+                                    );
+                                    return NativeCpuPollResult {
+                                        metric: SourcedMetric::available_owned(
+                                            sample.temp_c,
+                                            source,
+                                        ),
+                                        status: NativeCpuSensorStatusSnapshot {
+                                            state: NativeCpuSensorState::Connected,
+                                            cpu_caps: self.caps.clone(),
+                                            env: self.env.clone(),
+                                            sample: Some(sample),
+                                            detail: "Live Intel CPU Package DTS via demand-start PcdxThermalBroker (main UI running as standard user; zero UAC).".to_string(),
+                                            pawnio_version: Some(resp.pawnio_version_packed),
+                                            helper_active: false,
+                                            helper_exe_available,
+                                            broker_installed: true,
+                                            broker_active: true,
+                                            last_read_latency_us: Some(resp.read_latency_us),
+                                        },
+                                    };
+                                }
+                            }
+                            HelperStatusCode::PausedForGameOrAntiCheat => {
+                                self.stop_broker();
+                                return NativeCpuPollResult {
+                                    metric: SourcedMetric::unavailable(
+                                        SensorAvailability::TemporarilyUnavailable,
+                                        "Native Intel DTS (Paused for Game/Anti-Cheat)",
+                                    ),
+                                    status: NativeCpuSensorStatusSnapshot {
+                                        state: NativeCpuSensorState::PausedForGameOrAntiCheat,
+                                        cpu_caps: self.caps.clone(),
+                                        env: self.env.clone(),
+                                        sample: None,
+                                        detail: "Demand-start thermal broker stopped safely because a game or anti-cheat became active.".to_string(),
+                                        pawnio_version: None,
+                                        helper_active: false,
+                                        helper_exe_available,
+                                        broker_installed: true,
+                                        broker_active: false,
+                                        last_read_latency_us: None,
+                                    },
+                                };
+                            }
+                            _ => {
+                                self.stop_broker();
+                                self.broker_retry_after = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                                );
+                            }
+                        },
+                        Err(_) => {
+                            self.stop_broker();
+                            self.broker_retry_after = Some(
+                                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                            );
+                        }
+                    }
+                }
             }
 
             // Priority 1: Active authenticated split-privilege helper session (main GUI stays standard user!).
@@ -1390,6 +1583,8 @@ impl NativeCpuTempProvider {
                                         pawnio_version: Some(snap.pawnio_version),
                                         helper_active: true,
                                         helper_exe_available,
+                                        broker_installed,
+                                        broker_active: false,
                                         last_read_latency_us: Some(snap.read_latency_us),
                                     },
                                 };
@@ -1412,6 +1607,8 @@ impl NativeCpuTempProvider {
                                     pawnio_version: None,
                                     helper_active: false,
                                     helper_exe_available,
+                                    broker_installed,
+                                    broker_active: false,
                                     last_read_latency_us: None,
                                 },
                             };
@@ -1437,6 +1634,8 @@ impl NativeCpuTempProvider {
                                     pawnio_version: None,
                                     helper_active: true,
                                     helper_exe_available,
+                                    broker_installed,
+                                    broker_active: false,
                                     last_read_latency_us: None,
                                 },
                             };
@@ -1458,6 +1657,8 @@ impl NativeCpuTempProvider {
                                 pawnio_version: None,
                                 helper_active: false,
                                 helper_exe_available,
+                                broker_installed,
+                                broker_active: false,
                                 last_read_latency_us: None,
                             },
                         };
@@ -1503,6 +1704,8 @@ impl NativeCpuTempProvider {
                             pawnio_version: None,
                             helper_active: false,
                             helper_exe_available,
+                            broker_installed,
+                            broker_active: false,
                             last_read_latency_us: None,
                         },
                     };
@@ -1537,6 +1740,8 @@ impl NativeCpuTempProvider {
                             pawnio_version: None,
                             helper_active: false,
                             helper_exe_available,
+                            broker_installed,
+                            broker_active: false,
                             last_read_latency_us: None,
                         },
                     };
@@ -1556,6 +1761,8 @@ impl NativeCpuTempProvider {
                             pawnio_version: None,
                             helper_active: false,
                             helper_exe_available,
+                            broker_installed,
+                            broker_active: false,
                             last_read_latency_us: None,
                         },
                     };
@@ -1580,6 +1787,8 @@ impl NativeCpuTempProvider {
                             pawnio_version: None,
                             helper_active: false,
                             helper_exe_available,
+                            broker_installed,
+                            broker_active: false,
                             last_read_latency_us: None,
                         },
                     };
@@ -1617,6 +1826,8 @@ impl NativeCpuTempProvider {
                                 pawnio_version: None,
                                 helper_active: false,
                                 helper_exe_available,
+                                broker_installed,
+                                broker_active: false,
                                 last_read_latency_us: None,
                             },
                         };
@@ -1637,6 +1848,8 @@ impl NativeCpuTempProvider {
                                 pawnio_version: None,
                                 helper_active: false,
                                 helper_exe_available,
+                                broker_installed,
+                                broker_active: false,
                                 last_read_latency_us: None,
                             },
                         };
@@ -1656,6 +1869,8 @@ impl NativeCpuTempProvider {
                                 pawnio_version: None,
                                 helper_active: false,
                                 helper_exe_available,
+                                broker_installed,
+                                broker_active: false,
                                 last_read_latency_us: None,
                             },
                         };
@@ -1690,6 +1905,8 @@ impl NativeCpuTempProvider {
                                 pawnio_version: ver,
                                 helper_active: false,
                                 helper_exe_available,
+                                broker_installed,
+                                broker_active: false,
                                 last_read_latency_us: Some(lat_us),
                             },
                         };
@@ -1717,6 +1934,8 @@ impl NativeCpuTempProvider {
                                 pawnio_version: ver,
                                 helper_active: false,
                                 helper_exe_available,
+                                broker_installed,
+                                broker_active: false,
                                 last_read_latency_us: None,
                             },
                         };
@@ -1739,6 +1958,8 @@ impl NativeCpuTempProvider {
                 pawnio_version: None,
                 helper_active: false,
                 helper_exe_available,
+                broker_installed,
+                broker_active: false,
                 last_read_latency_us: None,
             },
         }

@@ -12,6 +12,7 @@ fn main() {
                 for bin in [
                     "pc-detective-x",
                     "pcdx-sensor-helper",
+                    "pcdx-thermal-broker",
                     "native_cpu_temp_probe",
                 ] {
                     println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
