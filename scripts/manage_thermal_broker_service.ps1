@@ -6,15 +6,23 @@
     Security & Least-Privilege Guarantees:
       1. -CheckOnly is 100% read-only (safe to run as standard user with zero system changes).
       2. -Install requires explicit Administrator elevation, verifies zero active games/anti-cheat,
-         installs ONLY into Administrator-writable `%ProgramFiles%\PC Detective X Thermal Broker\`
-         (eliminating user-writable binary-replacement LPE), verifies SHA-256 of `IntelMSR.bin`,
-         registers `PcdxThermalBroker` as `DemandStart` (NEVER `AutoStart`), applies
-         `SERVICE_SID_TYPE_RESTRICTED`, drops unnecessary privileges (`SeChangeNotifyPrivilege` only),
+         requires mandatory -ExpectedBrokerSha256 matching pcdx-thermal-broker.exe, rejects any
+         NTFS reparse point / junction / symlink along source or target paths, verifies SHA-256 of
+         `IntelMSR.bin`, installs ONLY into Administrator-writable `%ProgramFiles%\PC Detective X Thermal Broker\`
+         with explicit `icacls.exe` SYSTEM + Built-in Administrators ACLs (inheritance disabled),
+         creates `PcdxThermalBroker` as `DemandStart` (NEVER `AutoStart`), verifies the actual
+         HKLM `ImagePath` registry value is strictly quoted (`"$TargetExe" --service`), applies
+         `SERVICE_SID_TYPE_UNRESTRICTED` (`1`) with minimal privilege (`SeChangeNotifyPrivilege` only),
          and applies least-privilege SCM SDDL granting Interactive Users ONLY `START | STOP | QUERY_STATUS`
          (`RPWPLC`) — NEVER `CHANGE_CONFIG`, `WRITE_DAC`, `WRITE_OWNER`, or `DELETE`.
+         Note on `SERVICE_SID_TYPE_RESTRICTED`: Windows attaches a write-restricted token whose
+         `RestrictedSids` do not appear in `\\.\PawnIO`'s `D:P(A;;GA;;;SY)(A;;GA;;;BA)` DACL,
+         causing `SeAccessCheck` Pass 2 to deny access (`ERROR_ACCESS_DENIED`). `UNRESTRICTED` +
+         `SeChangeNotifyPrivilege`-only keeps per-service SID isolation without weakening `\\.\PawnIO`.
       3. NEVER weakens `\\.\PawnIO` device SDDL (`SYSTEM`/`Administrators` only) and NEVER modifies
          VBS, HVCI, Secure Boot, Defender, or Vulnerable Driver Blocklist.
-      4. -Uninstall cleanly stops and deletes `PcdxThermalBroker` and `%ProgramFiles%\PC Detective X Thermal Broker\`.
+      4. -Uninstall rejects any NTFS reparse point before removing `%ProgramFiles%\PC Detective X Thermal Broker\`,
+         cleanly stops and deletes `PcdxThermalBroker`.
          Pass -IncludePawnIO to also invoke `uninstall_pawnio_rollback.ps1 -PurgeResidualDriverStore`.
 #>
 [CmdletBinding()]
@@ -24,7 +32,8 @@ param(
     [switch]$Uninstall,
     [switch]$IncludePawnIO,
     [string]$BrokerExeSource = "",
-    [string]$IntelMsrSource = ""
+    [string]$IntelMsrSource = "",
+    [string]$ExpectedBrokerSha256 = ""
 )
 
 Set-StrictMode -Version Latest
@@ -46,20 +55,50 @@ function Test-IsElevated {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Assert-NoReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$PathToCheck)
+    if ([string]::IsNullOrWhiteSpace($PathToCheck)) { return }
+    $cur = $PathToCheck
+    $pfStop = if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) { $env:ProgramFiles.TrimEnd('\') } else { "" }
+    while (-not [string]::IsNullOrWhiteSpace($cur)) {
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "SECURITY ABORT: Reparse point / junction detected at '$cur'."
+            }
+        }
+        $trimmed = $cur.TrimEnd('\')
+        if (($trimmed -ieq $pfStop) -or ($trimmed.Length -le 2)) {
+            break
+        }
+        $parent = Split-Path -Parent $cur
+        if ([string]::IsNullOrWhiteSpace($parent) -or ($parent -eq $cur)) {
+            break
+        }
+        $cur = $parent
+    }
+}
+
 function Get-BrokerStatusReport {
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
     $regExists = Test-Path -LiteralPath $regPath
-    $startMode = if ($regExists) { (Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue).Start } else { $null }
-    $sidType   = if ($regExists) { (Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue).ServiceSidType } else { $null }
-    $reqPrivs  = if ($regExists) { @((Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue).RequiredPrivileges) -join "," } else { "" }
+    $props = if ($regExists) { Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue } else { $null }
+    $startMode = if ($null -ne $props -and $null -ne $props.PSObject.Properties["Start"]) { $props.Start } else { $null }
+    $sidType   = if ($null -ne $props -and $null -ne $props.PSObject.Properties["ServiceSidType"]) { $props.ServiceSidType } else { $null }
+    $reqPrivs  = if ($null -ne $props -and $null -ne $props.PSObject.Properties["RequiredPrivileges"]) { @($props.RequiredPrivileges) -join "," } else { "" }
+    $imagePath = if ($null -ne $props -and $null -ne $props.PSObject.Properties["ImagePath"]) { [string]$props.ImagePath } else { "" }
+    $expectedQuoted = "`"$TargetExe`" --service"
     [pscustomobject]@{
         ServiceName         = $ServiceName
         ServiceInstalled    = ($null -ne $svc)
         ServiceStatus       = if ($svc) { $svc.Status.ToString() } else { "NotInstalled" }
         StartTypeRaw        = $startMode
         ServiceSidType      = $sidType
+        ExpectedSidType     = "1 (Unrestricted)"
         RequiredPrivileges  = $reqPrivs
+        ImagePath           = $imagePath
+        ImagePathQuoted     = ($imagePath -eq $expectedQuoted)
         AdminInstallDir     = $InstallDir
         BrokerExePresent    = (Test-Path -LiteralPath $TargetExe -PathType Leaf)
         IntelMsrPresent     = (Test-Path -LiteralPath $TargetMod -PathType Leaf)
@@ -103,14 +142,32 @@ if ($Install) {
     if ([string]::IsNullOrWhiteSpace($IntelMsrSource)) {
         throw "Specify -IntelMsrSource pointing to verified IntelMSR.bin v0.2.12."
     }
+    if ($ExpectedBrokerSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw "Specify a valid 64-hex-character -ExpectedBrokerSha256 matching pcdx-thermal-broker.exe."
+    }
+    if ([IO.Path]::GetFileName($BrokerExeSource) -ine "pcdx-thermal-broker.exe") {
+        throw "SECURITY ABORT: BrokerExeSource filename must be pcdx-thermal-broker.exe."
+    }
     if (-not (Test-Path -LiteralPath $BrokerExeSource -PathType Leaf)) {
         throw "Missing BrokerExeSource: $BrokerExeSource"
     }
     if (-not (Test-Path -LiteralPath $IntelMsrSource -PathType Leaf)) {
         throw "Missing IntelMsrSource: $IntelMsrSource"
     }
+
+    Assert-NoReparsePoint $BrokerExeSource
+    Assert-NoReparsePoint $IntelMsrSource
+    Assert-NoReparsePoint $InstallDir
+    Assert-NoReparsePoint (Join-Path $InstallDir "tools")
+    Assert-NoReparsePoint (Join-Path $InstallDir "tools\PawnIO")
+    Assert-NoReparsePoint (Split-Path -Parent $TargetMod)
+
+    $brokerHash = (Get-FileHash -LiteralPath $BrokerExeSource -Algorithm SHA256).Hash
+    if ($brokerHash -ine $ExpectedBrokerSha256) {
+        throw "SECURITY ABORT: Broker EXE SHA-256 mismatch ($brokerHash != $ExpectedBrokerSha256)."
+    }
     $modHash = (Get-FileHash -LiteralPath $IntelMsrSource -Algorithm SHA256).Hash
-    if ($modHash -ne $ExpectedIntelMsrSha256) {
+    if ($modHash -ine $ExpectedIntelMsrSha256) {
         throw "SECURITY ABORT: IntelMSR.bin SHA-256 mismatch ($modHash != $ExpectedIntelMsrSha256)."
     }
 
@@ -124,19 +181,31 @@ if ($Install) {
     New-Item -ItemType Directory -Path (Split-Path -Parent $TargetMod) -Force | Out-Null
     Copy-Item -LiteralPath $BrokerExeSource -Destination $TargetExe -Force
     Copy-Item -LiteralPath $IntelMsrSource  -Destination $TargetMod -Force
+    Assert-NoReparsePoint $TargetExe
+    Assert-NoReparsePoint $TargetMod
 
-    $binPath = "`"$TargetExe`" --service"
-    if ($null -eq $existing) {
-        & sc.exe create $ServiceName binPath= $binPath start= demand DisplayName= $DisplayName | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed ($LASTEXITCODE)" }
-    } else {
-        & sc.exe config $ServiceName binPath= $binPath start= demand DisplayName= $DisplayName | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed ($LASTEXITCODE)" }
+    # Enforce strict SYSTEM + Built-in Administrators NTFS ACLs on %ProgramFiles%\PC Detective X Thermal Broker\
+    & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed locking $InstallDir ($LASTEXITCODE)" }
+
+    $expectedImagePath = "`"$TargetExe`" --service"
+    $escapedBinPath = $expectedImagePath.Replace('"', '\"')
+    $scVerb = if ($null -eq $existing) { "create" } else { "config" }
+    $scArgs = "$scVerb $ServiceName binPath= `"$escapedBinPath`" start= demand DisplayName= `"$DisplayName`""
+    $proc = Start-Process -FilePath "sc.exe" -ArgumentList $scArgs -NoNewWindow -Wait -PassThru
+    if ($proc.ExitCode -ne 0) { throw "sc.exe $scVerb failed ($($proc.ExitCode))" }
+
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+    $actualImagePath = [string](Get-ItemProperty -LiteralPath $regPath -Name ImagePath -ErrorAction Stop).ImagePath
+    if ($actualImagePath -ne $expectedImagePath) {
+        if ($null -eq $existing) { & sc.exe delete $ServiceName | Out-Null }
+        throw "SECURITY ABORT: Service ImagePath was not strictly quoted ('$actualImagePath' != '$expectedImagePath')."
     }
 
-    # Harden service identity: RESTRICTED SID + minimal privileges + least-privilege Interactive User SDDL (RPWPLC only)
-    & sc.exe sidtype $ServiceName restricted | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe sidtype restricted failed ($LASTEXITCODE)" }
+    # Harden service identity: UNRESTRICTED per-service SID (compatible with \\.\PawnIO DACL) +
+    # minimal privilege (SeChangeNotifyPrivilege only) + least-privilege Interactive User SDDL (RPWPLC only).
+    & sc.exe sidtype $ServiceName unrestricted | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe sidtype unrestricted failed ($LASTEXITCODE)" }
     & sc.exe privs $ServiceName SeChangeNotifyPrivilege | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe privs failed ($LASTEXITCODE)" }
     & sc.exe sdset $ServiceName $LeastPrivilegeServiceSddl | Out-Null
@@ -158,6 +227,7 @@ if ($Uninstall) {
         Start-Sleep -Seconds 1
     }
     if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+        Assert-NoReparsePoint $InstallDir
         Remove-Item -LiteralPath $InstallDir -Recurse -Force
     }
     if ($IncludePawnIO) {

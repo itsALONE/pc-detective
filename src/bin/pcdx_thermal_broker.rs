@@ -21,7 +21,9 @@ use pc_detective_x::windows::native_cpu_sensor::{
 };
 use pc_detective_x::windows::native_helper_ipc::detect_active_games_or_anticheat_all;
 use pc_detective_x::windows::thermal_broker_ipc::{
-    is_admin_only_broker_install_path, query_broker_service_state, ALLOWED_BROKER_CLIENT_EXE,
+    inspect_current_process_token_posture, is_admin_only_broker_install_path,
+    path_or_ancestors_have_reparse_point, query_broker_service_state,
+    trusted_broker_intel_msr_path, ALLOWED_BROKER_CLIENT_EXE, BROKER_ALLOWED_PRIVILEGE,
     THERMAL_BROKER_IDLE_TIMEOUT_SECS, THERMAL_BROKER_MIN_POLL_INTERVAL_MS,
     THERMAL_BROKER_PIPE_NAME, THERMAL_BROKER_SERVICE_NAME,
 };
@@ -35,13 +37,34 @@ fn print_self_check() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"));
     let admin_dir_ok = is_admin_only_broker_install_path(&exe_path, &program_files);
+    let exe_reparse = path_or_ancestors_have_reparse_point(&exe_path).unwrap_or(true);
+    let pinned_mod_path = trusted_broker_intel_msr_path(&program_files);
+    let token_posture = inspect_current_process_token_posture();
     let ac_blockers = detect_active_games_or_anticheat_all();
 
     println!("=== PC DETECTIVE X — EXPERIMENTAL DEMAND-START THERMAL BROKER SELF-CHECK ===");
     println!("Service Name     : {THERMAL_BROKER_SERVICE_NAME} (StartType=DemandStart)");
+    println!(
+        "Required SID/Priv: SERVICE_SID_TYPE_UNRESTRICTED (1) + {BROKER_ALLOWED_PRIVILEGE}-only (compatible with \\\\.\\PawnIO)"
+    );
+    match token_posture {
+        Ok(posture) => println!(
+            "Caller Token     : is_restricted={} | privilege_count={}",
+            posture.is_restricted,
+            posture.privileges.len()
+        ),
+        Err(err) => println!("Caller Token     : inspection error ({err})"),
+    }
     println!("SCM State        : {svc_state:?}");
     println!("Broker EXE       : {}", exe_path.display());
-    println!("Admin-Only Path  : {admin_dir_ok} (required for --service mode)");
+    println!(
+        "Admin-Only Path  : {admin_dir_ok} (reparse_point={exe_reparse}, required for --service mode)"
+    );
+    println!(
+        "Pinned IntelMSR  : {} (exists={})",
+        pinned_mod_path.display(),
+        pinned_mod_path.is_file()
+    );
     println!(
         "CPU CPUID        : vendor='{}' | is_intel={} | package_dts(0x1B1)={}",
         caps.vendor_id, caps.is_intel, caps.supports_package_dts
@@ -50,8 +73,10 @@ fn print_self_check() {
         "Read-Only MSRs   : {:X?} (zero write IOCTLs compiled)",
         ALLOWED_READONLY_THERMAL_MSRS
     );
-    println!("Allowed Client   : {ALLOWED_BROKER_CLIENT_EXE} (Interactive Session only)");
-    println!("Named Pipe       : {THERMAL_BROKER_PIPE_NAME}");
+    println!(
+        "Allowed Client   : {ALLOWED_BROKER_CLIENT_EXE} (Interactive Session only, SQOS=Anonymous)"
+    );
+    println!("Named Pipe       : {THERMAL_BROKER_PIPE_NAME} (IU DACL=0x0012019B)");
     println!(
         "Idle Auto-Stop   : {THERMAL_BROKER_IDLE_TIMEOUT_SECS}s | Min Poll: {THERMAL_BROKER_MIN_POLL_INTERVAL_MS}ms"
     );
@@ -85,11 +110,11 @@ mod win_service {
     };
     use pc_detective_x::windows::native_helper_ipc::HelperStatusCode;
     use pc_detective_x::windows::thermal_broker_ipc::{
-        is_broker_client_still_alive, BrokerClientRegistry, BrokerOpcode, BrokerResponse,
-        HardenedBrokerPipeServer,
+        harden_and_verify_broker_process_token, is_broker_client_still_alive, BrokerClientRegistry,
+        BrokerOpcode, BrokerResponse, HardenedBrokerPipeServer,
     };
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::time::{Duration, Instant};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::System::Services::{
@@ -101,7 +126,7 @@ mod win_service {
     };
 
     static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-    static mut STATUS_HANDLE: SERVICE_STATUS_HANDLE = SERVICE_STATUS_HANDLE(std::ptr::null_mut());
+    static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
     fn report_status(state: u32, win32_exit_code: u32, wait_hint_ms: u32) {
         let controls = if state == SERVICE_RUNNING.0 {
@@ -118,9 +143,11 @@ mod win_service {
             dwCheckPoint: 0,
             dwWaitHint: wait_hint_ms,
         };
-        unsafe {
-            if !STATUS_HANDLE.0.is_null() {
-                let _ = SetServiceStatus(STATUS_HANDLE, &status);
+        let raw = STATUS_HANDLE.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ =
+                    SetServiceStatus(SERVICE_STATUS_HANDLE(raw as *mut std::ffi::c_void), &status);
             }
         }
     }
@@ -152,7 +179,7 @@ mod win_service {
         else {
             return;
         };
-        STATUS_HANDLE = handle;
+        STATUS_HANDLE.store(handle.0 as isize, Ordering::SeqCst);
         report_status(SERVICE_START_PENDING.0, 0, 3000);
 
         let exit_code = run_broker_service_body();
@@ -160,7 +187,8 @@ mod win_service {
     }
 
     fn run_broker_service_body() -> u32 {
-        // 1. Anti-LPE path self-guard: broker service MUST reside under Admin-only %ProgramFiles%\PC Detective X Thermal Broker\
+        // 1. Anti-LPE path & reparse-point self-guard: broker service MUST reside under Admin-only
+        //    %ProgramFiles%\PC Detective X Thermal Broker\ with zero NTFS junctions/symlinks.
         let exe_path = match std::env::current_exe() {
             Ok(p) => p,
             Err(_) => return 5,
@@ -168,16 +196,24 @@ mod win_service {
         let program_files = std::env::var_os("ProgramFiles")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        if !is_admin_only_broker_install_path(&exe_path, &program_files) {
+        if !is_admin_only_broker_install_path(&exe_path, &program_files)
+            || path_or_ancestors_have_reparse_point(&exe_path).unwrap_or(true)
+        {
             return 5;
         }
 
-        // 2. Refuse to open PawnIO if any game or anti-cheat is currently active
+        // 2. Fail-closed token hardening: reject restricted tokens (incompatible with \\.\PawnIO)
+        //    and strip + reject any privilege other than SeChangeNotifyPrivilege.
+        if harden_and_verify_broker_process_token().is_err() {
+            return 8;
+        }
+
+        // 3. Refuse to open PawnIO if any game or anti-cheat is currently active.
         if !detect_active_games_or_anticheat_all().is_empty() {
             return 0;
         }
 
-        // 3. Verify Intel DTS CPUID + PawnIO.sys + PawnIOLib.dll + IntelMSR.bin SHA-256 pinning
+        // 4. Verify Intel DTS CPUID + PawnIO.sys + PawnIOLib.dll + pinned IntelMSR.bin (zero reparse/TOCTOU).
         let caps = detect_cpu_thermal_capabilities();
         if !caps.is_intel || (!caps.supports_package_dts && !caps.supports_core_dts) {
             return 6;
@@ -192,30 +228,35 @@ mod win_service {
         let Some(ref sys_path) = env.driver_sys_path else {
             return 6;
         };
-        if !is_trusted_pawnio_sys_path(sys_path, &system_root) {
+        if !is_trusted_pawnio_sys_path(sys_path, &system_root)
+            || path_or_ancestors_have_reparse_point(sys_path).unwrap_or(true)
+        {
             return 6;
         }
         if verify_file_sha256(sys_path, OFFICIAL_PAWNIO_SYS_AMD64_RESTRICTED_SHA256).is_err() {
             return 6;
         }
         let dll_path = trusted_official_pawnio_dll_path();
-        if verify_file_sha256(&dll_path, OFFICIAL_PAWNIO_LIB_DLL_SHA256).is_err() {
+        if path_or_ancestors_have_reparse_point(&dll_path).unwrap_or(true)
+            || verify_file_sha256(&dll_path, OFFICIAL_PAWNIO_LIB_DLL_SHA256).is_err()
+        {
             return 6;
         }
-        let Some(mod_path) = env.intel_msr_module_path.as_deref() else {
+        let mod_path = trusted_broker_intel_msr_path(&program_files);
+        if !mod_path.is_file() || path_or_ancestors_have_reparse_point(&mod_path).unwrap_or(true) {
             return 6;
-        };
+        }
 
         let mut pawn_client = match PawnIoIntelMsrClient::open_verified(
             &dll_path,
-            mod_path,
+            &mod_path,
             Some(OFFICIAL_INTEL_MSR_BIN_SHA256),
         ) {
             Ok(c) => c,
             Err(_) => return 6,
         };
 
-        // 4. Bind hardened Named Pipe (FIRST_PIPE_INSTANCE | REJECT_REMOTE_CLIENTS | IU RW DACL)
+        // 5. Bind hardened Named Pipe (FIRST_PIPE_INSTANCE | REJECT_REMOTE_CLIENTS | IU DACL 0x0012019B).
         let server = match HardenedBrokerPipeServer::bind(
             THERMAL_BROKER_PIPE_NAME,
             ALLOWED_BROKER_CLIENT_EXE.to_string(),
@@ -256,6 +297,14 @@ mod win_service {
 
             let _ = server.accept_one_request(250, |client, req| {
                 let ts_ms = chrono::Utc::now().timestamp_millis();
+                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                    return BrokerResponse::status_only(
+                        HelperStatusCode::ShuttingDown,
+                        req.seq,
+                        req.client_nonce,
+                        ts_ms,
+                    );
+                }
                 if !detect_active_games_or_anticheat_all().is_empty() {
                     STOP_REQUESTED.store(true, Ordering::SeqCst);
                     return BrokerResponse::status_only(
@@ -368,6 +417,12 @@ mod win_service {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--self-check") {
         print_self_check();

@@ -818,27 +818,14 @@ const HRESULT_ERROR_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
 #[cfg(target_os = "windows")]
 impl PawnIoIntelMsrClient {
     /// Opens an already-installed signed PawnIO driver via `PawnIOLib.dll` and loads `IntelMSR.bin`
-    /// ONLY AFTER verifying its SHA-256 matches `expected_module_sha256` (if provided).
-    /// Never installs, extracts, or starts a driver, and exposes zero MSR-write methods.
+    /// using a single in-memory read so the exact bytes passed to `pawnio_load` match
+    /// `expected_module_sha256` with zero TOCTOU race. Never installs, extracts, or starts a driver,
+    /// and exposes zero MSR-write methods.
     pub fn open_verified(
         dll_path: &Path,
         intel_msr_bin_path: &Path,
         expected_module_sha256: Option<&str>,
     ) -> Result<Self, NativeCpuSensorError> {
-        if let Some(expected) = expected_module_sha256 {
-            let _ = verify_file_sha256(intel_msr_bin_path, expected)?;
-        }
-        Self::open(dll_path, intel_msr_bin_path)
-    }
-
-    /// Internal opener invoked strictly through `open_verified`.
-    /// Never installs or starts a driver.
-    fn open(dll_path: &Path, intel_msr_bin_path: &Path) -> Result<Self, NativeCpuSensorError> {
-        use std::ffi::CStr;
-        use windows::core::{PCSTR, PCWSTR};
-        use windows::Win32::Foundation::FreeLibrary;
-        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-
         let module_bytes = std::fs::read(intel_msr_bin_path).map_err(|e| {
             NativeCpuSensorError::ModuleLoadFailed(format!(
                 "Failed to read IntelMSR module '{}': {e}",
@@ -851,6 +838,31 @@ impl PawnIoIntelMsrClient {
                 module_bytes.len()
             )));
         }
+        if let Some(expected) = expected_module_sha256 {
+            let actual = compute_sha256_hex(&module_bytes);
+            if !actual.eq_ignore_ascii_case(expected.trim()) {
+                return Err(NativeCpuSensorError::ModuleHashMismatch {
+                    expected: expected.to_ascii_uppercase(),
+                    actual,
+                });
+            }
+        }
+        Self::open_with_module_bytes(dll_path, &module_bytes)
+    }
+
+    /// Internal opener invoked strictly through `open_verified`.
+    /// Uses `LoadLibraryExW` with restricted DLL search paths and loads only the exact verified bytes.
+    fn open_with_module_bytes(
+        dll_path: &Path,
+        module_bytes: &[u8],
+    ) -> Result<Self, NativeCpuSensorError> {
+        use std::ffi::CStr;
+        use windows::core::{PCSTR, PCWSTR};
+        use windows::Win32::Foundation::{FreeLibrary, HANDLE};
+        use windows::Win32::System::LibraryLoader::{
+            GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
 
         let wide_dll: Vec<u16> = dll_path
             .as_os_str()
@@ -858,9 +870,16 @@ impl PawnIoIntelMsrClient {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let hmod = unsafe { LoadLibraryW(PCWSTR(wide_dll.as_ptr())) }.map_err(|e| {
+        let hmod = unsafe {
+            LoadLibraryExW(
+                PCWSTR(wide_dll.as_ptr()),
+                HANDLE::default(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map_err(|e| {
             NativeCpuSensorError::DriverOpenFailed(format!(
-                "LoadLibraryW('{}') failed: {e}",
+                "LoadLibraryExW('{}') failed: {e}",
                 dll_path.display()
             ))
         })?;

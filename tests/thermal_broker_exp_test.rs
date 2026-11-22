@@ -8,10 +8,16 @@ use pc_detective_x::windows::native_cpu_sensor::{
 };
 use pc_detective_x::windows::native_helper_ipc::HelperStatusCode;
 use pc_detective_x::windows::thermal_broker_ipc::{
-    is_admin_only_broker_install_path, query_broker_service_state, validate_broker_client_image,
-    BrokerAutoStopReason, BrokerClientRegistry, BrokerOpcode, BrokerRequest, BrokerResponse,
-    BrokerServiceState, ALLOWED_BROKER_CLIENT_EXE, BROKER_REQUEST_BYTES, BROKER_RESPONSE_BYTES,
-    THERMAL_BROKER_PIPE_SDDL, THERMAL_BROKER_SERVICE_SDDL,
+    evaluate_broker_token_posture, evaluate_pawnio_device_access_compatibility,
+    inspect_current_process_token_posture, is_admin_only_broker_install_path,
+    path_or_ancestors_have_reparse_point, query_broker_service_state,
+    trusted_broker_intel_msr_path, validate_broker_client_image, BrokerAutoStopReason,
+    BrokerClientRegistry, BrokerOpcode, BrokerRequest, BrokerResponse, BrokerServiceState,
+    ProcessTokenPosture, ServiceSidTypePolicy, ALLOWED_BROKER_CLIENT_EXE, BROKER_ALLOWED_PRIVILEGE,
+    BROKER_PIPE_CLIENT_DESIRED_ACCESS, BROKER_PIPE_IU_ACCESS_MASK,
+    BROKER_PIPE_RIGHT_CREATE_INSTANCE, BROKER_PIPE_RIGHT_DELETE, BROKER_PIPE_RIGHT_WRITE_DAC,
+    BROKER_PIPE_RIGHT_WRITE_OWNER, BROKER_REQUEST_BYTES, BROKER_RESPONSE_BYTES,
+    MAX_ACTIVE_BROKER_CLIENTS, THERMAL_BROKER_PIPE_SDDL, THERMAL_BROKER_SERVICE_SDDL,
 };
 use pc_detective_x::windows::SensorAvailability;
 use std::path::Path;
@@ -33,7 +39,7 @@ fn exp_broker_fixed_wire_schema_and_static_security_audit() {
     assert_eq!(enc.len(), BROKER_REQUEST_BYTES);
     assert_eq!(BrokerRequest::decode(&enc), Some(req));
 
-    // Reject reserved-byte smuggling (bytes 12..16 MUST be zero!)
+    // Reject reserved-byte smuggling in both request (bytes 12..16) and response (bytes 60..64)
     enc[12] = 0x01;
     assert_eq!(BrokerRequest::decode(&enc), None);
 
@@ -53,27 +59,55 @@ fn exp_broker_fixed_wire_schema_and_static_security_audit() {
     };
     let resp =
         BrokerResponse::from_dts_sample(7, nonce, &sample, 9, 0x0002_0200, 1_760_000_000_000);
-    let resp_enc = resp.encode();
+    let mut resp_enc = resp.encode();
     assert_eq!(resp_enc.len(), BROKER_RESPONSE_BYTES);
     let resp_dec = BrokerResponse::decode(&resp_enc).expect("decode 64B response");
     assert_eq!(resp_dec, resp);
     assert_eq!(resp_dec.to_dts_sample().unwrap().temp_c, 54.0);
+    resp_enc[60] = 0xFF;
+    assert_eq!(BrokerResponse::decode(&resp_enc), None);
 
-    // 2. Verify least-privilege SDDL strings: IU gets ONLY RPWPLC on service (NO DC/WD/WO/SD!) and GRGW on pipe
+    // 2. Verify least-privilege SDDL strings & exact IU access mask bits:
+    //    - Service IU gets ONLY RPWPLC (NO DC/WD/WO/SD!)
+    //    - Pipe IU gets explicit 0x0012019B (NO GRGW/GW and ZERO FILE_CREATE_PIPE_INSTANCE 0x0004!)
     assert!(THERMAL_BROKER_SERVICE_SDDL.contains("(A;;RPWPLC;;;IU)"));
     assert!(!THERMAL_BROKER_SERVICE_SDDL.contains("DC;;;IU"));
     assert!(!THERMAL_BROKER_SERVICE_SDDL.contains("WD;;;IU"));
     assert!(!THERMAL_BROKER_SERVICE_SDDL.contains("WO;;;IU"));
     assert!(!THERMAL_BROKER_SERVICE_SDDL.contains("SD;;;IU"));
-    assert!(THERMAL_BROKER_PIPE_SDDL.contains("(A;;GRGW;;;IU)"));
+    assert_eq!(BROKER_PIPE_IU_ACCESS_MASK, 0x0012_019B);
+    assert_eq!(BROKER_PIPE_CLIENT_DESIRED_ACCESS, 0x0010_0183);
+    assert_eq!(
+        BROKER_PIPE_IU_ACCESS_MASK & BROKER_PIPE_RIGHT_CREATE_INSTANCE,
+        0
+    );
+    assert_eq!(
+        BROKER_PIPE_IU_ACCESS_MASK
+            & (BROKER_PIPE_RIGHT_DELETE
+                | BROKER_PIPE_RIGHT_WRITE_DAC
+                | BROKER_PIPE_RIGHT_WRITE_OWNER),
+        0
+    );
+    assert_eq!(
+        BROKER_PIPE_CLIENT_DESIRED_ACCESS & !BROKER_PIPE_IU_ACCESS_MASK,
+        0
+    );
+    assert!(THERMAL_BROKER_PIPE_SDDL.contains("(A;;0x0012019B;;;IU)"));
+    assert!(!THERMAL_BROKER_PIPE_SDDL.contains("GRGW"));
+    assert!(!THERMAL_BROKER_PIPE_SDDL.contains("GW;;;IU"));
     assert!(!THERMAL_BROKER_PIPE_SDDL.contains(";;;WD)")); // NEVER grant Everyone!
 
-    // 3. Static source-code security audit on broker binary, IPC module, and service script
-    for path in [
-        "src/bin/pcdx_thermal_broker.rs",
-        "src/windows/thermal_broker_ipc.rs",
+    // 3. Static source-code security audit on broker binary, IPC module, PawnIO opener, and service script
+    let broker_src =
+        std::fs::read_to_string("src/bin/pcdx_thermal_broker.rs").expect("read broker bin");
+    let ipc_src =
+        std::fs::read_to_string("src/windows/thermal_broker_ipc.rs").expect("read broker ipc");
+    let sensor_src =
+        std::fs::read_to_string("src/windows/native_cpu_sensor.rs").expect("read sensor src");
+    for (path, src) in [
+        ("src/bin/pcdx_thermal_broker.rs", &broker_src),
+        ("src/windows/thermal_broker_ipc.rs", &ipc_src),
     ] {
-        let src = std::fs::read_to_string(path).expect("read broker source");
         assert!(
             !src.contains("ioctl_write_msr"),
             "{path} must NEVER reference ioctl_write_msr"
@@ -91,11 +125,34 @@ fn exp_broker_fixed_wire_schema_and_static_security_audit() {
             "{path} must NEVER mutate service config at runtime"
         );
     }
+    assert!(broker_src.contains("SetDefaultDllDirectories"));
+    assert!(broker_src.contains("harden_and_verify_broker_process_token"));
+    assert!(broker_src.contains("trusted_broker_intel_msr_path"));
+    assert!(broker_src.contains("AtomicIsize"));
+    assert!(!broker_src.contains("static mut"));
+    assert!(!broker_src.contains("env.intel_msr_module_path"));
+
+    assert!(ipc_src.contains("SECURITY_SQOS_PRESENT"));
+    assert!(ipc_src.contains("SECURITY_ANONYMOUS"));
+    assert!(ipc_src.contains("BROKER_PIPE_CLIENT_DESIRED_ACCESS"));
+    assert!(!ipc_src.contains("FlushFileBuffers("));
+
+    let open_verified_start = sensor_src
+        .find("pub fn open_verified(")
+        .expect("open_verified exists");
+    let open_section = &sensor_src[open_verified_start..open_verified_start + 2200];
+    assert!(open_section.contains("open_with_module_bytes"));
+    assert!(open_section.contains("LoadLibraryExW"));
 
     let script = std::fs::read_to_string("scripts/manage_thermal_broker_service.ps1")
         .expect("read manage_thermal_broker_service.ps1");
     assert!(script.contains("start= demand"));
-    assert!(script.contains("sidtype $ServiceName restricted"));
+    assert!(script.contains("sidtype $ServiceName unrestricted"));
+    assert!(!script.contains("sidtype $ServiceName restricted"));
+    assert!(script.contains("ExpectedBrokerSha256"));
+    assert!(script.contains("Assert-NoReparsePoint"));
+    assert!(script.contains("icacls.exe"));
+    assert!(script.contains("ImagePath"));
     assert!(script.contains("SeChangeNotifyPrivilege"));
     assert!(script.contains("(A;;RPWPLC;;;IU)"));
     assert!(!script.contains("start= auto"));
@@ -255,6 +312,81 @@ fn exp_broker_simulated_demand_start_lifecycle_antireplay_ratelimit_and_autostop
     assert_eq!(
         reg2.check_auto_stop(t2, false, false),
         Some(BrokerAutoStopReason::AllClientsReleased)
+    );
+
+    // 10. Unregistered ReleaseClient & new client seq != 1 MUST return Unauthorized and NOT reset idle clock
+    let mut reg3 =
+        BrokerClientRegistry::new(t0, Duration::from_secs(15), Duration::from_millis(100));
+    assert_eq!(
+        reg3.authorize_request(
+            9001,
+            777,
+            BrokerOpcode::ReleaseClient,
+            1,
+            t0 + Duration::from_secs(10)
+        ),
+        Err(HelperStatusCode::Unauthorized)
+    );
+    assert_eq!(
+        reg3.check_auto_stop(t0 + Duration::from_secs(10), false, false),
+        None
+    );
+    assert_eq!(
+        reg3.authorize_request(
+            9001,
+            777,
+            BrokerOpcode::ReadSnapshot,
+            2,
+            t0 + Duration::from_secs(12)
+        ),
+        Err(HelperStatusCode::Unauthorized)
+    );
+    assert_eq!(
+        reg3.check_auto_stop(t0 + Duration::from_secs(16), false, false),
+        Some(BrokerAutoStopReason::IdleTimeout)
+    );
+
+    // 11. Replayed seq on an active client MUST NOT extend idle timeout
+    let mut reg4 =
+        BrokerClientRegistry::new(t0, Duration::from_secs(15), Duration::from_millis(100));
+    assert_eq!(
+        reg4.authorize_request(10, 100, BrokerOpcode::ReadSnapshot, 1, t1),
+        Ok(true)
+    );
+    assert_eq!(
+        reg4.authorize_request(
+            10,
+            100,
+            BrokerOpcode::ReadSnapshot,
+            1,
+            t0 + Duration::from_secs(12)
+        ),
+        Err(HelperStatusCode::Unauthorized)
+    );
+    assert_eq!(
+        reg4.check_auto_stop(t1 + Duration::from_secs(15), false, false),
+        Some(BrokerAutoStopReason::IdleTimeout)
+    );
+
+    // 12. MAX_ACTIVE_BROKER_CLIENTS (8) anti-DoS cap blocks the 9th concurrent client
+    let mut reg5 =
+        BrokerClientRegistry::new(t0, Duration::from_secs(15), Duration::from_millis(100));
+    for idx in 0..MAX_ACTIVE_BROKER_CLIENTS as u32 {
+        assert_eq!(
+            reg5.authorize_request(
+                100 + idx,
+                5000 + u64::from(idx),
+                BrokerOpcode::ReadSnapshot,
+                1,
+                t1
+            ),
+            Ok(true)
+        );
+    }
+    assert_eq!(reg5.active_client_count(), MAX_ACTIVE_BROKER_CLIENTS);
+    assert_eq!(
+        reg5.authorize_request(999, 9999, BrokerOpcode::ReadSnapshot, 1, t1),
+        Err(HelperStatusCode::Unauthorized)
     );
 }
 
@@ -484,4 +616,316 @@ fn exp_broker_live_local_named_pipe_loopback_antisquatting_and_release() {
     assert!(denied.to_dts_sample().is_none());
     std::mem::forget(untrusted);
     reject_thread.join().expect("reject server thread joined");
+}
+
+#[test]
+fn exp_broker_sid_type_pawnio_compatibility_and_token_posture_audit() {
+    // 1. Model Windows SeAccessCheck compatibility against \\.\PawnIO (D:P(A;;GA;;;SY)(A;;GA;;;BA))
+    assert!(evaluate_pawnio_device_access_compatibility(ServiceSidTypePolicy::Restricted).is_err());
+    assert!(evaluate_pawnio_device_access_compatibility(ServiceSidTypePolicy::None).is_err());
+    assert!(
+        evaluate_pawnio_device_access_compatibility(ServiceSidTypePolicy::Unrestricted).is_ok()
+    );
+
+    // 2. Effective token posture evaluator: rejects restricted tokens & excess privileges
+    assert!(evaluate_broker_token_posture(&ProcessTokenPosture {
+        is_restricted: true,
+        privileges: vec![BROKER_ALLOWED_PRIVILEGE.to_string()],
+    })
+    .is_err());
+    for dangerous in [
+        "SeDebugPrivilege",
+        "SeImpersonatePrivilege",
+        "SeTcbPrivilege",
+        "SeLoadDriverPrivilege",
+        "SeTakeOwnershipPrivilege",
+    ] {
+        assert!(
+            evaluate_broker_token_posture(&ProcessTokenPosture {
+                is_restricted: false,
+                privileges: vec![BROKER_ALLOWED_PRIVILEGE.to_string(), dangerous.to_string(),],
+            })
+            .is_err(),
+            "Token retaining {dangerous} MUST be rejected"
+        );
+    }
+    assert!(evaluate_broker_token_posture(&ProcessTokenPosture {
+        is_restricted: false,
+        privileges: vec![BROKER_ALLOWED_PRIVILEGE.to_string()],
+    })
+    .is_ok());
+    assert!(evaluate_broker_token_posture(&ProcessTokenPosture {
+        is_restricted: false,
+        privileges: vec![],
+    })
+    .is_ok());
+
+    // 3. Live read-only current process token posture check (standard user, zero mutation)
+    let live_posture =
+        inspect_current_process_token_posture().expect("read-only token posture inspection");
+    assert!(
+        !live_posture.is_restricted,
+        "Standard user test token should not carry restricted SIDs"
+    );
+
+    // 4. Pinned Admin-only IntelMSR.bin path, ADS rejection, and non-reparse check on current exe
+    let pinned = trusted_broker_intel_msr_path(Path::new(r"C:\Program Files"));
+    assert_eq!(
+        pinned,
+        Path::new(
+            r"C:\Program Files\PC Detective X Thermal Broker\tools\PawnIO\modules\IntelMSR.bin"
+        )
+    );
+    assert!(validate_broker_client_image(
+        Path::new(r"C:\Apps\pc-detective-x.exe:evilstream"),
+        ALLOWED_BROKER_CLIENT_EXE
+    )
+    .is_err());
+    let exe = std::env::current_exe().expect("current_exe");
+    assert_eq!(path_or_ancestors_have_reparse_point(&exe), Ok(false));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn exp_broker_live_pipe_dacl_blocks_create_instance_and_slowloris_dos() {
+    use pc_detective_x::windows::is_process_elevated;
+    use pc_detective_x::windows::thermal_broker_ipc::{
+        HardenedBrokerPipeServer, ThermalBrokerClient,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HLOCAL, INVALID_HANDLE_VALUE,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    };
+    use windows::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+        PIPE_WAIT,
+    };
+
+    let self_pid = std::process::id();
+    let self_exe_name = std::env::current_exe()
+        .expect("current_exe")
+        .file_name()
+        .expect("file_name")
+        .to_string_lossy()
+        .to_string();
+
+    // 1. Live pipe squatting + FILE_CREATE_PIPE_INSTANCE (0x0004) kernel DACL verification:
+    //    (a) Production server uses FILE_FLAG_FIRST_PIPE_INSTANCE | nMaxInstances=1, blocking 2nd bind.
+    let pipe_dacl = format!(r"\\.\pipe\pcdx_exp_broker_sec_dacl_{self_pid}");
+    let _dacl_srv = HardenedBrokerPipeServer::bind(&pipe_dacl, self_exe_name.clone(), true)
+        .expect("bind hardened DACL test pipe");
+    assert!(
+        HardenedBrokerPipeServer::bind(&pipe_dacl, self_exe_name.clone(), true).is_err(),
+        "Second CreateNamedPipeW must fail due to FILE_FLAG_FIRST_PIPE_INSTANCE"
+    );
+
+    //    (b) Even with nMaxInstances=2 and WITHOUT FILE_FLAG_FIRST_PIPE_INSTANCE, THERMAL_BROKER_PIPE_SDDL
+    //        (0x0012019B for IU) denies FILE_CREATE_PIPE_INSTANCE at SeAccessCheck with ERROR_ACCESS_DENIED (5).
+    let sddl_w: Vec<u16> = THERMAL_BROKER_PIPE_SDDL
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut psd,
+            None,
+        )
+    }
+    .expect("parse THERMAL_BROKER_PIPE_SDDL");
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: psd.0,
+        bInheritHandle: false.into(),
+    };
+    let pipe_nmax2 = format!(r"\\.\pipe\pcdx_exp_broker_sec_dacl2_{self_pid}");
+    let pipe_nmax2_w: Vec<u16> = pipe_nmax2
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let h1 = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(pipe_nmax2_w.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            2,
+            64,
+            32,
+            250,
+            Some(&sa),
+        )
+    };
+    unsafe {
+        let _ = LocalFree(HLOCAL(psd.0));
+    }
+    assert_ne!(h1, INVALID_HANDLE_VALUE, "initial nMax=2 pipe must bind");
+
+    let h2 = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(pipe_nmax2_w.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            2,
+            64,
+            32,
+            250,
+            None,
+        )
+    };
+    let h2_err = unsafe { GetLastError() };
+    if !is_process_elevated() {
+        assert_eq!(
+            h2, INVALID_HANDLE_VALUE,
+            "Standard-user 2nd CreateNamedPipeW MUST fail without FILE_CREATE_PIPE_INSTANCE"
+        );
+        assert_eq!(
+            h2_err, ERROR_ACCESS_DENIED,
+            "Expected ERROR_ACCESS_DENIED (5), got {h2_err:?}"
+        );
+    } else if h2 != INVALID_HANDLE_VALUE {
+        unsafe {
+            let _ = CloseHandle(h2);
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(h1);
+    }
+
+    // 2. Slowloris anti-deadlock check: client sends request and NEVER reads for 1200ms.
+    //    Server must disconnect in <= ~150ms (no FlushFileBuffers hang!) and serve the next honest client.
+    let pipe_slow = format!(r"\\.\pipe\pcdx_exp_broker_sec_slowloris_{self_pid}");
+    let slow_srv = HardenedBrokerPipeServer::bind(&pipe_slow, self_exe_name, true)
+        .expect("bind Slowloris test pipe");
+
+    let srv_thread = std::thread::spawn(move || -> Duration {
+        let mut handled = 0usize;
+        let mut first_post_handler_elapsed = Duration::from_secs(99);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handled < 2 && Instant::now() < deadline {
+            let ran_at = Arc::new(Mutex::new(None::<Instant>));
+            let ran_at_cb = Arc::clone(&ran_at);
+            let res = slow_srv.accept_one_request(250, |_client, req| {
+                if handled == 0 {
+                    *ran_at_cb.lock().unwrap() = Some(Instant::now());
+                }
+                let ts_ms = chrono::Utc::now().timestamp_millis();
+                match req.opcode {
+                    BrokerOpcode::ReadSnapshot => {
+                        let s = IntelDtsSample {
+                            temp_c: 52.0,
+                            tj_max_c: 100,
+                            tcc_offset_c: 0,
+                            digital_readout_delta_c: 48,
+                            thermal_throttle_active: false,
+                            prochot_active: false,
+                            msr_source: MSR_IA32_PACKAGE_THERM_STATUS,
+                        };
+                        BrokerResponse::from_dts_sample(
+                            req.seq,
+                            req.client_nonce,
+                            &s,
+                            5,
+                            0x0002_0200,
+                            ts_ms,
+                        )
+                    }
+                    BrokerOpcode::ReleaseClient => BrokerResponse::status_only(
+                        HelperStatusCode::ShuttingDown,
+                        req.seq,
+                        req.client_nonce,
+                        ts_ms,
+                    ),
+                }
+            });
+            if matches!(res, Ok(true)) {
+                if handled == 0 {
+                    if let Some(t) = *ran_at.lock().unwrap() {
+                        first_post_handler_elapsed = t.elapsed();
+                    }
+                }
+                handled += 1;
+            }
+        }
+        assert_eq!(handled, 2, "Expected both Slowloris and honest requests");
+        first_post_handler_elapsed
+    });
+
+    let slow_pipe_name = pipe_slow.clone();
+    let slowloris_sent = Arc::new(AtomicBool::new(false));
+    let slowloris_sent_bg = Arc::clone(&slowloris_sent);
+    let slowloris_thread = std::thread::spawn(move || {
+        let slow_w: Vec<u16> = slow_pipe_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(slow_w.as_ptr()),
+                BROKER_PIPE_CLIENT_DESIRED_ACCESS,
+                FILE_SHARE_MODE(0),
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(
+                    FILE_ATTRIBUTE_NORMAL.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0,
+                ),
+                None,
+            )
+        }
+        .expect("Slowloris connects with valid client access mask");
+
+        let req = BrokerRequest {
+            opcode: BrokerOpcode::ReadSnapshot,
+            seq: 1,
+            client_nonce: [0xAB; 16],
+        }
+        .encode();
+        let mut written = 0u32;
+        unsafe { WriteFile(h, Some(&req), Some(&mut written), None) }
+            .expect("Slowloris writes 32B request");
+        assert_eq!(written as usize, BROKER_REQUEST_BYTES);
+        slowloris_sent_bg.store(true, Ordering::SeqCst);
+
+        // Intentionally refuse to ReadFile for 1200ms while holding pipe handle open.
+        std::thread::sleep(Duration::from_millis(1200));
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !slowloris_sent.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        slowloris_sent.load(Ordering::SeqCst),
+        "Slowloris client did not send request in time"
+    );
+
+    // Honest client immediately polls AFTER Slowloris stalls; must succeed without waiting 1200ms!
+    let mut honest = ThermalBrokerClient::from_loopback_for_test(pipe_slow, self_pid);
+    let honest_resp = honest
+        .poll_snapshot()
+        .expect("Honest client succeeds despite Slowloris peer");
+    assert_eq!(honest_resp.status, HelperStatusCode::Ok);
+    assert_eq!(honest_resp.to_dts_sample().unwrap().temp_c, 52.0);
+    std::mem::forget(honest);
+
+    let first_req_elapsed = srv_thread.join().expect("Slowloris server thread joined");
+    assert!(
+        first_req_elapsed < Duration::from_millis(600),
+        "Slowloris request blocked server for {first_req_elapsed:?} (expected < 600ms)"
+    );
+    slowloris_thread.join().expect("Slowloris client joined");
 }

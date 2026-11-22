@@ -7,16 +7,25 @@
 //!   user-writable binary replacement LPE).
 //! - Service DACL grants Interactive Users (`IU`) ONLY `SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS`
 //!   (`RPWPLC`) — NEVER `SERVICE_CHANGE_CONFIG`, `WRITE_DAC`, `WRITE_OWNER`, or `DELETE`.
-//! - Service runs with `SERVICE_SID_TYPE_RESTRICTED` and minimal privileges (`SeChangeNotifyPrivilege`).
+//! - Service runs with `SERVICE_SID_TYPE_UNRESTRICTED` (`1`) + minimal privilege
+//!   (`SeChangeNotifyPrivilege` only, enforced by SCM `RequiredPrivileges` AND in-process
+//!   startup stripping via `AdjustTokenPrivileges(SE_PRIVILEGE_REMOVED)`).
+//!   NOTE on `SERVICE_SID_TYPE_RESTRICTED`: Windows attaches a write-restricted token whose
+//!   `RestrictedSids` do not match official `\\.\PawnIO` (`D:P(A;;GA;;;SY)(A;;GA;;;BA)`), failing
+//!   `SeAccessCheck` Pass 2 with `ERROR_ACCESS_DENIED (5)`. Using `SERVICE_SID_TYPE_UNRESTRICTED`
+//!   keeps the unique per-service SID for auditability without weakening `\\.\PawnIO`.
 //! - Never weakens `\\.\PawnIO` device SDDL (`SYSTEM` & `Administrators` only).
 //! - Fixed 32-byte request / 64-byte response wire schema with ONLY `{ReadSnapshot=1, ReleaseClient=2}`:
 //!   zero MSR address parameters, zero IOCTL names, zero write operations, zero file paths.
-//! - Mutual anti-squatting authentication:
-//!   - Server creates pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` + `IU` DACL,
-//!     and verifies `GetNamedPipeClientProcessId` + interactive session (`SessionId != 0`) +
-//!     `QueryFullProcessImageNameW` (`pc-detective-x.exe` allowlist) + `CreationTime` + monotonic `seq` +
-//!     per-client rate limit (`>= 100 ms`).
-//!   - Client verifies `GetNamedPipeServerProcessId(pipe) == scm_service_pid` BEFORE sending any request.
+//! - Mutual anti-squatting & anti-impersonation authentication:
+//!   - Server creates pipe with `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` and explicit
+//!     DACL mask `0x0012019B` (`IU`) — explicitly omitting `FILE_CREATE_PIPE_INSTANCE (0x0004)` —
+//!     and verifies `GetNamedPipeClientProcessId`, interactive session (`SessionId != 0`), non-reparse
+//!     `QueryFullProcessImageNameW` (`pc-detective-x.exe`), `CreationTime`, monotonic `seq == 1..`,
+//!     bounded client table (`<= 8`), and per-client rate limit (`>= 100 ms`).
+//!   - Client opens pipe with `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` (preventing token
+//!     impersonation by any server) + `BROKER_PIPE_CLIENT_DESIRED_ACCESS (0x00100183)`, and verifies
+//!     both `GetNamedPipeServerProcessId(pipe) == scm_service_pid` AND live SCM PID before sending.
 //! - Automatic zero-residue stop: broker immediately closes `\\.\PawnIO` and transitions to `SERVICE_STOPPED`
 //!   when the last client sends `ReleaseClient`, when all clients exit/crash, after `15s` idle, or
 //!   immediately upon detecting any active game or anti-cheat process/kernel driver.
@@ -50,11 +59,48 @@ pub const THERMAL_BROKER_PIPE_NAME: &str = r"\\.\pipe\pcdx_thermal_broker_v1";
 pub const THERMAL_BROKER_SERVICE_SDDL: &str =
     "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;RPWPLC;;;IU)";
 
+pub const BROKER_PIPE_RIGHT_READ_DATA: u32 = 0x0000_0001;
+pub const BROKER_PIPE_RIGHT_WRITE_DATA: u32 = 0x0000_0002;
+pub const BROKER_PIPE_RIGHT_CREATE_INSTANCE: u32 = 0x0000_0004;
+pub const BROKER_PIPE_RIGHT_READ_EA: u32 = 0x0000_0008;
+pub const BROKER_PIPE_RIGHT_WRITE_EA: u32 = 0x0000_0010;
+pub const BROKER_PIPE_RIGHT_READ_ATTRIBUTES: u32 = 0x0000_0080;
+pub const BROKER_PIPE_RIGHT_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+pub const BROKER_PIPE_RIGHT_DELETE: u32 = 0x0001_0000;
+pub const BROKER_PIPE_RIGHT_READ_CONTROL: u32 = 0x0002_0000;
+pub const BROKER_PIPE_RIGHT_WRITE_DAC: u32 = 0x0004_0000;
+pub const BROKER_PIPE_RIGHT_WRITE_OWNER: u32 = 0x0008_0000;
+pub const BROKER_PIPE_RIGHT_SYNCHRONIZE: u32 = 0x0010_0000;
+
+/// Explicit least-privilege Interactive User (`IU`) pipe access mask (`0x0012019B`):
+/// grants read/write/attributes/EA/READ_CONTROL/SYNCHRONIZE while explicitly OMITTING
+/// `FILE_CREATE_PIPE_INSTANCE (0x0004)`, `DELETE`, `WRITE_DAC`, and `WRITE_OWNER`.
+pub const BROKER_PIPE_IU_ACCESS_MASK: u32 = BROKER_PIPE_RIGHT_SYNCHRONIZE
+    | BROKER_PIPE_RIGHT_READ_CONTROL
+    | BROKER_PIPE_RIGHT_READ_DATA
+    | BROKER_PIPE_RIGHT_WRITE_DATA
+    | BROKER_PIPE_RIGHT_READ_EA
+    | BROKER_PIPE_RIGHT_WRITE_EA
+    | BROKER_PIPE_RIGHT_READ_ATTRIBUTES
+    | BROKER_PIPE_RIGHT_WRITE_ATTRIBUTES;
+
+/// Exact client `CreateFileW` desired access (`0x00100183`) — strict subset of
+/// `BROKER_PIPE_IU_ACCESS_MASK` that never requests `GENERIC_WRITE`/`FILE_CREATE_PIPE_INSTANCE`.
+pub const BROKER_PIPE_CLIENT_DESIRED_ACCESS: u32 = BROKER_PIPE_RIGHT_SYNCHRONIZE
+    | BROKER_PIPE_RIGHT_READ_DATA
+    | BROKER_PIPE_RIGHT_WRITE_DATA
+    | BROKER_PIPE_RIGHT_READ_ATTRIBUTES
+    | BROKER_PIPE_RIGHT_WRITE_ATTRIBUTES;
+
 /// Hardened Named Pipe DACL SDDL:
 /// - `SY` / `BA`: Generic All
-/// - `IU` (Locally logged-in Interactive Users): Generic Read + Generic Write ONLY.
-///   Zero anonymous, zero network, zero AppContainer access.
-pub const THERMAL_BROKER_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+/// - `IU` (Locally logged-in Interactive Users): explicit `0x0012019B` (NO `FILE_CREATE_PIPE_INSTANCE`,
+///   NO `DELETE`, NO `WRITE_DAC`, NO `WRITE_OWNER`, zero anonymous, zero network, zero AppContainer).
+pub const THERMAL_BROKER_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019B;;;IU)";
+/// Upper bound on tracked concurrent client PIDs in `BrokerClientRegistry` (anti-memory-DoS).
+pub const MAX_ACTIVE_BROKER_CLIENTS: usize = 8;
+/// Only privilege permitted on the hardened `PcdxThermalBroker` process token.
+pub const BROKER_ALLOWED_PRIVILEGE: &str = "SeChangeNotifyPrivilege";
 
 /// Automatic idle shutdown timeout when no authenticated client polls the broker.
 pub const THERMAL_BROKER_IDLE_TIMEOUT_SECS: u64 = 15;
@@ -274,6 +320,10 @@ impl BrokerResponse {
         }
         let status = HelperStatusCode::from_u16(u16::from_le_bytes([buf[6], buf[7]]))?;
         let seq = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        // Reject non-zero reserved trailing bytes for encode/decode symmetry.
+        if buf[60..64] != [0u8; 4] {
+            return None;
+        }
         let mut client_nonce = [0u8; 16];
         client_nonce.copy_from_slice(&buf[12..28]);
         Some(Self {
@@ -319,15 +369,67 @@ pub fn is_admin_only_broker_install_path(exe_path: &Path, program_files: &Path) 
     norm_exe == expected
 }
 
-/// Validates that a connecting client image path is a local executable matching the strict allowlist (`pc-detective-x.exe`).
+/// Returns the strictly pinned Administrator-only path for `IntelMSR.bin` bundled with the broker
+/// (`%ProgramFiles%\PC Detective X Thermal Broker\tools\PawnIO\modules\IntelMSR.bin`).
+pub fn trusted_broker_intel_msr_path(program_files: &Path) -> PathBuf {
+    program_files
+        .join(THERMAL_BROKER_PROGRAMFILES_SUBDIR)
+        .join("tools")
+        .join("PawnIO")
+        .join("modules")
+        .join("IntelMSR.bin")
+}
+
+/// Returns `true` if `path` or any existing ancestor directory (excluding drive root `C:\`) is an
+/// NTFS reparse point / junction / symlink, blocking elevated file-redirection attacks.
+pub fn path_or_ancestors_have_reparse_point(path: &Path) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+        };
+
+        for ancestor in path.ancestors() {
+            let s = ancestor.as_os_str().to_string_lossy();
+            if s.is_empty() || (s.len() <= 3 && (s.ends_with('\\') || s.ends_with('/'))) {
+                continue;
+            }
+            let wide: Vec<u16> = ancestor
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
+/// Validates that a connecting client image path is a local executable matching the strict allowlist
+/// (`pc-detective-x.exe`), rejecting UNC paths, traversal, and NTFS Alternate Data Streams.
 pub fn validate_broker_client_image(
     client_exe: &Path,
     allowed_exe_name: &str,
 ) -> Result<(), String> {
     let raw = client_exe.to_string_lossy();
-    if raw.is_empty() || raw.starts_with(r"\\") || raw.contains("..") {
+    if raw.is_empty()
+        || raw.starts_with(r"\\")
+        || raw.contains("..")
+        || raw.get(2..).is_some_and(|rest| rest.contains(':'))
+    {
         return Err(format!(
-            "Rejected non-local or malformed client path '{raw}'"
+            "Rejected non-local, ADS, or malformed client path '{raw}'"
         ));
     }
     let file_name = client_exe
@@ -340,6 +442,238 @@ pub fn validate_broker_client_image(
         ));
     }
     Ok(())
+}
+
+/// Windows Service SID type posture evaluated against `\\.\PawnIO`'s `D:P(A;;GA;;;SY)(A;;GA;;;BA)` DACL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceSidTypePolicy {
+    None = 0,
+    Unrestricted = 1,
+    Restricted = 3,
+}
+
+/// Models Windows `SeAccessCheck` compatibility against official `\\.\PawnIO` SDDL
+/// `D:P(A;;GA;;;SY)(A;;GA;;;BA)`. `SERVICE_SID_TYPE_RESTRICTED` attaches a write-restricted token
+/// (`NT SERVICE\PcdxThermalBroker`, `Everyone`, `S-1-5-33`) that fails Pass 2 with `ERROR_ACCESS_DENIED (5)`.
+pub fn evaluate_pawnio_device_access_compatibility(
+    sid_type: ServiceSidTypePolicy,
+) -> Result<(), String> {
+    match sid_type {
+        ServiceSidTypePolicy::Unrestricted => Ok(()),
+        ServiceSidTypePolicy::Restricted => Err(
+            "SERVICE_SID_TYPE_RESTRICTED fails SeAccessCheck Pass 2 against \\\\.\\PawnIO (D:P(A;;GA;;;SY)(A;;GA;;;BA)) with ERROR_ACCESS_DENIED (5); use SERVICE_SID_TYPE_UNRESTRICTED + SeChangeNotifyPrivilege-only + in-process privilege stripping.".into(),
+        ),
+        ServiceSidTypePolicy::None => Err(
+            "SERVICE_SID_TYPE_NONE omits per-service SID auditing; use SERVICE_SID_TYPE_UNRESTRICTED.".into(),
+        ),
+    }
+}
+
+/// Snapshot of a process token's restriction flag and remaining privilege names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTokenPosture {
+    pub is_restricted: bool,
+    pub privileges: Vec<String>,
+}
+
+/// Verifies that the broker's effective token is non-restricted (compatible with `\\.\PawnIO`)
+/// and holds ZERO privileges beyond `SeChangeNotifyPrivilege`.
+pub fn evaluate_broker_token_posture(posture: &ProcessTokenPosture) -> Result<(), String> {
+    if posture.is_restricted {
+        return Err(
+            "Token is restricted (SERVICE_SID_TYPE_RESTRICTED breaks \\\\.\\PawnIO access).".into(),
+        );
+    }
+    let forbidden: Vec<&str> = posture
+        .privileges
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.eq_ignore_ascii_case(BROKER_ALLOWED_PRIVILEGE))
+        .collect();
+    if !forbidden.is_empty() {
+        return Err(format!(
+            "Forbidden privileges remain on broker token: {}",
+            forbidden.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod token_security {
+    use super::{evaluate_broker_token_posture, ProcessTokenPosture, BROKER_ALLOWED_PRIVILEGE};
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, GetTokenInformation, IsTokenRestricted, LookupPrivilegeNameW,
+        TokenPrivileges, TokenRestrictedSids, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_REMOVED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES,
+        TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    fn query_token_info_u64s(
+        token: HANDLE,
+        class: TOKEN_INFORMATION_CLASS,
+    ) -> Result<Vec<u64>, String> {
+        let mut needed = 0u32;
+        let first = unsafe { GetTokenInformation(token, class, None, 0, &mut needed) };
+        match first {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && needed > 0 => {}
+            Err(err) => return Err(format!("GetTokenInformation(size) failed: {err}")),
+        }
+        let words = (needed as usize).max(16).div_ceil(8);
+        let mut buf = vec![0u64; words];
+        let mut actual = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                Some(buf.as_mut_ptr().cast::<std::ffi::c_void>()),
+                (buf.len() * 8) as u32,
+                &mut actual,
+            )
+        }
+        .map_err(|e| format!("GetTokenInformation(data) failed: {e}"))?;
+        let used_words = (actual as usize).div_ceil(8);
+        buf.truncate(used_words.min(buf.len()));
+        Ok(buf)
+    }
+
+    fn is_token_restricted_handle(token: HANDLE) -> Result<bool, String> {
+        let buf = query_token_info_u64s(token, TokenRestrictedSids)?;
+        let byte_len = buf.len() * 8;
+        if byte_len < std::mem::size_of::<u32>() {
+            return Err("TokenRestrictedSids buffer shorter than GroupCount".into());
+        }
+        let header = buf.as_ptr().cast::<TOKEN_GROUPS>();
+        let group_count = unsafe { (*header).GroupCount };
+        Ok(group_count > 0 || unsafe { IsTokenRestricted(token).is_ok() })
+    }
+
+    fn enumerate_token_privileges(token: HANDLE) -> Result<Vec<(LUID, String)>, String> {
+        let buf = query_token_info_u64s(token, TokenPrivileges)?;
+        let byte_len = buf.len() * 8;
+        if byte_len < std::mem::size_of::<u32>() {
+            return Err("TokenPrivileges buffer shorter than PrivilegeCount".into());
+        }
+        let header = buf.as_ptr().cast::<TOKEN_PRIVILEGES>();
+        let count = unsafe { (*header).PrivilegeCount } as usize;
+        let first_elem = unsafe { std::ptr::addr_of!((*header).Privileges[0]) };
+        let header_offset = (first_elem as usize).saturating_sub(header as usize);
+        let max_elems =
+            byte_len.saturating_sub(header_offset) / std::mem::size_of::<LUID_AND_ATTRIBUTES>();
+        let slice = unsafe { std::slice::from_raw_parts(first_elem, count.min(max_elems)) };
+
+        let mut out = Vec::with_capacity(slice.len());
+        let mut name_buf = vec![0u16; 128];
+        for entry in slice {
+            let mut cch = name_buf.len() as u32;
+            let name = if unsafe {
+                LookupPrivilegeNameW(
+                    PCWSTR::null(),
+                    &entry.Luid,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut cch,
+                )
+            }
+            .is_ok()
+            {
+                String::from_utf16_lossy(&name_buf[..cch as usize])
+            } else {
+                format!(
+                    "LUID(0x{:08X},0x{:08X})",
+                    entry.Luid.HighPart, entry.Luid.LowPart
+                )
+            };
+            out.push((entry.Luid, name));
+        }
+        Ok(out)
+    }
+
+    fn inspect_token_posture_from_handle(token: HANDLE) -> Result<ProcessTokenPosture, String> {
+        let is_restricted = is_token_restricted_handle(token)?;
+        let privileges = enumerate_token_privileges(token)?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        Ok(ProcessTokenPosture {
+            is_restricted,
+            privileges,
+        })
+    }
+
+    pub fn inspect_current_process_token_posture() -> Result<ProcessTokenPosture, String> {
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(|e| format!("OpenProcessToken(TOKEN_QUERY) failed: {e}"))?;
+        let res = inspect_token_posture_from_handle(token);
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        res
+    }
+
+    pub fn harden_and_verify_broker_process_token() -> Result<ProcessTokenPosture, String> {
+        let mut token = HANDLE::default();
+        unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+                &mut token,
+            )
+        }
+        .map_err(|e| format!("OpenProcessToken(QUERY|ADJUST_PRIVILEGES) failed: {e}"))?;
+
+        let outcome = (|| -> Result<ProcessTokenPosture, String> {
+            if is_token_restricted_handle(token)? {
+                return Err(
+                    "Refused to run broker under restricted token; SERVICE_SID_TYPE_RESTRICTED breaks \\\\.\\PawnIO access."
+                        .into(),
+                );
+            }
+            for (luid, name) in enumerate_token_privileges(token)? {
+                if !name.eq_ignore_ascii_case(BROKER_ALLOWED_PRIVILEGE) {
+                    let tp = TOKEN_PRIVILEGES {
+                        PrivilegeCount: 1,
+                        Privileges: [LUID_AND_ATTRIBUTES {
+                            Luid: luid,
+                            Attributes: SE_PRIVILEGE_REMOVED,
+                        }],
+                    };
+                    unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) }
+                        .map_err(|e| format!("AdjustTokenPrivileges(REMOVE {name}) failed: {e}"))?;
+                }
+            }
+            let posture = inspect_token_posture_from_handle(token)?;
+            evaluate_broker_token_posture(&posture)?;
+            Ok(posture)
+        })();
+
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        outcome
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use token_security::{
+    harden_and_verify_broker_process_token, inspect_current_process_token_posture,
+};
+
+#[cfg(not(target_os = "windows"))]
+pub fn inspect_current_process_token_posture() -> Result<ProcessTokenPosture, String> {
+    Ok(ProcessTokenPosture {
+        is_restricted: false,
+        privileges: Vec::new(),
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn harden_and_verify_broker_process_token() -> Result<ProcessTokenPosture, String> {
+    inspect_current_process_token_posture()
 }
 
 /// Reason why the demand-start broker should immediately transition to `SERVICE_STOPPED`.
@@ -390,9 +724,9 @@ impl BrokerClientRegistry {
         self.clients.len()
     }
 
-    /// Validates a client's `(pid, creation_time, seq)` and enforces monotonic anti-replay + rate limit.
-    /// Returns `Ok(true)` if fresh MSR read is allowed, `Ok(false)` if rate-limited (caller may return cached snapshot),
-    /// or `Err(HelperStatusCode::Unauthorized)` on replayed `seq` or PID-recycling mismatch.
+    /// Validates a client's `(pid, creation_time, seq)` and enforces monotonic anti-replay,
+    /// initial `seq == 1`, bounded concurrent client count, and rate limiting.
+    /// Rejects unauthorized requests WITHOUT extending `last_activity` or setting `had_any_client`.
     pub fn authorize_request(
         &mut self,
         client_pid: u32,
@@ -404,17 +738,17 @@ impl BrokerClientRegistry {
         if seq == 0 {
             return Err(HelperStatusCode::Unauthorized);
         }
-        self.last_activity = now;
-        self.had_any_client = true;
 
         match opcode {
             BrokerOpcode::ReleaseClient => {
-                if let Some(entry) = self.clients.get(&client_pid) {
-                    if entry.creation_time_100ns != creation_time_100ns || seq <= entry.last_seq {
-                        return Err(HelperStatusCode::Unauthorized);
-                    }
-                    self.clients.remove(&client_pid);
+                let Some(entry) = self.clients.get(&client_pid) else {
+                    return Err(HelperStatusCode::Unauthorized);
+                };
+                if entry.creation_time_100ns != creation_time_100ns || seq <= entry.last_seq {
+                    return Err(HelperStatusCode::Unauthorized);
                 }
+                self.clients.remove(&client_pid);
+                self.last_activity = now;
                 Ok(true)
             }
             BrokerOpcode::ReadSnapshot => {
@@ -430,6 +764,8 @@ impl BrokerClientRegistry {
                             last_poll: now,
                             last_read_snapshot: Some(now),
                         };
+                        self.last_activity = now;
+                        self.had_any_client = true;
                         return Ok(true);
                     }
                     if seq <= entry.last_seq {
@@ -437,6 +773,8 @@ impl BrokerClientRegistry {
                     }
                     entry.last_seq = seq;
                     entry.last_poll = now;
+                    self.last_activity = now;
+                    self.had_any_client = true;
                     let allow_fresh_read = entry
                         .last_read_snapshot
                         .map(|t| now.saturating_duration_since(t) >= self.min_poll_interval)
@@ -446,6 +784,9 @@ impl BrokerClientRegistry {
                     }
                     Ok(allow_fresh_read)
                 } else {
+                    if seq != 1 || self.clients.len() >= MAX_ACTIVE_BROKER_CLIENTS {
+                        return Err(HelperStatusCode::Unauthorized);
+                    }
                     self.clients.insert(
                         client_pid,
                         RegisteredBrokerClient {
@@ -455,6 +796,8 @@ impl BrokerClientRegistry {
                             last_read_snapshot: Some(now),
                         },
                     );
+                    self.last_activity = now;
+                    self.had_any_client = true;
                     Ok(true)
                 }
             }
@@ -665,6 +1008,7 @@ fn start_demand_broker_service_and_wait_pid(timeout_ms: u64) -> Result<u32, Ther
 pub struct ThermalBrokerClient {
     pipe_name: String,
     expected_server_pid: u32,
+    verify_scm_pid: bool,
     client_nonce: [u8; 16],
     next_seq: u32,
     released: bool,
@@ -697,6 +1041,7 @@ impl ThermalBrokerClient {
         Ok(Self {
             pipe_name: THERMAL_BROKER_PIPE_NAME.to_string(),
             expected_server_pid,
+            verify_scm_pid: true,
             client_nonce,
             next_seq: 1,
             released: false,
@@ -710,6 +1055,7 @@ impl ThermalBrokerClient {
         Self {
             pipe_name,
             expected_server_pid,
+            verify_scm_pid: false,
             client_nonce,
             next_seq: 1,
             released: false,
@@ -734,11 +1080,10 @@ impl ThermalBrokerClient {
 
     fn transact(&mut self, opcode: BrokerOpcode) -> Result<BrokerResponse, ThermalBrokerError> {
         use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{
-            CloseHandle, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
-        };
+        use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY};
         use windows::Win32::Storage::FileSystem::{
-            CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING,
+            CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+            FILE_SHARE_MODE, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
         };
         use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
 
@@ -752,11 +1097,13 @@ impl ThermalBrokerClient {
             match unsafe {
                 CreateFileW(
                     PCWSTR(pipe_w.as_ptr()),
-                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    BROKER_PIPE_CLIENT_DESIRED_ACCESS,
                     FILE_SHARE_MODE(0),
                     None,
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_FLAGS_AND_ATTRIBUTES(
+                        FILE_ATTRIBUTE_NORMAL.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0,
+                    ),
                     None,
                 )
             } {
@@ -778,10 +1125,19 @@ impl ThermalBrokerClient {
         let h = handle_opt
             .ok_or_else(|| ThermalBrokerError::PipeIo("Broker pipe busy after retries".into()))?;
 
-        // ANTI-SQUATTING DEFENSE: Verify kernel-reported server PID matches SCM service PID BEFORE writing!
+        // ANTI-SQUATTING DEFENSE: Verify kernel-reported server PID matches SCM service PID BEFORE writing,
+        // and confirm live SCM PID has not been recycled!
         let mut actual_pid = 0u32;
         let pid_ok = unsafe { GetNamedPipeServerProcessId(h, &mut actual_pid) };
-        if pid_ok.is_err() || actual_pid != self.expected_server_pid {
+        let scm_matches = if self.verify_scm_pid {
+            query_broker_service_state()
+                == BrokerServiceState::Running {
+                    pid: self.expected_server_pid,
+                }
+        } else {
+            true
+        };
+        if pid_ok.is_err() || actual_pid != self.expected_server_pid || !scm_matches {
             unsafe {
                 let _ = CloseHandle(h);
             }
@@ -940,11 +1296,11 @@ impl HardenedBrokerPipeServer {
             CloseHandle, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
             WAIT_TIMEOUT,
         };
-        use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
+        use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
         use windows::Win32::System::Pipes::{
             ConnectNamedPipe, DisconnectNamedPipe, GetNamedPipeClientProcessId,
         };
-        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
         use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
         let ev = unsafe { CreateEventW(None, true, false, None) }
@@ -993,12 +1349,11 @@ impl HardenedBrokerPipeServer {
             return Ok(false);
         }
 
-        // Helper for guaranteed disconnect before returning
+        // Guaranteed non-blocking disconnect before returning (no FlushFileBuffers Slowloris deadlock).
         struct DisconnectGuard(windows::Win32::Foundation::HANDLE);
         impl Drop for DisconnectGuard {
             fn drop(&mut self) {
                 unsafe {
-                    let _ = FlushFileBuffers(self.0);
                     let _ = DisconnectNamedPipe(self.0);
                 }
             }
@@ -1012,7 +1367,7 @@ impl HardenedBrokerPipeServer {
             return Ok(false);
         }
 
-        // Read fixed 32-byte request with bounded overlapped wait (1000 ms)
+        // Read fixed 32-byte request with bounded overlapped wait (300 ms).
         let mut req_buf = [0u8; BROKER_REQUEST_BYTES];
         let rd_ev = unsafe { CreateEventW(None, true, false, None) }
             .map_err(|e| format!("CreateEventW(read) failed: {e}"))?;
@@ -1031,7 +1386,7 @@ impl HardenedBrokerPipeServer {
         } {
             Ok(()) => true,
             Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
-                if unsafe { WaitForSingleObject(rd_ev, 1000) } == WAIT_OBJECT_0 {
+                if unsafe { WaitForSingleObject(rd_ev, 300) } == WAIT_OBJECT_0 {
                     unsafe {
                         GetOverlappedResult(self.pipe_handle, &rd_ov, &mut read, false).is_ok()
                     }
@@ -1080,7 +1435,7 @@ impl HardenedBrokerPipeServer {
             ..Default::default()
         };
         let mut written = 0u32;
-        match unsafe {
+        let write_ok = match unsafe {
             WriteFile(
                 self.pipe_handle,
                 Some(&out),
@@ -1088,23 +1443,75 @@ impl HardenedBrokerPipeServer {
                 Some(&mut wr_ov),
             )
         } {
-            Ok(()) => {}
+            Ok(()) => true,
             Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
-                let _ = unsafe { WaitForSingleObject(wr_ev, 1000) };
-                let _ =
-                    unsafe { GetOverlappedResult(self.pipe_handle, &wr_ov, &mut written, false) };
+                if unsafe { WaitForSingleObject(wr_ev, 300) } == WAIT_OBJECT_0 {
+                    unsafe {
+                        GetOverlappedResult(self.pipe_handle, &wr_ov, &mut written, false).is_ok()
+                    }
+                } else {
+                    unsafe {
+                        let _ = CancelIoEx(self.pipe_handle, Some(&wr_ov));
+                        let mut xfer = 0u32;
+                        let _ = GetOverlappedResult(self.pipe_handle, &wr_ov, &mut xfer, true);
+                    }
+                    false
+                }
             }
-            Err(_) => {}
-        }
-        let _ = INFINITE;
+            Err(_) => false,
+        };
         unsafe {
             let _ = CloseHandle(wr_ev);
         }
+
+        // Wait bounded up to 150 ms for an authorized client to read the 64-byte response and
+        // close its handle (immediate ERROR_BROKEN_PIPE), while preventing Slowloris hangs.
+        if write_ok
+            && written as usize == BROKER_RESPONSE_BYTES
+            && resp.status != HelperStatusCode::Unauthorized
+        {
+            if let Ok(eof_ev) = unsafe { CreateEventW(None, true, false, None) } {
+                let mut eof_ov = OVERLAPPED {
+                    hEvent: eof_ev,
+                    ..Default::default()
+                };
+                let mut eof_byte = [0u8; 1];
+                let mut eof_read = 0u32;
+                if let Err(err) = unsafe {
+                    ReadFile(
+                        self.pipe_handle,
+                        Some(&mut eof_byte),
+                        Some(&mut eof_read),
+                        Some(&mut eof_ov),
+                    )
+                } {
+                    if err.code() == ERROR_IO_PENDING.to_hresult() {
+                        if unsafe { WaitForSingleObject(eof_ev, 150) } == WAIT_OBJECT_0 {
+                            let mut xfer = 0u32;
+                            let _ = unsafe {
+                                GetOverlappedResult(self.pipe_handle, &eof_ov, &mut xfer, false)
+                            };
+                        } else {
+                            unsafe {
+                                let _ = CancelIoEx(self.pipe_handle, Some(&eof_ov));
+                                let mut xfer = 0u32;
+                                let _ =
+                                    GetOverlappedResult(self.pipe_handle, &eof_ov, &mut xfer, true);
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = CloseHandle(eof_ev);
+                }
+            }
+        }
+
         Ok(true)
     }
 }
 
-/// Verifies peer client PID session, image basename allowlist, and process creation time (anti-PID-recycling).
+/// Verifies peer client PID session, image basename allowlist, non-reparse path, and process creation time.
 #[cfg(target_os = "windows")]
 pub fn query_verified_client_identity(
     pid: u32,
@@ -1157,6 +1564,9 @@ pub fn query_verified_client_identity(
 
     let image_path = PathBuf::from(String::from_utf16_lossy(&path_buf[..len as usize]));
     validate_broker_client_image(&image_path, allowed_exe_name)?;
+    if path_or_ancestors_have_reparse_point(&image_path)? {
+        return Err("Rejected client image on NTFS reparse point".into());
+    }
     let creation_time_100ns = ((ct.dwHighDateTime as u64) << 32) | (ct.dwLowDateTime as u64);
     Ok(VerifiedBrokerClient {
         pid,
