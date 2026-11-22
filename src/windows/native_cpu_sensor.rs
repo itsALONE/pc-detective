@@ -953,6 +953,8 @@ pub struct NativeCpuTempProvider {
     cached_msr_1a2: Option<u64>,
     #[cfg(target_os = "windows")]
     client: Option<PawnIoIntelMsrClient>,
+    #[cfg(target_os = "windows")]
+    non_elevated_access_denied: bool,
 }
 
 impl Default for NativeCpuTempProvider {
@@ -969,6 +971,8 @@ impl NativeCpuTempProvider {
             cached_msr_1a2: None,
             #[cfg(target_os = "windows")]
             client: None,
+            #[cfg(target_os = "windows")]
+            non_elevated_access_denied: false,
         }
     }
 
@@ -978,6 +982,7 @@ impl NativeCpuTempProvider {
         #[cfg(target_os = "windows")]
         {
             self.client = None;
+            self.non_elevated_access_denied = false;
         }
     }
 
@@ -1050,6 +1055,22 @@ impl NativeCpuTempProvider {
         #[cfg(target_os = "windows")]
         {
             if self.client.is_none() {
+                if self.non_elevated_access_denied && !self.env.process_is_elevated {
+                    return NativeCpuPollResult {
+                        metric: SourcedMetric::unavailable(
+                            SensorAvailability::AdminPrivilegeRequired,
+                            "Native Intel DTS (PawnIO requires Admin UAC)",
+                        ),
+                        status: NativeCpuSensorStatusSnapshot {
+                            state: NativeCpuSensorState::AdminPrivilegeRequired,
+                            cpu_caps: self.caps.clone(),
+                            env: self.env.clone(),
+                            sample: None,
+                            detail: "PawnIO device SDDL requires Administrator elevation to read Intel MSRs.".to_string(),
+                            pawnio_version: None,
+                        },
+                    };
+                }
                 self.env = detect_pawnio_environment();
                 if !self.env.is_driver_present() || self.env.library_dll_path.is_none() {
                     return NativeCpuPollResult {
@@ -1089,8 +1110,14 @@ impl NativeCpuTempProvider {
                     module_path,
                     Some(OFFICIAL_INTEL_MSR_BIN_SHA256),
                 ) {
-                    Ok(client) => self.client = Some(client),
+                    Ok(client) => {
+                        self.non_elevated_access_denied = false;
+                        self.client = Some(client);
+                    }
                     Err(NativeCpuSensorError::AdminPrivilegeRequired) => {
+                        if !self.env.process_is_elevated {
+                            self.non_elevated_access_denied = true;
+                        }
                         return NativeCpuPollResult {
                             metric: SourcedMetric::unavailable(
                                 SensorAvailability::AdminPrivilegeRequired,

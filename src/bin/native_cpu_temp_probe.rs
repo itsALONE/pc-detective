@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 struct ProbeArgs {
     dry_run: bool,
+    sync_hwinfo: bool,
     samples: usize,
     interval_ms: u64,
     dll_path: Option<PathBuf>,
@@ -38,6 +39,7 @@ fn parse_args() -> ProbeArgs {
     let mut args = std::env::args().skip(1);
     let mut out = ProbeArgs {
         dry_run: false,
+        sync_hwinfo: false,
         samples: 10,
         interval_ms: 1000,
         dll_path: None,
@@ -46,6 +48,7 @@ fn parse_args() -> ProbeArgs {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" => out.dry_run = true,
+            "--sync-hwinfo" => out.sync_hwinfo = true,
             "--samples" => {
                 if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
                     out.samples = v.clamp(1, 300);
@@ -70,7 +73,7 @@ fn parse_args() -> ProbeArgs {
                 println!(
                     "PC DETECTIVE X — Isolated Native Intel CPU Package DTS Probe (Read-Only)\n\
                      Usage:\n\
-                     \x20 native_cpu_temp_probe.exe [--dry-run] [--samples N] [--interval-ms MS]\n\
+                     \x20 native_cpu_temp_probe.exe [--dry-run] [--sync-hwinfo] [--samples N] [--interval-ms MS]\n\
                      \x20                           [--dll <PawnIOLib.dll>] [--module <IntelMSR.bin>]\n\
                      \n\
                      Safety rules:\n\
@@ -146,7 +149,15 @@ fn main() {
             .status
             .reading
             .as_ref()
-            .map(|r| format!(" ({:.1}°C — {})", r.temp_c, r.reading_label))
+            .map(|r| format!(
+                " ({:.1}°C | sensor='{}' | label='{}' | tier='{}' | poll_time={} | age={}s)",
+                r.temp_c,
+                r.sensor_name,
+                r.reading_label,
+                r.ranking_tier,
+                r.poll_time_unix_secs,
+                r.age_secs
+            ))
             .unwrap_or_default()
     );
     println!(
@@ -219,28 +230,75 @@ fn main() {
             OFFICIAL_INTEL_MSR_BIN_VERSION
         );
         println!(
-            "--- LIVE SAMPLES ({} samples @ {} ms) ---",
-            args.samples, args.interval_ms
+            "--- LIVE SAMPLES ({} samples | mode={}) ---",
+            args.samples,
+            if args.sync_hwinfo {
+                "edge-synced to HWiNFO64 poll_time (<=5ms)"
+            } else {
+                "fixed interval"
+            }
         );
 
         let mut cached_1a2 = None;
         let mut recorded: Vec<NativeVsHwinfoSample> = Vec::with_capacity(args.samples);
+        let mut last_hw_poll_time: Option<i64> = hwinfo_now
+            .status
+            .reading
+            .as_ref()
+            .map(|r| r.poll_time_unix_secs);
+
         for idx in 1..=args.samples {
-            let t0 = Instant::now();
-            let native_res =
-                read_intel_package_temp_via_reader(&mut client, &caps, &mut cached_1a2);
-            let elapsed_us = t0.elapsed().as_micros();
-            let hw = poll_hwinfo_cpu_package_temp(
+            // In --sync-hwinfo mode, wait purely in user-mode for HWiNFO64's SM2 poll_time to tick
+            // so the native MSR read executes within ~5 ms of HWiNFO64's fresh sample.
+            let mut hw = poll_hwinfo_cpu_package_temp(
                 true,
                 false,
                 &hwinfo_install,
                 chrono::Utc::now().timestamp_millis(),
             );
-            let hw_temp = if hw.status.state == HwinfoProviderState::Connected {
-                hw.status.reading.as_ref().map(|r| r.temp_c)
+            if args.sync_hwinfo && hw.status.state == HwinfoProviderState::Connected {
+                let start_wait = Instant::now();
+                let baseline_pt = last_hw_poll_time
+                    .or_else(|| hw.status.reading.as_ref().map(|r| r.poll_time_unix_secs));
+                while start_wait.elapsed() < Duration::from_millis(4_500) {
+                    let cur = poll_hwinfo_cpu_package_temp(
+                        true,
+                        false,
+                        &hwinfo_install,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    if let Some(ref r) = cur.status.reading {
+                        if baseline_pt.is_none_or(|b| r.poll_time_unix_secs > b) {
+                            hw = cur;
+                            break;
+                        }
+                    } else {
+                        hw = cur;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            let t0 = Instant::now();
+            let native_res =
+                read_intel_package_temp_via_reader(&mut client, &caps, &mut cached_1a2);
+            let elapsed_us = t0.elapsed().as_micros();
+
+            if !args.sync_hwinfo {
+                hw = poll_hwinfo_cpu_package_temp(
+                    true,
+                    false,
+                    &hwinfo_install,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+            }
+            let hw_reading = if hw.status.state == HwinfoProviderState::Connected {
+                hw.status.reading.as_ref()
             } else {
                 None
             };
+            let hw_temp = hw_reading.map(|r| r.temp_c);
 
             match native_res {
                 Ok(sample) => {
@@ -249,20 +307,33 @@ fn main() {
                         hwinfo_temp_c: hw_temp,
                         read_latency_us: elapsed_us,
                     });
-                    let cmp = match hw_temp {
-                        Some(ht) => {
-                            let diff = (sample.temp_c - ht).abs();
-                            format!("HWiNFO={ht:.1}°C | |Δ|={diff:.1}°C")
+                    let cmp = match hw_reading {
+                        Some(r) => {
+                            let diff = (sample.temp_c - r.temp_c).abs();
+                            let freshness = match last_hw_poll_time {
+                                Some(prev) if r.poll_time_unix_secs == prev => "STALE_DUP",
+                                _ => "FRESH",
+                            };
+                            last_hw_poll_time = Some(r.poll_time_unix_secs);
+                            format!(
+                                "HWiNFO={:.1}°C ({}, poll_time={}, age={}s, tier={}) | |Δ|={diff:.1}°C",
+                                r.temp_c,
+                                freshness,
+                                r.poll_time_unix_secs,
+                                r.age_secs,
+                                r.ranking_tier
+                            )
                         }
                         None => {
                             "HWiNFO=STOPPED/NOT_RUNNING (standalone native reading)".to_string()
                         }
                     };
                     println!(
-                        "  [{idx:02}/{}] Native={:.1}°C (TjMax={}°C, delta={}°C, throttle={}, prochot={}, read={}µs) | {cmp}",
+                        "  [{idx:02}/{}] Native={:.1}°C (TjMax={}°C, tcc_off={}°C, delta={}°C, throttle={}, prochot={}, read={}µs) | {cmp}",
                         args.samples,
                         sample.temp_c,
                         sample.tj_max_c,
+                        sample.tcc_offset_c,
                         sample.digital_readout_delta_c,
                         sample.thermal_throttle_active,
                         sample.prochot_active,
@@ -274,7 +345,7 @@ fn main() {
                     std::process::exit(8);
                 }
             }
-            if idx < args.samples {
+            if idx < args.samples && !args.sync_hwinfo {
                 std::thread::sleep(Duration::from_millis(args.interval_ms));
             }
         }
