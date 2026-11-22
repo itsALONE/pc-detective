@@ -422,11 +422,12 @@ pub fn detect_pawnio_environment() -> PawnIoEnvironmentInfo {
         let pawnio_dir =
             query_pawnio_install_location().unwrap_or_else(|| program_files.join("PawnIO"));
 
-        let sys_candidate = system_root
+        let legacy_sys = system_root
             .join("System32")
             .join("drivers")
             .join("PawnIO.sys");
-        let driver_sys_path = sys_candidate.is_file().then_some(sys_candidate);
+        let driver_sys_path = query_pawnio_driver_sys_path(&system_root)
+            .or_else(|| legacy_sys.is_file().then_some(legacy_sys));
 
         let mut dll_candidates = Vec::new();
         if let Ok(env_dll) = std::env::var("PCDX_PAWNIO_LIB_PATH") {
@@ -477,6 +478,92 @@ pub fn detect_pawnio_environment() -> PawnIoEnvironmentInfo {
             ..Default::default()
         }
     }
+}
+
+/// Resolves a Windows kernel service `ImagePath` registry value (e.g., `\SystemRoot\System32\DriverStore\...`
+/// used by `DIRID 13` INF drivers such as official PawnIO v2.2.0, or legacy `System32\drivers\...`) to a concrete path.
+pub fn resolve_windows_driver_image_path(raw: &str, system_root: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('\0').trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix(r"\systemroot\")
+        .map(|r| &trimmed[trimmed.len() - r.len()..])
+    {
+        return Some(system_root.join(rest));
+    }
+    if let Some(rest) = lower
+        .strip_prefix(r"%systemroot%\")
+        .map(|r| &trimmed[trimmed.len() - r.len()..])
+    {
+        return Some(system_root.join(rest));
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\??\") {
+        return Some(PathBuf::from(rest));
+    }
+    if lower.starts_with(r"system32\") {
+        return Some(system_root.join(trimmed));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+#[cfg(target_os = "windows")]
+fn query_pawnio_driver_sys_path(system_root: &Path) -> Option<PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_VALUE_TYPE,
+    };
+
+    let wide_subkey: Vec<u16> = r"SYSTEM\CurrentControlSet\Services\PawnIO"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide_subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+    };
+    if !opened {
+        return None;
+    }
+
+    let val_name: Vec<u16> = "ImagePath\0".encode_utf16().collect();
+    let mut buf = vec![0u16; 1024];
+    let mut buf_bytes = (buf.len() * 2) as u32;
+    let mut kind = REG_VALUE_TYPE::default();
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut buf_bytes),
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if ok && buf_bytes >= 2 {
+        let len = (buf_bytes as usize / 2).saturating_sub(1);
+        let raw = String::from_utf16_lossy(&buf[..len]);
+        if let Some(resolved) = resolve_windows_driver_image_path(&raw, system_root) {
+            if resolved.is_file() {
+                return Some(resolved);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]

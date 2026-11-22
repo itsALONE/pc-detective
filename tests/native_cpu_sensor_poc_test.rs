@@ -14,11 +14,12 @@ use pc_detective_x::windows::native_cpu_sensor::{
     compute_sha256_hex, decode_intel_core_dts, decode_intel_package_dts,
     decode_intel_tjmax_from_msr_1a2, detect_cpu_thermal_capabilities, detect_pawnio_environment,
     evaluate_native_validation_samples, format_pawnio_version, is_allowed_readonly_thermal_msr,
-    read_intel_package_temp_via_reader, select_preferred_cpu_temp_metric, verify_file_sha256,
-    CpuThermalCapabilities, IntelDtsSample, MsrReader, NativeCpuPollResult, NativeCpuSensorError,
-    NativeCpuSensorState, NativeCpuSensorStatusSnapshot, NativeCpuTempProvider,
-    NativeVsHwinfoSample, ALLOWED_READONLY_THERMAL_MSRS, MSR_IA32_PACKAGE_THERM_STATUS,
-    MSR_IA32_THERM_STATUS, MSR_TEMPERATURE_TARGET, OFFICIAL_INTEL_MSR_BIN_SHA256,
+    read_intel_package_temp_via_reader, resolve_windows_driver_image_path,
+    select_preferred_cpu_temp_metric, verify_file_sha256, CpuThermalCapabilities, IntelDtsSample,
+    MsrReader, NativeCpuPollResult, NativeCpuSensorError, NativeCpuSensorState,
+    NativeCpuSensorStatusSnapshot, NativeCpuTempProvider, NativeVsHwinfoSample,
+    ALLOWED_READONLY_THERMAL_MSRS, MSR_IA32_PACKAGE_THERM_STATUS, MSR_IA32_THERM_STATUS,
+    MSR_TEMPERATURE_TARGET, OFFICIAL_INTEL_MSR_BIN_SHA256,
 };
 use pc_detective_x::windows::{
     HardwareInventory, SensorAvailability, SourcedMetric, SystemMemoryDetails,
@@ -342,6 +343,37 @@ fn native_poc_sha256_pinning_verifies_standard_vectors_and_rejects_mismatch() {
         err,
         NativeCpuSensorError::ModuleHashMismatch { .. }
     ));
+
+    // Verify DIRID 13 DriverStore and legacy ImagePath resolution (official PawnIO v2.2.0 INF uses DefaultDestDir = 13)
+    let win = std::path::Path::new(r"C:\Windows");
+    assert_eq!(
+        resolve_windows_driver_image_path(
+            r"\SystemRoot\System32\DriverStore\FileRepository\pawnio.inf_amd64_12345678\PawnIO.sys",
+            win
+        ),
+        Some(std::path::PathBuf::from(
+            r"C:\Windows\System32\DriverStore\FileRepository\pawnio.inf_amd64_12345678\PawnIO.sys"
+        ))
+    );
+    assert_eq!(
+        resolve_windows_driver_image_path(r"System32\drivers\PawnIO.sys", win),
+        Some(std::path::PathBuf::from(
+            r"C:\Windows\System32\drivers\PawnIO.sys"
+        ))
+    );
+    assert_eq!(
+        resolve_windows_driver_image_path(r"%SystemRoot%\System32\drivers\PawnIO.sys", win),
+        Some(std::path::PathBuf::from(
+            r"C:\Windows\System32\drivers\PawnIO.sys"
+        ))
+    );
+    assert_eq!(
+        resolve_windows_driver_image_path(r"\??\C:\Windows\System32\drivers\PawnIO.sys", win),
+        Some(std::path::PathBuf::from(
+            r"C:\Windows\System32\drivers\PawnIO.sys"
+        ))
+    );
+    assert_eq!(resolve_windows_driver_image_path("   ", win), None);
 }
 
 #[test]
