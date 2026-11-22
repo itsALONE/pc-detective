@@ -1,0 +1,40 @@
+﻿PC DETECTIVE X v6.16.0 RC1 — Important Security, Permissions & Anti-Cheat Notice
+================================================================================
+
+1. STANDARD-USER APPLICATION (NO ADMIN REQUIRED)
+   - PC DETECTIVE X installs into your personal user folder
+     (%LOCALAPPDATA%\Programs\PC DETECTIVE X) and runs as a standard user
+     (asInvoker).
+   - You do NOT need Administrator privileges to install or use PC DETECTIVE X
+     unless you explicitly opt in to the optional PawnIO driver below.
+
+2. OPTIONAL NATIVE CPU TEMPERATURE DRIVER (PAWNIO v2.2.0) — OFF BY DEFAULT
+   - Installing PawnIO v2.2.0 is 100% OPTIONAL and UNCHECKED by default.
+   - Without PawnIO: all core features work normally (DX12 UI, GPU, RAM,
+     Storage, Network, Event Logs, Blackbox, Game Performance sessions, and
+     optional read-only HWiNFO64 Shared Memory CPU temperature).
+   - HONEST DISCLOSURE: Reading native Intel CPU Package temperature directly
+     WITHOUT HWiNFO64 is NOT driver-free. It requires the third-party
+     Microsoft-WHQL-signed PawnIO v2.2.0 kernel driver alongside our isolated
+     read-only helper (pcdx-sensor-helper.exe, on-demand via normal UAC, with
+     zero permanent SYSTEM service and zero ACL weakening).
+
+3. ANTI-CHEAT COMPATIBILITY LIMITATIONS
+   - PC DETECTIVE X does NOT guarantee compatibility with every anti-cheat
+     system.
+   - Our read-only helper automatically closes PawnIO and exits whenever an
+     active game or anti-cheat is detected. However, strict kernel anti-cheats
+     (such as Riot Vanguard, FACEIT Anti-Cheat, or future EAC/BattlEye/Ricochet
+     policy updates) may still inspect or object to an installed third-party
+     kernel driver even when our helper is stopped.
+   - If you play games protected by strict kernel anti-cheat: leave the
+     optional PawnIO checkbox UNCHECKED, or remove PawnIO completely before
+     gaming using the bundled rollback script:
+       scripts\uninstall_pawnio_rollback.ps1 -PurgeResidualDriverStore
+
+4. SAFE UPGRADE & USER DATA PRESERVATION
+   - This installer will NEVER forcibly terminate PC DETECTIVE X while you have
+     an active recording or unsaved analysis session. If PC DETECTIVE X is
+     running, please save your work and close it normally before continuing.
+   - Uninstalling removes only application files and preserves your telemetry
+     database in %LOCALAPPDATA%\PCDetectiveX.
