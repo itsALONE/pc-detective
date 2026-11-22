@@ -899,7 +899,7 @@ impl NativeHelperSession {
         opcode: HelperOpcode,
     ) -> Result<HelperThermalSnapshot, NativeHelperError> {
         use windows::core::PCWSTR;
-        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY};
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
             FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
@@ -924,22 +924,37 @@ impl NativeHelperSession {
             .chain(std::iter::once(0))
             .collect();
 
-        // Non-blocking short wait so the collector thread never stalls UI telemetry.
-        let _ = unsafe { WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 150) };
-
+        // Bounded retry on ERROR_PIPE_BUSY so back-to-back single-instance pipe transactions
+        // (e.g. poll immediately followed by Shutdown) never race the server's Disconnect/Connect cycle.
         let flags = FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(wide_pipe.as_ptr()),
-                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                flags,
-                None,
-            )
-        }
-        .map_err(|e| NativeHelperError::IpcFailed(format!("Pipe open failed: {e}")))?;
+        let open_deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let handle = loop {
+            let _ = unsafe { WaitNamedPipeW(PCWSTR(wide_pipe.as_ptr()), 50) };
+            match unsafe {
+                CreateFileW(
+                    PCWSTR(wide_pipe.as_ptr()),
+                    (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    flags,
+                    None,
+                )
+            } {
+                Ok(h) => break h,
+                Err(e)
+                    if (e.code().0 as u32) == (0x8007_0000 | ERROR_PIPE_BUSY.0)
+                        && std::time::Instant::now() < open_deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(NativeHelperError::IpcFailed(format!(
+                        "Pipe open failed: {e}"
+                    )));
+                }
+            }
+        };
 
         // Mutual Peer Authentication: verify the pipe server's kernel PID matches our exact launched
         // elevated helper BEFORE transmitting the 128-bit session token (defeats UAC-window pipe squatting).
@@ -1171,7 +1186,9 @@ impl HardenedHelperPipeServer {
     where
         F: FnOnce(HelperRequest) -> HelperThermalSnapshot,
     {
-        use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0};
+        use windows::Win32::Foundation::{
+            ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, WAIT_OBJECT_0,
+        };
         use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
         use windows::Win32::System::Pipes::{
             ConnectNamedPipe, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -1196,22 +1213,39 @@ impl HardenedHelperPipeServer {
                 let code = e.code().0 as u32;
                 if code == (0x8007_0000 | ERROR_PIPE_CONNECTED.0) {
                     true
+                } else if code == (0x8007_0000 | ERROR_NO_DATA.0) {
+                    // A client opened and closed the pipe before ConnectNamedPipe ran; reset pipe cleanly.
+                    let _ = unsafe { DisconnectNamedPipe(self.pipe_handle) };
+                    return Ok(false);
                 } else if code == (0x8007_0000 | ERROR_IO_PENDING.0) {
                     let handles = [self.connect_event, self.parent_handle];
                     let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
                     if wait == WAIT_OBJECT_0 {
                         let mut dummy = 0u32;
                         unsafe {
-                            GetOverlappedResult(self.pipe_handle, &ov, &mut dummy, false).is_ok()
+                            GetOverlappedResult(self.pipe_handle, &ov, &mut dummy, true).is_ok()
                         }
                     } else if wait == windows::Win32::Foundation::WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                         let _ = unsafe { CancelIoEx(self.pipe_handle, Some(&ov)) };
+                        let mut dummy = 0u32;
+                        let _ =
+                            unsafe { GetOverlappedResult(self.pipe_handle, &ov, &mut dummy, true) };
                         return Err("PARENT_EXITED".into());
                     } else {
                         let _ = unsafe { CancelIoEx(self.pipe_handle, Some(&ov)) };
-                        return Ok(false);
+                        let mut dummy = 0u32;
+                        // Synchronize kernel completion before `ov` leaves the stack; if a client connected
+                        // during the cancel race, proceed to handle or disconnect cleanly.
+                        if unsafe {
+                            GetOverlappedResult(self.pipe_handle, &ov, &mut dummy, true).is_ok()
+                        } {
+                            true
+                        } else {
+                            return Ok(false);
+                        }
                     }
                 } else {
+                    let _ = unsafe { DisconnectNamedPipe(self.pipe_handle) };
                     return Err(format!("ConnectNamedPipe failed: {e}"));
                 }
             }
@@ -1261,11 +1295,13 @@ impl HardenedHelperPipeServer {
                 let wait = unsafe { WaitForMultipleObjects(&handles, false, 500) };
                 if wait == WAIT_OBJECT_0 {
                     unsafe {
-                        GetOverlappedResult(self.pipe_handle, &ov_rd, &mut bytes_read, false)
-                            .is_ok()
+                        GetOverlappedResult(self.pipe_handle, &ov_rd, &mut bytes_read, true).is_ok()
                     }
                 } else {
                     let _ = unsafe { CancelIoEx(self.pipe_handle, Some(&ov_rd)) };
+                    let _ = unsafe {
+                        GetOverlappedResult(self.pipe_handle, &ov_rd, &mut bytes_read, true)
+                    };
                     false
                 }
             }
@@ -1314,10 +1350,13 @@ impl HardenedHelperPipeServer {
                     let handles = [self.connect_event, self.parent_handle];
                     if unsafe { WaitForMultipleObjects(&handles, false, 500) } == WAIT_OBJECT_0 {
                         let _ = unsafe {
-                            GetOverlappedResult(self.pipe_handle, &ov_wr, &mut written, false)
+                            GetOverlappedResult(self.pipe_handle, &ov_wr, &mut written, true)
                         };
                     } else {
                         let _ = unsafe { CancelIoEx(self.pipe_handle, Some(&ov_wr)) };
+                        let _ = unsafe {
+                            GetOverlappedResult(self.pipe_handle, &ov_wr, &mut written, true)
+                        };
                     }
                 }
             }
