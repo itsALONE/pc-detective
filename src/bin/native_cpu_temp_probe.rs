@@ -12,7 +12,8 @@
 //!   when HWiNFO64 is running, and verifies continued standalone readings when HWiNFO64 is fully closed.
 
 use pc_detective_x::windows::hwinfo_shm::{
-    detect_installed_hwinfo, poll_hwinfo_cpu_package_temp, HwinfoProviderState,
+    detect_installed_hwinfo, poll_hwinfo_cpu_package_temp, read_hwinfo_sm2_poll_time_fast,
+    HwinfoProviderState,
 };
 use pc_detective_x::windows::is_process_elevated;
 #[cfg(target_os = "windows")]
@@ -260,23 +261,30 @@ fn main() {
                 let start_wait = Instant::now();
                 let baseline_pt = last_hw_poll_time
                     .or_else(|| hw.status.reading.as_ref().map(|r| r.poll_time_unix_secs));
+                // Ultra-lightweight 44-byte header-only check every 10ms (zero sensor parsing during wait)
+                // to avoid inducing single-core turbo wakeups before the native MSR read.
                 while start_wait.elapsed() < Duration::from_millis(4_500) {
-                    let cur = poll_hwinfo_cpu_package_temp(
-                        true,
-                        false,
-                        &hwinfo_install,
-                        chrono::Utc::now().timestamp_millis(),
-                    );
-                    if let Some(ref r) = cur.status.reading {
-                        if baseline_pt.is_none_or(|b| r.poll_time_unix_secs > b) {
-                            hw = cur;
+                    match read_hwinfo_sm2_poll_time_fast() {
+                        Some(pt) if baseline_pt.is_none_or(|b| pt > b) => {
+                            hw = poll_hwinfo_cpu_package_temp(
+                                true,
+                                false,
+                                &hwinfo_install,
+                                chrono::Utc::now().timestamp_millis(),
+                            );
                             break;
                         }
-                    } else {
-                        hw = cur;
-                        break;
+                        None => {
+                            hw = poll_hwinfo_cpu_package_temp(
+                                true,
+                                false,
+                                &hwinfo_install,
+                                chrono::Utc::now().timestamp_millis(),
+                            );
+                            break;
+                        }
+                        Some(_) => std::thread::sleep(Duration::from_millis(10)),
                     }
-                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
 
@@ -363,8 +371,27 @@ fn main() {
                 summary.max_read_latency_us
             );
             if let (Some(avg_d), Some(max_d)) = (summary.avg_abs_delta_c, summary.max_abs_delta_c) {
+                let mut abs_deltas: Vec<f32> = recorded
+                    .iter()
+                    .filter_map(|s| s.hwinfo_temp_c.map(|h| (s.native_temp_c - h).abs()))
+                    .collect();
+                abs_deltas.sort_by(|a, b| a.total_cmp(b));
+                let median_d = if abs_deltas.is_empty() {
+                    0.0
+                } else {
+                    abs_deltas[abs_deltas.len() / 2]
+                };
+                let signed_sum: f32 = recorded
+                    .iter()
+                    .filter_map(|s| s.hwinfo_temp_c.map(|h| s.native_temp_c - h))
+                    .sum();
+                let mean_bias = if summary.paired_samples > 0 {
+                    signed_sum / summary.paired_samples as f32
+                } else {
+                    0.0
+                };
                 println!(
-                    "HWINFO PARITY : avg |Δ|={avg_d:.2}°C | max |Δ|={max_d:.2}°C | verdict={}",
+                    "HWINFO PARITY : avg |Δ|={avg_d:.2}°C | median |Δ|={median_d:.2}°C | max |Δ|={max_d:.2}°C | mean bias={mean_bias:+.2}°C | verdict={}",
                     if summary.parity_passed {
                         "PASS"
                     } else {

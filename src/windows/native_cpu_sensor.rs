@@ -1462,8 +1462,22 @@ impl NativeCpuTempProvider {
                             },
                         };
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        let exit_code = sess.helper_exit_code();
                         self.stop_helper();
+                        self.last_helper_notice = Some(match exit_code {
+                            Some(4) => "Helper stopped because a game or anti-cheat became active."
+                                .to_string(),
+                            Some(5) => "Helper was not elevated via Administrator UAC.".to_string(),
+                            Some(6) => "Helper rejected PawnIO.sys / PawnIOLib.dll / IntelMSR.bin integrity or driver state."
+                                .to_string(),
+                            Some(7) => "Helper failed to bind secure IPC pipe or open PawnIO."
+                                .to_string(),
+                            Some(code) if code != 0 => {
+                                format!("Helper exited unexpectedly with code {code}.")
+                            }
+                            _ => format!("Helper session disconnected ({err:?})."),
+                        });
                     }
                 }
             }

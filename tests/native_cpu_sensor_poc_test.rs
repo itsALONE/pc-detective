@@ -1052,3 +1052,59 @@ fn native_helper_live_windows_named_pipe_loopback_auth_and_shutdown() {
     good_client.request_shutdown();
     srv_thread.join().expect("server thread exited cleanly");
 }
+
+#[test]
+fn release_prep_manifest_installer_and_anticheat_disclosure_invariants() {
+    // 1. Embedded Windows manifest MUST explicitly enforce standard-user asInvoker (never requireAdministrator)
+    let manifest = std::fs::read_to_string("assets/app.manifest")
+        .expect("read assets/app.manifest for least-privilege audit");
+    assert!(
+        manifest.contains(r#"level="asInvoker""#),
+        "assets/app.manifest must declare level=\"asInvoker\""
+    );
+    assert!(
+        manifest.contains(r#"uiAccess="false""#),
+        "assets/app.manifest must declare uiAccess=\"false\""
+    );
+    assert!(
+        !manifest.contains("requireAdministrator") && !manifest.contains("highestAvailable"),
+        "assets/app.manifest must NEVER request Administrator elevation"
+    );
+    assert!(
+        manifest.contains("{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"),
+        "assets/app.manifest must declare Windows 10/11 compatibility GUID"
+    );
+
+    // 2. build.rs embeds the manifest into executables on Windows MSVC
+    let build_rs = std::fs::read_to_string("build.rs").expect("read build.rs");
+    assert!(build_rs.contains("/MANIFEST:EMBED"));
+    assert!(build_rs.contains("app.manifest"));
+
+    // 3. Anti-cheat & driver transparency disclosure MUST be honest (never claim driver-free or universal AC compatibility)
+    let doc = std::fs::read_to_string("docs/NATIVE_CPU_SENSOR_AND_ANTICHEAT.md")
+        .expect("read docs/NATIVE_CPU_SENSOR_AND_ANTICHEAT.md");
+    assert!(doc.contains("NOT driver-free"));
+    assert!(doc.contains("does NOT claim compatibility with every anti-cheat"));
+    assert!(doc.contains("لا نضمن التوافق مع كل أنظمة مضادات الغش"));
+    assert!(doc.contains("لا يُعد المنتج خالياً من تعريفات النواة"));
+    assert!(doc.contains("1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"));
+    assert!(doc.contains("30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12"));
+
+    // 4. Inno Setup template and PowerShell installer keep main app standard-user and PawnIO strictly opt-in
+    let iss = std::fs::read_to_string("installer/PCDetectiveX.iss")
+        .expect("read installer/PCDetectiveX.iss");
+    assert!(iss.contains("PrivilegesRequired=lowest"));
+    assert!(iss.contains("Flags: unchecked"));
+    assert!(!iss.contains("PrivilegesRequired=admin"));
+
+    let ps_inst = std::fs::read_to_string("installer/Install_PC_Detective_X.ps1")
+        .expect("read installer/Install_PC_Detective_X.ps1");
+    assert!(ps_inst.contains("SkipDriverInstall"));
+    assert!(ps_inst.contains("SimulatePostCopyFailure"));
+    assert!(ps_inst.contains("level=\"asInvoker\""));
+
+    let ps_uninst = std::fs::read_to_string("installer/Uninstall_PC_Detective_X.ps1")
+        .expect("read installer/Uninstall_PC_Detective_X.ps1");
+    assert!(ps_uninst.contains("RemovePawnIO"));
+    assert!(ps_uninst.contains("RemoveUserData"));
+}

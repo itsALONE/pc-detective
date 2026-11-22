@@ -9418,6 +9418,33 @@ impl PcDetectiveApp {
                         )
                     }
                     NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.detail.contains("integrity") =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Isolated helper refused to start because PawnIO.sys, PawnIOLib.dll, or IntelMSR.bin failed SHA-256 / path verification. Reinstall official PawnIO v2.2.0 or verify bundle hashes.",
+                            "رفض المساعد المعزول التشغيل لأن PawnIO.sys أو PawnIOLib.dll أو IntelMSR.bin فشل في التحقق من SHA-256 أو المسار الموثوق. أعد تثبيت PawnIO v2.2.0 الرسمي أو تحقّق من سلامة الحزمة.",
+                        )
+                    }
+                    NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.detail.contains("pipe or open PawnIO") =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Isolated helper could not open PawnIO or bind its secure local pipe. Click Recheck Native Sensor after verifying PawnIO service is running.",
+                            "تعذّر على المساعد المعزول فتح تعريف PawnIO أو إنشاء القناة المحلية الموثّقة. تحقّق من تشغيل خدمة PawnIO ثم اضغط «إعادة فحص المستشعر الأصلي».",
+                        )
+                    }
+                    NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.detail.contains("game or anti-cheat") =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Isolated helper stopped automatically because an active game or anti-cheat was detected.",
+                            "توقف المساعد المعزول تلقائياً بسبب اكتشاف لعبة أو مضاد غش نشط.",
+                        )
+                    }
+                    NativeCpuSensorState::AdminPrivilegeRequired
                         if self.native_cpu_status.helper_exe_available =>
                     {
                         tr_logical(

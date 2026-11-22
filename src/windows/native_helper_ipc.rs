@@ -893,6 +893,19 @@ impl NativeHelperSession {
         }
     }
 
+    /// Returns the helper process exit code if it has already terminated (`None` if still running).
+    pub fn helper_exit_code(&self) -> Option<u32> {
+        use windows::Win32::Foundation::STILL_ACTIVE;
+        use windows::Win32::System::Threading::GetExitCodeProcess;
+        let h = self.helper_process_handle?;
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(h, &mut code).is_ok() } && code != STILL_ACTIVE.0 as u32 {
+            Some(code)
+        } else {
+            None
+        }
+    }
+
     /// Sends one authenticated fixed 32-byte request over the Named Pipe and decodes the 64-byte response.
     fn transact(
         &mut self,

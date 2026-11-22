@@ -945,6 +945,54 @@ fn read_raw_hwinfo_sm2_bytes() -> Option<Vec<u8>> {
     None
 }
 
+/// Ultra-lightweight 44-byte header-only poll of `HWiNFO_SENS_SM2.poll_time` (read-only).
+/// Avoids copying/parsing hundreds of sensors during `--sync-hwinfo` edge-wait ticks so the probe
+/// does not induce single-core turbo wakeups while waiting for HWiNFO64's next sweep.
+#[cfg(target_os = "windows")]
+pub fn read_hwinfo_sm2_poll_time_fast() -> Option<i64> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Memory::{
+        MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    };
+
+    let mapping_handle = ["Global\\HWiNFO_SENS_SM2", "Local\\HWiNFO_SENS_SM2"]
+        .iter()
+        .find_map(|name| {
+            let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(w.as_ptr())) }.ok()
+        })?;
+
+    let hdr_view =
+        unsafe { MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, HWINFO_HEADER_MIN_LEN) };
+    let poll_time = if !hdr_view.Value.is_null() {
+        let mut hdr_bytes = [0u8; HWINFO_HEADER_MIN_LEN];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                hdr_view.Value as *const u8,
+                hdr_bytes.as_mut_ptr(),
+                HWINFO_HEADER_MIN_LEN,
+            );
+            let _ = UnmapViewOfFile(hdr_view);
+        }
+        parse_header(&hdr_bytes)
+            .ok()
+            .filter(|h| h.signature == HWINFO_SM2_SIGNATURE && h.poll_time > 0)
+            .map(|h| h.poll_time)
+    } else {
+        None
+    };
+    unsafe {
+        let _ = CloseHandle(mapping_handle);
+    }
+    poll_time
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn read_hwinfo_sm2_poll_time_fast() -> Option<i64> {
+    None
+}
+
 /// Polls HWiNFO64 Shared Memory (`FILE_MAP_READ` only) and returns both a `SourcedMetric<f32>`
 /// ready for `TelemetryFrame.cpu_temp_c` and a rich `HwinfoStatusSnapshot` for UI/Settings.
 pub fn poll_hwinfo_cpu_package_temp(
