@@ -199,7 +199,7 @@ $mp  = (Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEn
 if ($dg) {
     Write-Host "Host Security Check: VBS=$($dg.VirtualizationBasedSecurityStatus) | HVCI_Services=$(@($dg.SecurityServicesRunning) -join ',') | SecureBoot=$sb | VulnDrvBlocklist=$vdb | DefenderRTP=$mp"
 }
-$v6158Exe = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_V6158\pc-detective-x.exe"
+$v6158Exe = Join-Path (Split-Path -Parent $PSScriptRoot) "dist\PCDetectiveX_V6158\pc-detective-x.exe"
 if (Test-Path -LiteralPath $v6158Exe) {
     $h = (Get-FileHash -LiteralPath $v6158Exe -Algorithm SHA256).Hash
     Write-Host "V6.15.8 Stable EXE : $h (Expected: EFDE919A6ACAB89F42B01F44855903F827C3A1936539CE8F2258CD4DA338A4A6)"

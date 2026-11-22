@@ -39,7 +39,7 @@ $doRemovePawnIo = $RemovePawnIO.IsPresent
 if (-not $Unattended) {
     Add-Type -AssemblyName System.Windows.Forms
     $ans = [System.Windows.Forms.MessageBox]::Show(
-        "Uninstall PC DETECTIVE X from:`r`n$InstallDir`r`n`r`nYour telemetry data in %LOCALAPPDATA%\PCDetectiveX will be preserved.",
+        "Uninstall PC DETECTIVE X from:`r`n$InstallDir`r`n`r`nYour telemetry data in %LOCALAPPDATA%\PCDetectiveX will be preserved.`r`nسيتم الحفاظ على بياناتك في %LOCALAPPDATA%\PCDetectiveX بأمان.",
         "Uninstall PC DETECTIVE X / إزالة PC DETECTIVE X",
         [System.Windows.Forms.MessageBoxButtons]::YesNo,
         [System.Windows.Forms.MessageBoxIcon]::Question
@@ -137,3 +137,18 @@ if ($RemoveUserData) {
 }
 
 Write-Host "=== PC DETECTIVE X UNINSTALLATION COMPLETE ==="
+
+if (-not $Unattended) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $dataNote = if ($RemoveUserData) {
+        "User telemetry data was removed as requested.`r`nتم حذف بيانات القياس حسب طلبك."
+    } else {
+        "Your telemetry data in %LOCALAPPDATA%\PCDetectiveX was preserved safely.`r`nتم الحفاظ على بياناتك في %LOCALAPPDATA%\PCDetectiveX بأمان."
+    }
+    [System.Windows.Forms.MessageBox]::Show(
+        "PC DETECTIVE X has been completely uninstalled.`r`nتمت إزالة PC DETECTIVE X بالكامل.`r`n`r`n$dataNote",
+        "Uninstall Complete / اكتملت الإزالة",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Information
+    ) | Out-Null
+}

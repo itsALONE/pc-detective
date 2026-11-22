@@ -20,12 +20,15 @@ param(
     [string]$InstallDir = "",
     [ValidateSet("Install", "Upgrade")]
     [string]$Mode = "Install",
+    [ValidateSet("auto", "en", "ar")]
+    [string]$Language = "auto",
     [switch]$Unattended,
     [switch]$InstallOptionalPawnIO,
     [switch]$SkipDriverInstall,
     [switch]$CreateDesktopShortcut,
     [switch]$NoShortcuts,
     [switch]$NoRegistry,
+    [switch]$NoCompletionDialog,
     [switch]$SimulatePostCopyFailure
 )
 
@@ -105,48 +108,57 @@ function Test-BundleSourceIntegrity {
 function Show-InteractiveWizard {
     param(
         [string]$DefaultInstallDir,
-        [bool]$HasOptionalPawnIoSetup
+        [bool]$HasOptionalPawnIoSetup,
+        [string]$InitialLang = "auto"
     )
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     [System.Windows.Forms.Application]::EnableVisualStyles()
 
+    $uiLang = $InitialLang
+    if ($uiLang -eq "auto") {
+        $culture = [System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName
+        $uiLang = if ($culture -eq "ar") { "ar" } else { "en" }
+    }
+
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = "PC DETECTIVE X Setup / مثبت PC DETECTIVE X"
-    $form.Size = New-Object System.Drawing.Size(640, 490)
+    $form.Size = New-Object System.Drawing.Size(680, 585)
     $form.StartPosition = "CenterScreen"
     $form.FormBorderStyle = "FixedDialog"
     $form.MaximizeBox = $false
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+
+    $btnLang = New-Object System.Windows.Forms.Button
+    $btnLang.Location = New-Object System.Drawing.Point(552, 12)
+    $btnLang.Size = New-Object System.Drawing.Size(100, 28)
+    $form.Controls.Add($btnLang)
 
     $lblTitle = New-Object System.Windows.Forms.Label
-    $lblTitle.Text = "PC DETECTIVE X — Standard-User Installation / التثبيت الآمن كمستخدم قياسي"
-    $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold)
-    $lblTitle.Location = New-Object System.Drawing.Point(18, 15)
-    $lblTitle.Size = New-Object System.Drawing.Size(590, 28)
+    $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.Location = New-Object System.Drawing.Point(18, 14)
+    $lblTitle.Size = New-Object System.Drawing.Size(520, 28)
     $form.Controls.Add($lblTitle)
 
     $lblSub = New-Object System.Windows.Forms.Label
-    $lblSub.Text = "Main app installs per-user and NEVER requires Administrator privileges.`r`nالتطبيق الرئيسي يُثبّت لحسابك الحالي ولا يتطلب صلاحيات المسؤول أبداً."
-    $lblSub.Location = New-Object System.Drawing.Point(18, 46)
-    $lblSub.Size = New-Object System.Drawing.Size(590, 38)
+    $lblSub.Location = New-Object System.Drawing.Point(18, 48)
+    $lblSub.Size = New-Object System.Drawing.Size(634, 40)
     $form.Controls.Add($lblSub)
 
     $lblDir = New-Object System.Windows.Forms.Label
-    $lblDir.Text = "Install Folder / مجلد التثبيت:"
-    $lblDir.Location = New-Object System.Drawing.Point(18, 92)
-    $lblDir.Size = New-Object System.Drawing.Size(590, 20)
+    $lblDir.Location = New-Object System.Drawing.Point(18, 96)
+    $lblDir.Size = New-Object System.Drawing.Size(634, 22)
     $form.Controls.Add($lblDir)
 
     $txtDir = New-Object System.Windows.Forms.TextBox
     $txtDir.Text = $DefaultInstallDir
-    $txtDir.Location = New-Object System.Drawing.Point(18, 114)
-    $txtDir.Size = New-Object System.Drawing.Size(505, 24)
+    $txtDir.RightToLeft = [System.Windows.Forms.RightToLeft]::No
+    $txtDir.Location = New-Object System.Drawing.Point(18, 120)
+    $txtDir.Size = New-Object System.Drawing.Size(534, 25)
     $form.Controls.Add($txtDir)
 
     $btnBrowse = New-Object System.Windows.Forms.Button
-    $btnBrowse.Text = "Browse..."
-    $btnBrowse.Location = New-Object System.Drawing.Point(530, 112)
-    $btnBrowse.Size = New-Object System.Drawing.Size(78, 26)
+    $btnBrowse.Location = New-Object System.Drawing.Point(560, 118)
+    $btnBrowse.Size = New-Object System.Drawing.Size(92, 28)
     $btnBrowse.Add_Click({
         $fbd = New-Object System.Windows.Forms.FolderBrowserDialog
         $fbd.SelectedPath = $txtDir.Text
@@ -157,56 +169,152 @@ function Show-InteractiveWizard {
     $form.Controls.Add($btnBrowse)
 
     $chkDesktop = New-Object System.Windows.Forms.CheckBox
-    $chkDesktop.Text = "Create Desktop Shortcut (Standard User) / إنشاء اختصار على سطح المكتب"
     $chkDesktop.Checked = $true
-    $chkDesktop.Location = New-Object System.Drawing.Point(18, 148)
-    $chkDesktop.Size = New-Object System.Drawing.Size(590, 24)
+    $chkDesktop.Location = New-Object System.Drawing.Point(18, 156)
+    $chkDesktop.Size = New-Object System.Drawing.Size(634, 26)
     $form.Controls.Add($chkDesktop)
 
     $grpDriver = New-Object System.Windows.Forms.GroupBox
-    $grpDriver.Text = "Optional Native Intel CPU Temperature Driver (PawnIO v2.2.0) / تعريف الحرارة الاختياري"
-    $grpDriver.Location = New-Object System.Drawing.Point(18, 182)
-    $grpDriver.Size = New-Object System.Drawing.Size(590, 206)
+    $grpDriver.Location = New-Object System.Drawing.Point(18, 192)
+    $grpDriver.Size = New-Object System.Drawing.Size(634, 286)
     $form.Controls.Add($grpDriver)
 
     $chkPawnIo = New-Object System.Windows.Forms.CheckBox
-    $chkPawnIo.Text = "OPTIONAL: Install signed PawnIO v2.2.0 driver (Requires separate UAC consent)"
     $chkPawnIo.Checked = $false
     $chkPawnIo.Enabled = $HasOptionalPawnIoSetup
-    $chkPawnIo.Location = New-Object System.Drawing.Point(12, 24)
-    $chkPawnIo.Size = New-Object System.Drawing.Size(565, 24)
+    $chkPawnIo.Location = New-Object System.Drawing.Point(14, 24)
+    $chkPawnIo.Size = New-Object System.Drawing.Size(606, 26)
     $grpDriver.Controls.Add($chkPawnIo)
 
     $txtNotice = New-Object System.Windows.Forms.TextBox
     $txtNotice.Multiline = $true
     $txtNotice.ReadOnly = $true
     $txtNotice.ScrollBars = "Vertical"
-    $txtNotice.Location = New-Object System.Drawing.Point(12, 54)
-    $txtNotice.Size = New-Object System.Drawing.Size(564, 140)
-    $txtNotice.Text = @(
-        "IMPORTANT DISCLOSURE / إفصاح أمني ومضادات الغش:",
-        "- PawnIO v2.2.0 is OPTIONAL. Leave unchecked if you want zero kernel drivers installed.",
-        "- When enabled, native Intel DTS temperature uses Microsoft-WHQL-signed PawnIO.sys via our isolated read-only helper (pcdx-sensor-helper.exe) with zero permanent SYSTEM service.",
-        "- ANTI-CHEAT NOTICE: Our helper automatically closes PawnIO and exits when a game or anti-cheat is detected. However, we DO NOT guarantee compatibility with every kernel anti-cheat (e.g. Riot Vanguard, FACEIT AC, or future EAC/BattlEye/Ricochet policies). Close all games before installing, and use Uninstall_PC_Detective_X.ps1 -RemovePawnIO anytime to remove PawnIO completely.",
-        "- تنبيه عربي: تثبيت PawnIO اختياري تماماً؛ ولا نضمن توافقه مع جميع أنظمة مضادات الغش على مستوى النواة. يمكنك إزالته بالكامل في أي وقت."
-    ) -join "`r`n"
+    $txtNotice.BackColor = [System.Drawing.SystemColors]::Window
+    $txtNotice.Location = New-Object System.Drawing.Point(14, 56)
+    $txtNotice.Size = New-Object System.Drawing.Size(606, 214)
     $grpDriver.Controls.Add($txtNotice)
 
     $btnInstall = New-Object System.Windows.Forms.Button
-    $btnInstall.Text = "Install / تثبيت"
-    $btnInstall.Location = New-Object System.Drawing.Point(416, 404)
-    $btnInstall.Size = New-Object System.Drawing.Size(96, 30)
+    $btnInstall.Location = New-Object System.Drawing.Point(440, 494)
+    $btnInstall.Size = New-Object System.Drawing.Size(108, 32)
     $btnInstall.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $form.AcceptButton = $btnInstall
     $form.Controls.Add($btnInstall)
 
     $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = "Cancel / إلغاء"
-    $btnCancel.Location = New-Object System.Drawing.Point(518, 404)
-    $btnCancel.Size = New-Object System.Drawing.Size(90, 30)
+    $btnCancel.Location = New-Object System.Drawing.Point(556, 494)
+    $btnCancel.Size = New-Object System.Drawing.Size(96, 32)
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $form.CancelButton = $btnCancel
     $form.Controls.Add($btnCancel)
+
+    $ui = [pscustomobject]@{
+        Lang       = $uiLang
+        Form       = $form
+        BtnLang    = $btnLang
+        LblTitle   = $lblTitle
+        LblSub     = $lblSub
+        LblDir     = $lblDir
+        TxtDir     = $txtDir
+        BtnBrowse  = $btnBrowse
+        ChkDesktop = $chkDesktop
+        GrpDriver  = $grpDriver
+        ChkPawnIo  = $chkPawnIo
+        TxtNotice  = $txtNotice
+        BtnInstall = $btnInstall
+        BtnCancel  = $btnCancel
+    }
+    $applyLocale = {
+        param($ctx)
+        $isAr = ($ctx.Lang -eq "ar")
+        # IMPORTANT: Never toggle $ctx.Form.RightToLeft while ShowDialog() is running —
+        # WinForms Form.RecreateHandle() terminates the modal dialog loop with DialogResult.Cancel!
+        # Setting RightToLeft on child controls preserves ShowDialog() AND gives native Arabic BiDi ordering.
+        $rtlVal = if ($isAr) { [System.Windows.Forms.RightToLeft]::Yes } else { [System.Windows.Forms.RightToLeft]::No }
+        foreach ($c in @($ctx.LblTitle, $ctx.LblSub, $ctx.LblDir, $ctx.BtnBrowse, $ctx.ChkDesktop, $ctx.GrpDriver, $ctx.ChkPawnIo, $ctx.TxtNotice, $ctx.BtnInstall, $ctx.BtnCancel)) {
+            $c.RightToLeft = $rtlVal
+        }
+        $ctx.TxtDir.RightToLeft = [System.Windows.Forms.RightToLeft]::No
+
+        if ($isAr) {
+            $ctx.Form.Text              = "مثبّت PC DETECTIVE X v6.16.0 RC1"
+            $ctx.BtnLang.Text           = "English"
+            $ctx.BtnLang.Location       = New-Object System.Drawing.Point(18, 12)
+            $ctx.LblTitle.Text          = "تثبيت PC DETECTIVE X — وضع المستخدم القياسي"
+            $ctx.LblTitle.Location      = New-Object System.Drawing.Point(132, 14)
+            $ctx.LblTitle.TextAlign     = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.LblSub.Text            = "يُثبّت التطبيق الرئيسي لحسابك الحالي دون الحاجة لصلاحيات المسؤول (UAC) ودون تعديل إعدادات أمان ويندوز."
+            $ctx.LblSub.TextAlign       = [System.Drawing.ContentAlignment]::TopLeft
+            $ctx.LblDir.Text            = "مجلد التثبيت:"
+            $ctx.LblDir.TextAlign       = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.BtnBrowse.Text         = "استعراض..."
+            $ctx.BtnBrowse.Location     = New-Object System.Drawing.Point(18, 118)
+            $ctx.TxtDir.Location        = New-Object System.Drawing.Point(118, 120)
+            $ctx.ChkDesktop.Text        = "إنشاء اختصار على سطح المكتب (كمستخدم قياسي)"
+            $ctx.ChkDesktop.CheckAlign  = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.ChkDesktop.TextAlign   = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.GrpDriver.Text         = "تعريف حرارة المعالج الاختياري (PawnIO v2.2.0 الموقّع)"
+            $ctx.ChkPawnIo.Text         = "اختياري: تثبيت تعريف PawnIO v2.2.0 الموقّع (غير مفعّل افتراضياً — يتطلب موافقة UAC منفصلة)"
+            $ctx.ChkPawnIo.CheckAlign   = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.ChkPawnIo.TextAlign    = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.TxtNotice.TextAlign    = [System.Windows.Forms.HorizontalAlignment]::Left
+            $ctx.TxtNotice.Text         = @(
+                "إفصاح أمني وتوافق مضادات الغش:",
+                "• تثبيت PawnIO v2.2.0 اختياري تماماً. اترك الخيار غير محدد لعدم تثبيت أي تعريف نواة (صفر مطالبات UAC).",
+                "• بدون PawnIO يعمل كامل التطبيق (الرسوميات DX12، الذاكرة، التخزين، الشبكة، الأحداث، الصندوق الأسود، وHWiNFO64 الاختياري).",
+                "• عند تفعيله: يقرأ المساعد المعزول للقراءة فقط (pcdx-sensor-helper.exe) حرارة Intel DTS دون خدمة SYSTEM دائمة ودون إضعاف ACL.",
+                "• تنبيه مضادات الغش: يتوقف المساعد تلقائياً عند تشغيل أي لعبة أو مضاد غش، لكن لا نضمن التوافق مع جميع أنظمة مضادات الغش على مستوى النواة (مثل Riot Vanguard أو FACEIT AC). يمكنك إزالة PawnIO بالكامل في أي وقت عبر Uninstall_PC_Detective_X.ps1 -RemovePawnIO."
+            ) -join "`r`n"
+            $ctx.BtnInstall.Text        = "تثبيت الآن"
+            $ctx.BtnInstall.Location    = New-Object System.Drawing.Point(122, 494)
+            $ctx.BtnCancel.Text         = "إلغاء"
+            $ctx.BtnCancel.Location     = New-Object System.Drawing.Point(18, 494)
+        } else {
+            $ctx.Form.Text              = "PC DETECTIVE X v6.16.0 RC1 Setup"
+            $ctx.BtnLang.Text           = "العربية"
+            $ctx.BtnLang.Location       = New-Object System.Drawing.Point(552, 12)
+            $ctx.LblTitle.Text          = "PC DETECTIVE X — Standard-User Installation"
+            $ctx.LblTitle.Location      = New-Object System.Drawing.Point(18, 14)
+            $ctx.LblTitle.TextAlign     = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.LblSub.Text            = "Main application installs per-user with ZERO Administrator privileges and NEVER modifies Windows security settings."
+            $ctx.LblSub.TextAlign       = [System.Drawing.ContentAlignment]::TopLeft
+            $ctx.LblDir.Text            = "Install Folder:"
+            $ctx.LblDir.TextAlign       = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.BtnBrowse.Text         = "Browse..."
+            $ctx.BtnBrowse.Location     = New-Object System.Drawing.Point(560, 118)
+            $ctx.TxtDir.Location        = New-Object System.Drawing.Point(18, 120)
+            $ctx.ChkDesktop.Text        = "Create Desktop Shortcut (Standard User)"
+            $ctx.ChkDesktop.CheckAlign  = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.ChkDesktop.TextAlign   = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.GrpDriver.Text         = "Optional Native Intel CPU Temperature Driver (Signed PawnIO v2.2.0)"
+            $ctx.ChkPawnIo.Text         = "OPTIONAL: Install signed PawnIO v2.2.0 driver (OFF by default — requires separate UAC)"
+            $ctx.ChkPawnIo.CheckAlign   = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.ChkPawnIo.TextAlign    = [System.Drawing.ContentAlignment]::MiddleLeft
+            $ctx.TxtNotice.RightToLeft  = [System.Windows.Forms.RightToLeft]::No
+            $ctx.TxtNotice.TextAlign    = [System.Windows.Forms.HorizontalAlignment]::Left
+            $ctx.TxtNotice.Text         = @(
+                "IMPORTANT SECURITY & ANTI-CHEAT DISCLOSURE:",
+                "• PawnIO v2.2.0 is 100% OPTIONAL. Leave unchecked to install ZERO kernel drivers (ZERO UAC prompts).",
+                "• Without PawnIO, all core diagnostics (DX12 UI, GPU, RAM, Storage, Network, Event Logs, Blackbox, and optional HWiNFO64) work fully.",
+                "• When enabled, native Intel DTS uses WHQL-signed PawnIO.sys via our isolated read-only helper (pcdx-sensor-helper.exe) with zero permanent SYSTEM service and zero ACL weakening.",
+                "• ANTI-CHEAT NOTICE: The helper automatically closes PawnIO and exits when a game or anti-cheat is detected. However, we DO NOT claim compatibility with every kernel anti-cheat (e.g. Riot Vanguard, FACEIT AC, or future EAC/BattlEye/Ricochet policies). Close all games before installing, and remove anytime via Uninstall_PC_Detective_X.ps1 -RemovePawnIO."
+            ) -join "`r`n"
+            $ctx.BtnInstall.Text        = "Install"
+            $ctx.BtnInstall.Location    = New-Object System.Drawing.Point(440, 494)
+            $ctx.BtnCancel.Text         = "Cancel"
+            $ctx.BtnCancel.Location     = New-Object System.Drawing.Point(556, 494)
+        }
+    }
+
+    $btnLang.Tag = [pscustomobject]@{ Ctx = $ui; Apply = $applyLocale }
+    $btnLang.Add_Click({
+        param($sender, $e)
+        $tag = $sender.Tag
+        $tag.Ctx.Lang = if ($tag.Ctx.Lang -eq "ar") { "en" } else { "ar" }
+        & $tag.Apply $tag.Ctx
+    })
+    & $applyLocale $ui
 
     $res = $form.ShowDialog()
     if ($res -ne [System.Windows.Forms.DialogResult]::OK) {
@@ -215,11 +323,20 @@ function Show-InteractiveWizard {
 
     $wantDriver = $chkPawnIo.Checked
     if ($wantDriver) {
+        $confirmMsg = if ($ui.Lang -eq "ar") {
+            "لقد اخترت تثبيت تعريف النواة الموقّع من طرف ثالث PawnIO v2.2.0.`r`nسيعرض ويندوز نافذة UAC طبيعية لملف PawnIO_setup.exe.`r`nتأكد من إغلاق جميع الألعاب ومضادات الغش قبل المتابعة.`r`n`r`nهل تريد المتابعة بتثبيت PawnIO v2.2.0 الاختياري؟"
+        } else {
+            "You opted in to install the third-party Microsoft-WHQL-signed PawnIO v2.2.0 kernel driver.`r`nWindows will display a normal UAC prompt for PawnIO_setup.exe.`r`nEnsure all games and anti-cheat software are closed before continuing.`r`n`r`nProceed with optional PawnIO v2.2.0 installation?"
+        }
+        $confirmTitle = if ($ui.Lang -eq "ar") { "تأكيد تثبيت التعريف الاختياري" } else { "Explicit Driver Consent" }
+        $mbOpts = if ($ui.Lang -eq "ar") { [System.Windows.Forms.MessageBoxOptions]::RtlReading -bor [System.Windows.Forms.MessageBoxOptions]::RightAlign } else { [System.Windows.Forms.MessageBoxOptions]0 }
         $confirm = [System.Windows.Forms.MessageBox]::Show(
-            "You opted in to install the third-party Microsoft-WHQL-signed PawnIO v2.2.0 kernel driver.`r`nWindows will display a normal UAC prompt for PawnIO_setup.exe.`r`nEnsure all games and anti-cheat software are closed before continuing.`r`n`r`nProceed with optional PawnIO v2.2.0 installation?",
-            "Explicit Driver Consent / تأكيد تثبيت التعريف الاختياري",
+            $confirmMsg,
+            $confirmTitle,
             [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Warning
+            [System.Windows.Forms.MessageBoxIcon]::Warning,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button2,
+            $mbOpts
         )
         if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) {
             $wantDriver = $false
@@ -230,6 +347,7 @@ function Show-InteractiveWizard {
         InstallDir       = $txtDir.Text.Trim()
         DesktopShortcut  = $chkDesktop.Checked
         InstallPawnIO    = $wantDriver
+        Language         = $ui.Lang
     }
 }
 
@@ -263,12 +381,26 @@ function New-StandardShortcut {
         [Parameter(Mandatory = $true)][string]$WorkingDirectory,
         [Parameter(Mandatory = $true)][string]$Description
     )
-    $wsh = New-Object -ComObject WScript.Shell
-    $sc = $wsh.CreateShortcut($ShortcutPath)
-    $sc.TargetPath = $TargetPath
-    $sc.WorkingDirectory = $WorkingDirectory
-    $sc.Description = $Description
-    $sc.Save()
+    # WScript.Shell.CreateShortcut().Save() uses legacy ANSI paths and fails on Unicode folders
+    # (e.g., Arabic OneDrive Desktop 'سطح المكتب'). Save to an ASCII temp file first, then copy via Unicode Win32 API.
+    $tmpLnk = Join-Path ([System.IO.Path]::GetTempPath()) ("pcdx_sc_" + [Guid]::NewGuid().ToString("N") + ".lnk")
+    try {
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($tmpLnk)
+        $sc.TargetPath = $TargetPath
+        $sc.WorkingDirectory = $WorkingDirectory
+        $sc.Description = $Description
+        $sc.Save()
+        $parentDir = Split-Path -Parent $ShortcutPath
+        if ($parentDir -and (-not (Test-Path -LiteralPath $parentDir -PathType Container))) {
+            New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+        }
+        [System.IO.File]::Copy($tmpLnk, $ShortcutPath, $true)
+    } finally {
+        if (Test-Path -LiteralPath $tmpLnk -PathType Leaf) {
+            Remove-Item -LiteralPath $tmpLnk -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 # ==============================================================================
@@ -281,9 +413,10 @@ $hasPawnIoSetup = Test-Path -LiteralPath $optionalPawnIoSetup -PathType Leaf
 
 $doDesktopShortcut = $CreateDesktopShortcut.IsPresent
 $doInstallPawnIo   = $InstallOptionalPawnIO.IsPresent -and (-not $SkipDriverInstall.IsPresent)
+$selectedLang      = if ($Language -eq "auto") { "en" } else { $Language }
 
 if (-not $Unattended) {
-    $choice = Show-InteractiveWizard -DefaultInstallDir $InstallDir -HasOptionalPawnIoSetup $hasPawnIoSetup
+    $choice = Show-InteractiveWizard -DefaultInstallDir $InstallDir -HasOptionalPawnIoSetup $hasPawnIoSetup -InitialLang $Language
     if ($null -eq $choice) {
         Write-Host "Installation cancelled by user. Zero changes performed."
         exit 0
@@ -291,6 +424,7 @@ if (-not $Unattended) {
     $InstallDir        = $choice.InstallDir
     $doDesktopShortcut = $choice.DesktopShortcut
     $doInstallPawnIo   = $choice.InstallPawnIO -and (-not $SkipDriverInstall.IsPresent)
+    $selectedLang      = $choice.Language
 }
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
@@ -422,6 +556,17 @@ try {
         Remove-Item -LiteralPath $backupDir -Recurse -Force
         Write-Host "AUTOMATIC ROLLBACK COMPLETE: Previous version restored cleanly."
     }
+    if ((-not $Unattended) -and (-not $NoCompletionDialog)) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            [System.Windows.Forms.MessageBox]::Show(
+                "Installation failed (safely rolled back):`r`n$errMsg",
+                "PC DETECTIVE X Setup Error / خطأ في التثبيت",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+        } catch {}
+    }
     throw "Installation failed (safely rolled back): $errMsg"
 }
 
@@ -464,3 +609,30 @@ if ($doInstallPawnIo) {
 }
 
 Write-Host "=== PC DETECTIVE X INSTALLATION COMPLETE: $InstallDir ==="
+
+if ((-not $Unattended) -and (-not $NoCompletionDialog)) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $doneTitle = if ($selectedLang -eq "ar") { "اكتمل تثبيت PC DETECTIVE X" } else { "PC DETECTIVE X Setup Complete" }
+    $drvNote = if ($doInstallPawnIo) {
+        if ($selectedLang -eq "ar") { "تعريف PawnIO v2.2.0 الاختياري: تم تثبيته بموافقتك." } else { "Optional PawnIO v2.2.0 driver: installed per your consent." }
+    } else {
+        if ($selectedLang -eq "ar") { "تعريف النواة: لم يُثبّت أي تعريف (تطبيق مستخدم قياسي بالكامل)." } else { "Kernel Driver: None installed (100% standard-user app)." }
+    }
+    $doneMsg = if ($selectedLang -eq "ar") {
+        "تم تثبيت PC DETECTIVE X بنجاح في:`r`n$InstallDir`r`n`r`n$drvNote`r`n`r`nهل تريد تشغيل PC DETECTIVE X الآن؟"
+    } else {
+        "PC DETECTIVE X was installed successfully to:`r`n$InstallDir`r`n`r`n$drvNote`r`n`r`nLaunch PC DETECTIVE X now?"
+    }
+    $doneOpts = if ($selectedLang -eq "ar") { [System.Windows.Forms.MessageBoxOptions]::RtlReading -bor [System.Windows.Forms.MessageBoxOptions]::RightAlign } else { [System.Windows.Forms.MessageBoxOptions]0 }
+    $launchAns = [System.Windows.Forms.MessageBox]::Show(
+        $doneMsg,
+        $doneTitle,
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Information,
+        [System.Windows.Forms.MessageBoxDefaultButton]::Button1,
+        $doneOpts
+    )
+    if ($launchAns -eq [System.Windows.Forms.DialogResult]::Yes) {
+        Start-Process -FilePath (Join-Path $InstallDir "pc-detective-x.exe") -WorkingDirectory $InstallDir
+    }
+}

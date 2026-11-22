@@ -42,10 +42,15 @@ foreach ($bin in @($mainExe, $helperExe, $probeExe)) {
     }
 }
 
-# Verify embedded asInvoker manifest on pc-detective-x.exe (NEVER requireAdministrator!)
-$mainAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($mainExe))
-if ($mainAscii -match 'level="requireAdministrator"' -or $mainAscii -notmatch 'level="asInvoker"') {
-    throw "SECURITY ABORT: pc-detective-x.exe must embed level=`"asInvoker`" and NEVER requireAdministrator."
+# Verify embedded asInvoker manifest and static CRT (no VCRUNTIME140.dll dependency) on packaged binaries
+foreach ($binCheck in @($mainExe, $helperExe)) {
+    $binAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($binCheck))
+    if ($binAscii -match 'level="requireAdministrator"' -or $binAscii -notmatch 'level="asInvoker"') {
+        throw "SECURITY ABORT: '$binCheck' must embed level=`"asInvoker`" and NEVER requireAdministrator."
+    }
+    if ($binAscii -match '(?i)VCRUNTIME140\.dll') {
+        throw "PACKAGING ABORT: '$binCheck' dynamically imports VCRUNTIME140.dll; rebuild with +crt-static (.cargo/config.toml)."
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($IntelMsrBinPath)) {
