@@ -323,13 +323,14 @@ function Show-InteractiveWizard {
 
     $wantDriver = $chkPawnIo.Checked
     if ($wantDriver) {
+        $rlm = [char]0x200F
         $confirmMsg = if ($ui.Lang -eq "ar") {
-            "لقد اخترت تثبيت تعريف النواة الموقّع من طرف ثالث PawnIO v2.2.0.`r`nسيعرض ويندوز نافذة UAC طبيعية لملف PawnIO_setup.exe.`r`nتأكد من إغلاق جميع الألعاب ومضادات الغش قبل المتابعة.`r`n`r`nهل تريد المتابعة بتثبيت PawnIO v2.2.0 الاختياري؟"
+            "${rlm}لقد اخترت تثبيت تعريف النواة الموقّع من طرف ثالث PawnIO v2.2.0.`r`n${rlm}سيعرض ويندوز نافذة UAC طبيعية لملف PawnIO_setup.exe.`r`n${rlm}تأكد من إغلاق جميع الألعاب ومضادات الغش قبل المتابعة.`r`n`r`n${rlm}هل تريد المتابعة بتثبيت PawnIO v2.2.0 الاختياري؟"
         } else {
             "You opted in to install the third-party Microsoft-WHQL-signed PawnIO v2.2.0 kernel driver.`r`nWindows will display a normal UAC prompt for PawnIO_setup.exe.`r`nEnsure all games and anti-cheat software are closed before continuing.`r`n`r`nProceed with optional PawnIO v2.2.0 installation?"
         }
-        $confirmTitle = if ($ui.Lang -eq "ar") { "تأكيد تثبيت التعريف الاختياري" } else { "Explicit Driver Consent" }
-        $mbOpts = if ($ui.Lang -eq "ar") { [System.Windows.Forms.MessageBoxOptions]::RtlReading -bor [System.Windows.Forms.MessageBoxOptions]::RightAlign } else { [System.Windows.Forms.MessageBoxOptions]0 }
+        $confirmTitle = if ($ui.Lang -eq "ar") { "${rlm}تأكيد تثبيت التعريف الاختياري" } else { "Explicit Driver Consent" }
+        $mbOpts = if ($ui.Lang -eq "ar") { [System.Windows.Forms.MessageBoxOptions]::RightAlign } else { [System.Windows.Forms.MessageBoxOptions]0 }
         $confirm = [System.Windows.Forms.MessageBox]::Show(
             $confirmMsg,
             $confirmTitle,
@@ -612,18 +613,19 @@ Write-Host "=== PC DETECTIVE X INSTALLATION COMPLETE: $InstallDir ==="
 
 if ((-not $Unattended) -and (-not $NoCompletionDialog)) {
     Add-Type -AssemblyName System.Windows.Forms
-    $doneTitle = if ($selectedLang -eq "ar") { "اكتمل تثبيت PC DETECTIVE X" } else { "PC DETECTIVE X Setup Complete" }
+    $rlm = [char]0x200F
+    $doneTitle = if ($selectedLang -eq "ar") { "${rlm}اكتمل تثبيت PC DETECTIVE X" } else { "PC DETECTIVE X Setup Complete" }
     $drvNote = if ($doInstallPawnIo) {
-        if ($selectedLang -eq "ar") { "تعريف PawnIO v2.2.0 الاختياري: تم تثبيته بموافقتك." } else { "Optional PawnIO v2.2.0 driver: installed per your consent." }
+        if ($selectedLang -eq "ar") { "${rlm}تعريف PawnIO v2.2.0 الاختياري: تم تثبيته بموافقتك." } else { "Optional PawnIO v2.2.0 driver: installed per your consent." }
     } else {
-        if ($selectedLang -eq "ar") { "تعريف النواة: لم يُثبّت أي تعريف (تطبيق مستخدم قياسي بالكامل)." } else { "Kernel Driver: None installed (100% standard-user app)." }
+        if ($selectedLang -eq "ar") { "${rlm}تعريف النواة: لم يُثبّت أي تعريف (تطبيق مستخدم قياسي بالكامل)." } else { "Kernel Driver: None installed (100% standard-user app)." }
     }
     $doneMsg = if ($selectedLang -eq "ar") {
-        "تم تثبيت PC DETECTIVE X بنجاح في:`r`n$InstallDir`r`n`r`n$drvNote`r`n`r`nهل تريد تشغيل PC DETECTIVE X الآن؟"
+        "${rlm}تم تثبيت PC DETECTIVE X بنجاح في:`r`n$InstallDir`r`n`r`n$drvNote`r`n`r`n${rlm}هل تريد تشغيل PC DETECTIVE X الآن؟"
     } else {
         "PC DETECTIVE X was installed successfully to:`r`n$InstallDir`r`n`r`n$drvNote`r`n`r`nLaunch PC DETECTIVE X now?"
     }
-    $doneOpts = if ($selectedLang -eq "ar") { [System.Windows.Forms.MessageBoxOptions]::RtlReading -bor [System.Windows.Forms.MessageBoxOptions]::RightAlign } else { [System.Windows.Forms.MessageBoxOptions]0 }
+    $doneOpts = if ($selectedLang -eq "ar") { [System.Windows.Forms.MessageBoxOptions]::RightAlign } else { [System.Windows.Forms.MessageBoxOptions]0 }
     $launchAns = [System.Windows.Forms.MessageBox]::Show(
         $doneMsg,
         $doneTitle,
