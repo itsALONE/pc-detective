@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use pc_detective_x::{app::PcDetectiveApp, storage, ui, windows as pcdx_win};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
@@ -14,6 +17,11 @@ fn show_non_blocking_startup_notice(title: &str, message: &str, auto_close_secs:
     let title_owned = title.to_owned();
     let msg_owned = message.to_owned();
     let deadline = Instant::now() + Duration::from_secs(auto_close_secs.max(2));
+    let (plan, _) = pcdx_win::graphics::discover_graphics_backend_plan();
+    let wgpu_options = plan
+        .first()
+        .map(pcdx_win::graphics::build_wgpu_configuration)
+        .unwrap_or_default();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title_owned.clone())
@@ -21,6 +29,7 @@ fn show_non_blocking_startup_notice(title: &str, message: &str, auto_close_secs:
             .with_resizable(false),
         persist_window: false,
         persistence_path: None,
+        wgpu_options,
         ..Default::default()
     };
 
@@ -55,7 +64,7 @@ fn show_non_blocking_startup_notice(title: &str, message: &str, auto_close_secs:
         }
     }
 
-    let _ = eframe::run_native(
+    if let Err(err) = eframe::run_native(
         &title_owned,
         opts,
         Box::new(move |cc| {
@@ -65,7 +74,10 @@ fn show_non_blocking_startup_notice(title: &str, message: &str, auto_close_secs:
                 deadline,
             }))
         }),
-    );
+    ) {
+        warn!("Startup notice UI failed to initialize ({err}); falling back to native dialog.");
+        pcdx_win::show_error_box(title, message);
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -117,17 +129,6 @@ fn main() -> eframe::Result<()> {
     } else {
         [1440.0, 900.0]
     };
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("PC DETECTIVE X — Native Windows Hardware & Freeze Forensics")
-            .with_inner_size(init_size)
-            .with_min_inner_size([1100.0, 680.0]),
-        persist_window: false,
-        persistence_path: None,
-        // Reactive mode: egui only repaints on input or explicit request_repaint_after
-        ..Default::default()
-    };
-
     let storage = match storage::TelemetryStore::open_resilient(
         &db_path,
         Duration::from_millis(600),
@@ -169,17 +170,96 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    eframe::run_native(
-        "PC DETECTIVE X",
-        native_options,
-        Box::new(move |cc| {
-            ui::configure_workstation_theme_and_fonts(&cc.egui_ctx);
-            Ok(Box::new(PcDetectiveApp::new_with_options(
-                cc,
-                storage,
-                startup_instant.elapsed(),
-                cli_safe_mode,
-            )))
-        }),
-    )
+    let (backend_plan, probe_notes) = pcdx_win::graphics::discover_graphics_backend_plan();
+    for note in &probe_notes {
+        info!("{note}");
+        pcdx_win::write_startup_diagnostic_log(&data_dir, "INFO", note);
+    }
+
+    let mut failures: Vec<(String, String)> = Vec::new();
+    for (idx, attempt) in backend_plan.iter().enumerate() {
+        let attempt_num = idx + 1;
+        let total_attempts = backend_plan.len();
+        info!(
+            attempt = attempt_num,
+            total = total_attempts,
+            backend = attempt.label,
+            software_fallback = attempt.is_software_fallback,
+            "Launching GUI with graphics backend candidate..."
+        );
+
+        let native_options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("PC DETECTIVE X — Native Windows Hardware & Freeze Forensics")
+                .with_inner_size(init_size)
+                .with_min_inner_size([1100.0, 680.0]),
+            persist_window: false,
+            persistence_path: None,
+            wgpu_options: pcdx_win::graphics::build_wgpu_configuration(attempt),
+            // Reactive mode: egui only repaints on input or explicit request_repaint_after
+            ..Default::default()
+        };
+
+        let storage_for_run = Arc::clone(&storage);
+        let data_dir_for_run = data_dir.clone();
+        let app_started = Arc::new(AtomicBool::new(false));
+        let app_started_flag = Arc::clone(&app_started);
+
+        match eframe::run_native(
+            "PC DETECTIVE X",
+            native_options,
+            Box::new(move |cc| {
+                app_started_flag.store(true, Ordering::Release);
+                if let Some(render_state) = &cc.wgpu_render_state {
+                    let info_summary = pcdx_win::graphics::format_active_adapter_summary(
+                        &render_state.adapter.get_info(),
+                    );
+                    info!("{info_summary}");
+                    pcdx_win::write_startup_diagnostic_log(
+                        &data_dir_for_run,
+                        "INFO",
+                        &info_summary,
+                    );
+                } else {
+                    warn!("eframe started without wgpu_render_state metadata.");
+                }
+                ui::configure_workstation_theme_and_fonts(&cc.egui_ctx);
+                Ok(Box::new(PcDetectiveApp::new_with_options(
+                    cc,
+                    storage_for_run,
+                    startup_instant.elapsed(),
+                    cli_safe_mode,
+                )))
+            }),
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if app_started.load(Ordering::Acquire) {
+                    let msg = format!(
+                        "PC DETECTIVE X exited with a graphics/runtime error after launch: {err}"
+                    );
+                    error!("{msg}");
+                    pcdx_win::write_startup_diagnostic_log(&data_dir, "ERROR", &msg);
+                    return Err(err);
+                }
+                let err_str = err.to_string();
+                let warn_msg = format!(
+                    "Graphics backend '{}' failed during initialization ({attempt_num}/{total_attempts}): {err_str}",
+                    attempt.label
+                );
+                warn!("{warn_msg}");
+                pcdx_win::write_startup_diagnostic_log(&data_dir, "WARN", &warn_msg);
+                failures.push((attempt.label.to_string(), err_str));
+            }
+        }
+    }
+
+    let fatal_msg = pcdx_win::graphics::format_graphics_init_failure_message(&failures, &data_dir);
+    error!("{fatal_msg}");
+    pcdx_win::write_startup_diagnostic_log(&data_dir, "ERROR", &fatal_msg);
+    pcdx_win::show_error_box(
+        "PC DETECTIVE X — Graphics Initialization Failed",
+        &fatal_msg,
+    );
+    std::process::exit(1);
 }

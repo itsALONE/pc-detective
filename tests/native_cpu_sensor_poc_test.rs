@@ -823,13 +823,122 @@ fn native_helper_source_security_audit_proves_readonly_no_acl_weakening_no_servi
         }
     }
 
-    // Confirm mandatory hardened IPC primitives are actively used in native_helper_ipc.rs
+    // Confirm mandatory hardened IPC & elevated anti-hijacking primitives are actively used
     assert!(ipc_src.contains("FILE_FLAG_FIRST_PIPE_INSTANCE"));
     assert!(ipc_src.contains("PIPE_REJECT_REMOTE_CLIENTS"));
     assert!(ipc_src.contains("GetNamedPipeClientProcessId"));
+    assert!(ipc_src.contains("GetNamedPipeServerProcessId"));
+    assert!(ipc_src.contains("FILE_ATTRIBUTE_REPARSE_POINT"));
     assert!(ipc_src.contains("BCryptGenRandom"));
     assert!(ipc_src.contains("SECURITY_IDENTIFICATION"));
     assert!(ipc_src.contains("ct_eq_16"));
+    assert!(ipc_src.contains("last_seen_seq"));
+    assert!(ipc_src.contains("zeroize_bytes_16"));
+
+    assert!(helper_src.contains("OFFICIAL_PAWNIO_LIB_DLL_SHA256"));
+    assert!(helper_src.contains("OFFICIAL_PAWNIO_SYS_AMD64_RESTRICTED_SHA256"));
+    assert!(helper_src.contains("trusted_official_pawnio_dll_path"));
+    assert!(helper_src.contains("is_trusted_pawnio_sys_path"));
+    assert!(helper_src.contains("validate_helper_parent_affinity"));
+    assert!(helper_src.contains("zeroize_bytes_16"));
+}
+
+#[test]
+fn native_helper_path_pinning_parent_affinity_zeroize_and_memory_tuned_graphics_plan() {
+    use pc_detective_x::windows::graphics::{
+        format_graphics_init_failure_message, plan_backend_attempts_from_probes, ProbedAdapter,
+    };
+    use pc_detective_x::windows::native_cpu_sensor::{
+        is_trusted_pawnio_sys_path, trusted_official_pawnio_dll_path,
+    };
+    use pc_detective_x::windows::native_helper_ipc::{
+        consume_session_handoff_file, validate_helper_parent_affinity, zeroize_bytes_16,
+    };
+    use std::path::Path;
+
+    // 1. Trusted PawnIO.sys path pinning (AMD64 DriverStore + legacy System32\drivers ONLY)
+    let win = Path::new(r"C:\Windows");
+    assert!(is_trusted_pawnio_sys_path(
+        Path::new(
+            r"C:\WINDOWS\system32\DriverStore\FileRepository\pawnio.inf_amd64_a72a2f969b8b7496\PawnIO.sys"
+        ),
+        win
+    ));
+    assert!(is_trusted_pawnio_sys_path(
+        Path::new(r"C:\Windows\System32\drivers\PawnIO.sys"),
+        win
+    ));
+    assert!(!is_trusted_pawnio_sys_path(
+        Path::new(r"C:\Temp\PawnIO.sys"),
+        win
+    ));
+    assert!(!is_trusted_pawnio_sys_path(
+        Path::new(
+            r"C:\Windows\System32\DriverStore\FileRepository\pawnio.inf_arm64_deadbeef\PawnIO.sys"
+        ),
+        win
+    ));
+    assert!(!is_trusted_pawnio_sys_path(
+        Path::new(r"C:\Windows\System32\DriverStore\FileRepository\pawnio.inf_amd64_..\PawnIO.sys"),
+        win
+    ));
+    assert!(trusted_official_pawnio_dll_path()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(r"\pawnio\pawniolib.dll"));
+
+    // 2. Strict parent affinity (co-located pc-detective-x.exe ONLY)
+    assert!(validate_helper_parent_affinity(
+        Path::new(r"C:\App\pcdx-sensor-helper.exe"),
+        Path::new(r"C:\App\pc-detective-x.exe")
+    )
+    .is_ok());
+    assert!(validate_helper_parent_affinity(
+        Path::new(r"C:\App\tools\PawnIO\pcdx-sensor-helper.exe"),
+        Path::new(r"C:\App\pc-detective-x.exe")
+    )
+    .is_ok());
+    assert!(validate_helper_parent_affinity(
+        Path::new(r"C:\App\pcdx-sensor-helper.exe"),
+        Path::new(r"C:\App\cmd.exe")
+    )
+    .is_err());
+    assert!(validate_helper_parent_affinity(
+        Path::new(r"C:\App\pcdx-sensor-helper.exe"),
+        Path::new(r"C:\OtherFolder\pc-detective-x.exe")
+    )
+    .is_err());
+
+    // 3. Explicit session secret memory zeroization + reject directory as handoff file
+    let mut secret = [0xA5u8; 16];
+    zeroize_bytes_16(&mut secret);
+    assert_eq!(secret, [0u8; 16]);
+    assert!(consume_session_handoff_file(&std::env::temp_dir()).is_err());
+
+    // 4. Pure offline memory-tuned DX12 backend plan verification (ZERO live GPU calls!)
+    let hw_dx12 = vec![ProbedAdapter {
+        backend: eframe::wgpu::Backend::Dx12,
+        name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+        device_type: eframe::wgpu::DeviceType::DiscreteGpu,
+        vendor: 0x10DE,
+        device: 0x2705,
+        driver: "566.0".into(),
+    }];
+    let plan = plan_backend_attempts_from_probes(
+        None,
+        eframe::wgpu::PowerPreference::LowPower,
+        &hw_dx12,
+        &[],
+        &[],
+    );
+    assert_eq!(plan[0].label, "DX12");
+    assert!(!plan[0].is_software_fallback);
+    let err_msg = format_graphics_init_failure_message(
+        &[("DX12".into(), "test".into())],
+        Path::new(r"C:\Temp"),
+    );
+    assert!(err_msg.contains("DirectX 12"));
+    assert!(err_msg.contains("تعذّر تهيئة محرّك الرسوميات"));
 }
 
 #[cfg(target_os = "windows")]
@@ -899,7 +1008,20 @@ fn native_helper_live_windows_named_pipe_loopback_auth_and_shutdown() {
         }
     });
 
-    // 3a. Wrong 128-bit session token MUST be rejected with HelperStatusCode::Unauthorized
+    // 3a. Anti-squatting mutual peer auth: mismatched expected server PID MUST abort BEFORE sending token!
+    let mut mismatch_client = NativeHelperSession::from_existing_pipe_with_expected_pid_for_test(
+        pipe_name.clone(),
+        token,
+        pid.wrapping_add(99_999),
+    );
+    let mismatch_err = mismatch_client.poll_snapshot().unwrap_err();
+    assert!(
+        format!("{mismatch_err:?}").contains("PID mismatch"),
+        "Expected Pipe server PID mismatch, got {mismatch_err:?}"
+    );
+    std::mem::forget(mismatch_client);
+
+    // 3b. Wrong 128-bit session token MUST be rejected with HelperStatusCode::Unauthorized
     let mut bad_token = token;
     bad_token[0] ^= 0xFF;
     let mut rogue_client =
@@ -909,8 +1031,9 @@ fn native_helper_live_windows_named_pipe_loopback_auth_and_shutdown() {
     assert!(rogue_resp.to_dts_sample().is_none());
     std::mem::forget(rogue_client); // skip shutdown send with bad token
 
-    // 3b. Authenticated client receives exact read-only thermal snapshot
-    let mut good_client = NativeHelperSession::from_existing_pipe_for_test(pipe_name, token);
+    // 3c. Authenticated client receives exact read-only thermal snapshot (seq=1)
+    let mut good_client =
+        NativeHelperSession::from_existing_pipe_for_test(pipe_name.clone(), token);
     let ok_resp = good_client.poll_snapshot().expect("authenticated poll");
     assert_eq!(ok_resp.status, HelperStatusCode::Ok);
     let sample = ok_resp.to_dts_sample().expect("valid DTS sample");
@@ -919,7 +1042,13 @@ fn native_helper_live_windows_named_pipe_loopback_auth_and_shutdown() {
     assert_eq!(sample.msr_source, MSR_IA32_PACKAGE_THERM_STATUS);
     assert_eq!(ok_resp.read_latency_us, 11);
 
-    // 3c. Explicit Shutdown cleanly tears down the server thread
+    // 3d. Replayed sequence number (fresh client resending seq=1 <= last_seen_seq=1) MUST be rejected!
+    let mut replay_client = NativeHelperSession::from_existing_pipe_for_test(pipe_name, token);
+    let replay_resp = replay_client.poll_snapshot().expect("replay roundtrip");
+    assert_eq!(replay_resp.status, HelperStatusCode::Unauthorized);
+    std::mem::forget(replay_client);
+
+    // 3e. Explicit Shutdown (seq=2 > 1) cleanly tears down the server thread
     good_client.request_shutdown();
     srv_thread.join().expect("server thread exited cleanly");
 }

@@ -48,10 +48,53 @@ pub const OFFICIAL_PAWNIO_SETUP_VERSION: &str = "2.2.0";
 pub const OFFICIAL_PAWNIO_SETUP_SHA256: &str =
     "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032";
 
+/// Verified official `PawnIO v2.2.0` AMD64 user-mode `PawnIOLib.dll` SHA-256 (from signed v2.2.0 CAB).
+pub const OFFICIAL_PAWNIO_LIB_DLL_SHA256: &str =
+    "D71F62627D66983BB9F5B1C269F27BCD8C1B8A46E794377A6330F84C198F4443";
+
+/// Verified official `PawnIO v2.2.0` AMD64 restricted WHQL-signed `PawnIO.sys` SHA-256.
+pub const OFFICIAL_PAWNIO_SYS_AMD64_RESTRICTED_SHA256: &str =
+    "FCA6E7D58B0CF38DBB913A2B9E532F48629145D395F454B16A9F58E97B8D3940";
+
 /// Verified official `namazso/PawnIO.Modules` `IntelMSR.bin` version and SHA-256 (verified 2026-11-21).
 pub const OFFICIAL_INTEL_MSR_BIN_VERSION: &str = "0.2.12";
 pub const OFFICIAL_INTEL_MSR_BIN_SHA256: &str =
     "30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12";
+
+/// Returns the strictly trusted Administrator-only path for official `PawnIOLib.dll`
+/// (`%ProgramFiles%\PawnIO\PawnIOLib.dll`), preventing DLL hijacking from user-writable folders.
+pub fn trusted_official_pawnio_dll_path() -> PathBuf {
+    let program_files = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    program_files.join("PawnIO").join("PawnIOLib.dll")
+}
+
+/// Validates that a resolved `PawnIO.sys` path sits inside the official Windows DriverStore
+/// (`%SystemRoot%\System32\DriverStore\FileRepository\pawnio.inf_amd64_*\PawnIO.sys`)
+/// or `%SystemRoot%\System32\drivers\PawnIO.sys`.
+pub fn is_trusted_pawnio_sys_path(path: &Path, system_root: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let root = system_root
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let legacy = format!(r"{root}\system32\drivers\pawnio.sys");
+    if norm == legacy {
+        return true;
+    }
+    let ds_prefix = format!(r"{root}\system32\driverstore\filerepository\pawnio.inf_amd64_");
+    if let Some(rest) = norm.strip_prefix(&ds_prefix) {
+        if let Some(hash_part) = rest.strip_suffix(r"\pawnio.sys") {
+            return !hash_part.is_empty() && hash_part.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+    }
+    false
+}
 
 /// Formats a packed PawnIOLib version (`(major << 16) | (minor << 8) | patch`) as `major.minor.patch`.
 pub fn format_pawnio_version(packed: u32) -> String {
@@ -165,10 +208,9 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, Nat
 }
 
 /// Read-only guard checking whether any known anti-cheat or game process is currently running.
-/// Used by the isolated probe tool to guarantee kernel-driver tests never run alongside games or anti-cheat.
+/// On Windows uses zero-allocation `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` (~0.1 ms, zero
+/// `sysinfo::System` heap churn, zero handle opens on game processes) to avoid any game interference.
 pub fn detect_running_games_or_anticheat() -> Vec<String> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-
     const BLOCKED_SUBSTRINGS: &[&str] = &[
         "vgc.exe",
         "vgtray.exe",
@@ -183,6 +225,7 @@ pub fn detect_running_games_or_anticheat() -> Vec<String> {
         "eseaclient",
         "ricochet",
         "vanguard",
+        "eaanticheat",
         "rob run.exe",
         "cs2.exe",
         "valorant",
@@ -195,20 +238,61 @@ pub fn detect_running_games_or_anticheat() -> Vec<String> {
         "cyberpunk2077.exe",
     ];
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
-
     let mut found = Vec::new();
-    for (pid, proc_info) in sys.processes() {
-        let name = proc_info.name().to_string_lossy().to_string();
-        let lower = name.to_ascii_lowercase();
-        if BLOCKED_SUBSTRINGS
-            .iter()
-            .any(|needle| lower.contains(needle))
-        {
-            found.push(format!("{name} (PID {})", pid.as_u32()));
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        if let Ok(snap) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut has_next = unsafe { Process32FirstW(snap, &mut entry).is_ok() };
+            while has_next {
+                let nul_len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..nul_len]);
+                let lower = name.to_ascii_lowercase();
+                if BLOCKED_SUBSTRINGS
+                    .iter()
+                    .any(|needle| lower.contains(needle))
+                {
+                    found.push(format!("{name} (PID {})", entry.th32ProcessID));
+                }
+                has_next = unsafe { Process32NextW(snap, &mut entry).is_ok() };
+            }
+            unsafe {
+                let _ = CloseHandle(snap);
+            }
         }
     }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+        for (pid, proc_info) in sys.processes() {
+            let name = proc_info.name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            if BLOCKED_SUBSTRINGS
+                .iter()
+                .any(|needle| lower.contains(needle))
+            {
+                found.push(format!("{name} (PID {})", pid.as_u32()));
+            }
+        }
+    }
+
     found.sort();
     found
 }
@@ -395,12 +479,63 @@ pub struct PawnIoEnvironmentInfo {
     pub library_dll_path: Option<PathBuf>,
     pub intel_msr_module_path: Option<PathBuf>,
     pub process_is_elevated: bool,
+    #[serde(default)]
+    pub service_running: bool,
+    #[serde(default)]
+    pub has_residual_stopped_driver: bool,
 }
 
 impl PawnIoEnvironmentInfo {
+    /// Returns `true` only when `PawnIO.sys` exists AND the `PawnIO` kernel service is actively running
+    /// (preventing a stopped residual DriverStore entry after partial uninstall from appearing active).
     pub fn is_driver_present(&self) -> bool {
-        self.driver_sys_path.is_some()
+        self.driver_sys_path.is_some() && self.service_running
     }
+}
+
+/// Read-only Win32 SCM query checking whether the `PawnIO` kernel service is currently `SERVICE_RUNNING`.
+/// Works cleanly as a standard user with zero modifications.
+#[cfg(target_os = "windows")]
+pub fn is_pawnio_service_running() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+        SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+    };
+
+    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) }) else {
+        return false;
+    };
+    let name: Vec<u16> = "PawnIO\0".encode_utf16().collect();
+    let Ok(svc) = (unsafe { OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_QUERY_STATUS) })
+    else {
+        unsafe {
+            let _ = CloseServiceHandle(scm);
+        }
+        return false;
+    };
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    let buf = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+        )
+    };
+    let ok = unsafe {
+        QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed).is_ok()
+    };
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    ok && status.dwCurrentState == SERVICE_RUNNING
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_pawnio_service_running() -> bool {
+    false
 }
 
 /// Strictly read-only detection of already-installed signed PawnIO components.
@@ -428,6 +563,7 @@ pub fn detect_pawnio_environment() -> PawnIoEnvironmentInfo {
             .join("PawnIO.sys");
         let driver_sys_path = query_pawnio_driver_sys_path(&system_root)
             .or_else(|| legacy_sys.is_file().then_some(legacy_sys));
+        let service_running = is_pawnio_service_running();
 
         let mut dll_candidates = Vec::new();
         if let Ok(env_dll) = std::env::var("PCDX_PAWNIO_LIB_PATH") {
@@ -442,6 +578,8 @@ pub fn detect_pawnio_environment() -> PawnIoEnvironmentInfo {
             dll_candidates.push(dir.join("PawnIOLib.dll"));
         }
         let library_dll_path = dll_candidates.into_iter().find(|p| p.is_file());
+        let has_residual_stopped_driver =
+            driver_sys_path.is_some() && (!service_running || library_dll_path.is_none());
 
         let mut mod_candidates = Vec::new();
         if let Ok(env_mod) = std::env::var("PCDX_PAWNIO_INTELMSR_PATH") {
@@ -468,6 +606,8 @@ pub fn detect_pawnio_environment() -> PawnIoEnvironmentInfo {
             library_dll_path,
             intel_msr_module_path,
             process_is_elevated,
+            service_running,
+            has_residual_stopped_driver,
         }
     }
 
@@ -966,6 +1106,7 @@ pub struct NativeCpuTempProvider {
     helper_exe_path: Option<PathBuf>,
     last_helper_notice: Option<String>,
     last_ac_check: Option<std::time::Instant>,
+    last_env_refresh: Option<std::time::Instant>,
     cached_ac_blockers: Vec<String>,
     #[cfg(target_os = "windows")]
     client: Option<PawnIoIntelMsrClient>,
@@ -996,6 +1137,7 @@ impl NativeCpuTempProvider {
             helper_exe_path: crate::windows::native_helper_ipc::detect_helper_executable(),
             last_helper_notice: None,
             last_ac_check: None,
+            last_env_refresh: Some(std::time::Instant::now()),
             cached_ac_blockers: Vec::new(),
             #[cfg(target_os = "windows")]
             client: None,
@@ -1012,6 +1154,7 @@ impl NativeCpuTempProvider {
         self.cached_msr_1a2 = None;
         self.last_helper_notice = None;
         self.last_ac_check = None;
+        self.last_env_refresh = Some(std::time::Instant::now());
         self.cached_ac_blockers.clear();
         #[cfg(target_os = "windows")]
         {
@@ -1350,8 +1493,22 @@ impl NativeCpuTempProvider {
                         },
                     };
                 }
-                self.env = detect_pawnio_environment();
+                // Throttle idle Registry/SCM environment re-probes to once every 5s to keep CPU near 0%.
+                let env_stale = self
+                    .last_env_refresh
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+                if env_stale {
+                    self.env = detect_pawnio_environment();
+                    self.last_env_refresh = Some(std::time::Instant::now());
+                }
                 if !self.env.is_driver_present() || self.env.library_dll_path.is_none() {
+                    let detail = if self.env.has_residual_stopped_driver {
+                        "PawnIO service is stopped / partially uninstalled (residual DriverStore entry only). Reinstall official PawnIO v2.2.0 or clean residual files after gaming."
+                            .to_string()
+                    } else {
+                        "Signed PawnIO driver is not installed. Explicit user approval & one-time UAC setup required."
+                            .to_string()
+                    };
                     return NativeCpuPollResult {
                         metric: SourcedMetric::unavailable(
                             SensorAvailability::KernelDriverRequired,
@@ -1362,7 +1519,7 @@ impl NativeCpuTempProvider {
                             cpu_caps: self.caps.clone(),
                             env: self.env.clone(),
                             sample: None,
-                            detail: "Signed PawnIO driver is not installed. Explicit user approval & one-time UAC setup required.".to_string(),
+                            detail,
                             pawnio_version: None,
                             helper_active: false,
                             helper_exe_available,

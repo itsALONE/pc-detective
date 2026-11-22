@@ -2,6 +2,7 @@ pub mod classify;
 pub mod credentials;
 pub mod disk_latency;
 pub mod dxgi;
+pub mod graphics;
 pub mod hwinfo_shm;
 pub mod native_cpu_sensor;
 pub mod native_helper_ipc;

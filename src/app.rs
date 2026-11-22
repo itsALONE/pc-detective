@@ -3511,7 +3511,13 @@ impl PcDetectiveApp {
                 ),
             ];
             let cpu_note_txt = if latest.cpu_temp_c.value.is_some() {
-                let src_label = if latest.cpu_temp_c.source.contains("Native Intel DTS") {
+                let src_label = if latest.cpu_temp_c.source.contains("PawnIO Helper") {
+                    tr_logical(
+                        lang,
+                        "CPU Package via isolated read-only helper (UI stays standard user)",
+                        "حرارة حزمة المعالج عبر المساعد المعزول للقراءة فقط (الواجهة كمستخدم قياسي)",
+                    )
+                } else if latest.cpu_temp_c.source.contains("Native Intel DTS") {
                     tr_logical(
                         lang,
                         "CPU Package via Native Intel DTS (read-only MSR)",
@@ -3562,6 +3568,15 @@ impl PcDetectiveApp {
                         "Native DTS needs Admin UAC (or check Settings)",
                         "مستشعر DTS الأصلي يتطلب صلاحية المسؤول (راجع الإعدادات)",
                     ),
+                    NativeCpuSensorState::DriverNotInstalled
+                        if self.native_cpu_status.env.has_residual_stopped_driver =>
+                    {
+                        tr_logical(
+                            lang,
+                            "PawnIO driver stopped (residual entry) — check Settings",
+                            "تعريف PawnIO متوقف حالياً (أثر متبقٍّ) — راجع الإعدادات",
+                        )
+                    }
                     NativeCpuSensorState::ModuleMissing => tr_logical(
                         lang,
                         "Signed IntelMSR.bin missing — check Settings",
@@ -4646,7 +4661,13 @@ impl PcDetectiveApp {
                 lang,
             );
             let cpu_temp_note = if latest.cpu_temp_c.value.is_some() {
-                if latest.cpu_temp_c.source.contains("Native Intel DTS") {
+                if latest.cpu_temp_c.source.contains("PawnIO Helper") {
+                    tr_logical(
+                        lang,
+                        "Main UI runs as standard user • Verified Intel CPU Package DTS read via isolated read-only pcdx-sensor-helper (0x1A2 / 0x1B1 only, zero persistent service, zero HWiNFO64 dependency).",
+                        "الواجهة الرئيسية تعمل كمستخدم قياسي • تُقرأ حرارة حزمة Intel الحقيقية عبر المساعد المعزول للقراءة فقط pcdx-sensor-helper (0x1A2 / 0x1B1 فقط، بدون خدمة دائمة، وبدون HWiNFO64).",
+                    )
+                } else if latest.cpu_temp_c.source.contains("Native Intel DTS") {
                     tr_logical(
                         lang,
                         "Verified Intel CPU Package DTS temperature read directly via read-only MSR (0x1A2 / 0x1B1) with zero HWiNFO64 dependency.",
@@ -9364,15 +9385,94 @@ impl PcDetectiveApp {
                             .try_send(CollectorCommand::RefreshNativeCpuSensor);
                     }
                 });
-                if !self.native_cpu_status.detail.is_empty() {
-                    ui.add_space(3.0);
-                    rtl::small(
-                        ui,
+                let localized_detail = match self.native_cpu_status.state {
+                    NativeCpuSensorState::Connected if self.native_cpu_status.helper_active => {
+                        tr_logical(
+                            lang,
+                            "Main UI stays standard user; isolated read-only pcdx-sensor-helper streams Intel DTS (0x1A2 / 0x1B1) over an authenticated local pipe and exits automatically when the app closes or a game launches.",
+                            "تبقى الواجهة كمستخدم قياسي؛ يقوم المساعد المعزول للقراءة فقط pcdx-sensor-helper بقراءة Intel DTS (0x1A2 / 0x1B1) عبر قناة محلية موثّقة ويتوقف تلقائياً عند إغلاق التطبيق أو تشغيل أي لعبة.",
+                        )
+                    }
+                    NativeCpuSensorState::Connected => tr_logical(
                         lang,
-                        &self.native_cpu_status.detail,
-                        Palette::TEXT_MUTED,
-                    );
-                }
+                        "Reading verified Intel CPU Package DTS directly via signed PawnIO IntelMSR (read-only 0x1A2 / 0x1B1).",
+                        "تتم قراءة حرارة حزمة Intel الحقيقية مباشرة عبر PawnIO IntelMSR الموقّع (0x1A2 / 0x1B1 للقراءة فقط).",
+                    ),
+                    NativeCpuSensorState::HelperStarting => tr_logical(
+                        lang,
+                        "Waiting for isolated read-only pcdx-sensor-helper to authenticate its per-session local pipe...",
+                        "بانتظار مصادقة القناة المحلية للمساعد المعزول للقراءة فقط pcdx-sensor-helper...",
+                    ),
+                    NativeCpuSensorState::PausedForGameOrAntiCheat => tr_logical(
+                        lang,
+                        "Native thermal helper was stopped safely because an active game or anti-cheat was detected. PC DETECTIVE X never interferes with games.",
+                        "تم إيقاف مساعد الحرارة الأصلي بأمان لوجود لعبة أو مضاد غش نشط حالياً. لا يتدخل PC DETECTIVE X أبداً في الألعاب.",
+                    ),
+                    NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.detail.contains("declined") =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Windows UAC prompt was declined; PC DETECTIVE X continues safely as a standard user without changing any system permissions.",
+                            "تم رفض نافذة UAC من قِبلك؛ يواصل PC DETECTIVE X العمل بأمان كمستخدم قياسي دون تعديل أي صلاحيات للنظام.",
+                        )
+                    }
+                    NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.helper_exe_available =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Signed PawnIO is active. Keep the main UI as a standard user and click 'Start Native Thermal Helper (UAC)' to launch the isolated read-only helper on demand (no permanent service, no ACL weakening).",
+                            "تعريف PawnIO الموقّع نشط. أبقِ الواجهة كمستخدم قياسي واضغط «تشغيل مساعد الحرارة الأصلي (UAC)» لتشغيل المساعد المعزول للقراءة فقط عند الطلب (بدون خدمة دائمة وبدون إضعاف الصلاحيات).",
+                        )
+                    }
+                    NativeCpuSensorState::AdminPrivilegeRequired => tr_logical(
+                        lang,
+                        "PawnIO device SDDL restricts access to Administrators/SYSTEM. Place pcdx-sensor-helper.exe alongside pc-detective-x.exe for split-privilege standard-user mode.",
+                        "صلاحيات جهاز PawnIO مقصورة أمنياً على المسؤولين والنظام. ضع pcdx-sensor-helper.exe بجانب pc-detective-x.exe لتشغيل وضع فصل الصلاحيات للمستخدم القياسي.",
+                    ),
+                    NativeCpuSensorState::DriverNotInstalled
+                        if self.native_cpu_status.env.has_residual_stopped_driver =>
+                    {
+                        tr_logical(
+                            lang,
+                            "PawnIO service is currently stopped with only an inert residual DriverStore entry (not loaded). Reinstall official PawnIO v2.2.0 after closing games, or clean the residual package via the official rollback script.",
+                            "خدمة PawnIO متوقفة حالياً ويوجد أثر خامل فقط في DriverStore (غير محمّل في النواة). يمكنك إعادة تثبيت PawnIO v2.2.0 الرسمي بعد إغلاق الألعاب، أو تنظيف الأثر المتبقي عبر سكربت الإزالة الرسمي.",
+                        )
+                    }
+                    NativeCpuSensorState::DriverNotInstalled => tr_logical(
+                        lang,
+                        "Signed PawnIO v2.2.0 is not installed. Explicit user authorization is required before any driver setup; PC DETECTIVE X never installs drivers silently.",
+                        "تعريف PawnIO v2.2.0 الموقّع غير مثبّت. يتطلب التثبيت موافقتك الصريحة؛ لا يثبّت PC DETECTIVE X أي تعريف في الخلفية أبداً.",
+                    ),
+                    NativeCpuSensorState::ModuleMissing => tr_logical(
+                        lang,
+                        "Signed PawnIO is detected, but verified IntelMSR.bin (v0.2.12) was not found in tools\\PawnIO\\modules\\.",
+                        "تم اكتشاف تعريف PawnIO، لكن ملف الوحدة الموقّعة IntelMSR.bin (v0.2.12) غير موجود في المسار tools\\PawnIO\\modules\\.",
+                    ),
+                    NativeCpuSensorState::DisabledBySafeMode => tr_logical(
+                        lang,
+                        "Disabled while Safe Mode is active (strict OS-only telemetry).",
+                        "معطّل أثناء تفعيل الوضع الآمن (قراءات نظام التشغيل الآمنة فقط).",
+                    ),
+                    NativeCpuSensorState::DisabledByUser => tr_logical(
+                        lang,
+                        "Disabled by user preference in Settings.",
+                        "معطّل حسب تفضيلك في الإعدادات.",
+                    ),
+                    NativeCpuSensorState::UnsupportedCpu => tr_logical(
+                        lang,
+                        "Native Intel DTS requires a GenuineIntel CPU advertising CPUID.06H thermal sensors.",
+                        "يتطلب مستشعر Intel DTS الأصلي معالج Intel يدعم قراءات CPUID.06H الحرارية.",
+                    ),
+                    NativeCpuSensorState::Error => tr_logical(
+                        lang,
+                        "Unable to read native Intel DTS sensor; check PawnIO installation and try Recheck.",
+                        "تعذّرت قراءة مستشعر Intel DTS الأصلي؛ تحقّق من حالة PawnIO ثم اضغط «إعادة فحص المستشعر الأصلي».",
+                    ),
+                };
+                ui.add_space(3.0);
+                rtl::small(ui, lang, localized_detail, Palette::TEXT_MUTED);
             });
         });
 

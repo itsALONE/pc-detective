@@ -520,8 +520,80 @@ pub fn write_session_handoff_file(
     Ok(())
 }
 
+/// Overwrites a 16-byte session secret in memory using volatile writes so it does not linger after drop.
+pub fn zeroize_bytes_16(buf: &mut [u8; 16]) {
+    for slot in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(slot, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Verifies that the parent executable is `pc-detective-x.exe` co-located in the exact installation
+/// directory of `pcdx-sensor-helper.exe` (or parent of `tools\PawnIO`), preventing cross-directory abuse.
+pub fn validate_helper_parent_affinity(helper_exe: &Path, parent_exe: &Path) -> Result<(), String> {
+    let parent_name_ok = parent_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("pc-detective-x.exe"));
+    if !parent_name_ok {
+        return Err(format!(
+            "Unauthorized parent executable filename '{}'",
+            parent_exe.display()
+        ));
+    }
+    let Some(parent_dir) = parent_exe.parent() else {
+        return Err("Parent executable has no parent directory".into());
+    };
+    let Some(helper_dir) = helper_exe.parent() else {
+        return Err("Helper executable has no parent directory".into());
+    };
+
+    if paths_match_ci(helper_dir, parent_dir) {
+        return Ok(());
+    }
+    // Also allow helper placed under `<app_dir>\tools\PawnIO\pcdx-sensor-helper.exe`.
+    let tools_pawnio = parent_dir.join("tools").join("PawnIO");
+    if paths_match_ci(helper_dir, &tools_pawnio) {
+        return Ok(());
+    }
+    Err(format!(
+        "Parent executable '{}' is not co-located with helper '{}'",
+        parent_exe.display(),
+        helper_exe.display()
+    ))
+}
+
 /// Reads the one-time session handoff file and IMMEDIATELY overwrites and deletes it from disk.
+/// Rejects symlinks / NTFS reparse points and directories BEFORE reading or deleting to prevent
+/// elevated arbitrary-file-delete attacks.
 pub fn consume_session_handoff_file(path: &Path) -> Result<([u8; 16], PathBuf), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            INVALID_FILE_ATTRIBUTES,
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return Err("Session handoff file does not exist or is inaccessible".into());
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err("Refused symlink/reparse-point session handoff file".into());
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err("Refused directory path as session handoff file".into());
+        }
+    }
+
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read session handoff file: {e}"))?;
     // Best-effort zeroize + delete immediately regardless of parse outcome.
@@ -665,6 +737,7 @@ pub struct NativeHelperSession {
     launched_at: std::time::Instant,
     connected_once: bool,
     helper_process_handle: Option<windows::Win32::Foundation::HANDLE>,
+    expected_server_pid: Option<u32>,
 }
 
 #[cfg(target_os = "windows")]
@@ -682,17 +755,38 @@ impl NativeHelperSession {
             launched_at: std::time::Instant::now(),
             connected_once: true,
             helper_process_handle: None,
+            expected_server_pid: Some(std::process::id()),
+        }
+    }
+
+    /// Creates a loopback test session pinned to an explicit expected server PID (for testing anti-squatting).
+    pub fn from_existing_pipe_with_expected_pid_for_test(
+        pipe_name: String,
+        token: [u8; 16],
+        expected_server_pid: u32,
+    ) -> Self {
+        Self {
+            pipe_name,
+            token,
+            token_file: PathBuf::new(),
+            seq: 0,
+            launched_at: std::time::Instant::now(),
+            connected_once: true,
+            helper_process_handle: None,
+            expected_server_pid: Some(expected_server_pid),
         }
     }
 
     /// Launches `pcdx-sensor-helper.exe` ONLY on explicit user consent through normal Windows UAC (`runas`).
-    /// Never modifies PawnIO ACLs, never installs drivers, never creates services or scheduled tasks.
+    /// Never passes an untrusted DLL path across the UAC boundary (helper pins `%ProgramFiles%\PawnIO\PawnIOLib.dll`
+    /// and its exact SHA-256 directly). Never modifies PawnIO ACLs or creates services/scheduled tasks.
     pub fn launch_with_explicit_uac(
         helper_exe: &Path,
-        dll_path: &Path,
+        _dll_path: &Path,
         module_path: &Path,
     ) -> Result<Self, NativeHelperError> {
         use windows::core::PCWSTR;
+        use windows::Win32::System::Threading::GetProcessId;
         use windows::Win32::UI::Shell::{
             ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         };
@@ -729,9 +823,8 @@ impl NativeHelperSession {
             .map_err(NativeHelperError::LaunchFailed)?;
 
         let params = format!(
-            "--parent-pid {parent_pid} --pipe-id {pipe_id_hex} --session-file \"{}\" --dll \"{}\" --module \"{}\"",
+            "--parent-pid {parent_pid} --pipe-id {pipe_id_hex} --session-file \"{}\" --module \"{}\"",
             token_file.display(),
-            dll_path.display(),
             module_path.display()
         );
         let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
@@ -757,6 +850,7 @@ impl NativeHelperSession {
         if !ok {
             let err = windows::core::Error::from_win32();
             let _ = std::fs::remove_file(&token_file);
+            zeroize_bytes_16(&mut token);
             // ERROR_CANCELLED (1223 / 0x800704C7) => user clicked "No" on UAC prompt.
             if (err.code().0 as u32) == 0x8007_04C7 {
                 return Err(NativeHelperError::UserDeclinedUac);
@@ -766,10 +860,11 @@ impl NativeHelperSession {
             )));
         }
 
-        let helper_process_handle = if !sei.hProcess.is_invalid() {
-            Some(sei.hProcess)
+        let (helper_process_handle, expected_server_pid) = if !sei.hProcess.is_invalid() {
+            let pid = unsafe { GetProcessId(sei.hProcess) };
+            (Some(sei.hProcess), (pid != 0).then_some(pid))
         } else {
-            None
+            (None, None)
         };
 
         Ok(Self {
@@ -780,6 +875,7 @@ impl NativeHelperSession {
             launched_at: std::time::Instant::now(),
             connected_once: false,
             helper_process_handle,
+            expected_server_pid,
         })
     }
 
@@ -810,10 +906,11 @@ impl NativeHelperSession {
             SECURITY_SQOS_PRESENT,
         };
         use windows::Win32::System::Pipes::{
-            SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_MESSAGE,
+            GetNamedPipeServerProcessId, SetNamedPipeHandleState, WaitNamedPipeW,
+            PIPE_READMODE_MESSAGE,
         };
 
-        self.seq = self.seq.wrapping_add(1);
+        self.seq = self.seq.saturating_add(1);
         let req = HelperRequest {
             opcode,
             seq: self.seq,
@@ -843,6 +940,22 @@ impl NativeHelperSession {
             )
         }
         .map_err(|e| NativeHelperError::IpcFailed(format!("Pipe open failed: {e}")))?;
+
+        // Mutual Peer Authentication: verify the pipe server's kernel PID matches our exact launched
+        // elevated helper BEFORE transmitting the 128-bit session token (defeats UAC-window pipe squatting).
+        if let Some(expected_srv_pid) = self.expected_server_pid {
+            let mut actual_srv_pid = 0u32;
+            let pid_ok =
+                unsafe { GetNamedPipeServerProcessId(handle, &mut actual_srv_pid).is_ok() };
+            if !pid_ok || actual_srv_pid != expected_srv_pid {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(NativeHelperError::IpcFailed(format!(
+                    "Pipe server PID mismatch (actual={actual_srv_pid}, expected={expected_srv_pid})"
+                )));
+            }
+        }
 
         let mode = PIPE_READMODE_MESSAGE;
         let _ = unsafe { SetNamedPipeHandleState(handle, Some(&mode), None, None) };
@@ -899,6 +1012,7 @@ impl NativeHelperSession {
 impl Drop for NativeHelperSession {
     fn drop(&mut self) {
         self.request_shutdown();
+        zeroize_bytes_16(&mut self.token);
         if let Some(h) = self.helper_process_handle.take() {
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(h);
@@ -912,7 +1026,7 @@ impl Drop for NativeHelperSession {
 /// 1. `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS`
 /// 2. Parent-User-SID-only DACL (`D:P(A;;GRGW;;;<PARENT_USER_SID>)(A;;GA;;;BA)(A;;GA;;;SY)`)
 /// 3. Kernel peer PID (`GetNamedPipeClientProcessId`) + `CreationTime` + `ImagePath` pinning
-/// 4. Constant-time 128-bit token check + fixed 32-byte opcode validation
+/// 4. Constant-time 128-bit token check + monotonic `seq` anti-replay + fixed 32-byte opcode validation
 /// 5. Instant teardown when parent process exits (`SYNCHRONIZE` handle watchdog)
 #[cfg(target_os = "windows")]
 pub struct HardenedHelperPipeServer {
@@ -923,6 +1037,7 @@ pub struct HardenedHelperPipeServer {
     expected_parent_creation: u64,
     expected_parent_exe: PathBuf,
     expected_token: [u8; 16],
+    last_seen_seq: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(target_os = "windows")]
@@ -1039,6 +1154,7 @@ impl HardenedHelperPipeServer {
             expected_parent_creation: creation_time,
             expected_parent_exe: actual_exe,
             expected_token,
+            last_seen_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1159,7 +1275,23 @@ impl HardenedHelperPipeServer {
         if rd_ok && bytes_read as usize == HELPER_REQUEST_BYTES {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let resp = match HelperRequest::decode(&req_buf) {
-                Ok(req) if ct_eq_16(&req.token, &self.expected_token) => handler(req),
+                Ok(req) if ct_eq_16(&req.token, &self.expected_token) => {
+                    let prev_seq = self
+                        .last_seen_seq
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if req.seq > prev_seq {
+                        self.last_seen_seq
+                            .store(req.seq, std::sync::atomic::Ordering::Release);
+                        handler(req)
+                    } else {
+                        // Reject replayed or out-of-order request sequence numbers.
+                        HelperThermalSnapshot::status_only(
+                            HelperStatusCode::Unauthorized,
+                            0,
+                            now_ms,
+                        )
+                    }
+                }
                 _ => HelperThermalSnapshot::status_only(HelperStatusCode::Unauthorized, 0, now_ms),
             };
             let resp_bytes = resp.encode();
@@ -1200,6 +1332,7 @@ impl HardenedHelperPipeServer {
 #[cfg(target_os = "windows")]
 impl Drop for HardenedHelperPipeServer {
     fn drop(&mut self) {
+        zeroize_bytes_16(&mut self.expected_token);
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(self.connect_event);
             let _ = windows::Win32::Foundation::CloseHandle(self.pipe_handle);

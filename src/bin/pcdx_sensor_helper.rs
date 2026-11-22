@@ -17,12 +17,15 @@
 use pc_detective_x::windows::is_process_elevated;
 use pc_detective_x::windows::native_cpu_sensor::{
     detect_cpu_thermal_capabilities, detect_pawnio_environment, format_pawnio_version,
-    read_intel_package_temp_via_reader, verify_file_sha256, ALLOWED_READONLY_THERMAL_MSRS,
-    OFFICIAL_INTEL_MSR_BIN_SHA256, OFFICIAL_INTEL_MSR_BIN_VERSION,
+    is_trusted_pawnio_sys_path, read_intel_package_temp_via_reader,
+    trusted_official_pawnio_dll_path, verify_file_sha256, ALLOWED_READONLY_THERMAL_MSRS,
+    OFFICIAL_INTEL_MSR_BIN_SHA256, OFFICIAL_INTEL_MSR_BIN_VERSION, OFFICIAL_PAWNIO_LIB_DLL_SHA256,
+    OFFICIAL_PAWNIO_SYS_AMD64_RESTRICTED_SHA256,
 };
 use pc_detective_x::windows::native_helper_ipc::{
     build_helper_pipe_name, consume_session_handoff_file, detect_active_games_or_anticheat_all,
-    HelperOpcode, HelperStatusCode, HelperThermalSnapshot,
+    validate_helper_parent_affinity, zeroize_bytes_16, HelperOpcode, HelperStatusCode,
+    HelperThermalSnapshot,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -146,49 +149,56 @@ fn main() {
             eprintln!("ABORTED (code 2): Missing --session-file");
             std::process::exit(2);
         };
-        let (session_token, expected_parent_exe) = match consume_session_handoff_file(&session_file)
-        {
-            Ok(v) => v,
+        let (mut session_token, expected_parent_exe) =
+            match consume_session_handoff_file(&session_file) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ABORTED (code 3): {e}");
+                    std::process::exit(3);
+                }
+            };
+
+        // Strict parent affinity: only allow co-located `pc-detective-x.exe` as our peer.
+        let self_exe = match std::env::current_exe() {
+            Ok(p) => p,
             Err(e) => {
-                eprintln!("ABORTED (code 3): {e}");
+                zeroize_bytes_16(&mut session_token);
+                eprintln!("ABORTED (code 3): current_exe failed: {e}");
                 std::process::exit(3);
             }
         };
-
-        // Only allow PC DETECTIVE X executable as our parent peer.
-        let parent_name_ok = expected_parent_exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("pc-detective-x.exe"));
-        if !parent_name_ok {
-            eprintln!(
-                "ABORTED (code 3): Refused unauthorized parent executable '{}'",
-                expected_parent_exe.display()
-            );
+        if let Err(e) = validate_helper_parent_affinity(&self_exe, &expected_parent_exe) {
+            zeroize_bytes_16(&mut session_token);
+            eprintln!("ABORTED (code 3): {e}");
             std::process::exit(3);
         }
 
         let Some(parent_pid) = args.parent_pid else {
+            zeroize_bytes_16(&mut session_token);
             eprintln!("ABORTED (code 2): Missing --parent-pid");
             std::process::exit(2);
         };
         let Some(pipe_id) = args.pipe_id else {
+            zeroize_bytes_16(&mut session_token);
             eprintln!("ABORTED (code 2): Missing --pipe-id");
             std::process::exit(2);
         };
         let pipe_name = match build_helper_pipe_name(parent_pid, &pipe_id) {
             Ok(p) => p,
             Err(e) => {
+                zeroize_bytes_16(&mut session_token);
                 eprintln!("ABORTED (code 2): {e}");
                 std::process::exit(2);
             }
         };
 
         if !elevated {
+            zeroize_bytes_16(&mut session_token);
             eprintln!("ABORTED (code 5): Helper requires explicit Administrator UAC elevation.");
             std::process::exit(5);
         }
         if !blockers.is_empty() {
+            zeroize_bytes_16(&mut session_token);
             eprintln!(
                 "ABORTED (code 4): Active game/anti-cheat detected: {}",
                 blockers.join(", ")
@@ -196,14 +206,55 @@ fn main() {
             std::process::exit(4);
         }
         if !caps.is_intel || (!caps.supports_package_dts && !caps.supports_core_dts) {
+            zeroize_bytes_16(&mut session_token);
             eprintln!("ABORTED (code 6): Unsupported CPU for Intel DTS.");
             std::process::exit(6);
         }
 
-        let dll_path = args.dll_path.or(env.library_dll_path);
-        let mod_path = args.module_path.or(env.intel_msr_module_path);
-        let (Some(dll), Some(module)) = (dll_path, mod_path) else {
-            eprintln!("ABORTED (code 6): PawnIOLib.dll or IntelMSR.bin missing.");
+        // Security defense against elevated DLL hijacking: NEVER trust an arbitrary CLI `--dll` path.
+        // Strictly pin `%ProgramFiles%\PawnIO\PawnIOLib.dll` and its verified official v2.2.0 SHA-256,
+        // AND verify the running kernel `PawnIO.sys` lives in the official Windows DriverStore/drivers
+        // path with the exact restricted WHQL-signed AMD64 SHA-256.
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let Some(ref sys_path) = env.driver_sys_path else {
+            zeroize_bytes_16(&mut session_token);
+            eprintln!("ABORTED (code 6): PawnIO.sys is not installed.");
+            std::process::exit(6);
+        };
+        if !env.service_running {
+            zeroize_bytes_16(&mut session_token);
+            eprintln!("ABORTED (code 6): PawnIO kernel service is not running.");
+            std::process::exit(6);
+        }
+        if !is_trusted_pawnio_sys_path(sys_path, &system_root) {
+            zeroize_bytes_16(&mut session_token);
+            eprintln!(
+                "ABORTED (code 6): PawnIO.sys is in an untrusted path: {}",
+                sys_path.display()
+            );
+            std::process::exit(6);
+        }
+        if let Err(e) = verify_file_sha256(sys_path, OFFICIAL_PAWNIO_SYS_AMD64_RESTRICTED_SHA256) {
+            zeroize_bytes_16(&mut session_token);
+            eprintln!("ABORTED (code 6): PawnIO.sys SHA-256 verification failed: {e:?}");
+            std::process::exit(6);
+        }
+
+        let dll = trusted_official_pawnio_dll_path();
+        if let Err(e) = verify_file_sha256(&dll, OFFICIAL_PAWNIO_LIB_DLL_SHA256) {
+            zeroize_bytes_16(&mut session_token);
+            eprintln!(
+                "ABORTED (code 6): Trusted PawnIOLib.dll ('{}') failed SHA-256 verification: {e:?}",
+                dll.display()
+            );
+            std::process::exit(6);
+        }
+
+        let Some(module) = args.module_path.or(env.intel_msr_module_path) else {
+            zeroize_bytes_16(&mut session_token);
+            eprintln!("ABORTED (code 6): Verified IntelMSR.bin module missing.");
             std::process::exit(6);
         };
 
@@ -215,10 +266,12 @@ fn main() {
         ) {
             Ok(s) => s,
             Err(e) => {
+                zeroize_bytes_16(&mut session_token);
                 eprintln!("ABORTED (code 7): Failed to bind hardened IPC pipe: {e}");
                 std::process::exit(7);
             }
         };
+        zeroize_bytes_16(&mut session_token);
 
         let mut client = match PawnIoIntelMsrClient::open_verified(
             &dll,
