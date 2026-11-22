@@ -4,6 +4,7 @@ pub mod disk_latency;
 pub mod dxgi;
 pub mod hwinfo_shm;
 pub mod native_cpu_sensor;
+pub mod native_helper_ipc;
 pub mod network;
 pub mod startup_tray;
 pub mod storage_io;

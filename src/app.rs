@@ -3538,6 +3538,25 @@ impl PcDetectiveApp {
                         "Temp disabled in Safe Mode (read-only)",
                         "الحرارة معطّلة في الوضع الآمن (قراءة فقط)",
                     ),
+                    NativeCpuSensorState::HelperStarting => tr_logical(
+                        lang,
+                        "Connecting to isolated read-only thermal helper...",
+                        "جارٍ الاتصال بمساعد الحرارة المعزول...",
+                    ),
+                    NativeCpuSensorState::PausedForGameOrAntiCheat => tr_logical(
+                        lang,
+                        "Paused safely while game or anti-cheat is active",
+                        "متوقف مؤقتاً بأمان أثناء تشغيل لعبة أو مضاد غش",
+                    ),
+                    NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.helper_exe_available =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Start isolated thermal helper (UAC) in CPU / Settings",
+                            "شغّل مساعد الحرارة المعزول (UAC) من المعالج أو الإعدادات",
+                        )
+                    }
                     NativeCpuSensorState::AdminPrivilegeRequired => tr_logical(
                         lang,
                         "Native DTS needs Admin UAC (or check Settings)",
@@ -4649,6 +4668,25 @@ impl PcDetectiveApp {
                         "CPU temperature sensors are disabled while Safe Mode is active (strict OS-only telemetry).",
                         "مستشعرات حرارة المعالج معطّلة أثناء تفعيل الوضع الآمن (قراءات نظام التشغيل فقط).",
                     ),
+                    NativeCpuSensorState::HelperStarting => tr_logical(
+                        lang,
+                        "Launching isolated read-only pcdx-sensor-helper.exe via Windows UAC while keeping PC DETECTIVE X as a standard user...",
+                        "جارٍ تشغيل المساعد المعزول للقراءة فقط pcdx-sensor-helper.exe عبر UAC مع بقاء واجهة PC DETECTIVE X كمستخدم قياسي...",
+                    ),
+                    NativeCpuSensorState::PausedForGameOrAntiCheat => tr_logical(
+                        lang,
+                        "Native thermal helper is safely paused/stopped while a game or anti-cheat is active. PC DETECTIVE X never interferes with games.",
+                        "تم إيقاف مساعد الحرارة الأصلي مؤقتاً وبأمان أثناء تشغيل لعبة أو مضاد غش. لا يتدخل PC DETECTIVE X أبداً في الألعاب.",
+                    ),
+                    NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.helper_exe_available =>
+                    {
+                        tr_logical(
+                            lang,
+                            "PC DETECTIVE X stays a standard user. Click below to launch the isolated read-only pcdx-sensor-helper.exe via normal Windows UAC (zero persistent service, stops automatically on exit or game launch).",
+                            "تبقى واجهة PC DETECTIVE X كمستخدم قياسي. اضغط أدناه لتشغيل المساعد المعزول للقراءة فقط pcdx-sensor-helper.exe عبر UAC العادي (بدون أي خدمة دائمة، ويتوقف تلقائياً عند الإغلاق أو تشغيل لعبة).",
+                        )
+                    }
                     NativeCpuSensorState::AdminPrivilegeRequired => tr_logical(
                         lang,
                         "Signed PawnIO is detected, but reading Intel DTS MSRs requires Administrator elevation (UAC). Stale or fake ACPI values are never shown.",
@@ -4686,20 +4724,62 @@ impl PcDetectiveApp {
                 &cpu_eval.status_explanation,
                 Some(cpu_temp_note),
             );
-            if latest.cpu_temp_c.value.is_none() {
+            let can_start_helper = !self.settings.effective_safe_mode()
+                && self.settings.native_cpu_temp_enabled
+                && self.native_cpu_status.helper_exe_available
+                && matches!(
+                    self.native_cpu_status.state,
+                    NativeCpuSensorState::AdminPrivilegeRequired | NativeCpuSensorState::Error
+                );
+            let can_stop_helper = self.native_cpu_status.helper_active
+                || self.native_cpu_status.state == NativeCpuSensorState::HelperStarting;
+            if latest.cpu_temp_c.value.is_none() || can_stop_helper {
                 ui.add_space(4.0);
                 rtl::row_wrapped(ui, lang, |ui| {
-                    if rtl::btn_secondary(
-                        ui,
-                        lang,
-                        tr_logical(
+                    if can_start_helper
+                        && rtl::btn_primary(
+                            ui,
                             lang,
-                            "Configure CPU Temperature Sensor in Settings →",
-                            "← إعداد مستشعر حرارة المعالج في الإعدادات",
-                        ),
-                        None,
-                    )
-                    .clicked()
+                            tr_logical(
+                                lang,
+                                "Start Native Thermal Helper (UAC)",
+                                "تشغيل مساعد الحرارة الأصلي (UAC)",
+                            ),
+                            None,
+                        )
+                        .clicked()
+                    {
+                        let _ = self
+                            .channels
+                            .cmd_tx
+                            .try_send(CollectorCommand::StartNativeThermalHelper);
+                    }
+                    if can_stop_helper
+                        && rtl::btn_secondary(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Stop Thermal Helper", "إيقاف مساعد الحرارة"),
+                            None,
+                        )
+                        .clicked()
+                    {
+                        let _ = self
+                            .channels
+                            .cmd_tx
+                            .try_send(CollectorCommand::StopNativeThermalHelper);
+                    }
+                    if latest.cpu_temp_c.value.is_none()
+                        && rtl::btn_secondary(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Configure CPU Temperature Sensor in Settings →",
+                                "← إعداد مستشعر حرارة المعالج في الإعدادات",
+                            ),
+                            None,
+                        )
+                        .clicked()
                     {
                         self.active_tab = ScreenTab::SettingsAndPerformance;
                     }
@@ -9118,21 +9198,42 @@ impl PcDetectiveApp {
 
                 let (nat_badge_text, nat_badge_tone) = match self.native_cpu_status.state {
                     NativeCpuSensorState::Connected => {
+                        let lat_txt = self
+                            .native_cpu_status
+                            .last_read_latency_us
+                            .map(|u| format!(", {u}µs"))
+                            .unwrap_or_default();
                         let t_txt = self
                             .native_cpu_status
                             .sample
                             .as_ref()
-                            .map(|s| format!("{:.1}°C (TjMax {}°C)", s.temp_c, s.tj_max_c))
+                            .map(|s| format!("{:.1}°C (TjMax {}°C{lat_txt})", s.temp_c, s.tj_max_c))
                             .unwrap_or_else(|| "Live".into());
-                        (
-                            if lang == Language::Arabic {
-                                format!("متصل أصلياً — {t_txt}")
-                            } else {
-                                format!("Native Live — {t_txt}")
-                            },
-                            SeverityTone::Ok,
-                        )
+                        let mode_lbl = if self.native_cpu_status.helper_active {
+                            tr_logical(lang, "Native Helper Live", "متصل عبر المساعد المعزول")
+                        } else {
+                            tr_logical(lang, "Native Live", "متصل أصلياً")
+                        };
+                        (format!("{mode_lbl} — {t_txt}"), SeverityTone::Ok)
                     }
+                    NativeCpuSensorState::HelperStarting => (
+                        tr_logical(
+                            lang,
+                            "Starting Isolated Thermal Helper...",
+                            "جارٍ تشغيل مساعد الحرارة المعزول...",
+                        )
+                        .to_owned(),
+                        SeverityTone::Info,
+                    ),
+                    NativeCpuSensorState::PausedForGameOrAntiCheat => (
+                        tr_logical(
+                            lang,
+                            "Paused Safely (Game / Anti-Cheat Active)",
+                            "متوقف مؤقتاً بأمان (لعبة أو مضاد غش نشط)",
+                        )
+                        .to_owned(),
+                        SeverityTone::Warn,
+                    ),
                     NativeCpuSensorState::DisabledBySafeMode => (
                         tr_logical(lang, "Disabled in Safe Mode", "معطّل في الوضع الآمن").to_owned(),
                         SeverityTone::Neutral,
@@ -9160,11 +9261,19 @@ impl PcDetectiveApp {
                         SeverityTone::Warn,
                     ),
                     NativeCpuSensorState::AdminPrivilegeRequired => (
-                        tr_logical(
-                            lang,
-                            "Administrator UAC Required for MSR Access",
-                            "يتطلب صلاحيات المسؤول (UAC) لقراءة MSR",
-                        )
+                        if self.native_cpu_status.helper_exe_available {
+                            tr_logical(
+                                lang,
+                                "Ready — Isolated Helper Available (UAC Opt-In)",
+                                "جاهز — المساعد المعزول متاح (بموافقة UAC)",
+                            )
+                        } else {
+                            tr_logical(
+                                lang,
+                                "Administrator UAC Required for MSR Access",
+                                "يتطلب صلاحيات المسؤول (UAC) لقراءة MSR",
+                            )
+                        }
                         .to_owned(),
                         SeverityTone::Warn,
                     ),
@@ -9199,6 +9308,48 @@ impl PcDetectiveApp {
                             Palette::TEXT_SECONDARY,
                         );
                     }
+                    let can_start_helper = !safe_mode
+                        && self.settings.native_cpu_temp_enabled
+                        && self.native_cpu_status.helper_exe_available
+                        && matches!(
+                            self.native_cpu_status.state,
+                            NativeCpuSensorState::AdminPrivilegeRequired
+                                | NativeCpuSensorState::Error
+                        );
+                    let can_stop_helper = self.native_cpu_status.helper_active
+                        || self.native_cpu_status.state == NativeCpuSensorState::HelperStarting;
+                    if can_start_helper
+                        && rtl::btn_primary(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Start Native Thermal Helper (UAC)",
+                                "تشغيل مساعد الحرارة الأصلي (UAC)",
+                            ),
+                            None,
+                        )
+                        .clicked()
+                    {
+                        let _ = self
+                            .channels
+                            .cmd_tx
+                            .try_send(CollectorCommand::StartNativeThermalHelper);
+                    }
+                    if can_stop_helper
+                        && rtl::btn_secondary(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Stop Thermal Helper", "إيقاف مساعد الحرارة"),
+                            None,
+                        )
+                        .clicked()
+                    {
+                        let _ = self
+                            .channels
+                            .cmd_tx
+                            .try_send(CollectorCommand::StopNativeThermalHelper);
+                    }
                     if rtl::btn_secondary(
                         ui,
                         lang,
@@ -9213,6 +9364,15 @@ impl PcDetectiveApp {
                             .try_send(CollectorCommand::RefreshNativeCpuSensor);
                     }
                 });
+                if !self.native_cpu_status.detail.is_empty() {
+                    ui.add_space(3.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        &self.native_cpu_status.detail,
+                        Palette::TEXT_MUTED,
+                    );
+                }
             });
         });
 

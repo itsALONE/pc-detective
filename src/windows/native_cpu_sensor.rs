@@ -881,6 +881,8 @@ impl Drop for PawnIoIntelMsrClient {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NativeCpuSensorState {
     Connected,
+    HelperStarting,
+    PausedForGameOrAntiCheat,
     DisabledBySafeMode,
     DisabledByUser,
     UnsupportedCpu,
@@ -899,6 +901,12 @@ pub struct NativeCpuSensorStatusSnapshot {
     pub sample: Option<IntelDtsSample>,
     pub detail: String,
     pub pawnio_version: Option<u32>,
+    #[serde(default)]
+    pub helper_active: bool,
+    #[serde(default)]
+    pub helper_exe_available: bool,
+    #[serde(default)]
+    pub last_read_latency_us: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -946,13 +954,23 @@ pub fn read_intel_package_temp_via_reader<R: MsrReader>(
 }
 
 /// Stateful, ultra-low-overhead native CPU Package temperature provider for the collector thread.
-/// Holds at most one open PawnIO handle when enabled and tears it down immediately in Safe Mode.
+/// Supports both:
+/// - Isolated split-privilege `pcdx-sensor-helper.exe` (main GUI stays standard user; explicit UAC opt-in), and
+/// - Direct read-only `PawnIoIntelMsrClient` when explicitly running elevated.
+///
+/// Tears down immediately in Safe Mode, when disabled, when exiting, or if a game/anti-cheat starts.
 pub struct NativeCpuTempProvider {
     caps: CpuThermalCapabilities,
     env: PawnIoEnvironmentInfo,
     cached_msr_1a2: Option<u64>,
+    helper_exe_path: Option<PathBuf>,
+    last_helper_notice: Option<String>,
+    last_ac_check: Option<std::time::Instant>,
+    cached_ac_blockers: Vec<String>,
     #[cfg(target_os = "windows")]
     client: Option<PawnIoIntelMsrClient>,
+    #[cfg(target_os = "windows")]
+    helper_session: Option<crate::windows::native_helper_ipc::NativeHelperSession>,
     #[cfg(target_os = "windows")]
     non_elevated_access_denied: bool,
 }
@@ -963,14 +981,26 @@ impl Default for NativeCpuTempProvider {
     }
 }
 
+impl Drop for NativeCpuTempProvider {
+    fn drop(&mut self) {
+        self.close_handle();
+    }
+}
+
 impl NativeCpuTempProvider {
     pub fn new() -> Self {
         Self {
             caps: detect_cpu_thermal_capabilities(),
             env: detect_pawnio_environment(),
             cached_msr_1a2: None,
+            helper_exe_path: crate::windows::native_helper_ipc::detect_helper_executable(),
+            last_helper_notice: None,
+            last_ac_check: None,
+            cached_ac_blockers: Vec::new(),
             #[cfg(target_os = "windows")]
             client: None,
+            #[cfg(target_os = "windows")]
+            helper_session: None,
             #[cfg(target_os = "windows")]
             non_elevated_access_denied: false,
         }
@@ -978,7 +1008,11 @@ impl NativeCpuTempProvider {
 
     pub fn refresh_environment(&mut self) {
         self.env = detect_pawnio_environment();
+        self.helper_exe_path = crate::windows::native_helper_ipc::detect_helper_executable();
         self.cached_msr_1a2 = None;
+        self.last_helper_notice = None;
+        self.last_ac_check = None;
+        self.cached_ac_blockers.clear();
         #[cfg(target_os = "windows")]
         {
             self.client = None;
@@ -990,10 +1024,109 @@ impl NativeCpuTempProvider {
         #[cfg(target_os = "windows")]
         {
             self.client = None;
+            if let Some(mut sess) = self.helper_session.take() {
+                sess.request_shutdown();
+            }
         }
     }
 
+    /// Explicitly invoked ONLY when the user clicks "Start Native Thermal Helper (UAC)".
+    /// Never called automatically on startup or silently in the background.
+    pub fn start_helper_with_uac(&mut self, enabled: bool, safe_mode: bool) {
+        if safe_mode || !enabled {
+            self.last_helper_notice =
+                Some("Helper launch blocked while Safe Mode or sensor is disabled.".into());
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use crate::windows::native_helper_ipc::{
+                detect_active_games_or_anticheat_all, detect_helper_executable, NativeHelperError,
+                NativeHelperSession,
+            };
+
+            self.env = detect_pawnio_environment();
+            self.helper_exe_path = detect_helper_executable();
+            self.cached_ac_blockers = detect_active_games_or_anticheat_all();
+            self.last_ac_check = Some(std::time::Instant::now());
+
+            if !self.cached_ac_blockers.is_empty() {
+                self.stop_helper();
+                self.last_helper_notice = Some(format!(
+                    "Paused while active game/anti-cheat detected: {}",
+                    self.cached_ac_blockers.join(", ")
+                ));
+                return;
+            }
+            let Some(helper_exe) = self.helper_exe_path.clone() else {
+                self.last_helper_notice =
+                    Some("pcdx-sensor-helper.exe was not found next to pc-detective-x.exe.".into());
+                return;
+            };
+            let (Some(dll_path), Some(mod_path)) = (
+                self.env.library_dll_path.clone(),
+                self.env.intel_msr_module_path.clone(),
+            ) else {
+                self.last_helper_notice =
+                    Some("PawnIOLib.dll or verified IntelMSR.bin is missing.".into());
+                return;
+            };
+            if let Err(e) = verify_file_sha256(&mod_path, OFFICIAL_INTEL_MSR_BIN_SHA256) {
+                self.last_helper_notice = Some(format!("IntelMSR.bin SHA-256 check failed: {e:?}"));
+                return;
+            }
+
+            // Tear down any stale session before launching a fresh one.
+            self.stop_helper();
+            match NativeHelperSession::launch_with_explicit_uac(&helper_exe, &dll_path, &mod_path) {
+                Ok(session) => {
+                    self.helper_session = Some(session);
+                    self.last_helper_notice = None;
+                }
+                Err(NativeHelperError::UserDeclinedUac) => {
+                    self.last_helper_notice = Some(
+                        "UAC prompt declined by user; main app continues safely as standard user."
+                            .into(),
+                    );
+                }
+                Err(NativeHelperError::GameOrAntiCheatActive(list)) => {
+                    self.last_helper_notice =
+                        Some(format!("Blocked while game/anti-cheat is active: {list}"));
+                }
+                Err(err) => {
+                    self.last_helper_notice = Some(format!("Helper launch failed: {err:?}"));
+                }
+            }
+        }
+    }
+
+    pub fn stop_helper(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(mut sess) = self.helper_session.take() {
+                sess.request_shutdown();
+            }
+        }
+    }
+
+    fn refresh_ac_blockers_if_due(&mut self) -> &[String] {
+        let should_check = self
+            .last_ac_check
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+        if should_check {
+            self.cached_ac_blockers =
+                crate::windows::native_helper_ipc::detect_active_games_or_anticheat_all();
+            self.last_ac_check = Some(std::time::Instant::now());
+        }
+        &self.cached_ac_blockers
+    }
+
+    fn helper_available(&self) -> bool {
+        self.helper_exe_path.as_ref().is_some_and(|p| p.is_file())
+    }
+
     pub fn poll(&mut self, enabled: bool, safe_mode: bool) -> NativeCpuPollResult {
+        let helper_exe_available = self.helper_available();
         if safe_mode {
             self.close_handle();
             return NativeCpuPollResult {
@@ -1008,6 +1141,9 @@ impl NativeCpuTempProvider {
                     sample: None,
                     detail: "Disabled in Safe Mode (strict OS-only telemetry).".to_string(),
                     pawnio_version: None,
+                    helper_active: false,
+                    helper_exe_available,
+                    last_read_latency_us: None,
                 },
             };
         }
@@ -1026,6 +1162,9 @@ impl NativeCpuTempProvider {
                     sample: None,
                     detail: "Disabled in Settings.".to_string(),
                     pawnio_version: None,
+                    helper_active: false,
+                    helper_exe_available,
+                    last_read_latency_us: None,
                 },
             };
         }
@@ -1048,26 +1187,166 @@ impl NativeCpuTempProvider {
                         self.caps.vendor_id
                     ),
                     pawnio_version: None,
+                    helper_active: false,
+                    helper_exe_available,
+                    last_read_latency_us: None,
                 },
             };
         }
 
         #[cfg(target_os = "windows")]
         {
+            use crate::windows::native_helper_ipc::HelperStatusCode;
+
+            // Requirement 11: Stop/disable native PawnIO access safely whenever any game or anti-cheat
+            // process OR kernel driver is active (never interfere with games or anti-cheat).
+            let has_active_session = self.helper_session.is_some() || self.client.is_some();
+            if has_active_session && !self.refresh_ac_blockers_if_due().is_empty() {
+                let list = self.cached_ac_blockers.join(", ");
+                self.close_handle();
+                return NativeCpuPollResult {
+                    metric: SourcedMetric::unavailable(
+                        SensorAvailability::TemporarilyUnavailable,
+                        "Native Intel DTS (Paused for Game/Anti-Cheat)",
+                    ),
+                    status: NativeCpuSensorStatusSnapshot {
+                        state: NativeCpuSensorState::PausedForGameOrAntiCheat,
+                        cpu_caps: self.caps.clone(),
+                        env: self.env.clone(),
+                        sample: None,
+                        detail: format!(
+                            "Native thermal helper safely stopped while game/anti-cheat is active: {list}"
+                        ),
+                        pawnio_version: None,
+                        helper_active: false,
+                        helper_exe_available,
+                        last_read_latency_us: None,
+                    },
+                };
+            }
+
+            // Priority 1: Active authenticated split-privilege helper session (main GUI stays standard user!).
+            if let Some(ref mut sess) = self.helper_session {
+                match sess.poll_snapshot() {
+                    Ok(snap) => match snap.status {
+                        HelperStatusCode::Ok => {
+                            if let Some(sample) = snap.to_dts_sample() {
+                                let source = format!(
+                                    "Native Intel DTS (PawnIO Helper) (0x{:X}, TjMax={}°C)",
+                                    sample.msr_source, sample.tj_max_c
+                                );
+                                return NativeCpuPollResult {
+                                    metric: SourcedMetric::available_owned(sample.temp_c, source),
+                                    status: NativeCpuSensorStatusSnapshot {
+                                        state: NativeCpuSensorState::Connected,
+                                        cpu_caps: self.caps.clone(),
+                                        env: self.env.clone(),
+                                        sample: Some(sample),
+                                        detail: "Live Intel CPU Package DTS via isolated read-only pcdx-sensor-helper (main UI running as standard user)."
+                                            .to_string(),
+                                        pawnio_version: Some(snap.pawnio_version),
+                                        helper_active: true,
+                                        helper_exe_available,
+                                        last_read_latency_us: Some(snap.read_latency_us),
+                                    },
+                                };
+                            }
+                        }
+                        HelperStatusCode::PausedForGameOrAntiCheat => {
+                            self.stop_helper();
+                            return NativeCpuPollResult {
+                                metric: SourcedMetric::unavailable(
+                                    SensorAvailability::TemporarilyUnavailable,
+                                    "Native Intel DTS (Paused for Game/Anti-Cheat)",
+                                ),
+                                status: NativeCpuSensorStatusSnapshot {
+                                    state: NativeCpuSensorState::PausedForGameOrAntiCheat,
+                                    cpu_caps: self.caps.clone(),
+                                    env: self.env.clone(),
+                                    sample: None,
+                                    detail: "Isolated thermal helper stopped safely because a game or anti-cheat became active."
+                                        .to_string(),
+                                    pawnio_version: None,
+                                    helper_active: false,
+                                    helper_exe_available,
+                                    last_read_latency_us: None,
+                                },
+                            };
+                        }
+                        HelperStatusCode::ShuttingDown | HelperStatusCode::DriverNotInstalled => {
+                            self.stop_helper();
+                        }
+                        HelperStatusCode::ReadError | HelperStatusCode::Unauthorized => {
+                            return NativeCpuPollResult {
+                                metric: SourcedMetric::unavailable(
+                                    SensorAvailability::TemporarilyUnavailable,
+                                    "Native Intel DTS (Helper Read Error)",
+                                ),
+                                status: NativeCpuSensorStatusSnapshot {
+                                    state: NativeCpuSensorState::Error,
+                                    cpu_caps: self.caps.clone(),
+                                    env: self.env.clone(),
+                                    sample: None,
+                                    detail: format!(
+                                        "Isolated helper returned status {:?}.",
+                                        snap.status
+                                    ),
+                                    pawnio_version: None,
+                                    helper_active: true,
+                                    helper_exe_available,
+                                    last_read_latency_us: None,
+                                },
+                            };
+                        }
+                    },
+                    Err(_) if sess.is_starting() && sess.is_helper_process_alive() => {
+                        return NativeCpuPollResult {
+                            metric: SourcedMetric::unavailable(
+                                SensorAvailability::TemporarilyUnavailable,
+                                "Native Intel DTS (Starting Helper)",
+                            ),
+                            status: NativeCpuSensorStatusSnapshot {
+                                state: NativeCpuSensorState::HelperStarting,
+                                cpu_caps: self.caps.clone(),
+                                env: self.env.clone(),
+                                sample: None,
+                                detail: "Connecting to isolated read-only pcdx-sensor-helper..."
+                                    .to_string(),
+                                pawnio_version: None,
+                                helper_active: false,
+                                helper_exe_available,
+                                last_read_latency_us: None,
+                            },
+                        };
+                    }
+                    Err(_) => {
+                        self.stop_helper();
+                    }
+                }
+            }
+
+            // Priority 2: Standard-user state check or direct elevated fallback.
             if self.client.is_none() {
                 if self.non_elevated_access_denied && !self.env.process_is_elevated {
+                    let detail = self.last_helper_notice.clone().unwrap_or_else(|| {
+                        "Main app runs as standard user. Click 'Start Native Thermal Helper (UAC)' to launch the isolated read-only helper."
+                            .to_string()
+                    });
                     return NativeCpuPollResult {
                         metric: SourcedMetric::unavailable(
                             SensorAvailability::AdminPrivilegeRequired,
-                            "Native Intel DTS (PawnIO requires Admin UAC)",
+                            "Native Intel DTS (Helper UAC Required)",
                         ),
                         status: NativeCpuSensorStatusSnapshot {
                             state: NativeCpuSensorState::AdminPrivilegeRequired,
                             cpu_caps: self.caps.clone(),
                             env: self.env.clone(),
                             sample: None,
-                            detail: "PawnIO device SDDL requires Administrator elevation to read Intel MSRs.".to_string(),
+                            detail,
                             pawnio_version: None,
+                            helper_active: false,
+                            helper_exe_available,
+                            last_read_latency_us: None,
                         },
                     };
                 }
@@ -1085,10 +1364,13 @@ impl NativeCpuTempProvider {
                             sample: None,
                             detail: "Signed PawnIO driver is not installed. Explicit user approval & one-time UAC setup required.".to_string(),
                             pawnio_version: None,
+                            helper_active: false,
+                            helper_exe_available,
+                            last_read_latency_us: None,
                         },
                     };
                 }
-                let Some(ref module_path) = self.env.intel_msr_module_path else {
+                let Some(module_path) = self.env.intel_msr_module_path.clone() else {
                     return NativeCpuPollResult {
                         metric: SourcedMetric::unavailable(
                             SensorAvailability::KernelDriverRequired,
@@ -1101,13 +1383,41 @@ impl NativeCpuTempProvider {
                             sample: None,
                             detail: "PawnIO is present, but signed IntelMSR.bin module was not found in tools\\PawnIO\\modules\\.".to_string(),
                             pawnio_version: None,
+                            helper_active: false,
+                            helper_exe_available,
+                            last_read_latency_us: None,
                         },
                     };
                 };
-                let dll_path = self.env.library_dll_path.as_ref().unwrap();
+
+                // If a game or anti-cheat is currently running, pause cleanly without touching PawnIO.
+                if !self.refresh_ac_blockers_if_due().is_empty() {
+                    let list = self.cached_ac_blockers.join(", ");
+                    return NativeCpuPollResult {
+                        metric: SourcedMetric::unavailable(
+                            SensorAvailability::TemporarilyUnavailable,
+                            "Native Intel DTS (Paused for Game/Anti-Cheat)",
+                        ),
+                        status: NativeCpuSensorStatusSnapshot {
+                            state: NativeCpuSensorState::PausedForGameOrAntiCheat,
+                            cpu_caps: self.caps.clone(),
+                            env: self.env.clone(),
+                            sample: None,
+                            detail: format!(
+                                "Native sensor paused safely while game/anti-cheat is active: {list}"
+                            ),
+                            pawnio_version: None,
+                            helper_active: false,
+                            helper_exe_available,
+                            last_read_latency_us: None,
+                        },
+                    };
+                }
+
+                let dll_path = self.env.library_dll_path.clone().unwrap();
                 match PawnIoIntelMsrClient::open_verified(
-                    dll_path,
-                    module_path,
+                    &dll_path,
+                    &module_path,
                     Some(OFFICIAL_INTEL_MSR_BIN_SHA256),
                 ) {
                     Ok(client) => {
@@ -1118,18 +1428,25 @@ impl NativeCpuTempProvider {
                         if !self.env.process_is_elevated {
                             self.non_elevated_access_denied = true;
                         }
+                        let detail = self.last_helper_notice.clone().unwrap_or_else(|| {
+                            "PawnIO device SDDL requires Administrator elevation. Use the isolated read-only helper (UAC) so the main UI stays standard user."
+                                .to_string()
+                        });
                         return NativeCpuPollResult {
                             metric: SourcedMetric::unavailable(
                                 SensorAvailability::AdminPrivilegeRequired,
-                                "Native Intel DTS (PawnIO requires Admin UAC)",
+                                "Native Intel DTS (Helper UAC Required)",
                             ),
                             status: NativeCpuSensorStatusSnapshot {
                                 state: NativeCpuSensorState::AdminPrivilegeRequired,
                                 cpu_caps: self.caps.clone(),
                                 env: self.env.clone(),
                                 sample: None,
-                                detail: "PawnIO device SDDL requires Administrator elevation to read Intel MSRs.".to_string(),
+                                detail,
                                 pawnio_version: None,
+                                helper_active: false,
+                                helper_exe_available,
+                                last_read_latency_us: None,
                             },
                         };
                     }
@@ -1147,6 +1464,9 @@ impl NativeCpuTempProvider {
                                 detail: "PawnIO driver service is not running or not installed."
                                     .to_string(),
                                 pawnio_version: None,
+                                helper_active: false,
+                                helper_exe_available,
+                                last_read_latency_us: None,
                             },
                         };
                     }
@@ -1163,6 +1483,9 @@ impl NativeCpuTempProvider {
                                 sample: None,
                                 detail: format!("PawnIO initialization error: {err:?}"),
                                 pawnio_version: None,
+                                helper_active: false,
+                                helper_exe_available,
+                                last_read_latency_us: None,
                             },
                         };
                     }
@@ -1172,12 +1495,14 @@ impl NativeCpuTempProvider {
             if let Some(ref mut client) = self.client {
                 let ver = Some(client.library_version());
                 let label = client.backend_label();
+                let t0 = std::time::Instant::now();
                 match read_intel_package_temp_via_reader(
                     client,
                     &self.caps,
                     &mut self.cached_msr_1a2,
                 ) {
                     Ok(sample) => {
+                        let lat_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
                         let source = format!(
                             "{label} (0x{:X}, TjMax={}°C)",
                             sample.msr_source, sample.tj_max_c
@@ -1192,11 +1517,13 @@ impl NativeCpuTempProvider {
                                 detail: "Live Intel CPU Package DTS via signed PawnIO IntelMSR."
                                     .to_string(),
                                 pawnio_version: ver,
+                                helper_active: false,
+                                helper_exe_available,
+                                last_read_latency_us: Some(lat_us),
                             },
                         };
                     }
                     Err(err) => {
-                        // Drop handle so the next poll cleanly reconnects if the driver restarted.
                         self.client = None;
                         let (state, avail) = match err {
                             NativeCpuSensorError::AdminPrivilegeRequired => (
@@ -1217,6 +1544,9 @@ impl NativeCpuTempProvider {
                                 sample: None,
                                 detail: format!("Native MSR read failed: {err:?}"),
                                 pawnio_version: ver,
+                                helper_active: false,
+                                helper_exe_available,
+                                last_read_latency_us: None,
                             },
                         };
                     }
@@ -1236,14 +1566,17 @@ impl NativeCpuTempProvider {
                 sample: None,
                 detail: "Native PawnIO IntelMSR provider is Windows-only.".to_string(),
                 pawnio_version: None,
+                helper_active: false,
+                helper_exe_available,
+                last_read_latency_us: None,
             },
         }
     }
 }
 
 /// Deterministic provider priority arbitration:
-/// 1. Native Rust Intel DTS (`PawnIO IntelMSR`) when live — zero HWiNFO64 dependency.
-/// 2. HWiNFO64 Shared Memory when live (or active stale/safe-mode warning) as optional fallback.
+/// 1. Native Rust Intel DTS (`PawnIO IntelMSR` / `pcdx-sensor-helper`) when live — zero HWiNFO64 dependency.
+/// 2. HWiNFO64 Shared Memory when live as optional fallback.
 /// 3. Honest OS/provider unavailability status — never fabricates or substitutes fake ACPI values.
 pub fn select_preferred_cpu_temp_metric(
     native_poll: &NativeCpuPollResult,
@@ -1265,6 +1598,8 @@ pub fn select_preferred_cpu_temp_metric(
     if matches!(
         native_poll.status.state,
         NativeCpuSensorState::AdminPrivilegeRequired
+            | NativeCpuSensorState::HelperStarting
+            | NativeCpuSensorState::PausedForGameOrAntiCheat
             | NativeCpuSensorState::DriverNotInstalled
             | NativeCpuSensorState::ModuleMissing
             | NativeCpuSensorState::DisabledBySafeMode

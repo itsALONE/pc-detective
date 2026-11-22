@@ -618,11 +618,36 @@ fn native_poc_end_to_end_headless_ui_diagnostics_self_check_and_csv_without_hwin
         (
             build_frame(SourcedMetric::unavailable(
                 SensorAvailability::AdminPrivilegeRequired,
-                "Native Intel DTS (PawnIO requires Admin UAC)",
+                "Native Intel DTS (Helper UAC Required)",
             )),
             NativeCpuSensorStatusSnapshot {
                 state: NativeCpuSensorState::AdminPrivilegeRequired,
                 cpu_caps: intel_package_caps(),
+                helper_exe_available: true,
+                ..Default::default()
+            },
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::TemporarilyUnavailable,
+                "Native Intel DTS (Starting Helper)",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::HelperStarting,
+                cpu_caps: intel_package_caps(),
+                helper_exe_available: true,
+                ..Default::default()
+            },
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::TemporarilyUnavailable,
+                "Native Intel DTS (Paused for Game/Anti-Cheat)",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::PausedForGameOrAntiCheat,
+                cpu_caps: intel_package_caps(),
+                helper_exe_available: true,
                 ..Default::default()
             },
         ),
@@ -677,4 +702,224 @@ fn native_poc_end_to_end_headless_ui_diagnostics_self_check_and_csv_without_hwin
 
     drop(store);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn native_helper_wire_protocol_validates_strict_bounds_and_rejects_invalid_inputs() {
+    use pc_detective_x::windows::native_helper_ipc::{
+        build_helper_pipe_name, ct_eq_16, decode_hex_exact, encode_hex_lower, HelperOpcode,
+        HelperRequest, HelperStatusCode, HelperThermalSnapshot, HELPER_REQUEST_BYTES,
+        HELPER_RESPONSE_BYTES,
+    };
+
+    let token = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x01,
+    ];
+    let mut wrong_token = token;
+    wrong_token[15] ^= 0x01;
+    assert!(ct_eq_16(&token, &token));
+    assert!(!ct_eq_16(&token, &wrong_token));
+    assert_eq!(
+        decode_hex_exact::<16>(&encode_hex_lower(&token)).unwrap(),
+        token
+    );
+
+    // Valid request encode/decode
+    let req = HelperRequest {
+        opcode: HelperOpcode::ReadSnapshot,
+        seq: 42,
+        token,
+    };
+    let raw = req.encode();
+    assert_eq!(raw.len(), HELPER_REQUEST_BYTES);
+    assert_eq!(HelperRequest::decode(&raw).unwrap(), req);
+
+    // Reject bad magic, bad version, unknown opcode, and wrong length
+    let mut bad_magic = raw;
+    bad_magic[0] ^= 0xFF;
+    assert!(HelperRequest::decode(&bad_magic).is_err());
+
+    let mut bad_ver = raw;
+    bad_ver[4] = 99;
+    assert!(HelperRequest::decode(&bad_ver).is_err());
+
+    let mut bad_op = raw;
+    bad_op[6] = 99; // unknown opcode
+    assert!(HelperRequest::decode(&bad_op).is_err());
+    assert!(HelperRequest::decode(&raw[..16]).is_err());
+
+    // Valid response encode/decode
+    let sample = IntelDtsSample {
+        temp_c: 47.0,
+        tj_max_c: 100,
+        tcc_offset_c: 0,
+        digital_readout_delta_c: 53,
+        thermal_throttle_active: false,
+        prochot_active: false,
+        msr_source: MSR_IA32_PACKAGE_THERM_STATUS,
+    };
+    let snap =
+        HelperThermalSnapshot::from_dts_sample(&sample, 12, 0x0002_0000, 7, 1_795_000_000_000);
+    let resp_raw = snap.encode();
+    assert_eq!(resp_raw.len(), HELPER_RESPONSE_BYTES);
+    let decoded = HelperThermalSnapshot::decode(&resp_raw).unwrap();
+    assert_eq!(decoded, snap);
+    assert_eq!(decoded.to_dts_sample().unwrap(), sample);
+
+    // Reject out-of-range / NaN temperature in Ok response
+    let mut bad_temp = snap.clone();
+    bad_temp.temp_c = f32::NAN;
+    assert!(HelperThermalSnapshot::decode(&bad_temp.encode()).is_err());
+    bad_temp.temp_c = 250.0;
+    assert!(HelperThermalSnapshot::decode(&bad_temp.encode()).is_err());
+
+    // Status-only paused response decodes cleanly and produces None sample
+    let paused =
+        HelperThermalSnapshot::status_only(HelperStatusCode::PausedForGameOrAntiCheat, 8, 1234);
+    let paused_dec = HelperThermalSnapshot::decode(&paused.encode()).unwrap();
+    assert_eq!(
+        paused_dec.status,
+        HelperStatusCode::PausedForGameOrAntiCheat
+    );
+    assert!(paused_dec.to_dts_sample().is_none());
+
+    // Strict pipe name validation
+    assert_eq!(
+        build_helper_pipe_name(1234, "0123456789abcdef").unwrap(),
+        r"\\.\pipe\PCDX_NativeThermal_1234_0123456789abcdef"
+    );
+    assert!(build_helper_pipe_name(0, "0123456789abcdef").is_err());
+    assert!(build_helper_pipe_name(1234, "short").is_err());
+    assert!(build_helper_pipe_name(1234, "..\\..\\evil123456").is_err());
+}
+
+#[test]
+fn native_helper_source_security_audit_proves_readonly_no_acl_weakening_no_service() {
+    let helper_src = std::fs::read_to_string("src/bin/pcdx_sensor_helper.rs")
+        .expect("read src/bin/pcdx_sensor_helper.rs");
+    let ipc_src = std::fs::read_to_string("src/windows/native_helper_ipc.rs")
+        .expect("read src/windows/native_helper_ipc.rs");
+
+    for (name, src) in [
+        ("src/bin/pcdx_sensor_helper.rs", helper_src.as_str()),
+        ("src/windows/native_helper_ipc.rs", ipc_src.as_str()),
+    ] {
+        for forbidden in [
+            "ioctl_write_msr",
+            "write_msr",
+            "CreateServiceW",
+            "CreateServiceA",
+            "SetNamedSecurityInfo",
+            "SetKernelObjectSecurity",
+            "PawnIO_setup",
+            "schtasks",
+            "Register-ScheduledTask",
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "{name} must NEVER contain forbidden primitive '{forbidden}'"
+            );
+        }
+    }
+
+    // Confirm mandatory hardened IPC primitives are actively used in native_helper_ipc.rs
+    assert!(ipc_src.contains("FILE_FLAG_FIRST_PIPE_INSTANCE"));
+    assert!(ipc_src.contains("PIPE_REJECT_REMOTE_CLIENTS"));
+    assert!(ipc_src.contains("GetNamedPipeClientProcessId"));
+    assert!(ipc_src.contains("BCryptGenRandom"));
+    assert!(ipc_src.contains("SECURITY_IDENTIFICATION"));
+    assert!(ipc_src.contains("ct_eq_16"));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn native_helper_live_windows_named_pipe_loopback_auth_and_shutdown() {
+    use pc_detective_x::windows::native_helper_ipc::{
+        build_helper_pipe_name, consume_session_handoff_file, encode_hex_lower, fill_secure_random,
+        write_session_handoff_file, HardenedHelperPipeServer, HelperOpcode, HelperStatusCode,
+        HelperThermalSnapshot, NativeHelperSession,
+    };
+
+    let pid = std::process::id();
+    let self_exe = std::env::current_exe().expect("current_exe");
+
+    let mut pipe_id_bytes = [0u8; 8];
+    let mut token = [0u8; 16];
+    fill_secure_random(&mut pipe_id_bytes).expect("CNG random pipe id");
+    fill_secure_random(&mut token).expect("CNG random token");
+    let pipe_id_hex = encode_hex_lower(&pipe_id_bytes);
+    let pipe_name = build_helper_pipe_name(pid, &pipe_id_hex).expect("pipe name");
+
+    // 1. Verify one-time owner-only session handoff file creation, read, and immediate deletion
+    let tok_path = std::env::temp_dir().join(format!("pcdx_test_tok_{pid}_{pipe_id_hex}.tok"));
+    write_session_handoff_file(&tok_path, &token, &self_exe).expect("write handoff file");
+    assert!(tok_path.is_file());
+    let (read_tok, read_exe) = consume_session_handoff_file(&tok_path).expect("consume handoff");
+    assert_eq!(read_tok, token);
+    assert_eq!(read_exe, self_exe);
+    assert!(
+        !tok_path.exists(),
+        "One-time session handoff file must be deleted immediately on read"
+    );
+
+    // 2. Bind real Windows Named Pipe server (SID DACL + FIRST_PIPE_INSTANCE + REJECT_REMOTE_CLIENTS + peer PID pin)
+    let server = HardenedHelperPipeServer::bind(&pipe_name, pid, self_exe, token)
+        .expect("bind hardened named pipe server");
+
+    let srv_thread = std::thread::spawn(move || {
+        let mut should_stop = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !should_stop && std::time::Instant::now() < deadline {
+            let _ = server.accept_one_request(250, |req| {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                match req.opcode {
+                    HelperOpcode::ReadSnapshot => {
+                        let s = IntelDtsSample {
+                            temp_c: 47.0,
+                            tj_max_c: 100,
+                            tcc_offset_c: 0,
+                            digital_readout_delta_c: 53,
+                            thermal_throttle_active: false,
+                            prochot_active: false,
+                            msr_source: MSR_IA32_PACKAGE_THERM_STATUS,
+                        };
+                        HelperThermalSnapshot::from_dts_sample(&s, 11, 0x0002_0000, 1, now_ms)
+                    }
+                    HelperOpcode::Shutdown => {
+                        should_stop = true;
+                        HelperThermalSnapshot::status_only(
+                            HelperStatusCode::ShuttingDown,
+                            1,
+                            now_ms,
+                        )
+                    }
+                }
+            });
+        }
+    });
+
+    // 3a. Wrong 128-bit session token MUST be rejected with HelperStatusCode::Unauthorized
+    let mut bad_token = token;
+    bad_token[0] ^= 0xFF;
+    let mut rogue_client =
+        NativeHelperSession::from_existing_pipe_for_test(pipe_name.clone(), bad_token);
+    let rogue_resp = rogue_client.poll_snapshot().expect("pipe roundtrip");
+    assert_eq!(rogue_resp.status, HelperStatusCode::Unauthorized);
+    assert!(rogue_resp.to_dts_sample().is_none());
+    std::mem::forget(rogue_client); // skip shutdown send with bad token
+
+    // 3b. Authenticated client receives exact read-only thermal snapshot
+    let mut good_client = NativeHelperSession::from_existing_pipe_for_test(pipe_name, token);
+    let ok_resp = good_client.poll_snapshot().expect("authenticated poll");
+    assert_eq!(ok_resp.status, HelperStatusCode::Ok);
+    let sample = ok_resp.to_dts_sample().expect("valid DTS sample");
+    assert!((sample.temp_c - 47.0).abs() < 0.01);
+    assert_eq!(sample.tj_max_c, 100);
+    assert_eq!(sample.msr_source, MSR_IA32_PACKAGE_THERM_STATUS);
+    assert_eq!(ok_resp.read_latency_us, 11);
+
+    // 3c. Explicit Shutdown cleanly tears down the server thread
+    good_client.request_shutdown();
+    srv_thread.join().expect("server thread exited cleanly");
 }

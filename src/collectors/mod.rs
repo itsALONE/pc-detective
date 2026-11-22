@@ -288,6 +288,8 @@ pub enum CollectorCommand {
     RefreshEventsAndInventory,
     RefreshHwinfoSensor,
     RefreshNativeCpuSensor,
+    StartNativeThermalHelper,
+    StopNativeThermalHelper,
     RunDeepScan,
     Shutdown,
 }
@@ -362,6 +364,19 @@ fn handle_collector_command(
             *last_temp_poll = Instant::now() - Duration::from_secs(60);
             ControlFlow::Continue(())
         }
+        CollectorCommand::StartNativeThermalHelper => {
+            native_cpu_provider.start_helper_with_uac(
+                settings.native_cpu_temp_enabled,
+                settings.effective_safe_mode(),
+            );
+            *last_temp_poll = Instant::now() - Duration::from_secs(60);
+            ControlFlow::Continue(())
+        }
+        CollectorCommand::StopNativeThermalHelper => {
+            native_cpu_provider.stop_helper();
+            *last_temp_poll = Instant::now() - Duration::from_secs(60);
+            ControlFlow::Continue(())
+        }
         CollectorCommand::RefreshEventsAndInventory => {
             let _ = inv_tx.try_send(build_hardware_inventory(sys));
             let (events, meta) = query_recent_windows_events_with_meta(
@@ -423,6 +438,7 @@ fn handle_collector_command(
         }
         CollectorCommand::Shutdown => {
             shutdown_flag.store(true, Ordering::Release);
+            native_cpu_provider.close_handle();
             if !pending_db_frames.is_empty() {
                 let _ = store.append_batch(pending_db_frames, settings.effective_retention_hours());
             }
