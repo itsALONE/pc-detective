@@ -1,0 +1,41 @@
+﻿PC DETECTIVE X (Experimental Thermal Broker Edition) — Important Security, Permissions & Anti-Cheat Notice
+=====================================================================================================
+
+1. STANDARD-USER APPLICATION (ZERO ADMIN REQUIRED BY DEFAULT)
+   - PC DETECTIVE X installs into your personal user folder
+     (%LOCALAPPDATA%\Programs\PC DETECTIVE X) and always runs as a standard user
+     (asInvoker).
+   - You do NOT need Administrator privileges to install or launch PC DETECTIVE X
+     unless you explicitly opt in to the optional native CPU temperature feature.
+
+2. OPTIONAL AUTOMATIC NATIVE CPU TEMPERATURE MONITORING (OFF BY DEFAULT)
+   - The checkbox "Enable automatic native CPU temperature monitoring" is OFF by default.
+   - Without enabling it: all core features work normally with zero kernel drivers
+     and zero UAC prompts (DX12 UI, GPU, RAM, Storage, Network, Event Logs,
+     Blackbox, Game Performance sessions, and read-only HWiNFO64 Shared Memory).
+   - When you explicitly opt in (confirmed via a second dialog + one-time Windows UAC):
+     * Installs the verified Microsoft-WHQL-signed PawnIO v2.2.0 kernel driver.
+     * Registers PcdxThermalBroker as an on-demand (DemandStart) read-only service
+       in an Administrator-locked Program Files directory (SeChangeNotifyPrivilege
+       only, least-privilege RPC/Pipe SDDL, read-only MSR {0x1A2, 0x1B1, 0x19C}).
+     * Automatically configures PC DETECTIVE X on first launch with zero manual
+       Settings changes and zero repeated UAC prompts on subsequent launches.
+     * Starts PcdxThermalBroker automatically when PC DETECTIVE X launches (unless
+       a game/anti-cheat guard is active) and stops it cleanly on exit.
+
+3. HONEST ANTI-CHEAT COMPATIBILITY DISCLOSURE
+   - Native CPU Package temperature without HWiNFO64 is NOT driver-free: it relies
+     on the third-party PawnIO v2.2.0 kernel driver.
+   - IMPORTANT: Stopping PcdxThermalBroker automatically on app exit or game launch
+     does NOT guarantee anti-cheat compatibility while PawnIO remains installed.
+   - Strict kernel anti-cheat systems (such as Riot Vanguard, FACEIT Anti-Cheat,
+     or future EAC/BattlEye/Ricochet policy updates) may still detect or object
+     to an installed third-party kernel driver even while PcdxThermalBroker is stopped.
+   - If you play games protected by strict kernel anti-cheat, leave the optional
+     checkbox UNCHECKED or cleanly remove the feature before gaming.
+
+4. SAFE UPGRADES, SELECTIVE UNINSTALL & DATA PRESERVATION
+   - Upgrades never overwrite your existing preferences or settings.json.
+   - Uninstalling cleanly removes PcdxThermalBroker and selectively removes PawnIO
+     ONLY if it was installed by PC DETECTIVE X (any pre-existing PawnIO is protected).
+   - Your telemetry database in %LOCALAPPDATA%\PCDetectiveX is preserved safely.

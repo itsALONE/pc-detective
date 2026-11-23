@@ -462,22 +462,40 @@ fn exp_broker_settings_opt_in_default_off_and_safe_offline_provider_behavior() {
     assert!(!s.allows_native_thermal_broker());
     assert!(!s.allows_emi_cpu_power());
 
-    // 2. Offline host check: broker service is NOT installed (strictly respecting offline dev mode)
-    assert_eq!(
-        query_broker_service_state(),
-        BrokerServiceState::NotInstalled
+    // 2. Host check without modifying Windows services/drivers:
+    //    never start an installed broker when opt-in is OFF or Safe Mode is ON,
+    //    and never silently install a missing broker when NotInstalled.
+    let svc_state = query_broker_service_state();
+    assert!(
+        matches!(
+            svc_state,
+            BrokerServiceState::NotInstalled | BrokerServiceState::Stopped
+        ),
+        "Unexpected running broker state during offline unit tests: {svc_state:?}"
     );
 
-    // Provider with broker_opt_in=true never installs a service or touches PawnIO when absent
     let mut prov = NativeCpuTempProvider::new();
-    let res = prov.poll_with_broker_opt_in(true, true, false);
-    assert!(!res.status.broker_installed);
-    assert!(!res.status.broker_active);
+    let res_off = prov.poll_with_broker_opt_in(true, false, false);
+    assert!(!res_off.status.broker_active);
+    assert_eq!(query_broker_service_state(), svc_state);
+
     let safe_res = prov.poll_with_broker_opt_in(true, true, true);
     assert_eq!(
         safe_res.status.state,
         NativeCpuSensorState::DisabledBySafeMode
     );
+    assert!(!safe_res.status.broker_active);
+    assert_eq!(query_broker_service_state(), svc_state);
+
+    if svc_state == BrokerServiceState::NotInstalled {
+        let res = prov.poll_with_broker_opt_in(true, true, false);
+        assert!(!res.status.broker_installed);
+        assert!(!res.status.broker_active);
+        assert_eq!(
+            query_broker_service_state(),
+            BrokerServiceState::NotInstalled
+        );
+    }
 }
 
 #[test]
@@ -980,4 +998,189 @@ fn exp_broker_live_pipe_dacl_blocks_create_instance_and_slowloris_dos() {
         "Slowloris request blocked server for {first_req_elapsed:?} (expected < 600ms)"
     );
     slowloris_thread.join().expect("Slowloris client joined");
+}
+
+#[test]
+fn exp_installer_auto_config_fresh_upgrade_preservation_and_disable() {
+    let unique = format!(
+        "pcdx_broker_cfg_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&root).expect("create temp dir");
+
+    // 1. Default no-driver baseline: broker is OFF by default!
+    let defaults = AppSettings::default();
+    assert!(!defaults.native_thermal_broker_enabled);
+    assert!(!defaults.allows_native_thermal_broker());
+
+    // 2. Fresh empty install dir + authorized opt-in -> sets native_thermal_broker_enabled=true automatically
+    let fresh_dir = root.join("fresh");
+    let fresh_cfg = AppSettings::configure_authorized_thermal_broker_in_dir(&fresh_dir, true)
+        .expect("fresh broker opt-in config succeeds");
+    assert!(fresh_cfg.native_cpu_temp_enabled);
+    assert!(fresh_cfg.native_thermal_broker_enabled);
+    assert!(fresh_cfg.allows_native_thermal_broker());
+    let raw_fresh =
+        std::fs::read_to_string(fresh_dir.join("settings.json")).expect("read fresh settings");
+    let reloaded_fresh = AppSettings::from_json_str_with_report(&raw_fresh).settings;
+    assert!(reloaded_fresh.allows_native_thermal_broker());
+
+    // 3. Upgrade / existing user settings.json with UTF-8 BOM, custom preferences, and unknown JSON keys:
+    //    applying broker opt-in MUST preserve every single unrelated field verbatim!
+    let upgrade_dir = root.join("upgrade");
+    std::fs::create_dir_all(&upgrade_dir).expect("create upgrade dir");
+    let seeded_json = concat!(
+        "\u{FEFF}{\n",
+        "  \"mode\": \"Eco\",\n",
+        "  \"language\": \"Arabic\",\n",
+        "  \"view_mode\": \"Advanced\",\n",
+        "  \"retention_hours\": 120,\n",
+        "  \"ui_scale\": 1.25,\n",
+        "  \"hwinfo_cpu_temp_enabled\": false,\n",
+        "  \"presentmon_exe_path\": \"C:\\\\Tools\\\\PresentMon.exe\",\n",
+        "  \"network_ping_target\": \"8.8.8.8\",\n",
+        "  \"smart_auto_capture_enabled\": true,\n",
+        "  \"future_user_pref\": \"preserve_me\"\n",
+        "}\n"
+    );
+    std::fs::write(upgrade_dir.join("settings.json"), seeded_json).expect("write seeded settings");
+
+    let merged = AppSettings::configure_authorized_thermal_broker_in_dir(&upgrade_dir, true)
+        .expect("upgrade merge succeeds");
+    assert!(merged.native_cpu_temp_enabled);
+    assert!(merged.native_thermal_broker_enabled);
+    assert!(merged.allows_native_thermal_broker());
+    assert_eq!(merged.language, pc_detective_x::settings::Language::Arabic);
+    assert_eq!(merged.mode, pc_detective_x::settings::PerformanceMode::Eco);
+    assert_eq!(
+        merged.view_mode,
+        pc_detective_x::settings::UiViewMode::Advanced
+    );
+    assert_eq!(merged.retention_hours, 120);
+    assert!((merged.ui_scale - 1.25).abs() < 0.001);
+    assert!(!merged.hwinfo_cpu_temp_enabled);
+    assert_eq!(merged.presentmon_exe_path, r"C:\Tools\PresentMon.exe");
+    assert_eq!(merged.network_ping_target, "8.8.8.8");
+    assert!(merged.smart_auto_capture_enabled);
+
+    // Verify unknown JSON key survived intact across merge and re-parse!
+    let merged_raw =
+        std::fs::read_to_string(upgrade_dir.join("settings.json")).expect("read merged json");
+    let val: serde_json::Value = serde_json::from_str(&merged_raw).expect("valid merged json");
+    assert_eq!(
+        val.get("future_user_pref").and_then(|v| v.as_str()),
+        Some("preserve_me")
+    );
+
+    // 4. Simulated 1st launch -> 2nd launch persistence check
+    let launch2 = AppSettings::from_json_str_with_report(&merged_raw).settings;
+    assert!(launch2.allows_native_thermal_broker());
+    assert_eq!(launch2.language, pc_detective_x::settings::Language::Arabic);
+    assert!(!launch2.hwinfo_cpu_temp_enabled);
+
+    // 5. Selective disable (during broker uninstall) flips ONLY native_thermal_broker_enabled=false
+    let disabled = AppSettings::configure_authorized_thermal_broker_in_dir(&upgrade_dir, false)
+        .expect("disable merge succeeds");
+    assert!(!disabled.native_thermal_broker_enabled);
+    assert!(!disabled.allows_native_thermal_broker());
+    assert_eq!(
+        disabled.language,
+        pc_detective_x::settings::Language::Arabic
+    );
+    assert_eq!(disabled.retention_hours, 120);
+    assert!(!disabled.hwinfo_cpu_temp_enabled);
+    let disabled_raw =
+        std::fs::read_to_string(upgrade_dir.join("settings.json")).expect("read disabled json");
+    let disabled_val: serde_json::Value =
+        serde_json::from_str(&disabled_raw).expect("valid disabled json");
+    assert_eq!(
+        disabled_val
+            .get("future_user_pref")
+            .and_then(|v| v.as_str()),
+        Some("preserve_me")
+    );
+
+    // 6. Corrupt JSON input creates backup and safely enables opt-in without crashing
+    let corrupt_dir = root.join("corrupt");
+    std::fs::create_dir_all(&corrupt_dir).expect("create corrupt dir");
+    std::fs::write(
+        corrupt_dir.join("settings.json"),
+        "{ \"language\": \"Arabic\", \"retention_hours\": BROKEN",
+    )
+    .expect("write corrupt settings");
+    let recovered = AppSettings::configure_authorized_thermal_broker_in_dir(&corrupt_dir, true)
+        .expect("corrupt recovery merge succeeds");
+    assert!(recovered.allows_native_thermal_broker());
+    assert_eq!(
+        recovered.language,
+        pc_detective_x::settings::Language::Arabic
+    );
+    let has_backup = std::fs::read_dir(&corrupt_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("settings.json.corrupt_backup.")
+        });
+    assert!(has_backup, "Corrupt settings backup file must be created");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exp_installer_static_security_and_honest_disclosure_audit() {
+    let iss = std::fs::read_to_string("installer/PCDetectiveX_ThermalBroker_Exp.iss")
+        .expect("read experimental .iss");
+    assert!(iss.contains("PrivilegesRequired=lowest"));
+    assert!(iss.contains("UsePreviousTasks=no"));
+    assert!(iss.contains("CloseApplications=no"));
+    assert!(iss.contains("Name: \"enablebroker\""));
+    assert!(iss.contains("Flags: unchecked"));
+    assert!(iss.contains("Enable automatic native CPU temperature monitoring"));
+    assert!(iss.contains("ExpectedInstallTxSha256"));
+    assert!(iss.contains("ExpectedUninstallTxSha256"));
+    assert!(iss.contains("ExpectedBrokerExeSha256"));
+    assert!(iss.contains("GetSHA256OfFile"));
+    assert!(iss.contains("--enable-authorized-thermal-broker"));
+    assert!(iss.contains("--disable-thermal-broker-config"));
+    assert!(iss.contains("broker_install_receipt.json"));
+    assert!(iss.contains("-RespectOwnershipReceipt"));
+    assert!(iss.contains("-BrokerOnly"));
+    assert!(iss.contains("tx_status_"));
+    assert!(iss.contains("tx_uninst_status_"));
+
+    for doc_path in [
+        "installer/INFO_BEFORE_BROKER_EN.txt",
+        "installer/INFO_BEFORE_BROKER_AR.txt",
+    ] {
+        let doc = std::fs::read_to_string(doc_path).expect("read bilingual INFO_BEFORE");
+        assert!(!doc.is_empty(), "{doc_path} must not be empty");
+    }
+    let en_doc = std::fs::read_to_string("installer/INFO_BEFORE_BROKER_EN.txt").unwrap();
+    assert!(en_doc.contains("NOT driver-free"));
+    assert!(en_doc
+        .contains("does NOT guarantee anti-cheat compatibility while PawnIO remains installed"));
+    assert!(en_doc.contains("OFF by default"));
+
+    let ar_doc = std::fs::read_to_string("installer/INFO_BEFORE_BROKER_AR.txt").unwrap();
+    assert!(ar_doc.contains("لا يضمن التوافق مع جميع أنظمة مضادات الغش"));
+    assert!(ar_doc.contains("PawnIO"));
+
+    let tx_install = std::fs::read_to_string("scripts/controlled_broker_install_tx.ps1").unwrap();
+    assert!(tx_install.contains("broker_install_receipt.json"));
+    assert!(tx_install.contains("PawnIoInstalledByPcdx"));
+    assert!(tx_install.contains("PawnIoPreExisting"));
+    assert!(tx_install.contains("tx_status_"));
+
+    let tx_uninst = std::fs::read_to_string("scripts/controlled_broker_uninstall_tx.ps1").unwrap();
+    assert!(tx_uninst.contains("SELECTIVE_REMOVAL_GUARD"));
+    assert!(tx_uninst.contains("RespectOwnershipReceipt"));
+    assert!(tx_uninst.contains("BrokerOnly"));
+    assert!(tx_uninst.contains("tx_uninst_status_"));
 }

@@ -83,6 +83,36 @@ fn show_non_blocking_startup_notice(title: &str, message: &str, auto_close_secs:
 fn main() -> eframe::Result<()> {
     let startup_instant = Instant::now();
     pc_detective_x::diagnostics::crash_log::install_panic_hook();
+
+    if let Some(enable_broker) = std::env::args().find_map(|arg| match arg.as_str() {
+        "--enable-authorized-thermal-broker" => Some(true),
+        "--disable-thermal-broker-config" => Some(false),
+        _ => None,
+    }) {
+        let data_dir = pc_detective_x::settings::app_data_directory();
+        match pc_detective_x::settings::AppSettings::configure_authorized_thermal_broker(
+            enable_broker,
+        ) {
+            Ok(_) => {
+                let msg = if enable_broker {
+                    "Installer opt-in merged: native_thermal_broker_enabled=true (unrelated settings preserved)."
+                } else {
+                    "Uninstaller config update merged: native_thermal_broker_enabled=false (unrelated settings preserved)."
+                };
+                pcdx_win::write_startup_diagnostic_log(&data_dir, "INFO", msg);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                let msg = format!(
+                    "Failed updating authorized thermal broker configuration (enable={enable_broker}): {e}"
+                );
+                eprintln!("{msg}");
+                pcdx_win::write_startup_diagnostic_log(&data_dir, "ERROR", &msg);
+                std::process::exit(2);
+            }
+        }
+    }
+
     let cli_safe_mode = std::env::args().any(|arg| arg == "--safe-mode" || arg == "--safe")
         || matches!(
             std::env::var("PCDX_SAFE_MODE").as_deref(),

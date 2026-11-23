@@ -11,13 +11,14 @@ $Scripts   = @(
     (Join-Path $RepoRoot "scripts\manage_thermal_broker_service.ps1"),
     (Join-Path $RepoRoot "scripts\uninstall_pawnio_rollback.ps1"),
     (Join-Path $RepoRoot "scripts\controlled_broker_install_tx.ps1"),
-    (Join-Path $RepoRoot "scripts\controlled_broker_uninstall_tx.ps1")
+    (Join-Path $RepoRoot "scripts\controlled_broker_uninstall_tx.ps1"),
+    (Join-Path $RepoRoot "scripts\package_exp_broker_installer.ps1")
 )
 $InstallTx = Join-Path $RepoRoot "scripts\controlled_broker_install_tx.ps1"
 $UninstTx  = Join-Path $RepoRoot "scripts\controlled_broker_uninstall_tx.ps1"
-$StageDir  = Join-Path $RepoRoot "dist\PCDetectiveX_ThermalBroker_EXP_TEST"
+$StageDir  = Join-Path $RepoRoot "dist\PCDetectiveX_ThermalBroker_EXP_STAGE"
 
-Write-Output "=== 1. POWERSHELL AST SYNTAX VALIDATION (4 SCRIPTS) ==="
+Write-Output "=== 1. POWERSHELL AST SYNTAX VALIDATION (5 SCRIPTS) ==="
 foreach ($s in $Scripts) {
     $tokens = $null; $errs = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($s, [ref]$tokens, [ref]$errs)
@@ -302,7 +303,7 @@ try {
         Assert-True ($log17 -match "SECURITY ABORT: Reparse point / junction detected") "17 reparse detection logged"
         Assert-True ($log17 -match "Error Location\s*:.*:Line \d+") "17 exception line number logged"
         Assert-True ($log17 -match "ScriptStackTrace\s*:") "17 stack trace logged"
-        Write-Output "PASS [17/17] RealNtfsJunction_ReparseRejection -> real mklink /J junction blocked cleanly"
+        Write-Output "PASS [17/22] RealNtfsJunction_ReparseRejection -> real mklink /J junction blocked cleanly"
     }
     finally {
         if (Test-Path -LiteralPath $juncLink) {
@@ -310,7 +311,92 @@ try {
         }
     }
 
-    Write-Output "`nALL 17 TRANSACTIONAL SECURITY, REAL STAGE-2, & FAILURE-INJECTION TESTS PASSED."
+    # 18. Fresh HappyPath receipt & TxNonce status JSON (PawnIoInstalledByPcdx=true)
+    $case18 = Join-Path $SimRoot "18_FreshReceipt_TxNonce"
+    New-Item -ItemType Directory -Path $case18 -Force | Out-Null
+    $p18 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case18, "-TxNonce", "inst_case18_nonce", "-SimulateOnly"
+    ) -NoNewWindow -Wait -PassThru
+    $res18 = Get-Content -LiteralPath (Join-Path $case18 "sim_result.json") -Raw | ConvertFrom-Json
+    $rec18 = Get-Content -LiteralPath (Join-Path $case18 "broker_install_receipt.json") -Raw | ConvertFrom-Json
+    $st18  = Get-Content -LiteralPath (Join-Path $case18 "tx_status_inst_case18_nonce.json") -Raw | ConvertFrom-Json
+    Assert-True ($p18.ExitCode -eq 0 -and $res18.PawnIoInstalledByPcdx -and (-not $res18.PawnIoPreExisting)) "18 result ownership"
+    Assert-True ($rec18.PawnIoInstalledByPcdx -and (-not $rec18.PawnIoPreExisting) -and $rec18.BrokerInstalledByPcdx) "18 receipt JSON"
+    Assert-True ($st18.TxNonce -eq "inst_case18_nonce" -and $st18.ExitCode -eq 0 -and $st18.BrokerInstalled) "18 tx_status JSON"
+    Write-Output "PASS [18/22] FreshReceipt_TxNonce -> ownership receipt & TxNonce status JSON verified"
+
+    # 19. Install with PreExistingPawnIO (unowned) -> PawnIoPreExisting=true, PawnIoInstalledByPcdx=false
+    $case19 = Join-Path $SimRoot "19_PreExistingPawnIo_Receipt"
+    New-Item -ItemType Directory -Path $case19 -Force | Out-Null
+    $p19 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case19, "-TxNonce", "inst_case19_nonce",
+        "-SimulateOnly", "-SimulatedPreExistingPawnIO"
+    ) -NoNewWindow -Wait -PassThru
+    $rec19 = Get-Content -LiteralPath (Join-Path $case19 "broker_install_receipt.json") -Raw | ConvertFrom-Json
+    Assert-True ($p19.ExitCode -eq 0 -and (-not $rec19.PawnIoInstalledByPcdx) -and $rec19.PawnIoPreExisting) "19 pre-existing receipt"
+    Write-Output "PASS [19/22] PreExistingPawnIo_Receipt -> protected pre-existing PawnIO recorded accurately"
+
+    # 20. Upgrade over previously PC DETECTIVE X-owned PawnIO preserves PawnIoInstalledByPcdx=true
+    $case20 = Join-Path $SimRoot "20_UpgradeOwned_Receipt"
+    New-Item -ItemType Directory -Path $case20 -Force | Out-Null
+    $p20 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case20, "-TxNonce", "inst_case20_nonce",
+        "-SimulateOnly", "-SimulatedPreExistingPawnIO", "-SimulatedExistingOwnedReceipt"
+    ) -NoNewWindow -Wait -PassThru
+    $rec20 = Get-Content -LiteralPath (Join-Path $case20 "broker_install_receipt.json") -Raw | ConvertFrom-Json
+    Assert-True ($p20.ExitCode -eq 0 -and $rec20.PawnIoInstalledByPcdx -and (-not $rec20.PawnIoPreExisting)) "20 upgrade owned receipt"
+    Write-Output "PASS [20/22] UpgradeOwned_Receipt -> upgrade keeps PC DETECTIVE X PawnIO ownership"
+
+    # 21. Selective Uninstall protects pre-existing / unowned / -BrokerOnly PawnIO
+    # 21a: -RespectOwnershipReceipt on pre-existing receipt (from case 19) -> triggers SELECTIVE_REMOVAL_GUARD
+    $u21a = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $UninstTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case19, "-TxNonce", "uninst_21a_guard",
+        "-RespectOwnershipReceipt", "-SimulateOnly"
+    ) -NoNewWindow -Wait -PassThru
+    $res21a = Get-Content -LiteralPath (Join-Path $case19 "sim_uninstall_result.json") -Raw | ConvertFrom-Json
+    $log21a = Get-Content -LiteralPath $res21a.AuditLogPath -Raw
+    Assert-True ($u21a.ExitCode -eq 0 -and $res21a.BrokerRemoved -and (-not $res21a.PawnIoRemoved) -and $res21a.PawnIoPreserved -and $res21a.SelectiveGuardTriggered) "21a selective guard on pre-existing"
+    Assert-True ($log21a -match "SELECTIVE_REMOVAL_GUARD:") "21a guard log"
+    # 21b: -RespectOwnershipReceipt with NO receipt at all -> preserves PawnIO cleanly
+    $case21b = Join-Path $SimRoot "21b_NoReceiptGuard"
+    New-Item -ItemType Directory -Path $case21b -Force | Out-Null
+    $u21b = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $UninstTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case21b, "-TxNonce", "uninst_21b_guard",
+        "-RespectOwnershipReceipt", "-SimulateOnly"
+    ) -NoNewWindow -Wait -PassThru
+    $res21b = Get-Content -LiteralPath (Join-Path $case21b "sim_uninstall_result.json") -Raw | ConvertFrom-Json
+    Assert-True ($u21b.ExitCode -eq 0 -and $res21b.BrokerRemoved -and (-not $res21b.PawnIoRemoved) -and $res21b.PawnIoPreserved -and $res21b.SelectiveGuardTriggered) "21b selective guard missing receipt"
+    # 21c: -BrokerOnly even when PC DETECTIVE X owns PawnIO (from case 18) -> removes ONLY broker & keeps receipt ownership!
+    $u21c = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $UninstTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case18, "-TxNonce", "uninst_21c_brkon",
+        "-BrokerOnly", "-SimulateOnly"
+    ) -NoNewWindow -Wait -PassThru
+    $res21c = Get-Content -LiteralPath (Join-Path $case18 "sim_uninstall_result.json") -Raw | ConvertFrom-Json
+    $rec18After = Get-Content -LiteralPath (Join-Path $case18 "broker_install_receipt.json") -Raw | ConvertFrom-Json
+    Assert-True ($u21c.ExitCode -eq 0 -and $res21c.BrokerRemoved -and (-not $res21c.PawnIoRemoved) -and $res21c.PawnIoPreserved) "21c BrokerOnly keeps PawnIO"
+    Assert-True ($rec18After.PawnIoInstalledByPcdx -and (-not $rec18After.BrokerInstalledByPcdx)) "21c keeps PawnIO ownership in receipt"
+    Write-Output "PASS [21/22] SelectiveUninstall_ProtectPreExisting -> pre-existing, missing-receipt & -BrokerOnly all preserve PawnIO"
+
+    # 22. Selective Uninstall removes BOTH broker and PC DETECTIVE X-owned PawnIO when authorized
+    $u22 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $UninstTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case20, "-TxNonce", "uninst_22_owned",
+        "-RespectOwnershipReceipt", "-SimulateOnly"
+    ) -NoNewWindow -Wait -PassThru
+    $res22 = Get-Content -LiteralPath (Join-Path $case20 "sim_uninstall_result.json") -Raw | ConvertFrom-Json
+    $st22  = Get-Content -LiteralPath (Join-Path $case20 "tx_uninst_status_uninst_22_owned.json") -Raw | ConvertFrom-Json
+    Assert-True ($u22.ExitCode -eq 0 -and $res22.BrokerRemoved -and $res22.PawnIoRemoved -and (-not $res22.PawnIoPreserved) -and (-not $res22.SelectiveGuardTriggered)) "22 removes owned PawnIO"
+    Assert-True ($st22.TxNonce -eq "uninst_22_owned" -and $st22.ExitCode -eq 0 -and $st22.PawnIoRemoved) "22 tx_uninst_status JSON"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $case20 "broker_install_receipt.json"))) "22 cleaned receipt"
+    Write-Output "PASS [22/22] SelectiveUninstall_RemoveOwnedPawnIO -> removes broker + owned PawnIO + receipt cleanly"
+
+    Write-Output "`nALL 22 TRANSACTIONAL SECURITY, REAL STAGE-2, SELECTIVE-REMOVAL, & FAILURE-INJECTION TESTS PASSED."
 }
 finally {
     $leftoverJunc = Join-Path $SimRoot "17_junction_stage\tools\PawnIO"

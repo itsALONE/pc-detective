@@ -998,9 +998,8 @@ impl AppSettings {
         Self::load_from_disk_with_report().settings
     }
 
-    pub fn save_to_disk(&self) -> std::io::Result<()> {
-        let dir = app_data_directory();
-        std::fs::create_dir_all(&dir)?;
+    pub fn save_to_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
         let mut sanitized = self.clone();
         sanitized.sanitize_bounds();
         let json = serde_json::to_vec_pretty(&sanitized).map_err(std::io::Error::other)?;
@@ -1008,6 +1007,93 @@ impl AppSettings {
         let temporary = dir.join("settings.json.tmp");
         std::fs::write(&temporary, json)?;
         std::fs::rename(temporary, dir.join("settings.json"))
+    }
+
+    pub fn save_to_disk(&self) -> std::io::Result<()> {
+        let dir = app_data_directory();
+        self.save_to_dir(&dir)
+    }
+
+    /// Applies an authorized installer/uninstaller change to `native_thermal_broker_enabled`
+    /// (and `native_cpu_temp_enabled` when enabling) inside `dir\settings.json` WITHOUT
+    /// overwriting any unrelated user preferences, including unknown/custom JSON fields.
+    pub fn configure_authorized_thermal_broker_in_dir(
+        dir: &std::path::Path,
+        enable: bool,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("settings.json");
+
+        match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut settings = Self::default();
+                if enable {
+                    settings.native_cpu_temp_enabled = true;
+                    settings.native_thermal_broker_enabled = true;
+                } else {
+                    settings.native_thermal_broker_enabled = false;
+                }
+                settings.save_to_dir(dir)?;
+                Ok(settings)
+            }
+            Err(e) => Err(e),
+            Ok(bytes) => {
+                let raw = String::from_utf8_lossy(&bytes);
+                let clean = strip_utf8_bom_and_ws(&raw);
+                if let Ok(serde_json::Value::Object(mut map)) =
+                    serde_json::from_str::<serde_json::Value>(clean)
+                {
+                    if enable {
+                        map.insert(
+                            "native_cpu_temp_enabled".to_owned(),
+                            serde_json::Value::Bool(true),
+                        );
+                        map.insert(
+                            "native_thermal_broker_enabled".to_owned(),
+                            serde_json::Value::Bool(true),
+                        );
+                    } else {
+                        map.insert(
+                            "native_thermal_broker_enabled".to_owned(),
+                            serde_json::Value::Bool(false),
+                        );
+                    }
+                    let json = serde_json::to_vec_pretty(&serde_json::Value::Object(map))
+                        .map_err(std::io::Error::other)?;
+                    let temporary = dir.join("settings.json.tmp");
+                    std::fs::write(&temporary, &json)?;
+                    std::fs::rename(&temporary, &path)?;
+                    let parsed_text = String::from_utf8_lossy(&json);
+                    let report = Self::from_json_str_with_report(&parsed_text);
+                    Ok(report.settings)
+                } else {
+                    let report = Self::from_json_str_with_report(&raw);
+                    if report.recovered_partially {
+                        let ts = chrono::Utc::now().timestamp_millis();
+                        let backup = dir.join(format!("settings.json.corrupt_backup.{ts}"));
+                        if !backup.exists() {
+                            let _ = std::fs::copy(&path, &backup);
+                        }
+                    }
+                    let mut settings = report.settings;
+                    if enable {
+                        settings.native_cpu_temp_enabled = true;
+                        settings.native_thermal_broker_enabled = true;
+                    } else {
+                        settings.native_thermal_broker_enabled = false;
+                    }
+                    settings.save_to_dir(dir)?;
+                    Ok(settings)
+                }
+            }
+        }
+    }
+
+    /// Headless helper entry point applying `configure_authorized_thermal_broker_in_dir`
+    /// to the active `app_data_directory()` (`PCDX_DATA_DIR`, `portable_data_dir.marker`, or LocalAppData).
+    pub fn configure_authorized_thermal_broker(enable: bool) -> std::io::Result<Self> {
+        let dir = app_data_directory();
+        Self::configure_authorized_thermal_broker_in_dir(&dir, enable)
     }
 }
 

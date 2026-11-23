@@ -11,9 +11,13 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_TEST",
+    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_STAGE",
     [string]$ScriptsDir = "",
     [string]$AuditLogDir = "",
+    [string]$ReceiptPath = "",
+    [string]$TxNonce = "",
+    [switch]$BrokerOnly,
+    [switch]$RespectOwnershipReceipt,
     [switch]$PreflightStage2Only,
     [switch]$SimulateOnly,
     [ValidateSet("None", "ActiveGameOrAC", "TamperRollbackScript", "Exit3010")]
@@ -29,6 +33,9 @@ if ((-not $SimulateOnly) -and ($InjectFailureAt -ne "None")) {
 }
 if ($PreflightStage2Only -and ($SimulateOnly -or ($InjectFailureAt -ne "None"))) {
     throw "SECURITY ABORT: -PreflightStage2Only cannot be combined with simulation flags."
+}
+if (-not [string]::IsNullOrWhiteSpace($TxNonce) -and ($TxNonce -notmatch '^[A-Za-z0-9_-]{8,64}$')) {
+    throw "SECURITY ABORT: Invalid TxNonce format."
 }
 
 # PowerShell 5.1 with [CmdletBinding()] evaluates param() defaults before $PSScriptRoot is bound.
@@ -62,6 +69,14 @@ if ([string]::IsNullOrWhiteSpace($AuditLogDir)) {
 $TimestampTag = [DateTime]::UtcNow.ToString("yyyyMMdd_HHmmss_fff")
 $AuditLogPath = Join-Path $AuditLogDir "broker_uninstall_${TimestampTag}.log"
 $SimJsonPath  = Join-Path $AuditLogDir "sim_uninstall_result.json"
+if ([string]::IsNullOrWhiteSpace($ReceiptPath)) {
+    $ReceiptPath = Join-Path $AuditLogDir "broker_install_receipt.json"
+}
+$TxStatusPath = if (-not [string]::IsNullOrWhiteSpace($TxNonce)) {
+    Join-Path $AuditLogDir "tx_uninst_status_${TxNonce}.json"
+} else {
+    ""
+}
 
 function Write-Audit {
     param([string]$Message)
@@ -183,6 +198,10 @@ $VaultAclProtected = $false
 $PreflightPassed = $false
 $ExitCode = 1
 $RemovedCleanly = $false
+$BrokerRemoved = $false
+$PawnIoRemoved = $false
+$PawnIoPreserved = $false
+$SelectiveGuardTriggered = $false
 
 try {
     :uninstLoop do {
@@ -289,21 +308,90 @@ try {
         break uninstLoop
     }
 
+    $removePawnIO = $false
+    $receiptObj = $null
+    $receiptOwnedPawnIo = $false
+    $receiptPreExistingPawnIo = $false
+    if (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+        Assert-NoReparsePoint $ReceiptPath
+        try {
+            $receiptObj = Get-Content -LiteralPath $ReceiptPath -Raw | ConvertFrom-Json
+            if (($null -ne $receiptObj) -and
+                ($null -ne $receiptObj.PSObject.Properties["PawnIoInstalledByPcdx"]) -and
+                ($null -ne $receiptObj.PSObject.Properties["PawnIoPreExisting"])) {
+                $receiptOwnedPawnIo = ($receiptObj.PawnIoInstalledByPcdx -eq $true)
+                $receiptPreExistingPawnIo = ($receiptObj.PawnIoPreExisting -eq $true)
+            }
+        } catch {
+            $receiptObj = $null
+            $receiptOwnedPawnIo = $false
+            $receiptPreExistingPawnIo = $false
+        }
+    }
+
+    if ($BrokerOnly) {
+        $removePawnIO = $false
+        Write-Audit "SELECTIVE_REMOVAL: -BrokerOnly requested; removing PcdxThermalBroker only and preserving PawnIO untouched."
+    } elseif ($RespectOwnershipReceipt) {
+        if ($receiptOwnedPawnIo -and (-not $receiptPreExistingPawnIo)) {
+            $removePawnIO = $true
+            Write-Audit "SELECTIVE_REMOVAL: Ownership receipt confirms PawnIO was installed by PC DETECTIVE X; removing PcdxThermalBroker + PawnIO."
+        } else {
+            $removePawnIO = $false
+            $SelectiveGuardTriggered = $true
+            Write-Audit "SELECTIVE_REMOVAL_GUARD: Preserved pre-existing or unowned PawnIO; removing PcdxThermalBroker only."
+        }
+    } else {
+        $removePawnIO = $true
+        Write-Audit "FULL_ROLLBACK_MODE: Removing both PcdxThermalBroker and PawnIO."
+    }
+
     if ($SimulateOnly) {
-        if ($InjectFailureAt -eq "Exit3010") {
+        if ($removePawnIO -and ($InjectFailureAt -eq "Exit3010")) {
             Write-Audit "REBOOT_REQUIRED (3010): Simulated pending reboot on PawnIO uninstall."
             $ExitCode = 3010
             break uninstLoop
         }
-        $RemovedCleanly = $true
+        $BrokerRemoved = $true
+        if ($removePawnIO) {
+            $PawnIoRemoved = $true
+            $PawnIoPreserved = $false
+            $RemovedCleanly = $true
+            if (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+                Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+            }
+            Write-Audit "Simulated uninstall + PawnIO rollback completed cleanly (CleanAndRemoved=True)."
+        } else {
+            $PawnIoRemoved = $false
+            $PawnIoPreserved = $true
+            $RemovedCleanly = $true
+            if ($null -ne $receiptObj -and $receiptOwnedPawnIo) {
+                $updated = [ordered]@{
+                    SchemaVersion         = 1
+                    InstalledAtUtc        = [string]$receiptObj.InstalledAtUtc
+                    PawnIoInstalledByPcdx = $true
+                    PawnIoPreExisting     = $false
+                    BrokerInstalledByPcdx = $false
+                    BrokerRemovedAtUtc    = [DateTime]::UtcNow.ToString("o")
+                }
+                ($updated | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
+            } elseif (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+                Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+            }
+            Write-Audit "Simulated selective broker-only uninstall completed cleanly (PawnIO preserved)."
+        }
         $ExitCode = 0
-        Write-Audit "Simulated uninstall + PawnIO rollback completed cleanly (CleanAndRemoved=True)."
     } else {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall -IncludePawnIO `
-            -ExpectedRollbackSha256 $ExpectedRollbackScriptSha256 `
-            -PawnIoSetupFallback $vPawnSetup
+        if ($removePawnIO) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall -IncludePawnIO `
+                -ExpectedRollbackSha256 $ExpectedRollbackScriptSha256 `
+                -PawnIoSetupFallback $vPawnSetup
+        } else {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall
+        }
         $code = $LASTEXITCODE
         if ($code -eq 3010) {
+            $BrokerRemoved = $true
             Write-Audit "REBOOT_REQUIRED (3010): Reboot required to complete PawnIO removal."
             $ExitCode = 3010
             break uninstLoop
@@ -311,9 +399,33 @@ try {
         if ($code -ne 0) {
             throw "manage_thermal_broker_service.ps1 -Uninstall failed with exit code $code"
         }
+        $BrokerRemoved = $true
+        $PawnIoRemoved = [bool]$removePawnIO
+        $PawnIoPreserved = (-not $removePawnIO)
         $RemovedCleanly = $true
+        if ($removePawnIO) {
+            if (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+                Assert-NoReparsePoint $ReceiptPath
+                Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+            }
+        } elseif ($null -ne $receiptObj -and $receiptOwnedPawnIo) {
+            Assert-NoReparsePoint $ReceiptPath
+            $updated = [ordered]@{
+                SchemaVersion         = 1
+                InstalledAtUtc        = [string]$receiptObj.InstalledAtUtc
+                PawnIoInstalledByPcdx = $true
+                PawnIoPreExisting     = $false
+                BrokerInstalledByPcdx = $false
+                BrokerRemovedAtUtc    = [DateTime]::UtcNow.ToString("o")
+            }
+            ($updated | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
+            & icacls.exe $ReceiptPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+        } elseif (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+            Assert-NoReparsePoint $ReceiptPath
+            Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+        }
         $ExitCode = 0
-        Write-Audit "UNINSTALL & ROLLBACK VERIFIED CLEANLY."
+        Write-Audit "UNINSTALL & ROLLBACK VERIFIED CLEANLY (BrokerRemoved=$BrokerRemoved | PawnIoRemoved=$PawnIoRemoved | PawnIoPreserved=$PawnIoPreserved)."
     }
     } while ($false)
 }
@@ -341,17 +453,44 @@ finally {
             Write-Audit "WARNING cleaning uninstall vault: $_"
         }
     }
+    if ((-not [string]::IsNullOrWhiteSpace($TxStatusPath)) -and (Test-Path -LiteralPath $AuditLogDir)) {
+        try {
+            Assert-NoReparsePoint $TxStatusPath
+            $txStatusObj = [ordered]@{
+                TxNonce                 = $TxNonce
+                ExitCode                = $ExitCode
+                BrokerRemoved           = [bool]$BrokerRemoved
+                PawnIoRemoved           = [bool]$PawnIoRemoved
+                PawnIoPreserved         = [bool]$PawnIoPreserved
+                SelectiveGuardTriggered = [bool]$SelectiveGuardTriggered
+                RebootRequired          = ($ExitCode -eq 3010)
+                TimestampUtc            = [DateTime]::UtcNow.ToString("o")
+            }
+            ($txStatusObj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $TxStatusPath -Encoding UTF8
+            if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
+                & icacls.exe $TxStatusPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+            }
+        } catch {
+            Write-Audit "WARNING writing uninstall TxStatusPath '$TxStatusPath': $_"
+        }
+    }
     if ($SimulateOnly -or $PreflightStage2Only) {
         $summary = [ordered]@{
-            ExitCode            = $ExitCode
-            PreflightStage2Only = [bool]$PreflightStage2Only
-            PreflightPassed     = $PreflightPassed
-            VaultAclProtected   = $VaultAclProtected
-            ResolvedScriptsDir  = $ScriptsDir
-            ResolvedStageDir    = $StageDir
-            RemovedCleanly      = $RemovedCleanly
-            VaultDeleted        = ([string]::IsNullOrWhiteSpace($VaultDir) -or (-not (Test-Path -LiteralPath $VaultDir)))
-            AuditLogPath        = $AuditLogPath
+            ExitCode                = $ExitCode
+            PreflightStage2Only     = [bool]$PreflightStage2Only
+            PreflightPassed         = $PreflightPassed
+            VaultAclProtected       = $VaultAclProtected
+            ResolvedScriptsDir      = $ScriptsDir
+            ResolvedStageDir        = $StageDir
+            RemovedCleanly          = $RemovedCleanly
+            BrokerRemoved           = $BrokerRemoved
+            PawnIoRemoved           = $PawnIoRemoved
+            PawnIoPreserved         = $PawnIoPreserved
+            SelectiveGuardTriggered = $SelectiveGuardTriggered
+            ReceiptPath             = $ReceiptPath
+            TxStatusPath            = $TxStatusPath
+            VaultDeleted            = ([string]::IsNullOrWhiteSpace($VaultDir) -or (-not (Test-Path -LiteralPath $VaultDir)))
+            AuditLogPath            = $AuditLogPath
         }
         ($summary | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $SimJsonPath -Encoding UTF8
     }

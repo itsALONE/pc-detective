@@ -24,9 +24,11 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_TEST",
+    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_STAGE",
     [string]$ScriptsDir = "",
     [string]$AuditLogDir = "",
+    [string]$ReceiptPath = "",
+    [string]$TxNonce = "",
     [switch]$PreflightStage2Only,
     [switch]$SimulateOnly,
     [ValidateSet(
@@ -44,18 +46,22 @@ param(
         "PostVerifyFail"
     )]
     [string]$InjectFailureAt = "None",
-    [switch]$SimulatedPreExistingPawnIO
+    [switch]$SimulatedPreExistingPawnIO,
+    [switch]$SimulatedExistingOwnedReceipt
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.ServiceProcess
 
-if ((-not $SimulateOnly) -and (($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO)) {
+if ((-not $SimulateOnly) -and (($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO -or $SimulatedExistingOwnedReceipt)) {
     throw "SECURITY ABORT: Failure-injection parameters require -SimulateOnly."
 }
-if ($PreflightStage2Only -and ($SimulateOnly -or ($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO)) {
+if ($PreflightStage2Only -and ($SimulateOnly -or ($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO -or $SimulatedExistingOwnedReceipt)) {
     throw "SECURITY ABORT: -PreflightStage2Only cannot be combined with simulation flags."
+}
+if (-not [string]::IsNullOrWhiteSpace($TxNonce) -and ($TxNonce -notmatch '^[A-Za-z0-9_-]{8,64}$')) {
+    throw "SECURITY ABORT: Invalid TxNonce format."
 }
 
 # PowerShell 5.1 with [CmdletBinding()] evaluates param() defaults before $PSScriptRoot is bound.
@@ -75,7 +81,7 @@ if ([string]::IsNullOrWhiteSpace($StageDir)) {
 
 $ExpectedThumb                 = "F380DCC9F706E2756A5047B832FFE719E1BC35F5"
 $ExpectedSetupSha256           = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
-$ExpectedBrokerSha256          = "7361ADCF3840DC656AB546C829523B87C2317B7CF4431182F443A242AD0A4783"
+$ExpectedBrokerSha256          = "A87981F7B059CCD338C8A949AA1BA4FA46424A8051CCAA9C556C1708EBC19FC8"
 $ExpectedMsrSha256             = "30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12"
 $ExpectedDllSha256             = "D71F62627D66983BB9F5B1C269F27BCD8C1B8A46E794377A6330F84C198F4443"
 $ExpectedSysSha256             = "FCA6E7D58B0CF38DBB913A2B9E532F48629145D395F454B16A9F58E97B8D3940"
@@ -93,6 +99,14 @@ if ([string]::IsNullOrWhiteSpace($AuditLogDir)) {
 $TimestampTag = [DateTime]::UtcNow.ToString("yyyyMMdd_HHmmss_fff")
 $AuditLogPath = Join-Path $AuditLogDir "broker_install_${TimestampTag}.log"
 $SimJsonPath  = Join-Path $AuditLogDir "sim_result.json"
+if ([string]::IsNullOrWhiteSpace($ReceiptPath)) {
+    $ReceiptPath = Join-Path $AuditLogDir "broker_install_receipt.json"
+}
+$TxStatusPath = if (-not [string]::IsNullOrWhiteSpace($TxNonce)) {
+    Join-Path $AuditLogDir "tx_status_${TxNonce}.json"
+} else {
+    ""
+}
 
 function Write-Audit {
     param([string]$Message)
@@ -240,6 +254,8 @@ $PreflightPassed = $false
 $ExitCode = 1
 $PreExistingPawnIO = $false
 $PreExistingBroker = $false
+$PawnIoInstalledByPcdx = $false
+$PawnIoPreExisting = $false
 
 $Tx = [ordered]@{
     PawnIoInstalledByThisRun = $false
@@ -546,6 +562,45 @@ try {
         }
     }
 
+    # === Stage 7: Write tamper-resistant selective-removal ownership receipt ===
+    $priorOwnedPawnIo = $false
+    if ($SimulateOnly -and $SimulatedExistingOwnedReceipt) {
+        $priorOwnedPawnIo = $true
+    } elseif (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+        Assert-NoReparsePoint $ReceiptPath
+        try {
+            $priorObj = Get-Content -LiteralPath $ReceiptPath -Raw | ConvertFrom-Json
+            if (($null -ne $priorObj) -and ($priorObj.PawnIoInstalledByPcdx -eq $true) -and ($priorObj.PawnIoPreExisting -eq $false)) {
+                $priorOwnedPawnIo = $true
+            }
+        } catch {
+            $priorOwnedPawnIo = $false
+        }
+    }
+
+    $PawnIoInstalledByPcdx = (((-not $PreExistingPawnIO) -and $Tx.PawnIoInstalledByThisRun) -or ($PreExistingPawnIO -and $priorOwnedPawnIo))
+    $PawnIoPreExisting = ($PreExistingPawnIO -and (-not $priorOwnedPawnIo))
+
+    Assert-NoReparsePoint $ReceiptPath
+    $receiptObj = [ordered]@{
+        SchemaVersion            = 1
+        InstalledAtUtc           = [DateTime]::UtcNow.ToString("o")
+        PawnIoInstalledByPcdx    = [bool]$PawnIoInstalledByPcdx
+        PawnIoPreExisting        = [bool]$PawnIoPreExisting
+        PawnIoInstalledByThisRun = [bool]$Tx.PawnIoInstalledByThisRun
+        BrokerInstalledByPcdx    = $true
+        BrokerSha256             = $ExpectedBrokerSha256
+        PawnIoSetupSha256        = $ExpectedSetupSha256
+    }
+    ($receiptObj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
+    if (-not $SimulateOnly) {
+        & icacls.exe $ReceiptPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SECURITY ABORT: Failed locking ownership receipt ACL '$ReceiptPath' ($LASTEXITCODE)."
+        }
+    }
+    Write-Audit "OWNERSHIP_RECEIPT: PawnIoInstalledByPcdx=$PawnIoInstalledByPcdx | PawnIoPreExisting=$PawnIoPreExisting | Path=$ReceiptPath"
+
     Write-Audit "TRANSACTION COMMITTED SUCCESSFULLY."
     $ExitCode = 0
     } while ($false)
@@ -619,6 +674,29 @@ finally {
         }
     }
     $SimState.VaultDeleted = ([string]::IsNullOrWhiteSpace($VaultDir) -or (-not (Test-Path -LiteralPath $VaultDir)))
+
+    if ((-not [string]::IsNullOrWhiteSpace($TxStatusPath)) -and (Test-Path -LiteralPath $AuditLogDir)) {
+        try {
+            Assert-NoReparsePoint $TxStatusPath
+            $txStatusObj = [ordered]@{
+                TxNonce                  = $TxNonce
+                ExitCode                 = $ExitCode
+                BrokerInstalled          = (($ExitCode -eq 0) -and (-not $PreflightStage2Only))
+                RebootRequired           = [bool]$Tx.RebootRequired
+                PreExistingPawnIO        = [bool]$PreExistingPawnIO
+                PawnIoInstalledByThisRun = [bool]$Tx.PawnIoInstalledByThisRun
+                PawnIoInstalledByPcdx    = [bool]$PawnIoInstalledByPcdx
+                TimestampUtc             = [DateTime]::UtcNow.ToString("o")
+            }
+            ($txStatusObj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $TxStatusPath -Encoding UTF8
+            if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
+                & icacls.exe $TxStatusPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+            }
+        } catch {
+            Write-Audit "WARNING writing TxStatusPath '$TxStatusPath': $_"
+        }
+    }
+
     if ($SimulateOnly -or $PreflightStage2Only) {
         $summary = [ordered]@{
             ExitCode                 = $ExitCode
@@ -628,6 +706,10 @@ finally {
             ResolvedScriptsDir       = $ScriptsDir
             ResolvedStageDir         = $StageDir
             PreExistingPawnIO        = $PreExistingPawnIO
+            PawnIoInstalledByPcdx    = $PawnIoInstalledByPcdx
+            PawnIoPreExisting        = $PawnIoPreExisting
+            ReceiptPath              = $ReceiptPath
+            TxStatusPath             = $TxStatusPath
             RebootRequired           = $Tx.RebootRequired
             PawnIoInstalledByThisRun = $Tx.PawnIoInstalledByThisRun
             BrokerInstalledByThisRun = $Tx.BrokerInstalledByThisRun
