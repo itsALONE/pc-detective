@@ -1204,6 +1204,13 @@ impl NativeCpuTempProvider {
         }
     }
 
+    pub fn clear_broker_retry_backoff(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            self.broker_retry_after = None;
+        }
+    }
+
     pub fn close_handle(&mut self) {
         #[cfg(target_os = "windows")]
         {
@@ -1412,12 +1419,28 @@ impl NativeCpuTempProvider {
                 self.stop_broker();
             }
 
+            if self.client.is_none()
+                && self.broker_client.is_none()
+                && self.helper_session.is_none()
+            {
+                let env_stale = self
+                    .last_env_refresh
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+                if env_stale {
+                    self.env = detect_pawnio_environment();
+                    self.last_env_refresh = Some(std::time::Instant::now());
+                }
+            }
+
             // Requirement 11: Stop/disable native PawnIO access safely whenever any game or anti-cheat
             // process OR kernel driver is active (never interfere with games or anti-cheat).
             let has_active_session = self.helper_session.is_some()
                 || self.broker_client.is_some()
                 || self.client.is_some();
-            if has_active_session && !self.refresh_ac_blockers_if_due().is_empty() {
+            let should_enforce_ac_guard = has_active_session
+                || self.env.is_driver_present()
+                || (broker_opt_in && broker_installed);
+            if should_enforce_ac_guard && !self.refresh_ac_blockers_if_due().is_empty() {
                 let list = self.cached_ac_blockers.join(", ");
                 self.close_handle();
                 return NativeCpuPollResult {
@@ -1431,7 +1454,7 @@ impl NativeCpuTempProvider {
                         env: self.env.clone(),
                         sample: None,
                         detail: format!(
-                            "Native thermal sensor safely stopped while game/anti-cheat is active: {list}"
+                            "Native thermal sensor safely stopped/paused while game/anti-cheat is active: {list}"
                         ),
                         pawnio_version: None,
                         helper_active: false,
@@ -1451,32 +1474,170 @@ impl NativeCpuTempProvider {
                 && self.client.is_none()
             {
                 if self.broker_client.is_none() {
-                    let env_stale = self
-                        .last_env_refresh
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
-                    if env_stale {
-                        self.env = detect_pawnio_environment();
-                        self.last_env_refresh = Some(std::time::Instant::now());
-                    }
                     let retry_ready = self
                         .broker_retry_after
                         .is_none_or(|t| std::time::Instant::now() >= t);
-                    if retry_ready && self.env.is_driver_present() {
-                        if !self.refresh_ac_blockers_if_due().is_empty() {
-                            let list = self.cached_ac_blockers.join(", ");
-                            return NativeCpuPollResult {
-                                metric: SourcedMetric::unavailable(
+                    if self.env.is_driver_present() {
+                        if retry_ready {
+                            match ThermalBrokerClient::connect_demand_start() {
+                                Ok(bc) => {
+                                    self.broker_client = Some(bc);
+                                    self.broker_retry_after = None;
+                                    self.last_helper_notice = None;
+                                }
+                                Err(ThermalBrokerError::GameOrAntiCheatActive(list)) => {
+                                    self.broker_retry_after = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(5),
+                                    );
+                                    let detail = format!(
+                                        "Broker paused while game/anti-cheat active: {list}"
+                                    );
+                                    self.last_helper_notice = Some(detail.clone());
+                                    return NativeCpuPollResult {
+                                        metric: SourcedMetric::unavailable(
+                                            SensorAvailability::TemporarilyUnavailable,
+                                            "Native Intel DTS (Paused for Game/Anti-Cheat)",
+                                        ),
+                                        status: NativeCpuSensorStatusSnapshot {
+                                            state: NativeCpuSensorState::PausedForGameOrAntiCheat,
+                                            cpu_caps: self.caps.clone(),
+                                            env: self.env.clone(),
+                                            sample: None,
+                                            detail,
+                                            pawnio_version: None,
+                                            helper_active: false,
+                                            helper_exe_available,
+                                            broker_installed,
+                                            broker_active: false,
+                                            last_read_latency_us: None,
+                                        },
+                                    };
+                                }
+                                Err(ThermalBrokerError::StartPermissionDenied) => {
+                                    self.broker_retry_after = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(15),
+                                    );
+                                    let detail = "Demand-start broker permission denied (check PcdxThermalBroker SDDL / re-run Setup).".to_string();
+                                    self.last_helper_notice = Some(detail.clone());
+                                    if !self.env.process_is_elevated {
+                                        return NativeCpuPollResult {
+                                            metric: SourcedMetric::unavailable(
+                                                SensorAvailability::TemporarilyUnavailable,
+                                                "Native Intel DTS (Broker Permission Error)",
+                                            ),
+                                            status: NativeCpuSensorStatusSnapshot {
+                                                state: NativeCpuSensorState::Error,
+                                                cpu_caps: self.caps.clone(),
+                                                env: self.env.clone(),
+                                                sample: None,
+                                                detail,
+                                                pawnio_version: None,
+                                                helper_active: false,
+                                                helper_exe_available,
+                                                broker_installed,
+                                                broker_active: false,
+                                                last_read_latency_us: None,
+                                            },
+                                        };
+                                    }
+                                }
+                                Err(ThermalBrokerError::PipeServerPidMismatch {
+                                    expected_pid,
+                                    actual_pid,
+                                }) => {
+                                    self.broker_retry_after = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(15),
+                                    );
+                                    let detail = format!(
+                                        "Thermal broker security check rejected server PID mismatch (expected={expected_pid}, actual={actual_pid})."
+                                    );
+                                    self.last_helper_notice = Some(detail.clone());
+                                    if !self.env.process_is_elevated {
+                                        return NativeCpuPollResult {
+                                            metric: SourcedMetric::unavailable(
+                                                SensorAvailability::TemporarilyUnavailable,
+                                                "Native Intel DTS (Broker Security Mismatch)",
+                                            ),
+                                            status: NativeCpuSensorStatusSnapshot {
+                                                state: NativeCpuSensorState::Error,
+                                                cpu_caps: self.caps.clone(),
+                                                env: self.env.clone(),
+                                                sample: None,
+                                                detail,
+                                                pawnio_version: None,
+                                                helper_active: false,
+                                                helper_exe_available,
+                                                broker_installed,
+                                                broker_active: false,
+                                                last_read_latency_us: None,
+                                            },
+                                        };
+                                    }
+                                }
+                                Err(err) => {
+                                    self.broker_retry_after = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(10),
+                                    );
+                                    let detail = format!(
+                                        "Demand-start broker unavailable ({err:?}); reconnecting automatically."
+                                    );
+                                    self.last_helper_notice = Some(detail.clone());
+                                    if !self.env.process_is_elevated {
+                                        return NativeCpuPollResult {
+                                            metric: SourcedMetric::unavailable(
+                                                SensorAvailability::AdminPrivilegeRequired,
+                                                "Native Intel DTS (Broker Reconnecting)",
+                                            ),
+                                            status: NativeCpuSensorStatusSnapshot {
+                                                state: NativeCpuSensorState::AdminPrivilegeRequired,
+                                                cpu_caps: self.caps.clone(),
+                                                env: self.env.clone(),
+                                                sample: None,
+                                                detail,
+                                                pawnio_version: None,
+                                                helper_active: false,
+                                                helper_exe_available,
+                                                broker_installed,
+                                                broker_active: false,
+                                                last_read_latency_us: None,
+                                            },
+                                        };
+                                    }
+                                }
+                            }
+                        } else if !self.env.process_is_elevated {
+                            let detail = self.last_helper_notice.clone().unwrap_or_else(|| {
+                                "Demand-start PcdxThermalBroker is authorized and reconnecting automatically."
+                                    .to_string()
+                            });
+                            let is_hard_error = detail.contains("permission denied")
+                                || detail.contains("PID mismatch")
+                                || detail.contains("out-of-range");
+                            let (state, avail, metric_src) = if is_hard_error {
+                                (
+                                    NativeCpuSensorState::Error,
                                     SensorAvailability::TemporarilyUnavailable,
-                                    "Native Intel DTS (Paused for Game/Anti-Cheat)",
-                                ),
+                                    "Native Intel DTS (Broker Error)",
+                                )
+                            } else {
+                                (
+                                    NativeCpuSensorState::AdminPrivilegeRequired,
+                                    SensorAvailability::AdminPrivilegeRequired,
+                                    "Native Intel DTS (Broker Reconnecting)",
+                                )
+                            };
+                            return NativeCpuPollResult {
+                                metric: SourcedMetric::unavailable(avail, metric_src),
                                 status: NativeCpuSensorStatusSnapshot {
-                                    state: NativeCpuSensorState::PausedForGameOrAntiCheat,
+                                    state,
                                     cpu_caps: self.caps.clone(),
                                     env: self.env.clone(),
                                     sample: None,
-                                    detail: format!(
-                                        "Demand-start thermal broker paused while game/anti-cheat is active: {list}"
-                                    ),
+                                    detail,
                                     pawnio_version: None,
                                     helper_active: false,
                                     helper_exe_available,
@@ -1485,28 +1646,6 @@ impl NativeCpuTempProvider {
                                     last_read_latency_us: None,
                                 },
                             };
-                        }
-                        match ThermalBrokerClient::connect_demand_start() {
-                            Ok(bc) => {
-                                self.broker_client = Some(bc);
-                                self.broker_retry_after = None;
-                            }
-                            Err(ThermalBrokerError::GameOrAntiCheatActive(list)) => {
-                                self.broker_retry_after = Some(
-                                    std::time::Instant::now() + std::time::Duration::from_secs(5),
-                                );
-                                self.last_helper_notice = Some(format!(
-                                    "Broker paused while game/anti-cheat active: {list}"
-                                ));
-                            }
-                            Err(err) => {
-                                self.broker_retry_after = Some(
-                                    std::time::Instant::now() + std::time::Duration::from_secs(10),
-                                );
-                                self.last_helper_notice = Some(format!(
-                                    "Demand-start broker unavailable ({err:?}); fallback remains active."
-                                ));
-                            }
                         }
                     }
                 }
@@ -1539,6 +1678,33 @@ impl NativeCpuTempProvider {
                                             last_read_latency_us: Some(resp.read_latency_us),
                                         },
                                     };
+                                } else {
+                                    self.stop_broker();
+                                    self.broker_retry_after = Some(
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(10),
+                                    );
+                                    let detail = "Thermal broker returned an out-of-range reading; disconnected safely.".to_string();
+                                    self.last_helper_notice = Some(detail.clone());
+                                    return NativeCpuPollResult {
+                                        metric: SourcedMetric::unavailable(
+                                            SensorAvailability::TemporarilyUnavailable,
+                                            "Native Intel DTS (Broker Invalid Sample)",
+                                        ),
+                                        status: NativeCpuSensorStatusSnapshot {
+                                            state: NativeCpuSensorState::Error,
+                                            cpu_caps: self.caps.clone(),
+                                            env: self.env.clone(),
+                                            sample: None,
+                                            detail,
+                                            pawnio_version: None,
+                                            helper_active: false,
+                                            helper_exe_available,
+                                            broker_installed: true,
+                                            broker_active: false,
+                                            last_read_latency_us: None,
+                                        },
+                                    };
                                 }
                             }
                             HelperStatusCode::PausedForGameOrAntiCheat => {
@@ -1563,18 +1729,106 @@ impl NativeCpuTempProvider {
                                     },
                                 };
                             }
-                            _ => {
+                            HelperStatusCode::DriverNotInstalled => {
                                 self.stop_broker();
                                 self.broker_retry_after = Some(
                                     std::time::Instant::now() + std::time::Duration::from_secs(10),
                                 );
+                                return NativeCpuPollResult {
+                                    metric: SourcedMetric::unavailable(
+                                        SensorAvailability::KernelDriverRequired,
+                                        "Native Intel DTS (PawnIO not installed)",
+                                    ),
+                                    status: NativeCpuSensorStatusSnapshot {
+                                        state: NativeCpuSensorState::DriverNotInstalled,
+                                        cpu_caps: self.caps.clone(),
+                                        env: self.env.clone(),
+                                        sample: None,
+                                        detail: "Signed PawnIO driver is not installed or stopped."
+                                            .to_string(),
+                                        pawnio_version: None,
+                                        helper_active: false,
+                                        helper_exe_available,
+                                        broker_installed: true,
+                                        broker_active: false,
+                                        last_read_latency_us: None,
+                                    },
+                                };
+                            }
+                            other_status => {
+                                self.stop_broker();
+                                self.broker_retry_after = Some(
+                                    std::time::Instant::now() + std::time::Duration::from_secs(10),
+                                );
+                                let detail = format!(
+                                    "Thermal broker reported {other_status:?}; retrying automatically."
+                                );
+                                self.last_helper_notice = Some(detail.clone());
+                                if !self.env.process_is_elevated {
+                                    let state = match other_status {
+                                        HelperStatusCode::Unauthorized
+                                        | HelperStatusCode::ReadError => {
+                                            NativeCpuSensorState::Error
+                                        }
+                                        _ => NativeCpuSensorState::AdminPrivilegeRequired,
+                                    };
+                                    let avail = if state == NativeCpuSensorState::Error {
+                                        SensorAvailability::TemporarilyUnavailable
+                                    } else {
+                                        SensorAvailability::AdminPrivilegeRequired
+                                    };
+                                    return NativeCpuPollResult {
+                                        metric: SourcedMetric::unavailable(
+                                            avail,
+                                            "Native Intel DTS (Broker Reconnecting)",
+                                        ),
+                                        status: NativeCpuSensorStatusSnapshot {
+                                            state,
+                                            cpu_caps: self.caps.clone(),
+                                            env: self.env.clone(),
+                                            sample: None,
+                                            detail,
+                                            pawnio_version: None,
+                                            helper_active: false,
+                                            helper_exe_available,
+                                            broker_installed: true,
+                                            broker_active: false,
+                                            last_read_latency_us: None,
+                                        },
+                                    };
+                                }
                             }
                         },
-                        Err(_) => {
+                        Err(err) => {
                             self.stop_broker();
                             self.broker_retry_after = Some(
                                 std::time::Instant::now() + std::time::Duration::from_secs(10),
                             );
+                            let detail = format!(
+                                "Thermal broker session interrupted ({err:?}); reconnecting automatically."
+                            );
+                            self.last_helper_notice = Some(detail.clone());
+                            if !self.env.process_is_elevated {
+                                return NativeCpuPollResult {
+                                    metric: SourcedMetric::unavailable(
+                                        SensorAvailability::AdminPrivilegeRequired,
+                                        "Native Intel DTS (Broker Reconnecting)",
+                                    ),
+                                    status: NativeCpuSensorStatusSnapshot {
+                                        state: NativeCpuSensorState::AdminPrivilegeRequired,
+                                        cpu_caps: self.caps.clone(),
+                                        env: self.env.clone(),
+                                        sample: None,
+                                        detail,
+                                        pawnio_version: None,
+                                        helper_active: false,
+                                        helper_exe_available,
+                                        broker_installed: true,
+                                        broker_active: false,
+                                        last_read_latency_us: None,
+                                    },
+                                };
+                            }
                         }
                     }
                 }

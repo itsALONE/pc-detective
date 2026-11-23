@@ -88,6 +88,9 @@ $ExpectedDllSha256             = "D71F62627D66983BB9F5B1C269F27BCD8C1B8A46E79437
 $ExpectedSysSha256             = "FCA6E7D58B0CF38DBB913A2B9E532F48629145D395F454B16A9F58E97B8D3940"
 $ExpectedManageScriptSha256    = "DC22FBA45AC8FFBE28372E3AA099552171A2234FD9FD041BAED4BAF368BD8D29"
 $ExpectedRollbackScriptSha256  = "C8FDBF246520298083E2A453E4CD18B2A3CB67EA08C9B5EC9920A246EC7E9129"
+$PowerShellExe                 = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$IcaclsExe                     = Join-Path $env:SystemRoot "System32\icacls.exe"
+$ScExe                         = Join-Path $env:SystemRoot "System32\sc.exe"
 
 if ([string]::IsNullOrWhiteSpace($AuditLogDir)) {
     if ($SimulateOnly -or $PreflightStage2Only) {
@@ -155,7 +158,7 @@ function Set-ProtectedAclTree {
     )
     $dirArgs = @($RootDir, "/inheritance:r")
     foreach ($s in $GrantSids) { $dirArgs += @("/grant:r", "${s}:(OI)(CI)F") }
-    & icacls.exe @dirArgs | Out-Null
+    & $IcaclsExe @dirArgs | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking directory '$RootDir' ($LASTEXITCODE)." }
 
     foreach ($subDir in @(Get-ChildItem -LiteralPath $RootDir -Directory -Recurse -Force -ErrorAction SilentlyContinue)) {
@@ -164,7 +167,7 @@ function Set-ProtectedAclTree {
         }
         $subArgs = @($subDir.FullName, "/inheritance:r")
         foreach ($s in $GrantSids) { $subArgs += @("/grant:r", "${s}:(OI)(CI)F") }
-        & icacls.exe @subArgs | Out-Null
+        & $IcaclsExe @subArgs | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking subdirectory '$($subDir.FullName)' ($LASTEXITCODE)." }
     }
 
@@ -174,7 +177,7 @@ function Set-ProtectedAclTree {
         }
         $fileArgs = @($file.FullName, "/inheritance:r")
         foreach ($s in $GrantSids) { $fileArgs += @("/grant:r", "${s}:F") }
-        & icacls.exe @fileArgs | Out-Null
+        & $IcaclsExe @fileArgs | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking file '$($file.FullName)' ($LASTEXITCODE)." }
     }
 }
@@ -290,7 +293,7 @@ try {
     New-Item -ItemType Directory -Path $AuditLogDir -Force | Out-Null
     Assert-NoReparsePoint $AuditLogDir
     if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
-        & icacls.exe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+        & $IcaclsExe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "SECURITY ABORT: Failed setting tamper-resistant ACLs on audit directory '$AuditLogDir' ($LASTEXITCODE)."
         }
@@ -451,6 +454,29 @@ try {
 
         if ($pawnCode -eq 3010) {
             $Tx.RebootRequired = $true
+            $Tx.PawnIoInstalledByThisRun = $true
+            $PawnIoInstalledByPcdx = $true
+            $PawnIoPreExisting = $false
+            Assert-NoReparsePoint $ReceiptPath
+            $pendingReceipt = [ordered]@{
+                SchemaVersion            = 1
+                InstalledAtUtc           = [DateTime]::UtcNow.ToString("o")
+                PawnIoInstalledByPcdx    = $true
+                PawnIoPreExisting        = $false
+                PawnIoInstalledByThisRun = $true
+                BrokerInstalledByPcdx    = $false
+                PendingReboot            = $true
+                BrokerSha256             = $ExpectedBrokerSha256
+                PawnIoSetupSha256        = $ExpectedSetupSha256
+            }
+            ($pendingReceipt | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
+            if (-not $SimulateOnly) {
+                & $IcaclsExe $ReceiptPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    throw "SECURITY ABORT: Failed locking pending-reboot ownership receipt ACL '$ReceiptPath' ($LASTEXITCODE)."
+                }
+            }
+            Write-Audit "OWNERSHIP_RECEIPT_PENDING_REBOOT: PawnIoInstalledByPcdx=True | PawnIoPreExisting=False | PendingReboot=True | Path=$ReceiptPath"
             Write-Audit "REBOOT_REQUIRED (3010): Stopping safely. Do NOT install PcdxThermalBroker until after reboot."
             $post3010SecText = Get-SecuritySnapshotText
             Write-Audit "Post-3010 Security  : $post3010SecText"
@@ -553,7 +579,7 @@ try {
         Write-Audit "Simulated PcdxThermalBroker registered as DemandStart with UNRESTRICTED SID."
     } else {
         $Tx.BrokerInstalledByThisRun = $true
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Install `
+        & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Install `
             -BrokerExeSource $vBrokerExe `
             -IntelMsrSource $vIntelMsr `
             -ExpectedBrokerSha256 $ExpectedBrokerSha256
@@ -570,11 +596,11 @@ try {
         }
         Write-Audit "Simulated post-install NTFS ACL, SCM config, SDDL, and security snapshot verified."
     } else {
-        $aclOut = (& icacls.exe "C:\Program Files\PC Detective X Thermal Broker") -join "`n"
-        $qcOut  = (& sc.exe qc PcdxThermalBroker) -join "`n"
-        $sidOut = (& sc.exe qsidtype PcdxThermalBroker) -join "`n"
-        $prvOut = (& sc.exe qprivs PcdxThermalBroker) -join "`n"
-        $sdOut  = (& sc.exe sdshow PcdxThermalBroker) -join "`n"
+        $aclOut = (& $IcaclsExe "C:\Program Files\PC Detective X Thermal Broker") -join "`n"
+        $qcOut  = (& $ScExe qc PcdxThermalBroker) -join "`n"
+        $sidOut = (& $ScExe qsidtype PcdxThermalBroker) -join "`n"
+        $prvOut = (& $ScExe qprivs PcdxThermalBroker) -join "`n"
+        $sdOut  = (& $ScExe sdshow PcdxThermalBroker) -join "`n"
         Write-Audit "icacls:`n$aclOut"
         Write-Audit "sc qc:`n$qcOut"
         Write-Audit "sc qsidtype: $sidOut | sc qprivs: $prvOut | sc sdshow: $sdOut"
@@ -617,12 +643,13 @@ try {
         PawnIoPreExisting        = [bool]$PawnIoPreExisting
         PawnIoInstalledByThisRun = [bool]$Tx.PawnIoInstalledByThisRun
         BrokerInstalledByPcdx    = $true
+        PendingReboot            = $false
         BrokerSha256             = $ExpectedBrokerSha256
         PawnIoSetupSha256        = $ExpectedSetupSha256
     }
     ($receiptObj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
     if (-not $SimulateOnly) {
-        & icacls.exe $ReceiptPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+        & $IcaclsExe $ReceiptPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "SECURITY ABORT: Failed locking ownership receipt ACL '$ReceiptPath' ($LASTEXITCODE)."
         }
@@ -653,7 +680,7 @@ catch {
                 if ($SimulateOnly) {
                     $SimState.BrokerPresent = $false
                 } elseif (Test-Path -LiteralPath $vManagePs1 -PathType Leaf) {
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall | Out-Null
+                    & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall | Out-Null
                     if ($LASTEXITCODE -ne 0) {
                         throw "manage_thermal_broker_service.ps1 -Uninstall exited $LASTEXITCODE"
                     }
@@ -669,7 +696,7 @@ catch {
                     $SimState.BrokerPresent = $true
                     $SimState.UpgradeBrokerRestored = $true
                 } elseif ((Test-Path -LiteralPath $vManagePs1 -PathType Leaf) -and (Test-Path -LiteralPath $BackupBrokerExe -PathType Leaf)) {
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Install `
+                    & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Install `
                         -BrokerExeSource $BackupBrokerExe `
                         -IntelMsrSource $BackupIntelMsr `
                         -ExpectedBrokerSha256 $BackupBrokerHash | Out-Null
@@ -690,7 +717,7 @@ catch {
                     $SimState.PawnIoPresent = $false
                     $SimState.PawnIoRunning = $false
                 } elseif (Test-Path -LiteralPath $vRollPs1 -PathType Leaf) {
-                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vRollPs1 -PurgeResidualDriverStore -FallbackSetupExe $vPawnSetup | Out-Null
+                    & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $vRollPs1 -PurgeResidualDriverStore -FallbackSetupExe $vPawnSetup | Out-Null
                     if ($LASTEXITCODE -ne 0) {
                         throw "uninstall_pawnio_rollback.ps1 exited $LASTEXITCODE"
                     }
@@ -737,7 +764,7 @@ finally {
             }
             ($txStatusObj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $TxStatusPath -Encoding UTF8
             if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
-                & icacls.exe $TxStatusPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+                & $IcaclsExe $TxStatusPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
             }
         } catch {
             Write-Audit "WARNING writing TxStatusPath '$TxStatusPath': $_"

@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_STAGE",
+    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_617_EXP_RC2_STAGE",
     [string]$ScriptsDir = "",
     [string]$AuditLogDir = "",
     [string]$ReceiptPath = "",
@@ -57,6 +57,8 @@ $ExpectedThumb                 = "F380DCC9F706E2756A5047B832FFE719E1BC35F5"
 $ExpectedSetupSha256           = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
 $ExpectedManageScriptSha256    = "DC22FBA45AC8FFBE28372E3AA099552171A2234FD9FD041BAED4BAF368BD8D29"
 $ExpectedRollbackScriptSha256  = "C8FDBF246520298083E2A453E4CD18B2A3CB67EA08C9B5EC9920A246EC7E9129"
+$PowerShellExe                 = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$IcaclsExe                     = Join-Path $env:SystemRoot "System32\icacls.exe"
 
 if ([string]::IsNullOrWhiteSpace($AuditLogDir)) {
     if ($SimulateOnly -or $PreflightStage2Only) {
@@ -124,7 +126,7 @@ function Set-ProtectedAclTree {
     )
     $dirArgs = @($RootDir, "/inheritance:r")
     foreach ($s in $GrantSids) { $dirArgs += @("/grant:r", "${s}:(OI)(CI)F") }
-    & icacls.exe @dirArgs | Out-Null
+    & $IcaclsExe @dirArgs | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking directory '$RootDir' ($LASTEXITCODE)." }
 
     foreach ($subDir in @(Get-ChildItem -LiteralPath $RootDir -Directory -Recurse -Force -ErrorAction SilentlyContinue)) {
@@ -133,7 +135,7 @@ function Set-ProtectedAclTree {
         }
         $subArgs = @($subDir.FullName, "/inheritance:r")
         foreach ($s in $GrantSids) { $subArgs += @("/grant:r", "${s}:(OI)(CI)F") }
-        & icacls.exe @subArgs | Out-Null
+        & $IcaclsExe @subArgs | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking subdirectory '$($subDir.FullName)' ($LASTEXITCODE)." }
     }
 
@@ -143,7 +145,7 @@ function Set-ProtectedAclTree {
         }
         $fileArgs = @($file.FullName, "/inheritance:r")
         foreach ($s in $GrantSids) { $fileArgs += @("/grant:r", "${s}:F") }
-        & icacls.exe @fileArgs | Out-Null
+        & $IcaclsExe @fileArgs | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking file '$($file.FullName)' ($LASTEXITCODE)." }
     }
 }
@@ -215,7 +217,7 @@ try {
     New-Item -ItemType Directory -Path $AuditLogDir -Force | Out-Null
     Assert-NoReparsePoint $AuditLogDir
     if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
-        & icacls.exe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+        & $IcaclsExe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "SECURITY ABORT: Failed locking audit directory '$AuditLogDir' ($LASTEXITCODE)."
         }
@@ -348,6 +350,12 @@ try {
 
     if ($SimulateOnly) {
         if ($removePawnIO -and ($InjectFailureAt -eq "Exit3010")) {
+            $BrokerRemoved = $true
+            if (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
+                Assert-NoReparsePoint $ReceiptPath
+                Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+                Write-Audit "OWNERSHIP_RECEIPT_CLEARED_ON_3010: Removed ownership receipt because PawnIO uninstall is pending reboot."
+            }
             Write-Audit "REBOOT_REQUIRED (3010): Simulated pending reboot on PawnIO uninstall."
             $ExitCode = 3010
             break uninstLoop
@@ -383,15 +391,20 @@ try {
         $ExitCode = 0
     } else {
         if ($removePawnIO) {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall -IncludePawnIO `
+            & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall -IncludePawnIO `
                 -ExpectedRollbackSha256 $ExpectedRollbackScriptSha256 `
                 -PawnIoSetupFallback $vPawnSetup
         } else {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall
+            & $PowerShellExe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall
         }
         $code = $LASTEXITCODE
         if ($code -eq 3010) {
             $BrokerRemoved = $true
+            if ($removePawnIO -and (Test-Path -LiteralPath $ReceiptPath -PathType Leaf)) {
+                Assert-NoReparsePoint $ReceiptPath
+                Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
+                Write-Audit "OWNERSHIP_RECEIPT_CLEARED_ON_3010: Removed ownership receipt because PawnIO uninstall is pending reboot."
+            }
             Write-Audit "REBOOT_REQUIRED (3010): Reboot required to complete PawnIO removal."
             $ExitCode = 3010
             break uninstLoop
@@ -419,7 +432,7 @@ try {
                 BrokerRemovedAtUtc    = [DateTime]::UtcNow.ToString("o")
             }
             ($updated | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
-            & icacls.exe $ReceiptPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+            & $IcaclsExe $ReceiptPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
         } elseif (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
             Assert-NoReparsePoint $ReceiptPath
             Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
@@ -468,7 +481,7 @@ finally {
             }
             ($txStatusObj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $TxStatusPath -Encoding UTF8
             if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
-                & icacls.exe $TxStatusPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+                & $IcaclsExe $TxStatusPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
             }
         } catch {
             Write-Audit "WARNING writing uninstall TxStatusPath '$TxStatusPath': $_"

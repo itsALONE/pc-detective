@@ -107,6 +107,7 @@ english.UninstallHashMismatch=SECURITY ABORT: SHA-256 verification failed on the
 english.UninstallGameActiveAbort=SAFE PAUSE: An active game or anti-cheat process is currently running. Broker/PawnIO removal was skipped safely; PC DETECTIVE X application files will still be uninstalled.
 english.UninstallRebootRequired=REBOOT REQUIRED (3010): PcdxThermalBroker was removed cleanly, and Windows requires a restart to finalize PawnIO driver removal.
 english.UninstallBrokerFailed=Selective broker/PawnIO removal did not complete cleanly. Check C:\ProgramData\PCDetectiveX_Audit for details.
+english.UninstallUacCancelled=Elevated broker/PawnIO removal was cancelled at the UAC prompt. Only PC DETECTIVE X application files will be removed; PcdxThermalBroker and/or PawnIO remain installed until removed separately.
 
 ; --- Arabic ---
 arabic.ShortcutsGroup=الاختصارات:
@@ -132,6 +133,7 @@ arabic.UninstallHashMismatch=إيقاف أمني: فشل التحقق من تج�
 arabic.UninstallGameActiveAbort=توقف آمن: توجد لعبة أو مضاد غش نشط حالياً. تم تخطي إزالة الوسيط/PawnIO بأمان مع الاستمرار في إزالة ملفات التطبيق.
 arabic.UninstallRebootRequired=مطلوب إعادة التشغيل (3010): أُزيل الوسيط PcdxThermalBroker بنجاح، ويطلب ويندوز إعادة التشغيل لإكمال إزالة تعريف PawnIO.
 arabic.UninstallBrokerFailed=لم تكتمل الإزالة الانتقائية للوسيط/PawnIO بنجاح. راجع C:\ProgramData\PCDetectiveX_Audit للتفاصيل.
+arabic.UninstallUacCancelled=تم إلغاء الإزالة المميّزة للوسيط/PawnIO عند نافذة UAC. ستُزال ملفات تطبيق PC DETECTIVE X فقط، بينما يبقى PcdxThermalBroker أو PawnIO مثبّتاً حتى إزالته بشكل منفصل.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"
@@ -144,7 +146,7 @@ Source: "{#StageDir}\pcdx-sensor-helper.exe"; DestDir: "{app}"; Flags: ignorever
 Source: "{#StageDir}\RELEASE_MANIFEST.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\docs\NATIVE_CPU_SENSOR_AND_ANTICHEAT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "..\docs\CLEAN_WINDOWS_COMPATIBILITY_TEST_PLAN.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\WINDOWS_10_11_CLEAN_ENVIRONMENT_CHECKLIST_V617.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "{#StageDir}\scripts\controlled_broker_install_tx.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "{#StageDir}\scripts\controlled_broker_uninstall_tx.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "{#StageDir}\scripts\manage_thermal_broker_service.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
@@ -183,6 +185,9 @@ type
     szExeFile: array[0..PCDX_MAX_PATH - 1] of WideChar;
   end;
 
+var
+  BrokerConsentConfirmed: Boolean;
+
 function CreateFileW(
   lpFileName: string;
   dwDesiredAccess: DWORD;
@@ -210,6 +215,22 @@ function GetTickCount(): DWORD;
 
 function GetCurrentProcessId(): DWORD;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
+
+function InitializeSetup(): Boolean;
+begin
+  BrokerConsentConfirmed := False;
+  Result := True;
+end;
+
+function SafeQuotedArg(const Value: string): string;
+var
+  Clean: string;
+begin
+  Clean := RemoveBackslashUnlessRoot(Value);
+  if (Length(Clean) > 0) and (Clean[Length(Clean)] = '\') then
+    Clean := Clean + '\';
+  Result := '"' + Clean + '"';
+end;
 
 function IsFileInUseByRunningApp(const FilePath: string): Boolean;
 var
@@ -262,13 +283,18 @@ begin
     (Pos('eaanticheat', LowerName) > 0) or
     (Pos('esportal', LowerName) > 0) or
     (Pos('eseaclient', LowerName) > 0) or
+    (Pos('hoyokprotect', LowerName) > 0) or
+    (Pos('xhunter1', LowerName) > 0) or
     (LowerName = 'cs2.exe') or
     (Pos('valorant', LowerName) > 0) or
     (LowerName = 'overwatch.exe') or
     (LowerName = 'cod.exe') or
     (LowerName = 'r5apex.exe') or
     (Pos('fortniteclient', LowerName) > 0) or
-    (Pos('tslgame', LowerName) > 0);
+    (Pos('tslgame', LowerName) > 0) or
+    (Pos('pubg', LowerName) > 0) or
+    (LowerName = 'eldenring.exe') or
+    (LowerName = 'cyberpunk2077.exe');
 end;
 
 function IsAnyGameOrAntiCheatRunning: Boolean;
@@ -344,19 +370,27 @@ var
   TaskText: string;
 begin
   Result := True;
-  if (CurPageID = wpSelectTasks) and WizardIsTaskSelected('enablebroker') then
+  if CurPageID = wpSelectTasks then
   begin
-    if MsgBox(ExpandConstant('{cm:BrokerConfirmBody}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    if WizardIsTaskSelected('enablebroker') then
     begin
-      TaskText := ExpandConstant('{cm:EnableBrokerTask}');
-      for I := 0 to WizardForm.TasksList.Items.Count - 1 do
+      if MsgBox(ExpandConstant('{cm:BrokerConfirmBody}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        BrokerConsentConfirmed := True
+      else
       begin
-        if (WizardForm.TasksList.ItemCaption[I] = TaskText) or
-           (Pos('PcdxThermalBroker', WizardForm.TasksList.ItemCaption[I]) > 0) or
-           (Pos('PawnIO', WizardForm.TasksList.ItemCaption[I]) > 0) then
-          WizardForm.TasksList.Checked[I] := False;
+        BrokerConsentConfirmed := False;
+        TaskText := ExpandConstant('{cm:EnableBrokerTask}');
+        for I := 0 to WizardForm.TasksList.Items.Count - 1 do
+        begin
+          if (WizardForm.TasksList.ItemCaption[I] = TaskText) or
+             (Pos('PcdxThermalBroker', WizardForm.TasksList.ItemCaption[I]) > 0) or
+             (Pos('PawnIO', WizardForm.TasksList.ItemCaption[I]) > 0) then
+            WizardForm.TasksList.Checked[I] := False;
+        end;
       end;
-    end;
+    end
+    else
+      BrokerConsentConfirmed := False;
   end;
 end;
 
@@ -383,13 +417,13 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppDir, ScriptsDir, TxScript, ManagePs1, RollPs1, PawnSetup, BrokerExe, IntelMsr: string;
+  AppDir, ScriptsDir, TxScript, ManagePs1, RollPs1, PawnSetup, BrokerExe, IntelMsr, PsExe: string;
   TxNonce, StatusPath, PsParams: string;
   StatusAnsi: AnsiString;
   StatusOk: Boolean;
   ErrCode, CfgExit: Integer;
 begin
-  if (CurStep <> ssPostInstall) or (not WizardIsTaskSelected('enablebroker')) then
+  if (CurStep <> ssPostInstall) or WizardSilent or (not WizardIsTaskSelected('enablebroker')) or (not BrokerConsentConfirmed) then
     Exit;
 
   AppDir := ExpandConstant('{app}');
@@ -400,8 +434,9 @@ begin
   PawnSetup := AddBackslash(AppDir) + 'tools\PawnIO\PawnIO_setup.exe';
   IntelMsr := AddBackslash(AppDir) + 'tools\PawnIO\modules\IntelMSR.bin';
   BrokerExe := AddBackslash(AppDir) + 'pcdx-thermal-broker.exe';
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
 
-  if (not FileExists(TxScript)) or (not FileExists(ManagePs1)) or (not FileExists(RollPs1)) or
+  if (not FileExists(PsExe)) or (not FileExists(TxScript)) or (not FileExists(ManagePs1)) or (not FileExists(RollPs1)) or
      (not FileExists(PawnSetup)) or (not FileExists(BrokerExe)) or (not FileExists(IntelMsr)) or
      (Uppercase(GetSHA256OfFile(TxScript)) <> '{#ExpectedInstallTxSha256}') or
      (Uppercase(GetSHA256OfFile(ManagePs1)) <> '{#ExpectedManageScriptSha256}') or
@@ -424,9 +459,9 @@ begin
 
   TxNonce := GenerateTxNonce('inst');
   StatusPath := ExpandConstant('{commonappdata}\PCDetectiveX_Audit\tx_status_') + TxNonce + '.json';
-  PsParams := '-NoProfile -ExecutionPolicy Bypass -File "' + TxScript + '" -StageDir "' + AppDir + '" -ScriptsDir "' + ScriptsDir + '" -TxNonce ' + TxNonce;
+  PsParams := '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(TxScript) + ' -StageDir ' + SafeQuotedArg(AppDir) + ' -ScriptsDir ' + SafeQuotedArg(ScriptsDir) + ' -TxNonce ' + TxNonce;
 
-  if not ShellExec('runas', 'powershell.exe', PsParams, '', SW_SHOWNORMAL, ewWaitUntilTerminated, ErrCode) then
+  if not ShellExec('runas', PsExe, PsParams, '', SW_SHOWNORMAL, ewWaitUntilTerminated, ErrCode) then
   begin
     if not WizardSilent then
       MsgBox(ExpandConstant('{cm:BrokerUacCancelled}'), mbInformation, MB_OK);
@@ -481,7 +516,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   BrokerInstalled, PawnIoInstalled, PawnIoOwnedByPcdx, RemoveBoth, StatusOk: Boolean;
-  AppDir, ScriptsDir, UninstTx, ManagePs1, RollPs1, PawnSetup, ReceiptPath: string;
+  AppDir, ScriptsDir, UninstTx, ManagePs1, RollPs1, PawnSetup, ReceiptPath, PsExe: string;
   TxNonce, StatusPath, PsParams, PromptMsg: string;
   ReceiptAnsi, StatusAnsi: AnsiString;
   ErrCode, CfgExit: Integer;
@@ -514,7 +549,8 @@ begin
   ManagePs1 := AddBackslash(ScriptsDir) + 'manage_thermal_broker_service.ps1';
   RollPs1 := AddBackslash(ScriptsDir) + 'uninstall_pawnio_rollback.ps1';
   PawnSetup := AddBackslash(AppDir) + 'tools\PawnIO\PawnIO_setup.exe';
-  if (not FileExists(UninstTx)) or (not FileExists(ManagePs1)) or
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if (not FileExists(PsExe)) or (not FileExists(UninstTx)) or (not FileExists(ManagePs1)) or
      (not FileExists(RollPs1)) or (not FileExists(PawnSetup)) or
      (Uppercase(GetSHA256OfFile(UninstTx)) <> '{#ExpectedUninstallTxSha256}') or
      (Uppercase(GetSHA256OfFile(ManagePs1)) <> '{#ExpectedManageScriptSha256}') or
@@ -566,14 +602,17 @@ begin
 
   TxNonce := GenerateTxNonce('uninst');
   StatusPath := ExpandConstant('{commonappdata}\PCDetectiveX_Audit\tx_uninst_status_') + TxNonce + '.json';
-  PsParams := '-NoProfile -ExecutionPolicy Bypass -File "' + UninstTx + '" -StageDir "' + AppDir + '" -ScriptsDir "' + ScriptsDir + '" -TxNonce ' + TxNonce;
+  PsParams := '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(UninstTx) + ' -StageDir ' + SafeQuotedArg(AppDir) + ' -ScriptsDir ' + SafeQuotedArg(ScriptsDir) + ' -TxNonce ' + TxNonce;
   if RemoveBoth then
     PsParams := PsParams + ' -RespectOwnershipReceipt'
   else
     PsParams := PsParams + ' -BrokerOnly';
 
-  if not ShellExec('runas', 'powershell.exe', PsParams, '', SW_SHOWNORMAL, ewWaitUntilTerminated, ErrCode) then
+  if not ShellExec('runas', PsExe, PsParams, '', SW_SHOWNORMAL, ewWaitUntilTerminated, ErrCode) then
+  begin
+    MsgBox(ExpandConstant('{cm:UninstallUacCancelled}'), mbInformation, MB_OK);
     Exit;
+  end;
 
   StatusOk := FileExists(StatusPath) and LoadStringFromFile(StatusPath, StatusAnsi);
   if StatusOk and JsonValueStartsWith(string(StatusAnsi), 'TxNonce', '"' + TxNonce + '"') then
@@ -591,5 +630,9 @@ begin
     begin
       MsgBox(ExpandConstant('{cm:UninstallBrokerFailed}'), mbError, MB_OK);
     end;
+  end
+  else
+  begin
+    MsgBox(ExpandConstant('{cm:UninstallBrokerFailed}'), mbError, MB_OK);
   end;
 end;

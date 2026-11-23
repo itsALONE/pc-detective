@@ -1162,6 +1162,13 @@ fn exp_installer_static_security_and_honest_disclosure_audit() {
     assert!(iss.contains("tx_status_"));
     assert!(iss.contains("tx_uninst_status_"));
     assert!(iss.contains("does NOT unload PawnIO"));
+    assert!(iss.contains("BrokerConsentConfirmed"));
+    assert!(iss.contains("WizardSilent"));
+    assert!(iss.contains("SafeQuotedArg"));
+    assert!(iss.contains(r"{sys}\WindowsPowerShell\v1.0\powershell.exe"));
+    assert!(iss.contains("UninstallUacCancelled"));
+    assert!(iss.contains("WINDOWS_10_11_CLEAN_ENVIRONMENT_CHECKLIST_V617.md"));
+    assert!(iss.contains("eldenring.exe"));
 
     for src_path in [
         "src/main.rs",
@@ -1206,12 +1213,29 @@ fn exp_installer_static_security_and_honest_disclosure_audit() {
     assert!(tx_install.contains("PawnIoPreExisting"));
     assert!(tx_install.contains("ROLLBACK_UPGRADE_RESTORED"));
     assert!(tx_install.contains("tx_status_"));
+    assert!(tx_install.contains("OWNERSHIP_RECEIPT_PENDING_REBOOT"));
+    assert!(tx_install.contains("PendingReboot"));
+    assert!(tx_install.contains(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
 
     let tx_uninst = std::fs::read_to_string("scripts/controlled_broker_uninstall_tx.ps1").unwrap();
     assert!(tx_uninst.contains("SELECTIVE_REMOVAL_GUARD"));
     assert!(tx_uninst.contains("RespectOwnershipReceipt"));
     assert!(tx_uninst.contains("BrokerOnly"));
     assert!(tx_uninst.contains("tx_uninst_status_"));
+    assert!(tx_uninst.contains("OWNERSHIP_RECEIPT_CLEARED_ON_3010"));
+    assert!(tx_uninst.contains("PCDetectiveX_617_EXP_RC2_STAGE"));
+    assert!(tx_uninst.contains(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+
+    let checklist_doc =
+        std::fs::read_to_string("docs/WINDOWS_10_11_CLEAN_ENVIRONMENT_CHECKLIST_V617.md")
+            .expect("read Windows 10/11 clean environment checklist");
+    assert!(checklist_doc.contains("Windows 10") && checklist_doc.contains("Windows 11"));
+    assert!(checklist_doc.contains("does NOT unload `PawnIO` itself"));
+
+    let native_doc = std::fs::read_to_string("docs/NATIVE_CPU_SENSOR_AND_ANTICHEAT.md")
+        .expect("read NATIVE_CPU_SENSOR_AND_ANTICHEAT.md");
+    assert!(native_doc.contains("PcdxThermalBroker"));
+    assert!(native_doc.contains("does NOT unload `PawnIO` itself"));
 }
 
 #[test]
@@ -1458,4 +1482,293 @@ fn exp_broker_malformed_ipc_stalled_server_abrupt_exit_and_partial_install_resil
         Err(NativeCpuSensorError::ModuleHashMismatch { .. })
     ));
     let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn exp_hardening_edge_cases_config_helper_bounds_and_bilingual_ui() {
+    use pc_detective_x::app::PcDetectiveApp;
+    use pc_detective_x::collectors::{GpuTelemetry, SelfResourceMetrics, TelemetryFrame};
+    use pc_detective_x::settings::Language;
+    use pc_detective_x::storage::TelemetryStore;
+    use pc_detective_x::ui::ScreenTab;
+    use pc_detective_x::windows::hwinfo_shm::{HwinfoProviderState, HwinfoStatusSnapshot};
+    use pc_detective_x::windows::native_cpu_sensor::{
+        CpuThermalCapabilities, NativeCpuSensorStatusSnapshot, PawnIoEnvironmentInfo,
+    };
+    use pc_detective_x::windows::native_helper_ipc::HelperThermalSnapshot;
+    use pc_detective_x::windows::{HardwareInventory, SourcedMetric, SystemMemoryDetails};
+    use std::sync::Arc;
+
+    // 1. Disabling broker config when %LOCALAPPDATA%\PCDetectiveX\data\settings.json does NOT exist
+    //    must return Ok AND must NOT create phantom directories or settings.json.
+    let tmp_root = std::env::temp_dir().join(format!(
+        "pcdx_hardening_edge_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let missing_data_dir = tmp_root.join("never_created_data");
+    let dis_res = AppSettings::configure_authorized_thermal_broker_in_dir(&missing_data_dir, false)
+        .expect("disable on missing dir succeeds");
+    assert!(!dis_res.native_thermal_broker_enabled);
+    assert!(
+        !missing_data_dir.exists(),
+        "Phantom data directory must NOT be created during uninstall disable"
+    );
+    assert!(
+        !missing_data_dir.join("settings.json").exists(),
+        "Phantom settings.json must NOT be created during uninstall disable"
+    );
+
+    // 2. HelperThermalSnapshot::to_dts_sample() bounds parity with BrokerResponse::to_dts_sample()
+    let valid_sample = IntelDtsSample {
+        temp_c: 52.0,
+        tj_max_c: 100,
+        tcc_offset_c: 0,
+        digital_readout_delta_c: 48,
+        thermal_throttle_active: false,
+        prochot_active: false,
+        msr_source: MSR_IA32_PACKAGE_THERM_STATUS,
+    };
+    let valid_snap = HelperThermalSnapshot::from_dts_sample(&valid_sample, 8, 0x0002_0200, 1, 1);
+    assert_eq!(valid_snap.to_dts_sample(), Some(valid_sample.clone()));
+
+    let mut bad_tj_low = valid_snap.clone();
+    bad_tj_low.tj_max_c = 10;
+    assert!(bad_tj_low.to_dts_sample().is_none());
+
+    let mut bad_tj_high = valid_snap.clone();
+    bad_tj_high.tj_max_c = 200;
+    assert!(bad_tj_high.to_dts_sample().is_none());
+
+    let mut bad_msr = valid_snap.clone();
+    bad_msr.msr_source = 0x0000_0999;
+    assert!(bad_msr.to_dts_sample().is_none());
+
+    let mut zero_msr = valid_snap;
+    zero_msr.msr_source = 0;
+    assert_eq!(
+        zero_msr.to_dts_sample().map(|s| s.msr_source),
+        Some(MSR_IA32_PACKAGE_THERM_STATUS)
+    );
+
+    // 3. Headless software egui render across EN/AR & 3 tabs for new broker/residual/error/AMD UI states
+    std::fs::create_dir_all(&tmp_root).expect("create test root");
+    let db_path = tmp_root.join("telemetry.redb");
+    let store = Arc::new(TelemetryStore::open(&db_path).expect("open temp store"));
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let build_frame = |cpu_temp: SourcedMetric<f32>| TelemetryFrame {
+        timestamp_unix_ms: now_ms,
+        uptime_secs: 7_200,
+        cpu_total_pct: 25.0,
+        cpu_per_core_pct: vec![20.0; 16],
+        cpu_frequency_mhz: 5_200,
+        cpu_temp_c: cpu_temp,
+        gpu: GpuTelemetry {
+            model_name: "Test DXGI Adapter".into(),
+            utilization_pct: SourcedMetric::unavailable(SensorAvailability::ApiUnavailable, "DXGI"),
+            temperature_c: SourcedMetric::unavailable(SensorAvailability::ApiUnavailable, "DXGI"),
+            vram_used_mb: SourcedMetric::available(2_048, "DXGI"),
+            dxgi_process_vram_mb: SourcedMetric::unavailable(
+                SensorAvailability::ApiUnavailable,
+                "DXGI",
+            ),
+            vram_total_mb: SourcedMetric::available(16_384, "DXGI"),
+            power_draw_w: SourcedMetric::unavailable(SensorAvailability::ApiUnavailable, "DXGI"),
+            core_clock_mhz: SourcedMetric::unavailable(SensorAvailability::ApiUnavailable, "DXGI"),
+        },
+        memory: SystemMemoryDetails {
+            total_physical_mb: 32_768,
+            available_physical_mb: 16_384,
+            in_use_physical_mb: 16_384,
+            standby_cached_mb: SourcedMetric::available(4_096, "Win32"),
+            commit_total_mb: SourcedMetric::available(18_000, "Win32"),
+            commit_limit_mb: SourcedMetric::available(36_000, "Win32"),
+            page_faults_per_sec: SourcedMetric::available(100.0, "Win32"),
+        },
+        disk_total_read_mbps: 0.5,
+        disk_total_write_mbps: 0.2,
+        top_processes: Vec::new(),
+        storage_health: Vec::new(),
+        self_overhead: SelfResourceMetrics {
+            app_cpu_pct: 0.1,
+            app_working_set_mb: 150.0,
+            app_private_mb: 180.0,
+            db_size_kb: 1024,
+            db_writes_total: 1,
+            collection_duration_us: 300,
+            blackbox_records_total: 5,
+            blackbox_session_records: 5,
+            blackbox_session_start_ms: now_ms - 30_000,
+            blackbox_last_sample_ms: now_ms,
+        },
+    };
+
+    let inventory = HardwareInventory {
+        hostname: "TEST-HOST".into(),
+        os_version: "Windows 11 Pro".into(),
+        cpu_brand: "Intel Core i9-14900KF".into(),
+        physical_cores: 24,
+        logical_cores: 32,
+        motherboard_vendor: "ASUSTeK".into(),
+        motherboard_product: "PRIME".into(),
+        bios_version: "1825".into(),
+        bios_release_date: "2025-10-01".into(),
+        is_elevated_admin: false,
+    };
+
+    let intel_caps = CpuThermalCapabilities {
+        vendor_id: "GenuineIntel".into(),
+        is_intel: true,
+        supports_core_dts: true,
+        supports_package_dts: true,
+        supports_tm2: true,
+    };
+    let amd_caps = CpuThermalCapabilities {
+        vendor_id: "AuthenticAMD".into(),
+        is_intel: false,
+        supports_core_dts: false,
+        supports_package_dts: false,
+        supports_tm2: false,
+    };
+    let hwinfo_stopped = HwinfoStatusSnapshot {
+        state: HwinfoProviderState::NotRunningOrSharedMemoryDisabled,
+        ..Default::default()
+    };
+
+    let cases: Vec<(TelemetryFrame, NativeCpuSensorStatusSnapshot, bool)> = vec![
+        (
+            build_frame(SourcedMetric::available_owned(
+                52.0,
+                "Native Intel DTS (Thermal Broker) (0x1B1, TjMax=100°C)".into(),
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::Connected,
+                cpu_caps: intel_caps.clone(),
+                sample: Some(valid_sample),
+                detail: "Live Thermal Broker".into(),
+                pawnio_version: Some(0x0002_0200),
+                broker_installed: true,
+                broker_active: true,
+                last_read_latency_us: Some(9),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::KernelDriverRequired,
+                "Native Intel DTS (PawnIO stopped)",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::DriverNotInstalled,
+                cpu_caps: intel_caps.clone(),
+                env: PawnIoEnvironmentInfo {
+                    has_residual_stopped_driver: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::AdminPrivilegeRequired,
+                "Native Intel DTS (Broker Reconnecting)",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::AdminPrivilegeRequired,
+                cpu_caps: intel_caps.clone(),
+                broker_installed: true,
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::TemporarilyUnavailable,
+                "Native Intel DTS (Broker Permission Error)",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::Error,
+                cpu_caps: intel_caps.clone(),
+                broker_installed: true,
+                detail: "Demand-start broker permission denied".into(),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::KernelDriverRequired,
+                "Native Intel DTS (PawnIO not installed)",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::DriverNotInstalled,
+                cpu_caps: intel_caps,
+                broker_installed: false,
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            build_frame(SourcedMetric::unavailable(
+                SensorAvailability::UnsupportedByHardware,
+                "Native Intel DTS",
+            )),
+            NativeCpuSensorStatusSnapshot {
+                state: NativeCpuSensorState::UnsupportedCpu,
+                cpu_caps: amd_caps,
+                ..Default::default()
+            },
+            false,
+        ),
+    ];
+
+    for (frame, nat_status, broker_pref) in cases {
+        for lang in [Language::English, Language::Arabic] {
+            let settings = AppSettings {
+                language: lang,
+                native_thermal_broker_enabled: broker_pref,
+                ..Default::default()
+            };
+            let mut app = PcDetectiveApp::new_headless_for_test(
+                Arc::clone(&store),
+                settings,
+                vec![frame.clone()],
+                Vec::new(),
+                Some(inventory.clone()),
+                ScreenTab::CommandCenter,
+            );
+            app.set_hwinfo_status_for_test(hwinfo_stopped.clone());
+            app.set_native_cpu_status_for_test(nat_status.clone());
+
+            let ctx = egui::Context::default();
+            for tab in [
+                ScreenTab::CommandCenter,
+                ScreenTab::CpuDetective,
+                ScreenTab::SettingsAndPerformance,
+            ] {
+                app.set_active_tab_for_test(tab);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |c| {
+                    app.render_ui_frame_for_test(c);
+                });
+                assert!(
+                    !output.shapes.is_empty(),
+                    "Expected rendered UI shapes for {:?} / {tab:?} / {lang:?}",
+                    nat_status.state
+                );
+            }
+        }
+    }
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }

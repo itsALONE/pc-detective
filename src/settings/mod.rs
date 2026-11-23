@@ -1004,9 +1004,13 @@ impl AppSettings {
         sanitized.sanitize_bounds();
         let json = serde_json::to_vec_pretty(&sanitized).map_err(std::io::Error::other)?;
         // Avoid truncating the previous valid settings file on partial writes.
-        let temporary = dir.join("settings.json.tmp");
+        let temporary = dir.join(format!("settings.json.tmp.{}", std::process::id()));
         std::fs::write(&temporary, json)?;
-        std::fs::rename(temporary, dir.join("settings.json"))
+        if let Err(err) = std::fs::rename(&temporary, dir.join("settings.json")) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn save_to_disk(&self) -> std::io::Result<()> {
@@ -1021,23 +1025,25 @@ impl AppSettings {
         dir: &std::path::Path,
         enable: bool,
     ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
         let path = dir.join("settings.json");
 
         match std::fs::read(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut settings = Self::default();
-                if enable {
-                    settings.native_cpu_temp_enabled = true;
-                    settings.native_thermal_broker_enabled = true;
-                } else {
-                    settings.native_thermal_broker_enabled = false;
+                if !enable {
+                    return Ok(Self::default());
                 }
+                std::fs::create_dir_all(dir)?;
+                let settings = Self {
+                    native_cpu_temp_enabled: true,
+                    native_thermal_broker_enabled: true,
+                    ..Self::default()
+                };
                 settings.save_to_dir(dir)?;
                 Ok(settings)
             }
             Err(e) => Err(e),
             Ok(bytes) => {
+                std::fs::create_dir_all(dir)?;
                 let raw = String::from_utf8_lossy(&bytes);
                 let clean = strip_utf8_bom_and_ws(&raw);
                 if let Ok(serde_json::Value::Object(mut map)) =
@@ -1060,9 +1066,12 @@ impl AppSettings {
                     }
                     let json = serde_json::to_vec_pretty(&serde_json::Value::Object(map))
                         .map_err(std::io::Error::other)?;
-                    let temporary = dir.join("settings.json.tmp");
+                    let temporary = dir.join(format!("settings.json.tmp.{}", std::process::id()));
                     std::fs::write(&temporary, &json)?;
-                    std::fs::rename(&temporary, &path)?;
+                    if let Err(err) = std::fs::rename(&temporary, &path) {
+                        let _ = std::fs::remove_file(&temporary);
+                        return Err(err);
+                    }
                     let parsed_text = String::from_utf8_lossy(&json);
                     let report = Self::from_json_str_with_report(&parsed_text);
                     Ok(report.settings)

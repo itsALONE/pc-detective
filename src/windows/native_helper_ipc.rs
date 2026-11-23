@@ -177,12 +177,21 @@ impl HelperThermalSnapshot {
     }
 
     pub fn to_dts_sample(&self) -> Option<IntelDtsSample> {
+        use crate::windows::native_cpu_sensor::{
+            ALLOWED_READONLY_THERMAL_MSRS, MSR_IA32_PACKAGE_THERM_STATUS,
+        };
         if self.status != HelperStatusCode::Ok {
             return None;
         }
         if !self.temp_c.is_finite()
             || !(NATIVE_CPU_TEMP_MIN_C..=NATIVE_CPU_TEMP_MAX_C).contains(&self.temp_c)
         {
+            return None;
+        }
+        if !(50..=130).contains(&self.tj_max_c) {
+            return None;
+        }
+        if self.msr_source != 0 && !ALLOWED_READONLY_THERMAL_MSRS.contains(&self.msr_source) {
             return None;
         }
         Some(IntelDtsSample {
@@ -192,7 +201,11 @@ impl HelperThermalSnapshot {
             digital_readout_delta_c: self.digital_readout_delta_c,
             thermal_throttle_active: self.thermal_throttle_active,
             prochot_active: self.prochot_active,
-            msr_source: self.msr_source,
+            msr_source: if self.msr_source == 0 {
+                MSR_IA32_PACKAGE_THERM_STATUS
+            } else {
+                self.msr_source
+            },
         })
     }
 

@@ -348,6 +348,8 @@ fn handle_collector_command(
                     native_cpu_provider.close_handle();
                 } else if !settings.allows_native_thermal_broker() {
                     native_cpu_provider.stop_broker();
+                } else {
+                    native_cpu_provider.clear_broker_retry_backoff();
                 }
                 *last_temp_poll = Instant::now() - Duration::from_secs(60);
             }

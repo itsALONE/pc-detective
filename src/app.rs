@@ -3610,6 +3610,35 @@ impl PcDetectiveApp {
                         "Signed IntelMSR.bin missing — check Settings",
                         "ملف IntelMSR.bin مفقود — راجع الإعدادات",
                     ),
+                    NativeCpuSensorState::UnsupportedCpu => tr_logical(
+                        lang,
+                        "Native Intel DTS requires an Intel CPU (HWiNFO64 optional)",
+                        "مستشعر Intel DTS الأصلي يتطلب معالج Intel (يمكن استخدام HWiNFO64)",
+                    ),
+                    NativeCpuSensorState::DisabledByUser
+                        if self.hwinfo_status.state != HwinfoProviderState::Connected =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Native CPU temperature disabled in Settings",
+                            "مستشعر حرارة المعالج الأصلي معطّل من الإعدادات",
+                        )
+                    }
+                    NativeCpuSensorState::Error
+                        if self.native_cpu_status.broker_installed
+                            && self.settings.allows_native_thermal_broker() =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Thermal broker error — check Settings or click Recheck",
+                            "خطأ في الوسيط الحراري — راجع الإعدادات أو أعد الفحص",
+                        )
+                    }
+                    NativeCpuSensorState::Error => tr_logical(
+                        lang,
+                        "Native CPU sensor read error — check Settings",
+                        "تعذّرت قراءة مستشعر الحرارة الأصلي — راجع الإعدادات",
+                    ),
                     _ => match self.hwinfo_status.state {
                         HwinfoProviderState::StaleOrSessionExpired => tr_logical(
                             lang,
@@ -4782,6 +4811,35 @@ impl PcDetectiveApp {
                         lang,
                         "Signed PawnIO is present, but verified IntelMSR.bin was not found in tools\\PawnIO\\modules\\.",
                         "تعريف PawnIO موجود، لكن ملف الوحدة الموقّعة IntelMSR.bin غير موجود في tools\\PawnIO\\modules\\.",
+                    ),
+                    NativeCpuSensorState::UnsupportedCpu => tr_logical(
+                        lang,
+                        "Native Intel DTS requires a GenuineIntel CPU with CPUID.06H DTS. You can use optional read-only HWiNFO64 Shared Memory on non-Intel CPUs; fake ACPI values are never shown.",
+                        "يتطلب مستشعر Intel DTS الأصلي معالج Intel يدعم CPUID.06H DTS. على المعالجات الأخرى يمكنك استخدام ذاكرة HWiNFO64 المشتركة (للقراءة فقط)؛ لا يتم عرض قيم ACPI وهمية أبداً.",
+                    ),
+                    NativeCpuSensorState::DisabledByUser
+                        if self.hwinfo_status.state != HwinfoProviderState::Connected =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Native CPU temperature sensor is disabled in Settings. Re-enable it in Settings or use HWiNFO64 Shared Memory.",
+                            "مستشعر حرارة المعالج الأصلي معطّل من الإعدادات. يمكنك إعادة تفعيله في الإعدادات أو استخدام ذاكرة HWiNFO64 المشتركة.",
+                        )
+                    }
+                    NativeCpuSensorState::Error
+                        if self.native_cpu_status.broker_installed
+                            && self.settings.allows_native_thermal_broker() =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Demand-start PcdxThermalBroker encountered an error or permission check failure. Open Settings and click Recheck Native Sensor, or re-run Setup if the service permissions changed.",
+                            "واجه الوسيط الحراري التلقائي PcdxThermalBroker خطأ أو رفضاً في التحقق من الصلاحيات. افتح الإعدادات واضغط «إعادة فحص المستشعر الأصلي»، أو أعد تشغيل المثبّت عند الحاجة.",
+                        )
+                    }
+                    NativeCpuSensorState::Error => tr_logical(
+                        lang,
+                        "Unable to read native Intel DTS temperature right now. Check Settings and click Recheck Native Sensor.",
+                        "تعذّرت قراءة حرارة Intel DTS الأصلية حالياً. راجع الإعدادات واضغط «إعادة فحص المستشعر الأصلي».",
                     ),
                     _ => match self.hwinfo_status.state {
                         HwinfoProviderState::StaleOrSessionExpired => tr_logical(
@@ -9267,8 +9325,8 @@ impl PcDetectiveApp {
                     lang,
                     tr_logical(
                         lang,
-                        "Reads real Intel CPU Package DTS registers (MSR 0x1A2 / 0x1B1) directly inside PC DETECTIVE X without HWiNFO64. Uses dynamic PawnIOLib.dll + signed IntelMSR.bin when approved and installed; never auto-installs drivers and stays disabled in Safe Mode. Note: requires Administrator UAC and may conflict with FACEIT Anti-Cheat.",
-                        "يقرأ سجلّات حرارة حزمة Intel الحقيقية (MSR 0x1A2 / 0x1B1) مباشرة داخل PC DETECTIVE X بدون الحاجة لتشغيل HWiNFO64. يحمّل PawnIOLib.dll وIntelMSR.bin الموقّع ديناميكياً بعد موافقتك وتثبيته فقط؛ لا يثبّت أي تعريف بصمت ويتوقف تلقائياً في الوضع الآمن. ملاحظة: يتطلب صلاحية مسؤول UAC وقد يتعارض مع FACEIT Anti-Cheat.",
+                        "Reads real Intel CPU Package DTS registers (MSR 0x1A2 / 0x1B1) without HWiNFO64 using signed PawnIO v2.2.0 + IntelMSR.bin when explicitly approved (demand-start PcdxThermalBroker via one-time Setup UAC with zero repeated UAC, or isolated pcdx-sensor-helper). Never installs drivers silently and stays disabled in Safe Mode. Note: may conflict with strict kernel anti-cheat systems such as Riot Vanguard and FACEIT Anti-Cheat.",
+                        "يقرأ سجلّات حرارة حزمة Intel الحقيقية (MSR 0x1A2 / 0x1B1) بدون HWiNFO64 عبر PawnIO v2.2.0 وIntelMSR.bin الموقّعين بعد موافقتك الصريحة فقط (عبر الوسيط التلقائي PcdxThermalBroker عند الطلب بموافقة UAC لمرة واحدة في المثبّت وبدون UAC متكرر، أو عبر المساعد المعزول pcdx-sensor-helper). لا يثبّت أي تعريف بصمت ويتوقف تلقائياً في الوضع الآمن. ملاحظة: قد يتعارض مع مضادات الغش الصارمة على مستوى النواة مثل Riot Vanguard وFACEIT Anti-Cheat.",
                     ),
                     Palette::TEXT_SECONDARY,
                 );
@@ -9338,6 +9396,17 @@ impl PcDetectiveApp {
                         tr_logical(lang, "Disabled in Settings", "معطّل من الإعدادات").to_owned(),
                         SeverityTone::Neutral,
                     ),
+                    NativeCpuSensorState::DriverNotInstalled
+                        if self.native_cpu_status.env.has_residual_stopped_driver =>
+                    (
+                        tr_logical(
+                            lang,
+                            "PawnIO Stopped (Residual DriverStore Entry)",
+                            "تعريف PawnIO متوقف (أثر متبقٍّ في DriverStore)",
+                        )
+                        .to_owned(),
+                        SeverityTone::Warn,
+                    ),
                     NativeCpuSensorState::DriverNotInstalled => (
                         tr_logical(
                             lang,
@@ -9389,6 +9458,18 @@ impl PcDetectiveApp {
                         )
                         .to_owned(),
                         SeverityTone::Neutral,
+                    ),
+                    NativeCpuSensorState::Error
+                        if self.native_cpu_status.broker_installed
+                            && self.settings.allows_native_thermal_broker() =>
+                    (
+                        tr_logical(
+                            lang,
+                            "Thermal Broker Error (Check Settings)",
+                            "خطأ في الوسيط الحراري التلقائي",
+                        )
+                        .to_owned(),
+                        SeverityTone::Warn,
                     ),
                     NativeCpuSensorState::Error => (
                         tr_logical(lang, "Native Sensor Error", "خطأ في المستشعر الأصلي")
@@ -9530,7 +9611,8 @@ impl PcDetectiveApp {
                         )
                     }
                     NativeCpuSensorState::AdminPrivilegeRequired
-                        if self.native_cpu_status.detail.contains("game or anti-cheat") =>
+                        if self.native_cpu_status.detail.contains("game or anti-cheat")
+                            || self.native_cpu_status.detail.contains("game/anti-cheat") =>
                     {
                         tr_logical(
                             lang,
@@ -9596,6 +9678,33 @@ impl PcDetectiveApp {
                         "Native Intel DTS requires a GenuineIntel CPU advertising CPUID.06H thermal sensors.",
                         "يتطلب مستشعر Intel DTS الأصلي معالج Intel يدعم قراءات CPUID.06H الحرارية.",
                     ),
+                    NativeCpuSensorState::Error
+                        if self.native_cpu_status.detail.contains("permission denied") =>
+                    {
+                        tr_logical(
+                            lang,
+                            "PcdxThermalBroker service start permission was denied by Windows SCM. Re-run Setup with the optional thermal broker checkbox checked (one-time UAC) to restore least-privilege service permissions.",
+                            "تم رفض إذن تشغيل خدمة الوسيط الحراري PcdxThermalBroker من نظام ويندوز. أعد تشغيل المثبّت مع تحديد خيار الوسيط التلقائي (UAC لمرة واحدة) لاستعادة أذونات الخدمة.",
+                        )
+                    }
+                    NativeCpuSensorState::Error
+                        if self.native_cpu_status.detail.contains("PID mismatch") =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Security check rejected an unexpected broker pipe server PID mismatch. Close other tools and click Recheck Native Sensor.",
+                            "رفض التحقق الأمني اتصال قناة الوسيط لاختلاف معرّف العملية (PID). أغلق الأدوات الأخرى ثم اضغط «إعادة فحص المستشعر الأصلي».",
+                        )
+                    }
+                    NativeCpuSensorState::Error
+                        if self.native_cpu_status.detail.contains("out-of-range") =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Thermal broker returned an implausible out-of-range temperature reading and disconnected safely. Click Recheck Native Sensor to verify PawnIO and IntelMSR.bin.",
+                            "أعاد الوسيط الحراري قراءة غير منطقية خارج النطاق وتم فصله بأمان. اضغط «إعادة فحص المستشعر الأصلي» للتحقق من PawnIO وIntelMSR.bin.",
+                        )
+                    }
                     NativeCpuSensorState::Error => tr_logical(
                         lang,
                         "Unable to read native Intel DTS sensor; check PawnIO installation and try Recheck.",
@@ -9619,6 +9728,21 @@ impl PcDetectiveApp {
                             "الوسيط الحراري التلقائي عند الطلب (بدون UAC متكرر؛ يتوقف عند إغلاق التطبيق أو بدء أي لعبة)",
                         ),
                     );
+                    if self.settings.native_thermal_broker_enabled
+                        && !self.native_cpu_status.broker_installed
+                    {
+                        ui.add_space(2.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Note: Automatic broker preference is enabled in settings, but PcdxThermalBroker is not currently installed on this PC. Re-run Setup with the optional checkbox checked (one-time UAC) or uncheck this option.",
+                                "تنبيه: خيار الوسيط التلقائي مفعّل في الإعدادات، لكن خدمة PcdxThermalBroker غير مثبّتة حالياً على هذا الجهاز. أعد تشغيل المثبّت مع تحديد الخيار الاختياري (UAC لمرة واحدة) أو أزل التحديد عن هذا الخيار.",
+                            ),
+                            Palette::ACCENT_AMBER,
+                        );
+                    }
                     ui.add_space(2.0);
                     rtl::small(
                         ui,
