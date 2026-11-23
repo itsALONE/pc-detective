@@ -1,0 +1,241 @@
+<#
+.SYNOPSIS
+    Zero-TOCTOU controlled uninstallation and rollback verifier for `PcdxThermalBroker` + `PawnIO`.
+.DESCRIPTION
+    Copies `manage_thermal_broker_service.ps1`, `uninstall_pawnio_rollback.ps1`, and `PawnIO_setup.exe`
+    into an ephemeral Administrator-only locked staging vault (`%SystemRoot%\Temp\PCDX_UninstTx_*`),
+    verifies SHA-256 digests and Authenticode signatures on all locked vault copies BEFORE execution,
+    checks fast game/anti-cheat absence via `Get-Process` + `ServiceController::GetDevices()`,
+    invokes clean uninstall, handles exit code `3010` cleanly without forcing mid-reboot removal,
+    and writes a tamper-resistant audit log under `%ProgramData%\PCDetectiveX_Audit\`.
+#>
+[CmdletBinding()]
+param(
+    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_TEST",
+    [string]$ScriptsDir = $PSScriptRoot,
+    [string]$AuditLogDir = "",
+    [switch]$SimulateOnly,
+    [ValidateSet("None", "ActiveGameOrAC", "TamperRollbackScript", "Exit3010")]
+    [string]$InjectFailureAt = "None"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.ServiceProcess
+
+if ((-not $SimulateOnly) -and ($InjectFailureAt -ne "None")) {
+    throw "SECURITY ABORT: Failure-injection parameters require -SimulateOnly."
+}
+
+$ExpectedThumb                 = "F380DCC9F706E2756A5047B832FFE719E1BC35F5"
+$ExpectedSetupSha256           = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
+$ExpectedManageScriptSha256    = "6457E3A40B2331AA6CD7713364EC1FFA8F3A61FA6A566CA21575F11B7EFE96BD"
+$ExpectedRollbackScriptSha256  = "C8FDBF246520298083E2A453E4CD18B2A3CB67EA08C9B5EC9920A246EC7E9129"
+
+if ([string]::IsNullOrWhiteSpace($AuditLogDir)) {
+    if ($SimulateOnly) {
+        $AuditLogDir = Join-Path ([IO.Path]::GetTempPath()) ("PCDX_SimUninstAudit_" + [Guid]::NewGuid().ToString("N"))
+    } else {
+        $AuditLogDir = Join-Path $env:ProgramData "PCDetectiveX_Audit"
+    }
+}
+
+$TimestampTag = [DateTime]::UtcNow.ToString("yyyyMMdd_HHmmss_fff")
+$AuditLogPath = Join-Path $AuditLogDir "broker_uninstall_${TimestampTag}.log"
+$SimJsonPath  = Join-Path $AuditLogDir "sim_uninstall_result.json"
+
+function Write-Audit {
+    param([string]$Message)
+    $line = "[$([DateTime]::UtcNow.ToString('o'))] $Message"
+    Write-Output $line
+    if (-not [string]::IsNullOrWhiteSpace($script:AuditLogPath) -and (Test-Path -LiteralPath (Split-Path -Parent $script:AuditLogPath))) {
+        [IO.File]::AppendAllText($script:AuditLogPath, ($line + [Environment]::NewLine), [Text.Encoding]::UTF8)
+    }
+}
+
+function Test-IsElevated {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p  = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Assert-NoReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$PathToCheck)
+    if ([string]::IsNullOrWhiteSpace($PathToCheck)) { return }
+    $cur = $PathToCheck
+    $pfStop = if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) { $env:ProgramFiles.TrimEnd('\') } else { "" }
+    while (-not [string]::IsNullOrWhiteSpace($cur)) {
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "SECURITY ABORT: Reparse point / junction detected at '$cur'."
+            }
+        }
+        $trimmed = $cur.TrimEnd('\')
+        if (($trimmed -ieq $pfStop) -or ($trimmed.Length -le 2)) {
+            break
+        }
+        $parent = Split-Path -Parent $cur
+        if ([string]::IsNullOrWhiteSpace($parent) -or ($parent -eq $cur)) {
+            break
+        }
+        $cur = $parent
+    }
+}
+
+function Assert-FastNoGamesOrAntiCheat {
+    if ($SimulateOnly -and $InjectFailureAt -eq "ActiveGameOrAC") {
+        throw "ABORTED: Simulated active game/anti-cheat detected before uninstall."
+    }
+    $procPattern = '(?i)^(rob run|easyanticheat.*|vgc|vgtray|vanguard.*|faceit.*|beservice|bedaisy|battleye.*|ricochet.*|eaanticheat.*|esportal.*|eseaclient.*|cs2|valorant.*|overwatch|cod|r5apex|fortnite.*|tslgame)$'
+    $drvPattern  = '(?i)^(easyanticheat.*|eac_.*|eaanticheat.*|vgk|vanguard.*|faceit.*|bedaisy|battleye.*|ricochet.*|randgrid|atvi.*|eseadriver.*|xhunter1|hoyokprotect.*)$'
+    $dispPattern = '(?i)(easy\s*anti-?cheat|vanguard|battleye|faceit|ricochet|ea\s*anticheat)'
+    $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $procPattern })
+    if ($procs.Count -gt 0) {
+        $list = ($procs | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ", "
+        throw "ABORTED: Close active game/anti-cheat processes first: $list"
+    }
+    $drivers = [System.ServiceProcess.ServiceController]::GetDevices()
+    $drvs = @($drivers | Where-Object {
+        ($_.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running -or
+         $_.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StartPending) -and (
+            ($_.ServiceName -match $drvPattern) -or ($_.DisplayName -match $dispPattern)
+        )
+    })
+    if ($drvs.Count -gt 0) {
+        $list = ($drvs | ForEach-Object { "$($_.ServiceName) [$($_.Status)]" }) -join ", "
+        throw "ABORTED: Active anti-cheat kernel driver detected: $list"
+    }
+}
+
+$VaultDir = $null
+$ExitCode = 1
+$RemovedCleanly = $false
+
+try {
+    :uninstLoop do {
+    if (-not $SimulateOnly) {
+        if (-not (Test-IsElevated)) {
+            throw "Administrator elevation is required to run controlled_broker_uninstall_tx.ps1."
+        }
+    }
+
+    Assert-NoReparsePoint $AuditLogDir
+    New-Item -ItemType Directory -Path $AuditLogDir -Force | Out-Null
+    Assert-NoReparsePoint $AuditLogDir
+    if (-not $SimulateOnly) {
+        & icacls.exe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SECURITY ABORT: Failed locking audit directory '$AuditLogDir' ($LASTEXITCODE)."
+        }
+    }
+
+    Write-Audit "=== CONTROLLED UNINSTALL TRANSACTION START (SimulateOnly=$SimulateOnly | InjectFailureAt=$InjectFailureAt) ==="
+    Assert-FastNoGamesOrAntiCheat
+
+    $srcManagePs1 = Join-Path $ScriptsDir "manage_thermal_broker_service.ps1"
+    $srcRollPs1   = Join-Path $ScriptsDir "uninstall_pawnio_rollback.ps1"
+    $srcPawnSetup = Join-Path $StageDir "tools\PawnIO\PawnIO_setup.exe"
+    foreach ($p in @($srcManagePs1, $srcRollPs1, $srcPawnSetup)) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            throw "Missing required uninstall artifact: $p"
+        }
+        Assert-NoReparsePoint $p
+    }
+
+    if ($SimulateOnly) {
+        $VaultDir = Join-Path ([IO.Path]::GetTempPath()) ("PCDX_SimUninstVault_" + [Guid]::NewGuid().ToString("N"))
+    } else {
+        $VaultDir = Join-Path (Join-Path $env:SystemRoot "Temp") ("PCDX_UninstTxVault_" + [Guid]::NewGuid().ToString("N"))
+    }
+    New-Item -ItemType Directory -Path (Join-Path $VaultDir "scripts") -Force | Out-Null
+    Assert-NoReparsePoint $VaultDir
+    if (-not $SimulateOnly) {
+        & icacls.exe $VaultDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SECURITY ABORT: icacls.exe failed locking uninstall vault '$VaultDir' ($LASTEXITCODE)."
+        }
+    }
+
+    $vManagePs1 = Join-Path $VaultDir "scripts\manage_thermal_broker_service.ps1"
+    $vRollPs1   = Join-Path $VaultDir "scripts\uninstall_pawnio_rollback.ps1"
+    $vPawnSetup = Join-Path $VaultDir "PawnIO_setup.exe"
+    Copy-Item -LiteralPath $srcManagePs1 -Destination $vManagePs1 -Force
+    Copy-Item -LiteralPath $srcRollPs1   -Destination $vRollPs1   -Force
+    Copy-Item -LiteralPath $srcPawnSetup -Destination $vPawnSetup -Force
+
+    if ($SimulateOnly -and $InjectFailureAt -eq "TamperRollbackScript") {
+        [IO.File]::AppendAllText($vRollPs1, "`r`n# tampered")
+    }
+
+    $hManage = (Get-FileHash -LiteralPath $vManagePs1 -Algorithm SHA256).Hash
+    if ($hManage -ine $ExpectedManageScriptSha256) {
+        throw "SECURITY ABORT: Locked manage_thermal_broker_service.ps1 SHA-256 mismatch ($hManage)."
+    }
+    $hRoll = (Get-FileHash -LiteralPath $vRollPs1 -Algorithm SHA256).Hash
+    if ($hRoll -ine $ExpectedRollbackScriptSha256) {
+        throw "SECURITY ABORT: Locked uninstall_pawnio_rollback.ps1 SHA-256 mismatch ($hRoll)."
+    }
+    $hSetup = (Get-FileHash -LiteralPath $vPawnSetup -Algorithm SHA256).Hash
+    if ($hSetup -ine $ExpectedSetupSha256) {
+        throw "SECURITY ABORT: Locked PawnIO_setup.exe SHA-256 mismatch ($hSetup)."
+    }
+    $sigSetup = Get-AuthenticodeSignature -LiteralPath $vPawnSetup
+    if ($sigSetup.Status -ne "Valid" -or $null -eq $sigSetup.SignerCertificate -or $sigSetup.SignerCertificate.Thumbprint -ne $ExpectedThumb) {
+        throw "SECURITY ABORT: Locked PawnIO_setup.exe Authenticode verification failed."
+    }
+    Write-Audit "All locked uninstall scripts & fallback installer verified."
+
+    if ($SimulateOnly) {
+        if ($InjectFailureAt -eq "Exit3010") {
+            Write-Audit "REBOOT_REQUIRED (3010): Simulated pending reboot on PawnIO uninstall."
+            $ExitCode = 3010
+            break uninstLoop
+        }
+        $RemovedCleanly = $true
+        $ExitCode = 0
+        Write-Audit "Simulated uninstall + PawnIO rollback completed cleanly (CleanAndRemoved=True)."
+    } else {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall -IncludePawnIO `
+            -ExpectedRollbackSha256 $ExpectedRollbackScriptSha256 `
+            -PawnIoSetupFallback $vPawnSetup
+        $code = $LASTEXITCODE
+        if ($code -eq 3010) {
+            Write-Audit "REBOOT_REQUIRED (3010): Reboot required to complete PawnIO removal."
+            $ExitCode = 3010
+            break uninstLoop
+        }
+        if ($code -ne 0) {
+            throw "manage_thermal_broker_service.ps1 -Uninstall failed with exit code $code"
+        }
+        $RemovedCleanly = $true
+        $ExitCode = 0
+        Write-Audit "UNINSTALL & ROLLBACK VERIFIED CLEANLY."
+    }
+    } while ($false)
+}
+catch {
+    Write-Audit "UNINSTALL FAILURE: $($_.Exception.Message)"
+    $ExitCode = 1
+}
+finally {
+    if (-not [string]::IsNullOrWhiteSpace($VaultDir) -and (Test-Path -LiteralPath $VaultDir)) {
+        try {
+            Assert-NoReparsePoint $VaultDir
+            Remove-Item -LiteralPath $VaultDir -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-Audit "WARNING cleaning uninstall vault: $_"
+        }
+    }
+    if ($SimulateOnly) {
+        $summary = [ordered]@{
+            ExitCode       = $ExitCode
+            RemovedCleanly = $RemovedCleanly
+            VaultDeleted   = ([string]::IsNullOrWhiteSpace($VaultDir) -or (-not (Test-Path -LiteralPath $VaultDir)))
+            AuditLogPath   = $AuditLogPath
+        }
+        ($summary | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $SimJsonPath -Encoding UTF8
+    }
+}
+
+exit $ExitCode

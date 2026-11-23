@@ -153,15 +153,43 @@ fn exp_broker_fixed_wire_schema_and_static_security_audit() {
     assert!(script.contains("Assert-NoReparsePoint"));
     assert!(script.contains("icacls.exe"));
     assert!(script.contains("/T"));
+    assert!(script.contains("lockedBrokerHash"));
     assert!(script.contains("ImagePath"));
     assert!(script.contains("if ($vStart -ne 3)"));
     assert!(script.contains("if ($vSid -ne 1)"));
     assert!(script.contains("PawnIoServiceStatus"));
     assert!(script.contains("sc.exe delete $ServiceName"));
+    assert!(script.contains("ServiceController]::GetDevices()"));
+    assert!(!script.contains("Win32_SystemDriver"));
+    assert!(script.contains("ExpectedRollbackSha256"));
     assert!(script.contains("SeChangeNotifyPrivilege"));
     assert!(script.contains("(A;;RPWPLC;;;IU)"));
     assert!(!script.contains("start= auto"));
     assert!(script.contains("uninstall_pawnio_rollback.ps1"));
+
+    let rollback_ps1 = std::fs::read_to_string("scripts/uninstall_pawnio_rollback.ps1")
+        .expect("read uninstall_pawnio_rollback.ps1");
+    assert!(rollback_ps1.contains("ServiceController]::GetDevices()"));
+    assert!(!rollback_ps1.contains("Win32_SystemDriver"));
+    assert!(rollback_ps1.contains("Assert-NoReparsePoint"));
+    assert!(rollback_ps1.contains("PCDX_UninstVault_"));
+    assert!(rollback_ps1.contains("REBOOT_REQUIRED (ExitCode=3010)"));
+
+    let tx_install_ps1 = std::fs::read_to_string("scripts/controlled_broker_install_tx.ps1")
+        .expect("read controlled_broker_install_tx.ps1");
+    assert!(tx_install_ps1.contains("ExpectedManageScriptSha256"));
+    assert!(tx_install_ps1.contains("ExpectedRollbackScriptSha256"));
+    assert!(tx_install_ps1.contains("REBOOT_REQUIRED (3010)"));
+    assert!(tx_install_ps1.contains("ROLLBACK_GUARD: Pre-existing PawnIO preserved untouched."));
+    assert!(tx_install_ps1.contains("ServiceController]::GetDevices()"));
+    assert!(!tx_install_ps1.contains("Win32_SystemDriver"));
+
+    let tx_uninst_ps1 = std::fs::read_to_string("scripts/controlled_broker_uninstall_tx.ps1")
+        .expect("read controlled_broker_uninstall_tx.ps1");
+    assert!(tx_uninst_ps1.contains("ExpectedManageScriptSha256"));
+    assert!(tx_uninst_ps1.contains("ExpectedRollbackScriptSha256"));
+    assert!(tx_uninst_ps1.contains("ServiceController]::GetDevices()"));
+    assert!(!tx_uninst_ps1.contains("Win32_SystemDriver"));
 }
 
 #[test]

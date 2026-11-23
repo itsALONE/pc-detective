@@ -34,11 +34,13 @@ param(
     [string]$BrokerExeSource = "",
     [string]$IntelMsrSource = "",
     [string]$ExpectedBrokerSha256 = "",
-    [string]$PawnIoSetupFallback = ""
+    [string]$PawnIoSetupFallback = "",
+    [string]$ExpectedRollbackSha256 = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.ServiceProcess
 
 $ServiceName = "PcdxThermalBroker"
 $DisplayName = "PC DETECTIVE X Read-Only Thermal Broker (On-Demand)"
@@ -112,16 +114,21 @@ function Get-BrokerStatusReport {
 function Assert-NoActiveGamesOrAntiCheat {
     $procPattern = '(?i)^(rob run|easyanticheat.*|vgc|vgtray|vanguard.*|faceit.*|beservice|bedaisy|battleye.*|ricochet.*|eaanticheat.*|esportal.*|eseaclient.*|cs2|valorant.*|overwatch|cod|r5apex|fortnite.*|tslgame)$'
     $drvPattern  = '(?i)^(easyanticheat.*|eac_.*|eaanticheat.*|vgk|vanguard.*|faceit.*|bedaisy|battleye.*|ricochet.*|randgrid|atvi.*|eseadriver.*|xhunter1|hoyokprotect.*)$'
+    $dispPattern = '(?i)(easy\s*anti-?cheat|vanguard|battleye|faceit|ricochet|ea\s*anticheat)'
     $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $procPattern })
     if ($procs.Count -gt 0) {
         $list = ($procs | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ", "
         throw "ABORTED: Close active game/anti-cheat processes first: $list"
     }
-    $drvs = @(Get-CimInstance -ClassName Win32_SystemDriver -ErrorAction Stop | Where-Object {
-        ($_.State -eq "Running" -or $_.State -eq "Start Pending") -and ($_.Name -match $drvPattern)
+    $drivers = [System.ServiceProcess.ServiceController]::GetDevices()
+    $drvs = @($drivers | Where-Object {
+        ($_.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running -or
+         $_.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StartPending) -and (
+            ($_.ServiceName -match $drvPattern) -or ($_.DisplayName -match $dispPattern)
+        )
     })
     if ($drvs.Count -gt 0) {
-        $list = ($drvs | ForEach-Object { "$($_.Name) [$($_.State)]" }) -join ", "
+        $list = ($drvs | ForEach-Object { "$($_.ServiceName) [$($_.Status)]" }) -join ", "
         throw "ABORTED: Active anti-cheat kernel driver detected: $list"
     }
 }
@@ -181,22 +188,43 @@ if ($Install) {
         Start-Sleep -Seconds 1
     }
 
-    New-Item -ItemType Directory -Path (Split-Path -Parent $TargetMod) -Force | Out-Null
-    Copy-Item -LiteralPath $BrokerExeSource -Destination $TargetExe -Force
-    Copy-Item -LiteralPath $IntelMsrSource  -Destination $TargetMod -Force
-    Assert-NoReparsePoint $TargetExe
-    Assert-NoReparsePoint $TargetMod
-
-    # Enforce strict SYSTEM + Built-in Administrators NTFS ACLs recursively on %ProgramFiles%\PC Detective X Thermal Broker\
-    & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed locking $InstallDir ($LASTEXITCODE)" }
-
+    $dirExistedBefore = Test-Path -LiteralPath $InstallDir
     $expectedImagePath = "`"$TargetExe`" --service"
     $escapedBinPath = $expectedImagePath.Replace('"', '\"')
     $scVerb = if ($null -eq $existing) { "create" } else { "config" }
     $scArgs = "$scVerb $ServiceName binPath= `"$escapedBinPath`" start= demand DisplayName= `"$DisplayName`""
 
     try {
+        if (-not $dirExistedBefore) {
+            New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        }
+        Assert-NoReparsePoint $InstallDir
+        & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed locking $InstallDir ($LASTEXITCODE)" }
+
+        Assert-NoReparsePoint (Join-Path $InstallDir "tools")
+        Assert-NoReparsePoint (Join-Path $InstallDir "tools\PawnIO")
+        Assert-NoReparsePoint (Split-Path -Parent $TargetMod)
+        New-Item -ItemType Directory -Path (Split-Path -Parent $TargetMod) -Force | Out-Null
+
+        Copy-Item -LiteralPath $BrokerExeSource -Destination $TargetExe -Force
+        Copy-Item -LiteralPath $IntelMsrSource  -Destination $TargetMod -Force
+        & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed locking copied broker files ($LASTEXITCODE)" }
+
+        Assert-NoReparsePoint $TargetExe
+        Assert-NoReparsePoint $TargetMod
+
+        # Post-lock Zero-TOCTOU SHA-256 verification on the locked destination binaries before SCM registration
+        $lockedBrokerHash = (Get-FileHash -LiteralPath $TargetExe -Algorithm SHA256).Hash
+        if ($lockedBrokerHash -ine $ExpectedBrokerSha256) {
+            throw "SECURITY ABORT: Post-lock TargetExe SHA-256 mismatch ($lockedBrokerHash != $ExpectedBrokerSha256)."
+        }
+        $lockedModHash = (Get-FileHash -LiteralPath $TargetMod -Algorithm SHA256).Hash
+        if ($lockedModHash -ine $ExpectedIntelMsrSha256) {
+            throw "SECURITY ABORT: Post-lock TargetMod SHA-256 mismatch ($lockedModHash != $ExpectedIntelMsrSha256)."
+        }
+
         $proc = Start-Process -FilePath "sc.exe" -ArgumentList $scArgs -NoNewWindow -Wait -PassThru
         if ($proc.ExitCode -ne 0) { throw "sc.exe $scVerb failed ($($proc.ExitCode))" }
 
@@ -231,6 +259,14 @@ if ($Install) {
     } catch {
         if ($null -eq $existing) {
             & sc.exe delete $ServiceName 2>$null | Out-Null
+            if (-not $dirExistedBefore -and (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+                try {
+                    Assert-NoReparsePoint $InstallDir
+                    Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+                } catch {
+                    Write-Warning "Rollback directory cleanup skipped safely: $_"
+                }
+            }
         }
         throw
     }
@@ -263,19 +299,36 @@ if ($Uninstall) {
         Assert-NoReparsePoint $InstallDir
         Remove-Item -LiteralPath $InstallDir -Recurse -Force
     }
+    $rbCode = 0
     if ($IncludePawnIO) {
         $rb = Join-Path $PSScriptRoot "uninstall_pawnio_rollback.ps1"
         if (-not (Test-Path -LiteralPath $rb -PathType Leaf)) {
             throw "Missing PawnIO rollback script at $rb"
+        }
+        Assert-NoReparsePoint $rb
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedRollbackSha256)) {
+            if ($ExpectedRollbackSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+                throw "Invalid -ExpectedRollbackSha256 format."
+            }
+            $rbHash = (Get-FileHash -LiteralPath $rb -Algorithm SHA256).Hash
+            if ($rbHash -ine $ExpectedRollbackSha256) {
+                throw "SECURITY ABORT: uninstall_pawnio_rollback.ps1 SHA-256 mismatch ($rbHash != $ExpectedRollbackSha256)."
+            }
         }
         if (-not [string]::IsNullOrWhiteSpace($PawnIoSetupFallback)) {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rb -PurgeResidualDriverStore -FallbackSetupExe $PawnIoSetupFallback
         } else {
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rb -PurgeResidualDriverStore
         }
-        if ($LASTEXITCODE -ne 0) { throw "PawnIO rollback exited with $LASTEXITCODE" }
+        $rbCode = $LASTEXITCODE
+        if ($rbCode -eq 3010) {
+            Write-Warning "PawnIO rollback requested REBOOT (ExitCode=3010)."
+        } elseif ($rbCode -ne 0) {
+            throw "PawnIO rollback exited with $rbCode"
+        }
     }
     Write-Host "=== DEMAND-START THERMAL BROKER REMOVED ==="
     Get-BrokerStatusReport | Format-List
+    if ($rbCode -eq 3010) { exit 3010 }
     exit 0
 }

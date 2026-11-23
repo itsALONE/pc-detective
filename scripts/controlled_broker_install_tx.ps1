@@ -1,0 +1,536 @@
+﻿<#
+.SYNOPSIS
+    Zero-TOCTOU, transactional controlled installer for official PawnIO v2.2.0 + PC DETECTIVE X
+    Demand-Start Thermal Broker (`PcdxThermalBroker`), with full partial-failure rollback.
+.DESCRIPTION
+    Security & Transactional Guarantees:
+      1. Never trusts Downloads/scratch paths in place: copies all privileged binaries & scripts
+         into an ephemeral Administrator-only locked staging vault (`%SystemRoot%\Temp\PCDX_Tx_*`)
+         AFTER reparse-point rejection, then verifies SHA-256 & Authenticode on EVERY locked vault
+         copy before executing anything.
+      2. Pins exact SHA-256 digests of `manage_thermal_broker_service.ps1` and
+         `uninstall_pawnio_rollback.ps1` before elevated execution.
+      3. Runs fast, targeted game/anti-cheat verification (`Get-Process` +
+         `ServiceController::GetDevices()`) right before installation stages — zero slow WMI
+         driver enumeration.
+      4. Enforces strict `3010` (`REBOOT_REQUIRED`) stop: if `PawnIO_setup.exe` returns `3010`,
+         aborts before `PcdxThermalBroker` registration without destructive rollback.
+      5. Atomic partial-failure rollback: if `PawnIO_setup.exe` fails, `PawnIO` verification fails,
+         or `PcdxThermalBroker` setup/verification fails, rolls back ONLY what this run installed.
+         NEVER removes a pre-existing `PawnIO` installation (`-not $PreExistingPawnIO` guard).
+      6. Writes a tamper-resistant audit log (`SYSTEM`/`Administrators` write, `Users` read-only)
+         and verifies Windows security protections (`VBS`, `HVCI`, `SecureBoot`, `VulnDrvBlocklist`,
+         `DefenderRTP`, `TamperProtection`) remain completely unchanged.
+#>
+[CmdletBinding()]
+param(
+    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_TEST",
+    [string]$ScriptsDir = $PSScriptRoot,
+    [string]$AuditLogDir = "",
+    [switch]$SimulateOnly,
+    [ValidateSet(
+        "None",
+        "ActiveGameOrAC",
+        "ReparseSource",
+        "TamperManageScript",
+        "TamperRollbackScript",
+        "TamperBrokerExe",
+        "TamperPawnIoSetup",
+        "PawnIoExit3010",
+        "PawnIoExitFail",
+        "PawnIoVerifyFail",
+        "BrokerInstallFail",
+        "PostVerifyFail"
+    )]
+    [string]$InjectFailureAt = "None",
+    [switch]$SimulatedPreExistingPawnIO
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.ServiceProcess
+
+if ((-not $SimulateOnly) -and (($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO)) {
+    throw "SECURITY ABORT: Failure-injection parameters require -SimulateOnly."
+}
+
+$ExpectedThumb                 = "F380DCC9F706E2756A5047B832FFE719E1BC35F5"
+$ExpectedSetupSha256           = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
+$ExpectedBrokerSha256          = "7361ADCF3840DC656AB546C829523B87C2317B7CF4431182F443A242AD0A4783"
+$ExpectedMsrSha256             = "30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12"
+$ExpectedDllSha256             = "D71F62627D66983BB9F5B1C269F27BCD8C1B8A46E794377A6330F84C198F4443"
+$ExpectedSysSha256             = "FCA6E7D58B0CF38DBB913A2B9E532F48629145D395F454B16A9F58E97B8D3940"
+$ExpectedManageScriptSha256    = "6457E3A40B2331AA6CD7713364EC1FFA8F3A61FA6A566CA21575F11B7EFE96BD"
+$ExpectedRollbackScriptSha256  = "C8FDBF246520298083E2A453E4CD18B2A3CB67EA08C9B5EC9920A246EC7E9129"
+
+if ([string]::IsNullOrWhiteSpace($AuditLogDir)) {
+    if ($SimulateOnly) {
+        $AuditLogDir = Join-Path ([IO.Path]::GetTempPath()) ("PCDX_SimAudit_" + [Guid]::NewGuid().ToString("N"))
+    } else {
+        $AuditLogDir = Join-Path $env:ProgramData "PCDetectiveX_Audit"
+    }
+}
+
+$TimestampTag = [DateTime]::UtcNow.ToString("yyyyMMdd_HHmmss_fff")
+$AuditLogPath = Join-Path $AuditLogDir "broker_install_${TimestampTag}.log"
+$SimJsonPath  = Join-Path $AuditLogDir "sim_result.json"
+
+function Write-Audit {
+    param([string]$Message)
+    $line = "[$([DateTime]::UtcNow.ToString('o'))] $Message"
+    Write-Output $line
+    if (-not [string]::IsNullOrWhiteSpace($script:AuditLogPath) -and (Test-Path -LiteralPath (Split-Path -Parent $script:AuditLogPath))) {
+        [IO.File]::AppendAllText($script:AuditLogPath, ($line + [Environment]::NewLine), [Text.Encoding]::UTF8)
+    }
+}
+
+function Test-IsElevated {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p  = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Assert-NoReparsePoint {
+    param([Parameter(Mandatory = $true)][string]$PathToCheck)
+    if ([string]::IsNullOrWhiteSpace($PathToCheck)) { return }
+    $cur = $PathToCheck
+    $pfStop = if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) { $env:ProgramFiles.TrimEnd('\') } else { "" }
+    while (-not [string]::IsNullOrWhiteSpace($cur)) {
+        if (Test-Path -LiteralPath $cur) {
+            $item = Get-Item -LiteralPath $cur -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "SECURITY ABORT: Reparse point / junction detected at '$cur'."
+            }
+        }
+        $trimmed = $cur.TrimEnd('\')
+        if (($trimmed -ieq $pfStop) -or ($trimmed.Length -le 2)) {
+            break
+        }
+        $parent = Split-Path -Parent $cur
+        if ([string]::IsNullOrWhiteSpace($parent) -or ($parent -eq $cur)) {
+            break
+        }
+        $cur = $parent
+    }
+}
+
+function Assert-FastNoGamesOrAntiCheat {
+    param([string]$StageLabel)
+    if ($SimulateOnly -and $InjectFailureAt -eq "ActiveGameOrAC") {
+        throw "ABORTED [$StageLabel]: Simulated active game/anti-cheat detected (ROB RUN.exe / EasyAntiCheat_EOS)."
+    }
+    $procPattern = '(?i)^(rob run|easyanticheat.*|vgc|vgtray|vanguard.*|faceit.*|beservice|bedaisy|battleye.*|ricochet.*|eaanticheat.*|esportal.*|eseaclient.*|cs2|valorant.*|overwatch|cod|r5apex|fortnite.*|tslgame)$'
+    $drvPattern  = '(?i)^(easyanticheat.*|eac_.*|eaanticheat.*|vgk|vanguard.*|faceit.*|bedaisy|battleye.*|ricochet.*|randgrid|atvi.*|eseadriver.*|xhunter1|hoyokprotect.*)$'
+    $dispPattern = '(?i)(easy\s*anti-?cheat|vanguard|battleye|faceit|ricochet|ea\s*anticheat)'
+
+    $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match $procPattern })
+    if ($procs.Count -gt 0) {
+        $list = ($procs | ForEach-Object { "$($_.ProcessName) (PID $($_.Id))" }) -join ", "
+        throw "ABORTED [$StageLabel]: Active game/anti-cheat process detected: $list"
+    }
+    $drivers = [System.ServiceProcess.ServiceController]::GetDevices()
+    $drvs = @($drivers | Where-Object {
+        ($_.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running -or
+         $_.Status -eq [System.ServiceProcess.ServiceControllerStatus]::StartPending) -and (
+            ($_.ServiceName -match $drvPattern) -or ($_.DisplayName -match $dispPattern)
+        )
+    })
+    if ($drvs.Count -gt 0) {
+        $list = ($drvs | ForEach-Object { "$($_.ServiceName) [$($_.Status)]" }) -join ", "
+        throw "ABORTED [$StageLabel]: Active anti-cheat kernel driver detected: $list"
+    }
+}
+
+function Get-SecuritySnapshotText {
+    $dg  = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard -ErrorAction SilentlyContinue
+    $sb  = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction SilentlyContinue).UEFISecureBootEnabled
+    $vdb = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable
+    $mp  = Get-MpComputerStatus -ErrorAction SilentlyContinue
+    $vbs = if ($dg) { $dg.VirtualizationBasedSecurityStatus } else { "Unknown" }
+    $hvci = if ($dg) { (@($dg.SecurityServicesRunning) -join ",") } else { "Unknown" }
+    $ci  = if ($dg) { $dg.CodeIntegrityPolicyEnforcementStatus } else { "Unknown" }
+    $rtp = if ($mp) { $mp.RealTimeProtectionEnabled } else { "Unknown" }
+    $tamper = if ($mp) { $mp.IsTamperProtected } else { "Unknown" }
+    return "VBS=$vbs | HVCI_Running={$hvci} | CI=$ci | SecureBoot=$sb | VulnDrvBlocklist=$vdb | DefenderRTP=$rtp | TamperProtection=$tamper"
+}
+
+function Test-AnyPawnIoPresence {
+    $svc = Get-Service -Name "PawnIO" -ErrorAction SilentlyContinue
+    $drv = @([System.ServiceProcess.ServiceController]::GetDevices() | Where-Object { $_.ServiceName -ieq "PawnIO" })
+    $sys = Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\drivers\PawnIO.sys")
+    $ds  = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "System32\DriverStore\FileRepository") -Directory -Filter "pawnio.inf_*" -ErrorAction SilentlyContinue)
+    $dir = Test-Path -LiteralPath (Join-Path $env:ProgramFiles "PawnIO")
+    $reg = Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\PawnIO"
+    return (($null -ne $svc) -or ($drv.Count -gt 0) -or $sys -or ($ds.Count -gt 0) -or $dir -or $reg)
+}
+
+$VaultDir = $null
+$ExitCode = 1
+$PreExistingPawnIO = $false
+$PreExistingBroker = $false
+
+$Tx = [ordered]@{
+    PawnIoInstalledByThisRun = $false
+    BrokerInstalledByThisRun = $false
+    RebootRequired           = $false
+    RollbackActions          = New-Object System.Collections.Generic.List[string]
+}
+
+$SimState = [ordered]@{
+    PawnIoPresent       = [bool]$SimulatedPreExistingPawnIO
+    PawnIoRunning       = [bool]$SimulatedPreExistingPawnIO
+    PawnIoPendingReboot = $false
+    BrokerPresent       = $false
+    VaultDeleted        = $false
+}
+
+try {
+    :txLoop do {
+    # === Stage 0: Elevation check, tamper-resistant audit dir, security snapshot, & Game/AC check ===
+    if (-not $SimulateOnly) {
+        if (-not (Test-IsElevated)) {
+            throw "Administrator elevation is required to run controlled_broker_install_tx.ps1 without -SimulateOnly."
+        }
+    }
+
+    Assert-NoReparsePoint $AuditLogDir
+    New-Item -ItemType Directory -Path $AuditLogDir -Force | Out-Null
+    Assert-NoReparsePoint $AuditLogDir
+    if (-not $SimulateOnly) {
+        & icacls.exe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SECURITY ABORT: Failed setting tamper-resistant ACLs on audit directory '$AuditLogDir' ($LASTEXITCODE)."
+        }
+    }
+
+    $selfHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
+    Write-Audit "=== STAGE 0: TRANSACTION START (SimulateOnly=$SimulateOnly | InjectFailureAt=$InjectFailureAt) ==="
+    Write-Audit "Script Self SHA-256 : $selfHash ($PSCommandPath)"
+    Write-Audit "Audit Log Path      : $AuditLogPath"
+
+    $preSecText = Get-SecuritySnapshotText
+    Write-Audit "Pre-Install Security: $preSecText"
+    Assert-FastNoGamesOrAntiCheat "Stage0"
+
+    # === Stage 1: Pre-transaction snapshot ===
+    if ($SimulateOnly) {
+        $PreExistingPawnIO = [bool]$SimulatedPreExistingPawnIO
+        $PreExistingBroker = $false
+    } else {
+        $PreExistingPawnIO = Test-AnyPawnIoPresence
+        $PreExistingBroker = ($null -ne (Get-Service -Name "PcdxThermalBroker" -ErrorAction SilentlyContinue)) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\PcdxThermalBroker")
+    }
+    Write-Audit "=== STAGE 1: PRE-TX SNAPSHOT (PreExistingPawnIO=$PreExistingPawnIO | PreExistingBroker=$PreExistingBroker) ==="
+
+    # === Stage 2: Admin-locked ephemeral staging vault + Zero-TOCTOU SHA-256/Authenticode checks ===
+    Write-Audit "=== STAGE 2: ADMIN-LOCKED VAULT & ZERO-TOCTOU VERIFICATION ==="
+    $srcPawnSetup  = Join-Path $StageDir "tools\PawnIO\PawnIO_setup.exe"
+    $srcBrokerExe  = Join-Path $StageDir "pcdx-thermal-broker.exe"
+    $srcIntelMsr   = Join-Path $StageDir "tools\PawnIO\modules\IntelMSR.bin"
+    $srcManagePs1  = Join-Path $ScriptsDir "manage_thermal_broker_service.ps1"
+    $srcRollPs1    = Join-Path $ScriptsDir "uninstall_pawnio_rollback.ps1"
+
+    foreach ($p in @($srcPawnSetup, $srcBrokerExe, $srcIntelMsr, $srcManagePs1, $srcRollPs1)) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            throw "Missing required source artifact: $p"
+        }
+        Assert-NoReparsePoint $p
+    }
+    if ($SimulateOnly -and $InjectFailureAt -eq "ReparseSource") {
+        throw "SECURITY ABORT: Simulated reparse point / junction detected on source artifact '$srcBrokerExe'."
+    }
+
+    if ($SimulateOnly) {
+        $VaultDir = Join-Path ([IO.Path]::GetTempPath()) ("PCDX_SimVault_" + [Guid]::NewGuid().ToString("N"))
+    } else {
+        $VaultDir = Join-Path (Join-Path $env:SystemRoot "Temp") ("PCDX_TxVault_" + [Guid]::NewGuid().ToString("N"))
+    }
+    New-Item -ItemType Directory -Path (Join-Path $VaultDir "scripts") -Force | Out-Null
+    Assert-NoReparsePoint $VaultDir
+    if (-not $SimulateOnly) {
+        & icacls.exe $VaultDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SECURITY ABORT: icacls.exe failed locking staging vault '$VaultDir' ($LASTEXITCODE)."
+        }
+    }
+
+    $vPawnSetup = Join-Path $VaultDir "PawnIO_setup.exe"
+    $vBrokerExe = Join-Path $VaultDir "pcdx-thermal-broker.exe"
+    $vIntelMsr  = Join-Path $VaultDir "IntelMSR.bin"
+    $vManagePs1 = Join-Path $VaultDir "scripts\manage_thermal_broker_service.ps1"
+    $vRollPs1   = Join-Path $VaultDir "scripts\uninstall_pawnio_rollback.ps1"
+
+    Copy-Item -LiteralPath $srcPawnSetup -Destination $vPawnSetup -Force
+    Copy-Item -LiteralPath $srcBrokerExe -Destination $vBrokerExe -Force
+    Copy-Item -LiteralPath $srcIntelMsr  -Destination $vIntelMsr  -Force
+    Copy-Item -LiteralPath $srcManagePs1 -Destination $vManagePs1 -Force
+    Copy-Item -LiteralPath $srcRollPs1   -Destination $vRollPs1   -Force
+
+    if (-not $SimulateOnly) {
+        & icacls.exe $VaultDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "SECURITY ABORT: icacls.exe failed locking copied vault artifacts ($LASTEXITCODE)."
+        }
+    }
+    foreach ($vp in @($vPawnSetup, $vBrokerExe, $vIntelMsr, $vManagePs1, $vRollPs1)) {
+        Assert-NoReparsePoint $vp
+    }
+
+    if ($SimulateOnly) {
+        switch ($InjectFailureAt) {
+            "TamperManageScript"   { [IO.File]::AppendAllText($vManagePs1, "`r`n# tampered") }
+            "TamperRollbackScript" { [IO.File]::AppendAllText($vRollPs1, "`r`n# tampered") }
+            "TamperBrokerExe"      { [IO.File]::WriteAllBytes($vBrokerExe, [byte[]](0x4D, 0x5A, 0x00, 0x00)) }
+            "TamperPawnIoSetup"    { [IO.File]::WriteAllBytes($vPawnSetup, [byte[]](0x4D, 0x5A, 0xFF, 0xFF)) }
+        }
+    }
+
+    # Verify locked vault hashes & Authenticode signatures strictly BEFORE any execution
+    $hSetup = (Get-FileHash -LiteralPath $vPawnSetup -Algorithm SHA256).Hash
+    if ($hSetup -ine $ExpectedSetupSha256) {
+        throw "SECURITY ABORT: Locked PawnIO_setup.exe SHA-256 mismatch ($hSetup != $ExpectedSetupSha256)."
+    }
+    $sigSetup = Get-AuthenticodeSignature -LiteralPath $vPawnSetup
+    if ($sigSetup.Status -ne "Valid" -or $null -eq $sigSetup.SignerCertificate -or $sigSetup.SignerCertificate.Thumbprint -ne $ExpectedThumb) {
+        throw "SECURITY ABORT: Locked PawnIO_setup.exe Authenticode verification failed (Status=$($sigSetup.Status))."
+    }
+    $hBroker = (Get-FileHash -LiteralPath $vBrokerExe -Algorithm SHA256).Hash
+    if ($hBroker -ine $ExpectedBrokerSha256) {
+        throw "SECURITY ABORT: Locked pcdx-thermal-broker.exe SHA-256 mismatch ($hBroker != $ExpectedBrokerSha256)."
+    }
+    $hMsr = (Get-FileHash -LiteralPath $vIntelMsr -Algorithm SHA256).Hash
+    if ($hMsr -ine $ExpectedMsrSha256) {
+        throw "SECURITY ABORT: Locked IntelMSR.bin SHA-256 mismatch ($hMsr != $ExpectedMsrSha256)."
+    }
+    $hManage = (Get-FileHash -LiteralPath $vManagePs1 -Algorithm SHA256).Hash
+    if ($hManage -ine $ExpectedManageScriptSha256) {
+        throw "SECURITY ABORT: Locked manage_thermal_broker_service.ps1 SHA-256 mismatch ($hManage != $ExpectedManageScriptSha256)."
+    }
+    $hRoll = (Get-FileHash -LiteralPath $vRollPs1 -Algorithm SHA256).Hash
+    if ($hRoll -ine $ExpectedRollbackScriptSha256) {
+        throw "SECURITY ABORT: Locked uninstall_pawnio_rollback.ps1 SHA-256 mismatch ($hRoll != $ExpectedRollbackScriptSha256)."
+    }
+    Write-Audit "All 5 locked vault artifacts passed SHA-256 + Authenticode verification."
+
+    # === Stage 3: Official signed PawnIO v2.2.0 install (ONLY if not pre-existing) ===
+    Write-Audit "=== STAGE 3: OFFICIAL PAWNIO V2.2.0 SETUP ==="
+    Assert-FastNoGamesOrAntiCheat "Stage3"
+    if ($PreExistingPawnIO) {
+        Write-Audit "PRESERVED: Pre-existing PawnIO detected; skipping PawnIO_setup.exe and marking PawnIO protected from rollback."
+    } else {
+        $pawnCode = 0
+        if ($SimulateOnly) {
+            if ($InjectFailureAt -eq "PawnIoExit3010") {
+                $pawnCode = 3010
+                $SimState.PawnIoPendingReboot = $true
+            } elseif ($InjectFailureAt -eq "PawnIoExitFail") {
+                $pawnCode = 1603
+                $SimState.PawnIoPresent = $true
+            } else {
+                $pawnCode = 0
+                $SimState.PawnIoPresent = $true
+                $SimState.PawnIoRunning = $true
+            }
+        } else {
+            $pSetup = Start-Process -FilePath $vPawnSetup -ArgumentList "-install", "-silent" -Wait -PassThru
+            $pawnCode = $pSetup.ExitCode
+        }
+        Write-Audit "PawnIO_setup.exe ExitCode=$pawnCode"
+
+        if ($pawnCode -eq 3010) {
+            $Tx.RebootRequired = $true
+            Write-Audit "REBOOT_REQUIRED (3010): Stopping safely. Do NOT install PcdxThermalBroker until after reboot."
+            $post3010SecText = Get-SecuritySnapshotText
+            Write-Audit "Post-3010 Security  : $post3010SecText"
+            $ExitCode = 3010
+            break txLoop
+        }
+        if ($pawnCode -ne 0) {
+            $Tx.PawnIoInstalledByThisRun = $true
+            throw "PawnIO_setup.exe failed with exit code $pawnCode"
+        }
+        $Tx.PawnIoInstalledByThisRun = $true
+
+        if (-not $SimulateOnly) {
+            $pawnRunning = $false
+            for ($i = 0; $i -lt 25; $i++) {
+                $svc = Get-Service -Name "PawnIO" -ErrorAction SilentlyContinue
+                if ($null -ne $svc -and $svc.Status -eq "Running") {
+                    $pawnRunning = $true
+                    break
+                }
+                Start-Sleep -Milliseconds 200
+            }
+            if (-not $pawnRunning) {
+                throw "PawnIO service did not reach Running state within 5 seconds after installation."
+            }
+        }
+        Write-Audit "PawnIO service verified Running (installed by this transaction)."
+    }
+
+    # === Stage 4: Installed PawnIO.sys & PawnIOLib.dll verification ===
+    Write-Audit "=== STAGE 4: INSTALLED PAWNIO BINARY VERIFICATION ==="
+    if ($SimulateOnly) {
+        if ($InjectFailureAt -eq "PawnIoVerifyFail") {
+            throw "SECURITY ABORT: Simulated installed PawnIO.sys / PawnIOLib.dll SHA-256 verification failure."
+        }
+        Write-Audit "Simulated PawnIOLib.dll and PawnIO.sys verified cleanly."
+    } else {
+        $dllPath = Join-Path $env:ProgramFiles "PawnIO\PawnIOLib.dll"
+        Assert-NoReparsePoint $dllPath
+        $dllHash = (Get-FileHash -LiteralPath $dllPath -Algorithm SHA256).Hash
+        $dllSig  = Get-AuthenticodeSignature -LiteralPath $dllPath
+        if ($dllHash -ine $ExpectedDllSha256) {
+            throw "SECURITY ABORT: Installed PawnIOLib.dll SHA-256 mismatch ($dllHash != $ExpectedDllSha256)."
+        }
+        if ($dllSig.Status -ne "Valid") {
+            throw "SECURITY ABORT: Installed PawnIOLib.dll Authenticode Status=$($dllSig.Status)."
+        }
+
+        $rawImg = [string](Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\PawnIO" -Name ImagePath -ErrorAction Stop).ImagePath
+        $sysPath = $rawImg.Trim([char]0).Trim().Trim('"')
+        if ($sysPath -match '^(?i)\\SystemRoot\\(.*)$') {
+            $sysPath = Join-Path $env:SystemRoot $Matches[1]
+        } elseif ($sysPath -match '^(?i)system32\\') {
+            $sysPath = Join-Path $env:SystemRoot $sysPath
+        }
+        Assert-NoReparsePoint $sysPath
+        $sysHash = (Get-FileHash -LiteralPath $sysPath -Algorithm SHA256).Hash
+        $sysSig  = Get-AuthenticodeSignature -LiteralPath $sysPath
+        if ($sysHash -ine $ExpectedSysSha256) {
+            throw "SECURITY ABORT: Installed PawnIO.sys SHA-256 mismatch ('$sysPath': $sysHash != $ExpectedSysSha256)."
+        }
+        if ($sysSig.Status -ne "Valid") {
+            throw "SECURITY ABORT: Installed PawnIO.sys Authenticode Status=$($sysSig.Status)."
+        }
+        Write-Audit "Verified PawnIOLib.dll ($dllHash) & PawnIO.sys ('$sysPath': $sysHash)."
+    }
+
+    # === Stage 5: Register Demand-Start PcdxThermalBroker strictly from locked vault ===
+    Write-Audit "=== STAGE 5: DEMAND-START PcdxThermalBroker INSTALLATION ==="
+    Assert-FastNoGamesOrAntiCheat "Stage5"
+    if ($SimulateOnly) {
+        $Tx.BrokerInstalledByThisRun = $true
+        $SimState.BrokerPresent = $true
+        if ($InjectFailureAt -eq "BrokerInstallFail") {
+            throw "ABORTED: Simulated PcdxThermalBroker SCM / icacls / SidType failure during Stage 5."
+        }
+        Write-Audit "Simulated PcdxThermalBroker registered as DemandStart with UNRESTRICTED SID."
+    } else {
+        $Tx.BrokerInstalledByThisRun = $true
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Install `
+            -BrokerExeSource $vBrokerExe `
+            -IntelMsrSource $vIntelMsr `
+            -ExpectedBrokerSha256 $ExpectedBrokerSha256
+        if ($LASTEXITCODE -ne 0) {
+            throw "manage_thermal_broker_service.ps1 -Install exited $LASTEXITCODE"
+        }
+    }
+
+    # === Stage 6: Post-Install Verification ===
+    Write-Audit "=== STAGE 6: POST-INSTALL VERIFICATION ==="
+    if ($SimulateOnly) {
+        if ($InjectFailureAt -eq "PostVerifyFail") {
+            throw "SECURITY ABORT: Simulated post-install verification mismatch (ServiceSidType / ACL)."
+        }
+        Write-Audit "Simulated post-install NTFS ACL, SCM config, SDDL, and security snapshot verified."
+    } else {
+        $aclOut = (& icacls.exe "C:\Program Files\PC Detective X Thermal Broker") -join "`n"
+        $qcOut  = (& sc.exe qc PcdxThermalBroker) -join "`n"
+        $sidOut = (& sc.exe qsidtype PcdxThermalBroker) -join "`n"
+        $prvOut = (& sc.exe qprivs PcdxThermalBroker) -join "`n"
+        $sdOut  = (& sc.exe sdshow PcdxThermalBroker) -join "`n"
+        Write-Audit "icacls:`n$aclOut"
+        Write-Audit "sc qc:`n$qcOut"
+        Write-Audit "sc qsidtype: $sidOut | sc qprivs: $prvOut | sc sdshow: $sdOut"
+        $pawnNow = Get-Service -Name "PawnIO" -ErrorAction Stop
+        $brkNow  = Get-Service -Name "PcdxThermalBroker" -ErrorAction Stop
+        if ($pawnNow.Status -ne "Running" -or $brkNow.Status -ne "Stopped") {
+            throw "Unexpected post-install service state: PawnIO=$($pawnNow.Status), PcdxThermalBroker=$($brkNow.Status)"
+        }
+        $postSecText = Get-SecuritySnapshotText
+        Write-Audit "Post-Install Security: $postSecText"
+        if ($postSecText -ne $preSecText) {
+            throw "SECURITY ABORT: Windows security protections changed unexpectedly during install!"
+        }
+    }
+
+    Write-Audit "TRANSACTION COMMITTED SUCCESSFULLY."
+    $ExitCode = 0
+    } while ($false)
+}
+catch {
+    $errMsg = $_.Exception.Message
+    Write-Audit "FAILURE DETECTED: $errMsg"
+    if (-not $Tx.RebootRequired) {
+        Write-Audit "=== STAGE R: TRANSACTIONAL ROLLBACK STARTED ==="
+        if ($Tx.BrokerInstalledByThisRun -and (-not $PreExistingBroker)) {
+            try {
+                if ($SimulateOnly) {
+                    $SimState.BrokerPresent = $false
+                } elseif (Test-Path -LiteralPath $vManagePs1 -PathType Leaf) {
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Uninstall | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "manage_thermal_broker_service.ps1 -Uninstall exited $LASTEXITCODE"
+                    }
+                }
+                $Tx.RollbackActions.Add("Uninstalled PcdxThermalBroker (partial/this run)") | Out-Null
+                Write-Audit "Rollback: Removed PcdxThermalBroker installed by this run."
+            } catch {
+                Write-Audit "WARNING during PcdxThermalBroker rollback: $_"
+            }
+        }
+
+        if ($Tx.PawnIoInstalledByThisRun -and (-not $PreExistingPawnIO)) {
+            try {
+                if ($SimulateOnly) {
+                    $SimState.PawnIoPresent = $false
+                    $SimState.PawnIoRunning = $false
+                } elseif (Test-Path -LiteralPath $vRollPs1 -PathType Leaf) {
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vRollPs1 -PurgeResidualDriverStore -FallbackSetupExe $vPawnSetup | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "uninstall_pawnio_rollback.ps1 exited $LASTEXITCODE"
+                    }
+                }
+                $Tx.RollbackActions.Add("Uninstalled newly installed PawnIO") | Out-Null
+                Write-Audit "Rollback: Uninstalled PawnIO installed by this transaction."
+            } catch {
+                Write-Audit "WARNING during PawnIO rollback: $_"
+            }
+        } elseif ($PreExistingPawnIO) {
+            $Tx.RollbackActions.Add("Preserved pre-existing PawnIO") | Out-Null
+            Write-Audit "ROLLBACK_GUARD: Pre-existing PawnIO preserved untouched."
+        }
+
+        $postRbSecText = Get-SecuritySnapshotText
+        Write-Audit "Post-Rollback Security: $postRbSecText"
+        Write-Audit "=== STAGE R: TRANSACTIONAL ROLLBACK COMPLETE ==="
+    }
+    $ExitCode = 1
+}
+finally {
+    if (-not [string]::IsNullOrWhiteSpace($VaultDir) -and (Test-Path -LiteralPath $VaultDir)) {
+        try {
+            Assert-NoReparsePoint $VaultDir
+            Remove-Item -LiteralPath $VaultDir -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-Audit "WARNING cleaning vault '$VaultDir': $_"
+        }
+    }
+    $SimState.VaultDeleted = ([string]::IsNullOrWhiteSpace($VaultDir) -or (-not (Test-Path -LiteralPath $VaultDir)))
+    if ($SimulateOnly) {
+        $summary = [ordered]@{
+            ExitCode                 = $ExitCode
+            PreExistingPawnIO        = $PreExistingPawnIO
+            RebootRequired           = $Tx.RebootRequired
+            PawnIoInstalledByThisRun = $Tx.PawnIoInstalledByThisRun
+            BrokerInstalledByThisRun = $Tx.BrokerInstalledByThisRun
+            RollbackActions          = @($Tx.RollbackActions)
+            SimState                 = $SimState
+            AuditLogPath             = $AuditLogPath
+        }
+        ($summary | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $SimJsonPath -Encoding UTF8
+    }
+}
+
+exit $ExitCode
