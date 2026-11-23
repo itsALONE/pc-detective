@@ -33,7 +33,8 @@ param(
     [switch]$IncludePawnIO,
     [string]$BrokerExeSource = "",
     [string]$IntelMsrSource = "",
-    [string]$ExpectedBrokerSha256 = ""
+    [string]$ExpectedBrokerSha256 = "",
+    [string]$PawnIoSetupFallback = ""
 )
 
 Set-StrictMode -Version Latest
@@ -81,6 +82,7 @@ function Assert-NoReparsePoint {
 
 function Get-BrokerStatusReport {
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $pawnSvc = Get-Service -Name "PawnIO" -ErrorAction SilentlyContinue
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
     $regExists = Test-Path -LiteralPath $regPath
     $props = if ($regExists) { Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue } else { $null }
@@ -93,6 +95,7 @@ function Get-BrokerStatusReport {
         ServiceName         = $ServiceName
         ServiceInstalled    = ($null -ne $svc)
         ServiceStatus       = if ($svc) { $svc.Status.ToString() } else { "NotInstalled" }
+        PawnIoServiceStatus = if ($pawnSvc) { $pawnSvc.Status.ToString() } else { "NotInstalled" }
         StartTypeRaw        = $startMode
         ServiceSidType      = $sidType
         ExpectedSidType     = "1 (Unrestricted)"
@@ -184,32 +187,58 @@ if ($Install) {
     Assert-NoReparsePoint $TargetExe
     Assert-NoReparsePoint $TargetMod
 
-    # Enforce strict SYSTEM + Built-in Administrators NTFS ACLs on %ProgramFiles%\PC Detective X Thermal Broker\
-    & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+    # Enforce strict SYSTEM + Built-in Administrators NTFS ACLs recursively on %ProgramFiles%\PC Detective X Thermal Broker\
+    & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed locking $InstallDir ($LASTEXITCODE)" }
 
     $expectedImagePath = "`"$TargetExe`" --service"
     $escapedBinPath = $expectedImagePath.Replace('"', '\"')
     $scVerb = if ($null -eq $existing) { "create" } else { "config" }
     $scArgs = "$scVerb $ServiceName binPath= `"$escapedBinPath`" start= demand DisplayName= `"$DisplayName`""
-    $proc = Start-Process -FilePath "sc.exe" -ArgumentList $scArgs -NoNewWindow -Wait -PassThru
-    if ($proc.ExitCode -ne 0) { throw "sc.exe $scVerb failed ($($proc.ExitCode))" }
 
-    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
-    $actualImagePath = [string](Get-ItemProperty -LiteralPath $regPath -Name ImagePath -ErrorAction Stop).ImagePath
-    if ($actualImagePath -ne $expectedImagePath) {
-        if ($null -eq $existing) { & sc.exe delete $ServiceName | Out-Null }
-        throw "SECURITY ABORT: Service ImagePath was not strictly quoted ('$actualImagePath' != '$expectedImagePath')."
+    try {
+        $proc = Start-Process -FilePath "sc.exe" -ArgumentList $scArgs -NoNewWindow -Wait -PassThru
+        if ($proc.ExitCode -ne 0) { throw "sc.exe $scVerb failed ($($proc.ExitCode))" }
+
+        $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+        $actualImagePath = [string](Get-ItemProperty -LiteralPath $regPath -Name ImagePath -ErrorAction Stop).ImagePath
+        if ($actualImagePath -ne $expectedImagePath) {
+            throw "SECURITY ABORT: Service ImagePath was not strictly quoted ('$actualImagePath' != '$expectedImagePath')."
+        }
+
+        # Harden service identity: UNRESTRICTED per-service SID (compatible with \\.\PawnIO DACL) +
+        # minimal privilege (SeChangeNotifyPrivilege only) + least-privilege Interactive User SDDL (RPWPLC only).
+        & sc.exe sidtype $ServiceName unrestricted | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe sidtype unrestricted failed ($LASTEXITCODE)" }
+        & sc.exe privs $ServiceName SeChangeNotifyPrivilege | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe privs failed ($LASTEXITCODE)" }
+        & sc.exe sdset $ServiceName $LeastPrivilegeServiceSddl | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe sdset failed ($LASTEXITCODE)" }
+
+        $verifyProps = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+        $vStart = if ($null -ne $verifyProps.PSObject.Properties["Start"]) { [int]$verifyProps.Start } else { -1 }
+        $vSid   = if ($null -ne $verifyProps.PSObject.Properties["ServiceSidType"]) { [int]$verifyProps.ServiceSidType } else { -1 }
+        $vPrivs = if ($null -ne $verifyProps.PSObject.Properties["RequiredPrivileges"]) { @($verifyProps.RequiredPrivileges) -join "," } else { "" }
+        if ($vStart -ne 3) {
+            throw "SECURITY ABORT: Expected Start=3 (DemandStart), got $vStart."
+        }
+        if ($vSid -ne 1) {
+            throw "SECURITY ABORT: Expected ServiceSidType=1 (Unrestricted), got $vSid."
+        }
+        if ($vPrivs -ne "SeChangeNotifyPrivilege") {
+            throw "SECURITY ABORT: Expected RequiredPrivileges=SeChangeNotifyPrivilege, got '$vPrivs'."
+        }
+    } catch {
+        if ($null -eq $existing) {
+            & sc.exe delete $ServiceName 2>$null | Out-Null
+        }
+        throw
     }
 
-    # Harden service identity: UNRESTRICTED per-service SID (compatible with \\.\PawnIO DACL) +
-    # minimal privilege (SeChangeNotifyPrivilege only) + least-privilege Interactive User SDDL (RPWPLC only).
-    & sc.exe sidtype $ServiceName unrestricted | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe sidtype unrestricted failed ($LASTEXITCODE)" }
-    & sc.exe privs $ServiceName SeChangeNotifyPrivilege | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe privs failed ($LASTEXITCODE)" }
-    & sc.exe sdset $ServiceName $LeastPrivilegeServiceSddl | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe sdset failed ($LASTEXITCODE)" }
+    $pawnCheck = Get-Service -Name "PawnIO" -ErrorAction SilentlyContinue
+    if ($null -eq $pawnCheck -or $pawnCheck.Status -ne "Running") {
+        Write-Warning "PawnIO kernel driver is not currently running; broker will stay stopped until official signed PawnIO v2.2.0 is installed."
+    }
 
     Write-Host "=== DEMAND-START THERMAL BROKER INSTALLED (STOPPED / ON-DEMAND) ==="
     Get-BrokerStatusReport | Format-List
@@ -217,6 +246,7 @@ if ($Install) {
 }
 
 if ($Uninstall) {
+    Assert-NoActiveGamesOrAntiCheat
     $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if ($null -ne $existing) {
         if ($existing.Status -ne "Stopped") {
@@ -224,6 +254,9 @@ if ($Uninstall) {
             Start-Sleep -Seconds 1
         }
         & sc.exe delete $ServiceName | Out-Null
+        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1072) {
+            throw "sc.exe delete $ServiceName failed ($LASTEXITCODE)"
+        }
         Start-Sleep -Seconds 1
     }
     if (Test-Path -LiteralPath $InstallDir -PathType Container) {
@@ -235,7 +268,11 @@ if ($Uninstall) {
         if (-not (Test-Path -LiteralPath $rb -PathType Leaf)) {
             throw "Missing PawnIO rollback script at $rb"
         }
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rb -PurgeResidualDriverStore
+        if (-not [string]::IsNullOrWhiteSpace($PawnIoSetupFallback)) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rb -PurgeResidualDriverStore -FallbackSetupExe $PawnIoSetupFallback
+        } else {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $rb -PurgeResidualDriverStore
+        }
         if ($LASTEXITCODE -ne 0) { throw "PawnIO rollback exited with $LASTEXITCODE" }
     }
     Write-Host "=== DEMAND-START THERMAL BROKER REMOVED ==="

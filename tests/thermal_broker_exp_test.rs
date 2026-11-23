@@ -152,7 +152,12 @@ fn exp_broker_fixed_wire_schema_and_static_security_audit() {
     assert!(script.contains("ExpectedBrokerSha256"));
     assert!(script.contains("Assert-NoReparsePoint"));
     assert!(script.contains("icacls.exe"));
+    assert!(script.contains("/T"));
     assert!(script.contains("ImagePath"));
+    assert!(script.contains("if ($vStart -ne 3)"));
+    assert!(script.contains("if ($vSid -ne 1)"));
+    assert!(script.contains("PawnIoServiceStatus"));
+    assert!(script.contains("sc.exe delete $ServiceName"));
     assert!(script.contains("SeChangeNotifyPrivilege"));
     assert!(script.contains("(A;;RPWPLC;;;IU)"));
     assert!(!script.contains("start= auto"));
