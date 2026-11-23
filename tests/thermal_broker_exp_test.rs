@@ -4,7 +4,8 @@ use pc_detective_x::windows::emi_power::{
     WindowsEmiCpuPowerProvider, EMI_UNIT_PICOWATT_HOURS,
 };
 use pc_detective_x::windows::native_cpu_sensor::{
-    IntelDtsSample, NativeCpuSensorState, NativeCpuTempProvider, MSR_IA32_PACKAGE_THERM_STATUS,
+    IntelDtsSample, NativeCpuSensorError, NativeCpuSensorState, NativeCpuTempProvider,
+    PawnIoIntelMsrClient, MSR_IA32_PACKAGE_THERM_STATUS,
 };
 use pc_detective_x::windows::native_helper_ipc::HelperStatusCode;
 use pc_detective_x::windows::thermal_broker_ipc::{
@@ -13,7 +14,8 @@ use pc_detective_x::windows::thermal_broker_ipc::{
     path_or_ancestors_have_reparse_point, query_broker_service_state,
     trusted_broker_intel_msr_path, validate_broker_client_image, BrokerAutoStopReason,
     BrokerClientRegistry, BrokerOpcode, BrokerRequest, BrokerResponse, BrokerServiceState,
-    ProcessTokenPosture, ServiceSidTypePolicy, ALLOWED_BROKER_CLIENT_EXE, BROKER_ALLOWED_PRIVILEGE,
+    HardenedBrokerPipeServer, ProcessTokenPosture, ServiceSidTypePolicy, ThermalBrokerClient,
+    ThermalBrokerError, ALLOWED_BROKER_CLIENT_EXE, BROKER_ALLOWED_PRIVILEGE,
     BROKER_PIPE_CLIENT_DESIRED_ACCESS, BROKER_PIPE_IU_ACCESS_MASK,
     BROKER_PIPE_RIGHT_CREATE_INSTANCE, BROKER_PIPE_RIGHT_DELETE, BROKER_PIPE_RIGHT_WRITE_DAC,
     BROKER_PIPE_RIGHT_WRITE_OWNER, BROKER_REQUEST_BYTES, BROKER_RESPONSE_BYTES,
@@ -1138,6 +1140,7 @@ fn exp_installer_static_security_and_honest_disclosure_audit() {
     let iss = std::fs::read_to_string("installer/PCDetectiveX_ThermalBroker_Exp.iss")
         .expect("read experimental .iss");
     assert!(iss.contains("PrivilegesRequired=lowest"));
+    assert!(iss.contains("MinVersion=10.0"));
     assert!(iss.contains("UsePreviousTasks=no"));
     assert!(iss.contains("CloseApplications=no"));
     assert!(iss.contains("Name: \"enablebroker\""));
@@ -1146,6 +1149,10 @@ fn exp_installer_static_security_and_honest_disclosure_audit() {
     assert!(iss.contains("ExpectedInstallTxSha256"));
     assert!(iss.contains("ExpectedUninstallTxSha256"));
     assert!(iss.contains("ExpectedBrokerExeSha256"));
+    assert!(iss.contains("ExpectedManageScriptSha256"));
+    assert!(iss.contains("ExpectedRollbackScriptSha256"));
+    assert!(iss.contains("ExpectedIntelMsrSha256"));
+    assert!(iss.contains("UninstallOwnedPawnIoOnlyPrompt"));
     assert!(iss.contains("GetSHA256OfFile"));
     assert!(iss.contains("--enable-authorized-thermal-broker"));
     assert!(iss.contains("--disable-thermal-broker-config"));
@@ -1154,6 +1161,24 @@ fn exp_installer_static_security_and_honest_disclosure_audit() {
     assert!(iss.contains("-BrokerOnly"));
     assert!(iss.contains("tx_status_"));
     assert!(iss.contains("tx_uninst_status_"));
+    assert!(iss.contains("does NOT unload PawnIO"));
+
+    for src_path in [
+        "src/main.rs",
+        "src/bin/pcdx_thermal_broker.rs",
+        "src/bin/pcdx_sensor_helper.rs",
+    ] {
+        let src = std::fs::read_to_string(src_path).expect("read entrypoint source");
+        assert!(
+            src.contains("SetDefaultDllDirectories")
+                && src.contains("LOAD_LIBRARY_SEARCH_SYSTEM32"),
+            "{src_path} must harden DLL search order with LOAD_LIBRARY_SEARCH_SYSTEM32"
+        );
+    }
+
+    let app_rs = std::fs::read_to_string("src/app.rs").expect("read src/app.rs");
+    assert!(app_rs.contains("does NOT unload PawnIO"));
+    assert!(app_rs.contains("optional native driver (PawnIO) is not installed"));
 
     for doc_path in [
         "installer/INFO_BEFORE_BROKER_EN.txt",
@@ -1164,18 +1189,22 @@ fn exp_installer_static_security_and_honest_disclosure_audit() {
     }
     let en_doc = std::fs::read_to_string("installer/INFO_BEFORE_BROKER_EN.txt").unwrap();
     assert!(en_doc.contains("NOT driver-free"));
+    assert!(en_doc.contains("does NOT unload PawnIO"));
     assert!(en_doc
         .contains("does NOT guarantee anti-cheat compatibility while PawnIO remains installed"));
     assert!(en_doc.contains("OFF by default"));
 
     let ar_doc = std::fs::read_to_string("installer/INFO_BEFORE_BROKER_AR.txt").unwrap();
-    assert!(ar_doc.contains("لا يضمن التوافق مع جميع أنظمة مضادات الغش"));
-    assert!(ar_doc.contains("PawnIO"));
+    let ar_norm = ar_doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(ar_norm.contains("لا يضمن التوافق مع جميع أنظمة مضادات الغش"));
+    assert!(ar_norm.contains("ولا يُلغي تحميل تعريف PawnIO نفسه"));
+    assert!(ar_norm.contains("PawnIO"));
 
     let tx_install = std::fs::read_to_string("scripts/controlled_broker_install_tx.ps1").unwrap();
     assert!(tx_install.contains("broker_install_receipt.json"));
     assert!(tx_install.contains("PawnIoInstalledByPcdx"));
     assert!(tx_install.contains("PawnIoPreExisting"));
+    assert!(tx_install.contains("ROLLBACK_UPGRADE_RESTORED"));
     assert!(tx_install.contains("tx_status_"));
 
     let tx_uninst = std::fs::read_to_string("scripts/controlled_broker_uninstall_tx.ps1").unwrap();
@@ -1183,4 +1212,250 @@ fn exp_installer_static_security_and_honest_disclosure_audit() {
     assert!(tx_uninst.contains("RespectOwnershipReceipt"));
     assert!(tx_uninst.contains("BrokerOnly"));
     assert!(tx_uninst.contains("tx_uninst_status_"));
+}
+
+#[test]
+fn exp_broker_malformed_ipc_stalled_server_abrupt_exit_and_partial_install_resilience() {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+        FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    };
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
+        PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    };
+
+    // 1. Out-of-range / disallowed MSR fields in BrokerResponse must be rejected cleanly
+    let valid_sample = IntelDtsSample {
+        temp_c: 53.0,
+        tj_max_c: 100,
+        tcc_offset_c: 0,
+        digital_readout_delta_c: 47,
+        thermal_throttle_active: false,
+        prochot_active: false,
+        msr_source: MSR_IA32_PACKAGE_THERM_STATUS,
+    };
+    let nonce = [0x24u8; 16];
+    let mut bad_msr = BrokerResponse::from_dts_sample(1, nonce, &valid_sample, 10, 0x0002_0200, 1);
+    bad_msr.msr_source = 0x0000_0999; // disallowed arbitrary MSR
+    assert!(bad_msr.to_dts_sample().is_none());
+
+    let mut bad_tj_low =
+        BrokerResponse::from_dts_sample(1, nonce, &valid_sample, 10, 0x0002_0200, 1);
+    bad_tj_low.tj_max_c = 10;
+    assert!(bad_tj_low.to_dts_sample().is_none());
+
+    let mut bad_temp = BrokerResponse::from_dts_sample(1, nonce, &valid_sample, 10, 0x0002_0200, 1);
+    bad_temp.temp_milli_c = 250_000;
+    assert!(bad_temp.to_dts_sample().is_none());
+
+    // 2. Real loopback server rejects 5 malformed client payloads, then still serves honest client #6
+    let self_pid = std::process::id();
+    let self_exe = std::env::current_exe().expect("current_exe");
+    let self_exe_name = self_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap()
+        .to_string();
+    let mal_pipe = format!(r"\\.\pipe\pcdx_exp_broker_malformed_{self_pid}");
+    let srv = HardenedBrokerPipeServer::bind(&mal_pipe, self_exe_name, false)
+        .expect("bind malformed test pipe");
+    let srv_thread = std::thread::spawn(move || {
+        let mut served_valid = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !served_valid && Instant::now() < deadline {
+            if let Ok(true) = srv.accept_one_request(400, |_c, req| {
+                served_valid = true;
+                BrokerResponse::from_dts_sample(
+                    req.seq,
+                    req.client_nonce,
+                    &valid_sample,
+                    5,
+                    0x0002_0200,
+                    1_760_000_000_000,
+                )
+            }) {}
+        }
+        assert!(
+            served_valid,
+            "Honest client must still be served after malformed frames"
+        );
+    });
+
+    let mal_w: Vec<u16> = mal_pipe.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut bad_payloads: Vec<Vec<u8>> = Vec::new();
+    bad_payloads.push(b"BAD!bad_magic_header_32bytes_000".to_vec());
+    let mut wrong_ver = [0u8; BROKER_REQUEST_BYTES];
+    wrong_ver[0..4].copy_from_slice(b"PCDB");
+    wrong_ver[4..6].copy_from_slice(&99u16.to_le_bytes());
+    bad_payloads.push(wrong_ver.to_vec());
+    bad_payloads.push(vec![0u8; 16]); // truncated 16B
+    let mut bad_res = BrokerRequest {
+        opcode: BrokerOpcode::ReadSnapshot,
+        seq: 1,
+        client_nonce: nonce,
+    }
+    .encode();
+    bad_res[13] = 0x7F; // reserved byte smuggling
+    bad_payloads.push(bad_res.to_vec());
+    let mut bad_op = BrokerRequest {
+        opcode: BrokerOpcode::ReadSnapshot,
+        seq: 1,
+        client_nonce: nonce,
+    }
+    .encode();
+    bad_op[6..8].copy_from_slice(&77u16.to_le_bytes());
+    bad_payloads.push(bad_op.to_vec());
+
+    for payload in bad_payloads {
+        let mut h_opt = None;
+        for _ in 0..10 {
+            match unsafe {
+                CreateFileW(
+                    PCWSTR(mal_w.as_ptr()),
+                    BROKER_PIPE_CLIENT_DESIRED_ACCESS,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAGS_AND_ATTRIBUTES(
+                        FILE_ATTRIBUTE_NORMAL.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0,
+                    ),
+                    None,
+                )
+            } {
+                Ok(handle) => {
+                    h_opt = Some(handle);
+                    break;
+                }
+                Err(err) if err.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(mal_w.as_ptr()), 250) };
+                }
+                Err(err) => panic!("unexpected connect error sending malformed frame: {err:?}"),
+            }
+        }
+        let h = h_opt.expect("connect to send malformed frame");
+        let mut written = 0u32;
+        let _ = unsafe { WriteFile(h, Some(&payload), Some(&mut written), None) };
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+
+    let mut good = ThermalBrokerClient::from_loopback_for_test(mal_pipe, self_pid);
+    let ok_resp = good
+        .poll_snapshot()
+        .expect("honest poll succeeds after malformed frames");
+    assert_eq!(ok_resp.to_dts_sample().unwrap().temp_c, 53.0);
+    std::mem::forget(good);
+    srv_thread.join().expect("malformed test server joined");
+
+    // 3. Stalled broker server test: client overlapped timeout fires within < 950 ms (no collector hang!)
+    let stall_pipe = format!(r"\\.\pipe\pcdx_exp_broker_stall_{self_pid}");
+    let stall_w: Vec<u16> = stall_pipe
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let stall_srv = std::thread::spawn(move || {
+        let h_srv = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(stall_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                BROKER_RESPONSE_BYTES as u32,
+                BROKER_REQUEST_BYTES as u32,
+                250,
+                None,
+            )
+        };
+        assert_ne!(h_srv, INVALID_HANDLE_VALUE);
+        let _ = unsafe { ConnectNamedPipe(h_srv, None) };
+        let mut req = [0u8; BROKER_REQUEST_BYTES];
+        let mut read = 0u32;
+        let _ = unsafe { ReadFile(h_srv, Some(&mut req), Some(&mut read), None) };
+        // Deliberately stall longer than client's 500ms overlapped read timeout without writing response
+        std::thread::sleep(Duration::from_millis(1200));
+        unsafe {
+            let _ = DisconnectNamedPipe(h_srv);
+            let _ = CloseHandle(h_srv);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    let mut stalled_client = ThermalBrokerClient::from_loopback_for_test(stall_pipe, self_pid);
+    let t0 = Instant::now();
+    let stall_res = stalled_client.poll_snapshot();
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(stall_res, Err(ThermalBrokerError::PipeIo(_))),
+        "Expected bounded PipeIo timeout on stalled server, got {stall_res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "Stalled broker blocked client for {elapsed:?} (expected < 1000 ms)"
+    );
+    std::mem::forget(stalled_client);
+    stall_srv.join().expect("stalled server joined");
+
+    // 4. Abrupt service termination test: server disconnects immediately mid-transaction -> clean Err(PipeIo)
+    let drop_pipe = format!(r"\\.\pipe\pcdx_exp_broker_drop_{self_pid}");
+    let drop_w: Vec<u16> = drop_pipe.encode_utf16().chain(std::iter::once(0)).collect();
+    let drop_srv = std::thread::spawn(move || {
+        let h_srv = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(drop_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                BROKER_RESPONSE_BYTES as u32,
+                BROKER_REQUEST_BYTES as u32,
+                250,
+                None,
+            )
+        };
+        assert_ne!(h_srv, INVALID_HANDLE_VALUE);
+        let _ = unsafe { ConnectNamedPipe(h_srv, None) };
+        let mut req = [0u8; BROKER_REQUEST_BYTES];
+        let mut read = 0u32;
+        let _ = unsafe { ReadFile(h_srv, Some(&mut req), Some(&mut read), None) };
+        unsafe {
+            let _ = DisconnectNamedPipe(h_srv);
+            let _ = CloseHandle(h_srv);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    let mut drop_client = ThermalBrokerClient::from_loopback_for_test(drop_pipe, self_pid);
+    let drop_res = drop_client.poll_snapshot();
+    assert!(
+        matches!(drop_res, Err(ThermalBrokerError::PipeIo(_))),
+        "Expected clean PipeIo on abrupt server drop, got {drop_res:?}"
+    );
+    std::mem::forget(drop_client);
+    drop_srv.join().expect("drop server joined");
+
+    // 5. Missing / tampered IntelMSR.bin partial-install failure checks (zero driver mutation)
+    let tmp_base = std::env::temp_dir().join(format!("pcdx_partial_test_{self_pid}"));
+    let _ = std::fs::create_dir_all(&tmp_base);
+    let missing_mod = tmp_base.join("missing_IntelMSR.bin");
+    let fake_dll = tmp_base.join("PawnIOLib.dll");
+    let res_missing = PawnIoIntelMsrClient::open_verified(&fake_dll, &missing_mod, None);
+    assert!(matches!(
+        res_missing,
+        Err(NativeCpuSensorError::ModuleLoadFailed(_))
+    ));
+
+    let bad_mod = tmp_base.join("tampered_IntelMSR.bin");
+    std::fs::write(&bad_mod, b"NOT_A_VALID_PAWNIO_MODULE").expect("write dummy module");
+    let res_tamper = PawnIoIntelMsrClient::open_verified(
+        &fake_dll,
+        &bad_mod,
+        Some("30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12"),
+    );
+    assert!(matches!(
+        res_tamper,
+        Err(NativeCpuSensorError::ModuleHashMismatch { .. })
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_base);
 }

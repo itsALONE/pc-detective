@@ -16,7 +16,7 @@ $Scripts   = @(
 )
 $InstallTx = Join-Path $RepoRoot "scripts\controlled_broker_install_tx.ps1"
 $UninstTx  = Join-Path $RepoRoot "scripts\controlled_broker_uninstall_tx.ps1"
-$StageDir  = Join-Path $RepoRoot "dist\PCDetectiveX_ThermalBroker_EXP_STAGE"
+$StageDir  = Join-Path $RepoRoot "dist\PCDetectiveX_617_EXP_RC2_STAGE"
 
 Write-Output "=== 1. POWERSHELL AST SYNTAX VALIDATION (5 SCRIPTS) ==="
 foreach ($s in $Scripts) {
@@ -394,9 +394,53 @@ try {
     Assert-True ($u22.ExitCode -eq 0 -and $res22.BrokerRemoved -and $res22.PawnIoRemoved -and (-not $res22.PawnIoPreserved) -and (-not $res22.SelectiveGuardTriggered)) "22 removes owned PawnIO"
     Assert-True ($st22.TxNonce -eq "uninst_22_owned" -and $st22.ExitCode -eq 0 -and $st22.PawnIoRemoved) "22 tx_uninst_status JSON"
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $case20 "broker_install_receipt.json"))) "22 cleaned receipt"
-    Write-Output "PASS [22/22] SelectiveUninstall_RemoveOwnedPawnIO -> removes broker + owned PawnIO + receipt cleanly"
+    Write-Output "PASS [22/25] SelectiveUninstall_RemoveOwnedPawnIO -> removes broker + owned PawnIO + receipt cleanly"
 
-    Write-Output "`nALL 22 TRANSACTIONAL SECURITY, REAL STAGE-2, SELECTIVE-REMOVAL, & FAILURE-INJECTION TESTS PASSED."
+    # 23. Upgrade failure rollback restores prior PcdxThermalBroker AND preserves PawnIO
+    $case23 = Join-Path $SimRoot "23_UpgradeBrokerFail_RestorePrev"
+    New-Item -ItemType Directory -Path $case23 -Force | Out-Null
+    $p23 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case23,
+        "-SimulateOnly", "-InjectFailureAt", "BrokerInstallFail",
+        "-SimulatedPreExistingPawnIO", "-SimulatedPreExistingBroker"
+    ) -NoNewWindow -Wait -PassThru
+    $res23 = Get-Content -LiteralPath (Join-Path $case23 "sim_result.json") -Raw | ConvertFrom-Json
+    $log23 = Get-Content -LiteralPath $res23.AuditLogPath -Raw
+    Assert-True ($p23.ExitCode -eq 1 -and $res23.SimState.BrokerPresent -and $res23.SimState.UpgradeBrokerRestored -and $res23.SimState.PawnIoPresent -and $res23.SimState.VaultDeleted) "23 upgrade rollback restored prev broker & preserved PawnIO"
+    Assert-True ($log23 -match "ROLLBACK_UPGRADE_RESTORED:") "23 upgrade restore log"
+    Write-Output "PASS [23/25] UpgradeBrokerFail_RestorePrev -> restored prior PcdxThermalBroker & preserved PawnIO"
+
+    # 24. Real missing-file Stage 2 rejection (zero system changes)
+    $case24 = Join-Path $SimRoot "24_MissingArtifact_Stage2"
+    $missingStage = Join-Path $SimRoot "24_missing_stage"
+    New-Item -ItemType Directory -Path $case24, (Join-Path $missingStage "tools\PawnIO\modules") -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $StageDir "pcdx-thermal-broker.exe") -Destination (Join-Path $missingStage "pcdx-thermal-broker.exe") -Force
+    Copy-Item -LiteralPath (Join-Path $StageDir "tools\PawnIO\PawnIO_setup.exe") -Destination (Join-Path $missingStage "tools\PawnIO\PawnIO_setup.exe") -Force
+    $p24 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallTx,
+        "-StageDir", $missingStage, "-AuditLogDir", $case24, "-PreflightStage2Only"
+    ) -NoNewWindow -Wait -PassThru
+    $res24 = Get-Content -LiteralPath (Join-Path $case24 "sim_result.json") -Raw | ConvertFrom-Json
+    $log24 = Get-Content -LiteralPath $res24.AuditLogPath -Raw
+    Assert-True ($p24.ExitCode -eq 1 -and (-not $res24.PreflightPassed) -and $res24.SimState.VaultDeleted) "24 missing artifact aborts cleanly"
+    Assert-True ($log24 -match "Missing required source artifact:") "24 missing artifact message"
+    Write-Output "PASS [24/25] MissingArtifact_Stage2 -> real missing IntelMSR.bin aborted cleanly in Stage 2"
+
+    # 25. Orphan owned PawnIO uninstall (when PcdxThermalBroker was removed earlier with -BrokerOnly)
+    $case25 = Join-Path $SimRoot "25_OrphanOwnedPawnIO_Uninstall"
+    New-Item -ItemType Directory -Path $case25 -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $case18 "broker_install_receipt.json") -Destination (Join-Path $case25 "broker_install_receipt.json") -Force
+    $u25 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $UninstTx,
+        "-StageDir", $StageDir, "-AuditLogDir", $case25, "-TxNonce", "uninst_25_orphan",
+        "-RespectOwnershipReceipt", "-SimulateOnly"
+    ) -NoNewWindow -Wait -PassThru
+    $res25 = Get-Content -LiteralPath (Join-Path $case25 "sim_uninstall_result.json") -Raw | ConvertFrom-Json
+    Assert-True ($u25.ExitCode -eq 0 -and $res25.PawnIoRemoved -and (-not (Test-Path -LiteralPath (Join-Path $case25 "broker_install_receipt.json")))) "25 orphan owned PawnIO removed cleanly"
+    Write-Output "PASS [25/25] OrphanOwnedPawnIo_Uninstall -> cleaned owned PawnIO + receipt after earlier -BrokerOnly"
+
+    Write-Output "`nALL 25 TRANSACTIONAL SECURITY, REAL STAGE-2, UPGRADE-ROLLBACK, SELECTIVE-REMOVAL, & FAILURE-INJECTION TESTS PASSED."
 }
 finally {
     $leftoverJunc = Join-Path $SimRoot "17_junction_stage\tools\PawnIO"

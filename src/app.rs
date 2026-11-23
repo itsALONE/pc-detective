@@ -3511,7 +3511,13 @@ impl PcDetectiveApp {
                 ),
             ];
             let cpu_note_txt = if latest.cpu_temp_c.value.is_some() {
-                let src_label = if latest.cpu_temp_c.source.contains("PawnIO Helper") {
+                let src_label = if latest.cpu_temp_c.source.contains("Thermal Broker") {
+                    tr_logical(
+                        lang,
+                        "CPU Package via Demand-Start Thermal Broker (zero UAC, read-only)",
+                        "حرارة حزمة المعالج عبر الوسيط التلقائي عند الطلب (بدون UAC، قراءة فقط)",
+                    )
+                } else if latest.cpu_temp_c.source.contains("PawnIO Helper") {
                     tr_logical(
                         lang,
                         "CPU Package via isolated read-only helper (UI stays standard user)",
@@ -3555,6 +3561,16 @@ impl PcDetectiveApp {
                         "متوقف مؤقتاً بأمان أثناء تشغيل لعبة أو مضاد غش",
                     ),
                     NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.broker_installed
+                            && self.settings.allows_native_thermal_broker() =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Connecting automatically to Demand-Start Thermal Broker...",
+                            "جارٍ الاتصال التلقائي بالوسيط الحراري عند الطلب...",
+                        )
+                    }
+                    NativeCpuSensorState::AdminPrivilegeRequired
                         if self.native_cpu_status.helper_exe_available =>
                     {
                         tr_logical(
@@ -3577,6 +3593,18 @@ impl PcDetectiveApp {
                             "تعريف PawnIO متوقف حالياً (أثر متبقٍّ) — راجع الإعدادات",
                         )
                     }
+                    NativeCpuSensorState::DriverNotInstalled => match self.hwinfo_status.state {
+                        HwinfoProviderState::StaleOrSessionExpired => tr_logical(
+                            lang,
+                            "HWiNFO sensor paused/expired (reopen HWiNFO)",
+                            "قراءة HWiNFO متوقفة أو منتهية (أعد فتح HWiNFO)",
+                        ),
+                        _ => tr_logical(
+                            lang,
+                            "CPU temperature unavailable — optional native driver not installed",
+                            "حرارة المعالج غير متاحة — التعريف الاختياري غير مثبّت",
+                        ),
+                    },
                     NativeCpuSensorState::ModuleMissing => tr_logical(
                         lang,
                         "Signed IntelMSR.bin missing — check Settings",
@@ -4661,7 +4689,13 @@ impl PcDetectiveApp {
                 lang,
             );
             let cpu_temp_note = if latest.cpu_temp_c.value.is_some() {
-                if latest.cpu_temp_c.source.contains("PawnIO Helper") {
+                if latest.cpu_temp_c.source.contains("Thermal Broker") {
+                    tr_logical(
+                        lang,
+                        "Main UI runs as standard user (zero repeated UAC) • Verified Intel CPU Package DTS via demand-start PcdxThermalBroker (0x1A2 / 0x1B1 read-only, stops automatically on app exit or game launch).",
+                        "الواجهة الرئيسية تعمل كمستخدم قياسي (بدون UAC متكرر) • حرارة حزمة Intel الحقيقية عبر الوسيط التلقائي PcdxThermalBroker (0x1A2 / 0x1B1 للقراءة فقط، يتوقف تلقائياً عند الخروج أو بدء أي لعبة).",
+                    )
+                } else if latest.cpu_temp_c.source.contains("PawnIO Helper") {
                     tr_logical(
                         lang,
                         "Main UI runs as standard user • Verified Intel CPU Package DTS read via isolated read-only pcdx-sensor-helper (0x1A2 / 0x1B1 only, zero persistent service, zero HWiNFO64 dependency).",
@@ -4696,9 +4730,19 @@ impl PcDetectiveApp {
                     ),
                     NativeCpuSensorState::PausedForGameOrAntiCheat => tr_logical(
                         lang,
-                        "Native thermal helper is safely paused/stopped while a game or anti-cheat is active. PC DETECTIVE X never interferes with games.",
-                        "تم إيقاف مساعد الحرارة الأصلي مؤقتاً وبأمان أثناء تشغيل لعبة أو مضاد غش. لا يتدخل PC DETECTIVE X أبداً في الألعاب.",
+                        "Native thermal broker/helper is safely stopped while a game or anti-cheat is active. Note: stopping the broker pauses MSR reads cleanly, but does NOT unload PawnIO itself.",
+                        "تم إيقاف الوسيط/المساعد الحراري الأصلي بأمان أثناء تشغيل لعبة أو مضاد غش. تنبيه: إيقاف الوسيط يوقف قراءة MSR بنظافة، لكنه لا يُلغي تحميل PawnIO نفسه.",
                     ),
+                    NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.broker_installed
+                            && self.settings.allows_native_thermal_broker() =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Demand-start PcdxThermalBroker is authorized and reconnecting automatically (standard-user UI, zero repeated UAC).",
+                            "الوسيط التلقائي PcdxThermalBroker مُفوّض ويعيد الاتصال تلقائياً (الواجهة كمستخدم قياسي، بدون UAC متكرر).",
+                        )
+                    }
                     NativeCpuSensorState::AdminPrivilegeRequired
                         if self.native_cpu_status.helper_exe_available =>
                     {
@@ -4713,6 +4757,27 @@ impl PcDetectiveApp {
                         "Signed PawnIO is detected, but reading Intel DTS MSRs requires Administrator elevation (UAC). Stale or fake ACPI values are never shown.",
                         "تم اكتشاف PawnIO الموقّع، لكن قراءة سجلّات Intel DTS تتطلب صلاحيات المسؤول (UAC). لا يتم عرض قيم ACPI وهمية أبداً.",
                     ),
+                    NativeCpuSensorState::DriverNotInstalled
+                        if self.native_cpu_status.env.has_residual_stopped_driver =>
+                    {
+                        tr_logical(
+                            lang,
+                            "PawnIO driver is currently stopped with only an inert residual DriverStore entry. Reinstall official PawnIO after gaming or remove the residual package cleanly.",
+                            "تعريف PawnIO متوقف حالياً ولا يوجد سوى أثر خامل في DriverStore. أعد التثبيت بعد اللعب أو أزل الأثر المتبقي بشكل نظيف.",
+                        )
+                    }
+                    NativeCpuSensorState::DriverNotInstalled => match self.hwinfo_status.state {
+                        HwinfoProviderState::StaleOrSessionExpired => tr_logical(
+                            lang,
+                            "HWiNFO64 Shared Memory stopped updating (paused or 12-hour Free session limit reached). Re-enable Shared Memory or restart HWiNFO64; stale values are never shown.",
+                            "توقّف تحديث ذاكرة HWiNFO64 المشتركة (متوقف مؤقتاً أو انتهت مهلة 12 ساعة للنسخة المجانية). أعد تفعيل الذاكرة المشتركة أو شغّل HWiNFO64؛ لا يتم عرض قيم قديمة أبداً.",
+                        ),
+                        _ => tr_logical(
+                            lang,
+                            "CPU Package temperature is unavailable because the optional native driver (PawnIO) is not installed. Re-run Setup with 'Enable automatic native CPU temperature monitoring' checked (one-time UAC), or use HWiNFO64 Shared Memory. Fake ACPI values are never shown.",
+                            "حرارة حزمة المعالج غير متاحة لأن التعريف الاختياري (PawnIO) غير مثبّت. يمكنك إعادة تشغيل المثبّت مع تحديد «تفعيل المراقبة التلقائية لحرارة المعالج الأصلية» (UAC لمرة واحدة)، أو استخدام ذاكرة HWiNFO64 المشتركة. لا يتم عرض قيم ACPI وهمية أبداً.",
+                        ),
+                    },
                     NativeCpuSensorState::ModuleMissing => tr_logical(
                         lang,
                         "Signed PawnIO is present, but verified IntelMSR.bin was not found in tools\\PawnIO\\modules\\.",
@@ -4745,9 +4810,13 @@ impl PcDetectiveApp {
                 &cpu_eval.status_explanation,
                 Some(cpu_temp_note),
             );
+            let broker_auto_authorized = self.native_cpu_status.broker_installed
+                && self.settings.allows_native_thermal_broker();
             let can_start_helper = !self.settings.effective_safe_mode()
                 && self.settings.native_cpu_temp_enabled
                 && self.native_cpu_status.helper_exe_available
+                && !self.native_cpu_status.broker_active
+                && !broker_auto_authorized
                 && matches!(
                     self.native_cpu_status.state,
                     NativeCpuSensorState::AdminPrivilegeRequired | NativeCpuSensorState::Error
@@ -9288,7 +9357,15 @@ impl PcDetectiveApp {
                         SeverityTone::Warn,
                     ),
                     NativeCpuSensorState::AdminPrivilegeRequired => (
-                        if self.native_cpu_status.helper_exe_available {
+                        if self.native_cpu_status.broker_installed
+                            && self.settings.allows_native_thermal_broker()
+                        {
+                            tr_logical(
+                                lang,
+                                "Automatic Thermal Broker Reconnecting...",
+                                "جارٍ إعادة الاتصال بالوسيط الحراري التلقائي...",
+                            )
+                        } else if self.native_cpu_status.helper_exe_available {
                             tr_logical(
                                 lang,
                                 "Ready — Isolated Helper Available (UAC Opt-In)",
@@ -9335,9 +9412,13 @@ impl PcDetectiveApp {
                             Palette::TEXT_SECONDARY,
                         );
                     }
+                    let settings_broker_authorized = self.native_cpu_status.broker_installed
+                        && self.settings.allows_native_thermal_broker();
                     let can_start_helper = !safe_mode
                         && self.settings.native_cpu_temp_enabled
                         && self.native_cpu_status.helper_exe_available
+                        && !self.native_cpu_status.broker_active
+                        && !settings_broker_authorized
                         && matches!(
                             self.native_cpu_status.state,
                             NativeCpuSensorState::AdminPrivilegeRequired
@@ -9418,8 +9499,8 @@ impl PcDetectiveApp {
                     ),
                     NativeCpuSensorState::PausedForGameOrAntiCheat => tr_logical(
                         lang,
-                        "Native thermal helper was stopped safely because an active game or anti-cheat was detected. PC DETECTIVE X never interferes with games.",
-                        "تم إيقاف مساعد الحرارة الأصلي بأمان لوجود لعبة أو مضاد غش نشط حالياً. لا يتدخل PC DETECTIVE X أبداً في الألعاب.",
+                        "Native thermal broker/helper stopped safely because an active game or anti-cheat was detected. Note: stopping or disabling the broker pauses MSR reads cleanly, but does NOT unload PawnIO itself.",
+                        "تم إيقاف الوسيط/المساعد الحراري الأصلي بأمان لوجود لعبة أو مضاد غش نشط حالياً. تنبيه: إيقاف أو تعطيل الوسيط يوقف قراءة MSR بنظافة، لكنه لا يُلغي تحميل PawnIO نفسه.",
                     ),
                     NativeCpuSensorState::AdminPrivilegeRequired
                         if self.native_cpu_status.detail.contains("declined") =>
@@ -9455,6 +9536,16 @@ impl PcDetectiveApp {
                             lang,
                             "Isolated helper stopped automatically because an active game or anti-cheat was detected.",
                             "توقف المساعد المعزول تلقائياً بسبب اكتشاف لعبة أو مضاد غش نشط.",
+                        )
+                    }
+                    NativeCpuSensorState::AdminPrivilegeRequired
+                        if self.native_cpu_status.broker_installed
+                            && self.settings.allows_native_thermal_broker() =>
+                    {
+                        tr_logical(
+                            lang,
+                            "Demand-start PcdxThermalBroker is authorized and reconnecting automatically with zero UAC prompts. Use Recheck Native Sensor if needed.",
+                            "الوسيط التلقائي PcdxThermalBroker مُفوّض ويعيد الاتصال تلقائياً بدون نوافذ UAC. يمكنك الضغط على «إعادة فحص المستشعر الأصلي» عند الحاجة.",
                         )
                     }
                     NativeCpuSensorState::AdminPrivilegeRequired
@@ -9527,6 +9618,17 @@ impl PcDetectiveApp {
                             "Automatic Demand-Start Thermal Broker (zero repeated UAC; stops when app exits or game starts)",
                             "الوسيط الحراري التلقائي عند الطلب (بدون UAC متكرر؛ يتوقف عند إغلاق التطبيق أو بدء أي لعبة)",
                         ),
+                    );
+                    ui.add_space(2.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Anti-cheat note: Stopping or disabling PcdxThermalBroker pauses MSR reads immediately, but does NOT unload PawnIO or guarantee anti-cheat compatibility while PawnIO remains installed.",
+                            "تنبيه مضادات الغش: إيقاف أو تعطيل PcdxThermalBroker يوقف قراءة MSR فوراً، لكنه لا يُلغي تحميل PawnIO ولا يضمن التوافق مع جميع مضادات الغش طالما بقي PawnIO مثبّتاً.",
+                        ),
+                        Palette::TEXT_MUTED,
                     );
                 }
             });

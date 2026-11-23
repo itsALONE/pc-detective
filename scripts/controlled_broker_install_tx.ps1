@@ -24,7 +24,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_STAGE",
+    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_617_EXP_RC2_STAGE",
     [string]$ScriptsDir = "",
     [string]$AuditLogDir = "",
     [string]$ReceiptPath = "",
@@ -47,6 +47,7 @@ param(
     )]
     [string]$InjectFailureAt = "None",
     [switch]$SimulatedPreExistingPawnIO,
+    [switch]$SimulatedPreExistingBroker,
     [switch]$SimulatedExistingOwnedReceipt
 )
 
@@ -54,10 +55,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.ServiceProcess
 
-if ((-not $SimulateOnly) -and (($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO -or $SimulatedExistingOwnedReceipt)) {
+if ((-not $SimulateOnly) -and (($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO -or $SimulatedPreExistingBroker -or $SimulatedExistingOwnedReceipt)) {
     throw "SECURITY ABORT: Failure-injection parameters require -SimulateOnly."
 }
-if ($PreflightStage2Only -and ($SimulateOnly -or ($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO -or $SimulatedExistingOwnedReceipt)) {
+if ($PreflightStage2Only -and ($SimulateOnly -or ($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO -or $SimulatedPreExistingBroker -or $SimulatedExistingOwnedReceipt)) {
     throw "SECURITY ABORT: -PreflightStage2Only cannot be combined with simulation flags."
 }
 if (-not [string]::IsNullOrWhiteSpace($TxNonce) -and ($TxNonce -notmatch '^[A-Za-z0-9_-]{8,64}$')) {
@@ -81,7 +82,7 @@ if ([string]::IsNullOrWhiteSpace($StageDir)) {
 
 $ExpectedThumb                 = "F380DCC9F706E2756A5047B832FFE719E1BC35F5"
 $ExpectedSetupSha256           = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
-$ExpectedBrokerSha256          = "A87981F7B059CCD338C8A949AA1BA4FA46424A8051CCAA9C556C1708EBC19FC8"
+$ExpectedBrokerSha256          = "381B8F63E710A5E935B20F94D9DD6230D74701A93DE078ACBDB9ACD18B82C398"
 $ExpectedMsrSha256             = "30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12"
 $ExpectedDllSha256             = "D71F62627D66983BB9F5B1C269F27BCD8C1B8A46E794377A6330F84C198F4443"
 $ExpectedSysSha256             = "FCA6E7D58B0CF38DBB913A2B9E532F48629145D395F454B16A9F58E97B8D3940"
@@ -256,6 +257,9 @@ $PreExistingPawnIO = $false
 $PreExistingBroker = $false
 $PawnIoInstalledByPcdx = $false
 $PawnIoPreExisting = $false
+$BackupBrokerExe = ""
+$BackupIntelMsr = ""
+$BackupBrokerHash = ""
 
 $Tx = [ordered]@{
     PawnIoInstalledByThisRun = $false
@@ -265,11 +269,12 @@ $Tx = [ordered]@{
 }
 
 $SimState = [ordered]@{
-    PawnIoPresent       = [bool]$SimulatedPreExistingPawnIO
-    PawnIoRunning       = [bool]$SimulatedPreExistingPawnIO
-    PawnIoPendingReboot = $false
-    BrokerPresent       = $false
-    VaultDeleted        = $false
+    PawnIoPresent         = [bool]$SimulatedPreExistingPawnIO
+    PawnIoRunning         = [bool]$SimulatedPreExistingPawnIO
+    PawnIoPendingReboot   = $false
+    BrokerPresent         = [bool]$SimulatedPreExistingBroker
+    UpgradeBrokerRestored = $false
+    VaultDeleted          = $false
 }
 
 try {
@@ -305,7 +310,7 @@ try {
     # === Stage 1: Pre-transaction snapshot ===
     if ($SimulateOnly) {
         $PreExistingPawnIO = [bool]$SimulatedPreExistingPawnIO
-        $PreExistingBroker = $false
+        $PreExistingBroker = [bool]$SimulatedPreExistingBroker
     } else {
         $PreExistingPawnIO = Test-AnyPawnIoPresence
         $PreExistingBroker = ($null -ne (Get-Service -Name "PcdxThermalBroker" -ErrorAction SilentlyContinue)) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\PcdxThermalBroker")
@@ -516,6 +521,29 @@ try {
     # === Stage 5: Register Demand-Start PcdxThermalBroker strictly from locked vault ===
     Write-Audit "=== STAGE 5: DEMAND-START PcdxThermalBroker INSTALLATION ==="
     Assert-FastNoGamesOrAntiCheat "Stage5"
+    if ($PreExistingBroker) {
+        if ($SimulateOnly) {
+            $BackupBrokerHash = "SIMULATED_PREV_BROKER_HASH"
+            Write-Audit "Upgrade snapshot backed up simulated pre-upgrade PcdxThermalBroker."
+        } else {
+            $curBrokerDir = Join-Path $env:ProgramFiles "PC Detective X Thermal Broker"
+            $curBrokerExe = Join-Path $curBrokerDir "pcdx-thermal-broker.exe"
+            $curIntelMsr  = Join-Path $curBrokerDir "tools\PawnIO\modules\IntelMSR.bin"
+            if ((Test-Path -LiteralPath $curBrokerExe -PathType Leaf) -and (Test-Path -LiteralPath $curIntelMsr -PathType Leaf)) {
+                Assert-NoReparsePoint $curBrokerExe
+                Assert-NoReparsePoint $curIntelMsr
+                $bakDir = Join-Path $VaultDir "backup_broker"
+                New-Item -ItemType Directory -Path $bakDir -Force | Out-Null
+                $BackupBrokerExe = Join-Path $bakDir "pcdx-thermal-broker.exe"
+                $BackupIntelMsr  = Join-Path $bakDir "IntelMSR.bin"
+                Copy-Item -LiteralPath $curBrokerExe -Destination $BackupBrokerExe -Force
+                Copy-Item -LiteralPath $curIntelMsr  -Destination $BackupIntelMsr  -Force
+                Set-ProtectedAclTree -RootDir $bakDir -GrantSids $vaultGrantSids
+                $BackupBrokerHash = (Get-FileHash -LiteralPath $BackupBrokerExe -Algorithm SHA256).Hash
+                Write-Audit "Backed up pre-upgrade PcdxThermalBroker ($BackupBrokerHash) into locked vault."
+            }
+        }
+    }
     if ($SimulateOnly) {
         $Tx.BrokerInstalledByThisRun = $true
         $SimState.BrokerPresent = $true
@@ -634,6 +662,25 @@ catch {
                 Write-Audit "Rollback: Removed PcdxThermalBroker installed by this run."
             } catch {
                 Write-Audit "WARNING during PcdxThermalBroker rollback: $_"
+            }
+        } elseif ($Tx.BrokerInstalledByThisRun -and $PreExistingBroker -and (-not [string]::IsNullOrWhiteSpace($BackupBrokerHash))) {
+            try {
+                if ($SimulateOnly) {
+                    $SimState.BrokerPresent = $true
+                    $SimState.UpgradeBrokerRestored = $true
+                } elseif ((Test-Path -LiteralPath $vManagePs1 -PathType Leaf) -and (Test-Path -LiteralPath $BackupBrokerExe -PathType Leaf)) {
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vManagePs1 -Install `
+                        -BrokerExeSource $BackupBrokerExe `
+                        -IntelMsrSource $BackupIntelMsr `
+                        -ExpectedBrokerSha256 $BackupBrokerHash | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "manage_thermal_broker_service.ps1 upgrade restore exited $LASTEXITCODE"
+                    }
+                }
+                $Tx.RollbackActions.Add("Restored pre-upgrade PcdxThermalBroker") | Out-Null
+                Write-Audit "ROLLBACK_UPGRADE_RESTORED: Restored pre-upgrade PcdxThermalBroker cleanly."
+            } catch {
+                Write-Audit "WARNING during pre-upgrade PcdxThermalBroker restore: $_"
             }
         }
 

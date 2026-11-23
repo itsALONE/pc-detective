@@ -26,8 +26,9 @@
 3. HONEST ANTI-CHEAT COMPATIBILITY DISCLOSURE
    - Native CPU Package temperature without HWiNFO64 is NOT driver-free: it relies
      on the third-party PawnIO v2.2.0 kernel driver.
-   - IMPORTANT: Stopping PcdxThermalBroker automatically on app exit or game launch
-     does NOT guarantee anti-cheat compatibility while PawnIO remains installed.
+   - IMPORTANT: Stopping or disabling PcdxThermalBroker automatically on app exit,
+     Settings toggle, or game launch pauses MSR reads, but does NOT unload PawnIO
+     and does NOT guarantee anti-cheat compatibility while PawnIO remains installed.
    - Strict kernel anti-cheat systems (such as Riot Vanguard, FACEIT Anti-Cheat,
      or future EAC/BattlEye/Ricochet policy updates) may still detect or object
      to an installed third-party kernel driver even while PcdxThermalBroker is stopped.

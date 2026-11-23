@@ -82,6 +82,12 @@ fn parse_args() -> HelperArgs {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
     let args = parse_args();
     let caps = detect_cpu_thermal_capabilities();
     let env = detect_pawnio_environment();

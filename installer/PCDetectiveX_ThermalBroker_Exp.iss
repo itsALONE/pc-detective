@@ -21,13 +21,26 @@
 #ifndef ExpectedBrokerExeSha256
   #error ExpectedBrokerExeSha256 must be supplied by package_exp_broker_installer.ps1
 #endif
+#ifndef ExpectedManageScriptSha256
+  #error ExpectedManageScriptSha256 must be supplied by package_exp_broker_installer.ps1
+#endif
+#ifndef ExpectedRollbackScriptSha256
+  #error ExpectedRollbackScriptSha256 must be supplied by package_exp_broker_installer.ps1
+#endif
+#ifndef ExpectedIntelMsrSha256
+  #error ExpectedIntelMsrSha256 must be supplied by package_exp_broker_installer.ps1
+#endif
 
 #define MyAppName "PC DETECTIVE X"
-#define MyAppVersion "6.17.0-exp-broker"
+#ifndef MyAppVersion
+  #define MyAppVersion "6.17.0-exp-rc2"
+#endif
 #define MyAppPublisher "PC Detective X Systems Engineering"
 #define MyAppExeName "pc-detective-x.exe"
 #define MyHelperExeName "pcdx-sensor-helper.exe"
-#define StageDir "..\dist\PCDetectiveX_ThermalBroker_EXP_STAGE"
+#ifndef StageDir
+  #define StageDir "..\dist\PCDetectiveX_617_EXP_RC2_STAGE"
+#endif
 #define ExpectedPawnIoSetupSha256 "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
 
 [Setup]
@@ -40,6 +53,7 @@ DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=
+MinVersion=10.0
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
@@ -57,11 +71,11 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
-VersionInfoVersion=6.17.0.1
+VersionInfoVersion=6.17.0.2
 VersionInfoCompany={#MyAppPublisher}
-VersionInfoDescription=PC DETECTIVE X v6.17.0 Experimental Thermal Broker One-Click Setup
+VersionInfoDescription=PC DETECTIVE X v6.17 Experimental Thermal Broker One-Click Setup
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=6.17.0.1
+VersionInfoProductVersion=6.17.0.2
 VersionInfoProductTextVersion={#MyAppVersion}
 
 [Languages]
@@ -77,7 +91,7 @@ english.EnableBrokerTask=Enable automatic native CPU temperature monitoring (Opt
 english.LaunchAppDesc=Launch PC DETECTIVE X (Standard User)
 english.AppRunningRetryPrompt=PC DETECTIVE X is currently running from this folder and may have an active recording or unsaved analysis session.%n%nThis installer will NOT forcibly close the application. Please save your work and close PC DETECTIVE X normally (including from the system tray), then click Retry — or click Cancel to abort safely.
 english.AppRunningAbortMsg=Setup cancelled safely because PC DETECTIVE X is still running. Save your work and exit the application before upgrading or uninstalling.
-english.BrokerConfirmBody=EXPLICIT CONSENT & ANTI-CHEAT DISCLOSURE:%n%nYou checked "Enable automatic native CPU temperature monitoring".%n%n• This is NOT driver-free: Windows will prompt once (UAC) to install the third-party Microsoft-WHQL-signed PawnIO v2.2.0 kernel driver and register PcdxThermalBroker (DemandStart, SeChangeNotifyPrivilege only, read-only MSR access).%n• First launch will be configured automatically (no Settings visit or repeated UAC needed), and the broker stops automatically when the app exits or a game starts.%n• HONEST DISCLOSURE: Stopping PcdxThermalBroker does NOT guarantee anti-cheat compatibility while PawnIO remains installed (strict kernel anti-cheats such as Riot Vanguard, FACEIT AC, or future EAC/BattlEye policies may still inspect or object to PawnIO).%n• Make sure all games and anti-cheat software are closed.%n%nProceed with one-time UAC installation? (Click No to install PC DETECTIVE X without any kernel driver.)
+english.BrokerConfirmBody=EXPLICIT CONSENT & ANTI-CHEAT DISCLOSURE:%n%nYou checked "Enable automatic native CPU temperature monitoring".%n%n• This is NOT driver-free: Windows will prompt once (UAC) to install the third-party Microsoft-WHQL-signed PawnIO v2.2.0 kernel driver and register PcdxThermalBroker (DemandStart, SeChangeNotifyPrivilege only, read-only MSR access).%n• First launch will be configured automatically (no Settings visit or repeated UAC needed), and the broker stops automatically when the app exits or a game starts.%n• HONEST DISCLOSURE: Stopping or disabling PcdxThermalBroker pauses MSR reads, but does NOT unload PawnIO itself and does NOT guarantee anti-cheat compatibility while PawnIO remains installed (strict kernel anti-cheats such as Riot Vanguard, FACEIT AC, or future EAC/BattlEye policies may still inspect or object to PawnIO).%n• Make sure all games and anti-cheat software are closed.%n%nProceed with one-time UAC installation? (Click No to install PC DETECTIVE X without any kernel driver.)
 english.BrokerHashMismatch=SECURITY ABORT: SHA-256 verification failed on one of the bundled broker/PawnIO files. Broker & driver setup was skipped safely; PC DETECTIVE X main app remains installed with zero drivers.
 english.BrokerGameActiveAbort=SAFE PAUSE: An active game or anti-cheat process was detected. Optional thermal broker & PawnIO installation was skipped safely. Close all games and anti-cheat software first if you choose to enable it later.
 english.BrokerUacCancelled=Optional thermal broker setup was cancelled at the UAC prompt. PC DETECTIVE X remains installed in standard-user mode with zero drivers installed and auto-broker disabled.
@@ -87,7 +101,9 @@ english.BrokerAutoConfigWarn=Thermal broker and PawnIO installed cleanly, but au
 english.UninstallBrokerOnlyPrompt=PcdxThermalBroker Demand-Start service is installed by PC DETECTIVE X.%n%nDo you want to cleanly stop and remove PcdxThermalBroker (requires one-time UAC)?%n(A pre-existing or external PawnIO installation was detected and will be PROTECTED and preserved untouched. Your telemetry data in %%LOCALAPPDATA%%\PCDetectiveX is also preserved.)
 english.UninstallBrokerQuestion=PcdxThermalBroker Demand-Start service is installed on this PC.%n%nDo you want to remove PcdxThermalBroker cleanly via one-time UAC?%n(Your telemetry data in %%LOCALAPPDATA%%\PCDetectiveX will still be preserved.)
 english.UninstallPawnIoTooQuestion=PawnIO v2.2.0 was installed by PC DETECTIVE X.%n%nDo you ALSO want to completely remove PawnIO (service + DriverStore package) along with PcdxThermalBroker?%nClick YES to remove BOTH PcdxThermalBroker and PawnIO, or NO to remove PcdxThermalBroker only and keep PawnIO.
+english.UninstallOwnedPawnIoOnlyPrompt=PawnIO v2.2.0 was previously installed by PC DETECTIVE X (PcdxThermalBroker service was already removed).%n%nDo you want to completely remove that PC DETECTIVE X-installed PawnIO driver (service + DriverStore package) via one-time UAC?%n(Your telemetry data in %%LOCALAPPDATA%%\PCDetectiveX will still be preserved.)
 english.UninstallPreExistingProtected=Notice: A pre-existing PawnIO installation not created by PC DETECTIVE X is present and will remain PROTECTED untouched. Only PcdxThermalBroker will be removed.
+english.UninstallHashMismatch=SECURITY ABORT: SHA-256 verification failed on the bundled uninstall script or PawnIO fallback binary. Elevated driver/service removal was skipped safely; only PC DETECTIVE X application files will be removed.
 english.UninstallGameActiveAbort=SAFE PAUSE: An active game or anti-cheat process is currently running. Broker/PawnIO removal was skipped safely; PC DETECTIVE X application files will still be uninstalled.
 english.UninstallRebootRequired=REBOOT REQUIRED (3010): PcdxThermalBroker was removed cleanly, and Windows requires a restart to finalize PawnIO driver removal.
 english.UninstallBrokerFailed=Selective broker/PawnIO removal did not complete cleanly. Check C:\ProgramData\PCDetectiveX_Audit for details.
@@ -100,7 +116,7 @@ arabic.EnableBrokerTask=تفعيل المراقبة التلقائية لحرا�
 arabic.LaunchAppDesc=تشغيل PC DETECTIVE X (مستخدم قياسي)
 arabic.AppRunningRetryPrompt=تطبيق PC DETECTIVE X يعمل حالياً من هذا المجلد وقد يحتوي على جلسة تسجيل نشطة أو عمل غير محفوظ.%n%nلن يقوم هذا المثبّت بإغلاق التطبيق قسراً. يرجى حفظ عملك وإغلاق PC DETECTIVE X بشكل طبيعي (بما في ذلك من أيقونة شريط المهام)، ثم الضغط على «إعادة المحاولة» — أو «إلغاء» للتوقف بأمان.
 arabic.AppRunningAbortMsg=تم إلغاء العملية بأمان لأن PC DETECTIVE X لا يزال يعمل. يرجى حفظ عملك وإغلاق التطبيق قبل الترقية أو الإزالة.
-arabic.BrokerConfirmBody=موافقة صريحة وإفصاح حول مضادات الغش:%n%nلقد اخترت «تفعيل المراقبة التلقائية لحرارة المعالج الأصلية».%n%n• هذه الميزة ليست خالية من تعريفات النواة: سيطلب ويندوز موافقة UAC لمرة واحدة لتثبيت تعريف الطرف الثالث الموقّع PawnIO v2.2.0 وتسجيل خدمة PcdxThermalBroker (عند الطلب فقط، صلاحية SeChangeNotifyPrivilege فقط، قراءة MSR للقراءة فقط).%n• ستتم تهيئة التطبيق تلقائياً منذ التشغيل الأول (بدون زيارة الإعدادات وبدون UAC متكرر)، ويتوقف الوسيط تلقائياً عند إغلاق التطبيق أو بدء أي لعبة.%n• إفصاح صريح: إيقاف PcdxThermalBroker لا يضمن التوافق مع جميع أنظمة مضادات الغش طالما بقي تعريف PawnIO مثبّتاً في النظام (مثل Riot Vanguard أو FACEIT AC أو تحديثات EAC/BattlEye).%n• تأكد من إغلاق جميع الألعاب ومضادات الغش أولاً.%n%nهل تريد المتابعة بالتثبيت عبر UAC لمرة واحدة؟ (اختر «لا» لتثبيت التطبيق بدون أي تعريف نواة.)
+arabic.BrokerConfirmBody=موافقة صريحة وإفصاح حول مضادات الغش:%n%nلقد اخترت «تفعيل المراقبة التلقائية لحرارة المعالج الأصلية».%n%n• هذه الميزة ليست خالية من تعريفات النواة: سيطلب ويندوز موافقة UAC لمرة واحدة لتثبيت تعريف الطرف الثالث الموقّع PawnIO v2.2.0 وتسجيل خدمة PcdxThermalBroker (عند الطلب فقط، صلاحية SeChangeNotifyPrivilege فقط، قراءة MSR للقراءة فقط).%n• ستتم تهيئة التطبيق تلقائياً منذ التشغيل الأول (بدون زيارة الإعدادات وبدون UAC متكرر)، ويتوقف الوسيط تلقائياً عند إغلاق التطبيق أو بدء أي لعبة.%n• إفصاح صريح: إيقاف أو تعطيل PcdxThermalBroker يوقف قراءة MSR فقط، ولا يُلغي تحميل PawnIO نفسه، ولا يضمن التوافق مع جميع أنظمة مضادات الغش طالما بقي PawnIO مثبّتاً في النظام (مثل Riot Vanguard أو FACEIT AC أو تحديثات EAC/BattlEye).%n• تأكد من إغلاق جميع الألعاب ومضادات الغش أولاً.%n%nهل تريد المتابعة بالتثبيت عبر UAC لمرة واحدة؟ (اختر «لا» لتثبيت التطبيق بدون أي تعريف نواة.)
 arabic.BrokerHashMismatch=إيقاف أمني: فشل التحقق من تجزئة SHA-256 لأحد ملفات الوسيط أو PawnIO. تم تخطي التثبيت المميّز بأمان وبقي التطبيق الرئيسي مثبّتاً بدون تعريفات نواة.
 arabic.BrokerGameActiveAbort=توقف آمن: تم اكتشاف لعبة أو مضاد غش نشط حالياً. تم تخطي تثبيت الوسيط وتعريف PawnIO بأمان لعدم التدخل في لعبتك.
 arabic.BrokerUacCancelled=تم إلغاء تثبيت الوسيط الحراري عند نافذة UAC. يبقى تطبيق PC DETECTIVE X مثبّتاً بوضع المستخدم القياسي بدون تعريفات نواة ومع تعطيل الوسيط التلقائي.
@@ -110,7 +126,9 @@ arabic.BrokerAutoConfigWarn=تم تثبيت الوسيط وPawnIO بنجاح، �
 arabic.UninstallBrokerOnlyPrompt=خدمة PcdxThermalBroker مثبّتة بواسطة PC DETECTIVE X.%n%nهل تريد إيقاف وإزالة PcdxThermalBroker بشكل نظيف عبر UAC لمرة واحدة؟%n(تم رصد تثبيت PawnIO سابق أو خارجي وستتم حمايته وإبقاؤه دون مساس، كما تبقى بياناتك في %%LOCALAPPDATA%%\PCDetectiveX محفوظة.)
 arabic.UninstallBrokerQuestion=خدمة PcdxThermalBroker عند الطلب مثبّتة على هذا الجهاز.%n%nهل تريد إزالة PcdxThermalBroker بشكل نظيف عبر نافذة UAC لمرة واحدة؟%n(ستبقى بيانات القياس في %%LOCALAPPDATA%%\PCDetectiveX محفوظة بأمان.)
 arabic.UninstallPawnIoTooQuestion=تم تثبيت PawnIO v2.2.0 بواسطة PC DETECTIVE X.%n%nهل تريد أيضاً إزالة PawnIO بالكامل (الخدمة وحزمة DriverStore) مع PcdxThermalBroker؟%nاختر «نعم» لإزالة الاثنين معاً، أو «لا» لإزالة PcdxThermalBroker فقط والإبقاء على PawnIO.
+arabic.UninstallOwnedPawnIoOnlyPrompt=تعريف PawnIO v2.2.0 مثبّت مسبقاً بواسطة PC DETECTIVE X (وخدمة PcdxThermalBroker غير مثبّتة حالياً).%n%nهل تريد إزالة تعريف PawnIO المثبّت بواسطة PC DETECTIVE X بالكامل (الخدمة وحزمة DriverStore) عبر UAC لمرة واحدة؟%n(ستبقى بيانات القياس في %%LOCALAPPDATA%%\PCDetectiveX محفوظة بأمان.)
 arabic.UninstallPreExistingProtected=تنبيه: يوجد تثبيت PawnIO سابق لم ينشئه PC DETECTIVE X، ولن يتم حذفه؛ ستُزال خدمة PcdxThermalBroker فقط.
+arabic.UninstallHashMismatch=إيقاف أمني: فشل التحقق من تجزئة SHA-256 لأحد ملفات الإزالة المرفقة. تم تخطي الإزالة المميّزة بأمان وستُزال ملفات التطبيق الرئيسية فقط.
 arabic.UninstallGameActiveAbort=توقف آمن: توجد لعبة أو مضاد غش نشط حالياً. تم تخطي إزالة الوسيط/PawnIO بأمان مع الاستمرار في إزالة ملفات التطبيق.
 arabic.UninstallRebootRequired=مطلوب إعادة التشغيل (3010): أُزيل الوسيط PcdxThermalBroker بنجاح، ويطلب ويندوز إعادة التشغيل لإكمال إزالة تعريف PawnIO.
 arabic.UninstallBrokerFailed=لم تكتمل الإزالة الانتقائية للوسيط/PawnIO بنجاح. راجع C:\ProgramData\PCDetectiveX_Audit للتفاصيل.
@@ -283,8 +301,9 @@ end;
 
 function JsonValueStartsWith(const Json, Key, ExpectedToken: string): Boolean;
 var
-  KeyPos, ColonPos, I, Len: Integer;
+  KeyPos, ColonPos, I, Len, TokLen: Integer;
   Needle, Tail: string;
+  NextCh: Char;
 begin
   Result := False;
   Needle := '"' + Key + '"';
@@ -300,9 +319,18 @@ begin
   I := 1;
   while (I <= Len) and ((Tail[I] = ' ') or (Tail[I] = #9) or (Tail[I] = #13) or (Tail[I] = #10)) do
     I := I + 1;
-  if I > Len then
+  TokLen := Length(ExpectedToken);
+  if (I + TokLen - 1) > Len then
     Exit;
-  Result := Lowercase(Copy(Tail, I, Length(ExpectedToken))) = Lowercase(ExpectedToken);
+  if Lowercase(Copy(Tail, I, TokLen)) <> Lowercase(ExpectedToken) then
+    Exit;
+  if (I + TokLen) <= Len then
+  begin
+    NextCh := Tail[I + TokLen];
+    if not ((NextCh = ',') or (NextCh = '}') or (NextCh = ' ') or (NextCh = #9) or (NextCh = #13) or (NextCh = #10)) then
+      Exit;
+  end;
+  Result := True;
 end;
 
 function GenerateTxNonce(const Prefix: string): string;
@@ -355,7 +383,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  AppDir, ScriptsDir, TxScript, PawnSetup, BrokerExe: string;
+  AppDir, ScriptsDir, TxScript, ManagePs1, RollPs1, PawnSetup, BrokerExe, IntelMsr: string;
   TxNonce, StatusPath, PsParams: string;
   StatusAnsi: AnsiString;
   StatusOk: Boolean;
@@ -367,13 +395,20 @@ begin
   AppDir := ExpandConstant('{app}');
   ScriptsDir := AddBackslash(AppDir) + 'scripts';
   TxScript := AddBackslash(ScriptsDir) + 'controlled_broker_install_tx.ps1';
+  ManagePs1 := AddBackslash(ScriptsDir) + 'manage_thermal_broker_service.ps1';
+  RollPs1 := AddBackslash(ScriptsDir) + 'uninstall_pawnio_rollback.ps1';
   PawnSetup := AddBackslash(AppDir) + 'tools\PawnIO\PawnIO_setup.exe';
+  IntelMsr := AddBackslash(AppDir) + 'tools\PawnIO\modules\IntelMSR.bin';
   BrokerExe := AddBackslash(AppDir) + 'pcdx-thermal-broker.exe';
 
-  if (not FileExists(TxScript)) or (not FileExists(PawnSetup)) or (not FileExists(BrokerExe)) or
+  if (not FileExists(TxScript)) or (not FileExists(ManagePs1)) or (not FileExists(RollPs1)) or
+     (not FileExists(PawnSetup)) or (not FileExists(BrokerExe)) or (not FileExists(IntelMsr)) or
      (Uppercase(GetSHA256OfFile(TxScript)) <> '{#ExpectedInstallTxSha256}') or
+     (Uppercase(GetSHA256OfFile(ManagePs1)) <> '{#ExpectedManageScriptSha256}') or
+     (Uppercase(GetSHA256OfFile(RollPs1)) <> '{#ExpectedRollbackScriptSha256}') or
      (Uppercase(GetSHA256OfFile(PawnSetup)) <> '{#ExpectedPawnIoSetupSha256}') or
-     (Uppercase(GetSHA256OfFile(BrokerExe)) <> '{#ExpectedBrokerExeSha256}') then
+     (Uppercase(GetSHA256OfFile(BrokerExe)) <> '{#ExpectedBrokerExeSha256}') or
+     (Uppercase(GetSHA256OfFile(IntelMsr)) <> '{#ExpectedIntelMsrSha256}') then
   begin
     if not WizardSilent then
       MsgBox(ExpandConstant('{cm:BrokerHashMismatch}'), mbCriticalError, MB_OK);
@@ -446,7 +481,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   BrokerInstalled, PawnIoInstalled, PawnIoOwnedByPcdx, RemoveBoth, StatusOk: Boolean;
-  AppDir, ScriptsDir, UninstTx, ReceiptPath: string;
+  AppDir, ScriptsDir, UninstTx, ManagePs1, RollPs1, PawnSetup, ReceiptPath: string;
   TxNonce, StatusPath, PsParams, PromptMsg: string;
   ReceiptAnsi, StatusAnsi: AnsiString;
   ErrCode, CfgExit: Integer;
@@ -457,16 +492,6 @@ begin
   BrokerInstalled :=
     FileExists(ExpandConstant('{commonpf64}\PC Detective X Thermal Broker\pcdx-thermal-broker.exe')) or
     RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\PcdxThermalBroker');
-  if not BrokerInstalled then
-    Exit;
-
-  AppDir := ExpandConstant('{app}');
-  ScriptsDir := AddBackslash(AppDir) + 'scripts';
-  UninstTx := AddBackslash(ScriptsDir) + 'controlled_broker_uninstall_tx.ps1';
-  if (not FileExists(UninstTx)) or
-     (Uppercase(GetSHA256OfFile(UninstTx)) <> '{#ExpectedUninstallTxSha256}') then
-    Exit;
-
   PawnIoInstalled :=
     FileExists(ExpandConstant('{commonpf64}\PawnIO\PawnIOLib.dll')) or
     RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\PawnIO');
@@ -480,27 +505,63 @@ begin
       PawnIoOwnedByPcdx := True;
   end;
 
-  if PawnIoInstalled and (not PawnIoOwnedByPcdx) then
-    PromptMsg := ExpandConstant('{cm:UninstallBrokerOnlyPrompt}')
-  else
-    PromptMsg := ExpandConstant('{cm:UninstallBrokerQuestion}');
-
-  if MsgBox(PromptMsg, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+  if (not BrokerInstalled) and (not (PawnIoInstalled and PawnIoOwnedByPcdx)) then
     Exit;
 
-  if IsAnyGameOrAntiCheatRunning then
+  AppDir := ExpandConstant('{app}');
+  ScriptsDir := AddBackslash(AppDir) + 'scripts';
+  UninstTx := AddBackslash(ScriptsDir) + 'controlled_broker_uninstall_tx.ps1';
+  ManagePs1 := AddBackslash(ScriptsDir) + 'manage_thermal_broker_service.ps1';
+  RollPs1 := AddBackslash(ScriptsDir) + 'uninstall_pawnio_rollback.ps1';
+  PawnSetup := AddBackslash(AppDir) + 'tools\PawnIO\PawnIO_setup.exe';
+  if (not FileExists(UninstTx)) or (not FileExists(ManagePs1)) or
+     (not FileExists(RollPs1)) or (not FileExists(PawnSetup)) or
+     (Uppercase(GetSHA256OfFile(UninstTx)) <> '{#ExpectedUninstallTxSha256}') or
+     (Uppercase(GetSHA256OfFile(ManagePs1)) <> '{#ExpectedManageScriptSha256}') or
+     (Uppercase(GetSHA256OfFile(RollPs1)) <> '{#ExpectedRollbackScriptSha256}') or
+     (Uppercase(GetSHA256OfFile(PawnSetup)) <> '{#ExpectedPawnIoSetupSha256}') then
   begin
-    MsgBox(ExpandConstant('{cm:UninstallGameActiveAbort}'), mbInformation, MB_OK);
+    MsgBox(ExpandConstant('{cm:UninstallHashMismatch}'), mbCriticalError, MB_OK);
     Exit;
   end;
 
   RemoveBoth := False;
-  if PawnIoInstalled then
+  if BrokerInstalled then
   begin
-    if PawnIoOwnedByPcdx then
-      RemoveBoth := (MsgBox(ExpandConstant('{cm:UninstallPawnIoTooQuestion}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES)
+    if PawnIoInstalled and (not PawnIoOwnedByPcdx) then
+      PromptMsg := ExpandConstant('{cm:UninstallBrokerOnlyPrompt}')
     else
-      MsgBox(ExpandConstant('{cm:UninstallPreExistingProtected}'), mbInformation, MB_OK);
+      PromptMsg := ExpandConstant('{cm:UninstallBrokerQuestion}');
+
+    if MsgBox(PromptMsg, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+      Exit;
+
+    if IsAnyGameOrAntiCheatRunning then
+    begin
+      MsgBox(ExpandConstant('{cm:UninstallGameActiveAbort}'), mbInformation, MB_OK);
+      Exit;
+    end;
+
+    if PawnIoInstalled then
+    begin
+      if PawnIoOwnedByPcdx then
+        RemoveBoth := (MsgBox(ExpandConstant('{cm:UninstallPawnIoTooQuestion}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES)
+      else
+        MsgBox(ExpandConstant('{cm:UninstallPreExistingProtected}'), mbInformation, MB_OK);
+    end;
+  end
+  else
+  begin
+    if MsgBox(ExpandConstant('{cm:UninstallOwnedPawnIoOnlyPrompt}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+      Exit;
+
+    if IsAnyGameOrAntiCheatRunning then
+    begin
+      MsgBox(ExpandConstant('{cm:UninstallGameActiveAbort}'), mbInformation, MB_OK);
+      Exit;
+    end;
+
+    RemoveBoth := True;
   end;
 
   TxNonce := GenerateTxNonce('uninst');

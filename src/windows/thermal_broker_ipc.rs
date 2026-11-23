@@ -30,7 +30,9 @@
 //!   when the last client sends `ReleaseClient`, when all clients exit/crash, after `15s` idle, or
 //!   immediately upon detecting any active game or anti-cheat process/kernel driver.
 
-use crate::windows::native_cpu_sensor::{IntelDtsSample, MSR_IA32_PACKAGE_THERM_STATUS};
+use crate::windows::native_cpu_sensor::{
+    IntelDtsSample, ALLOWED_READONLY_THERMAL_MSRS, MSR_IA32_PACKAGE_THERM_STATUS,
+};
 use crate::windows::native_helper_ipc::{
     fill_secure_random, HelperStatusCode, HelperThermalSnapshot,
 };
@@ -273,6 +275,12 @@ impl BrokerResponse {
         }
         let temp_c = self.temp_milli_c as f32 / 1000.0;
         if !(5.0..=125.0).contains(&temp_c) {
+            return None;
+        }
+        if !(50..=130).contains(&self.tj_max_c) {
+            return None;
+        }
+        if self.msr_source != 0 && !ALLOWED_READONLY_THERMAL_MSRS.contains(&self.msr_source) {
             return None;
         }
         Some(IntelDtsSample {
@@ -1080,12 +1088,19 @@ impl ThermalBrokerClient {
 
     fn transact(&mut self, opcode: BrokerOpcode) -> Result<BrokerResponse, ThermalBrokerError> {
         use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_BUSY};
+        use windows::Win32::Foundation::{
+            CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, WAIT_OBJECT_0,
+        };
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
-            FILE_SHARE_MODE, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+            FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING, SECURITY_ANONYMOUS,
+            SECURITY_SQOS_PRESENT,
         };
         use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+        const CLIENT_IO_TIMEOUT_MS: u32 = 500;
 
         let pipe_w: Vec<u16> = self
             .pipe_name
@@ -1102,7 +1117,10 @@ impl ThermalBrokerClient {
                     None,
                     OPEN_EXISTING,
                     FILE_FLAGS_AND_ATTRIBUTES(
-                        FILE_ATTRIBUTE_NORMAL.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0,
+                        FILE_ATTRIBUTE_NORMAL.0
+                            | FILE_FLAG_OVERLAPPED.0
+                            | SECURITY_SQOS_PRESENT.0
+                            | SECURITY_ANONYMOUS.0,
                     ),
                     None,
                 )
@@ -1156,9 +1174,40 @@ impl ThermalBrokerClient {
         }
         .encode();
 
+        let Ok(wr_ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err(ThermalBrokerError::PipeIo(
+                "CreateEventW(write) failed".into(),
+            ));
+        };
+        let mut wr_ov = OVERLAPPED {
+            hEvent: wr_ev,
+            ..Default::default()
+        };
         let mut written = 0u32;
-        let w_res = unsafe { WriteFile(h, Some(&req), Some(&mut written), None) };
-        if w_res.is_err() || written as usize != BROKER_REQUEST_BYTES {
+        let wr_ok = match unsafe { WriteFile(h, Some(&req), Some(&mut written), Some(&mut wr_ov)) }
+        {
+            Ok(()) => true,
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                if unsafe { WaitForSingleObject(wr_ev, CLIENT_IO_TIMEOUT_MS) } == WAIT_OBJECT_0 {
+                    unsafe { GetOverlappedResult(h, &wr_ov, &mut written, false).is_ok() }
+                } else {
+                    unsafe {
+                        let _ = CancelIoEx(h, Some(&wr_ov));
+                        let mut xfer = 0u32;
+                        let _ = GetOverlappedResult(h, &wr_ov, &mut xfer, true);
+                    }
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        unsafe {
+            let _ = CloseHandle(wr_ev);
+        }
+        if !wr_ok || written as usize != BROKER_REQUEST_BYTES {
             unsafe {
                 let _ = CloseHandle(h);
             }
@@ -1168,12 +1217,42 @@ impl ThermalBrokerClient {
         }
 
         let mut resp_buf = [0u8; BROKER_RESPONSE_BYTES];
+        let Ok(rd_ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Err(ThermalBrokerError::PipeIo(
+                "CreateEventW(read) failed".into(),
+            ));
+        };
+        let mut rd_ov = OVERLAPPED {
+            hEvent: rd_ev,
+            ..Default::default()
+        };
         let mut read = 0u32;
-        let r_res = unsafe { ReadFile(h, Some(&mut resp_buf), Some(&mut read), None) };
+        let rd_ok = match unsafe {
+            ReadFile(h, Some(&mut resp_buf), Some(&mut read), Some(&mut rd_ov))
+        } {
+            Ok(()) => true,
+            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                if unsafe { WaitForSingleObject(rd_ev, CLIENT_IO_TIMEOUT_MS) } == WAIT_OBJECT_0 {
+                    unsafe { GetOverlappedResult(h, &rd_ov, &mut read, false).is_ok() }
+                } else {
+                    unsafe {
+                        let _ = CancelIoEx(h, Some(&rd_ov));
+                        let mut xfer = 0u32;
+                        let _ = GetOverlappedResult(h, &rd_ov, &mut xfer, true);
+                    }
+                    false
+                }
+            }
+            Err(_) => false,
+        };
         unsafe {
+            let _ = CloseHandle(rd_ev);
             let _ = CloseHandle(h);
         }
-        if r_res.is_err() || read as usize != BROKER_RESPONSE_BYTES {
+        if !rd_ok || read as usize != BROKER_RESPONSE_BYTES {
             return Err(ThermalBrokerError::PipeIo(
                 "Failed reading 64-byte broker response".into(),
             ));

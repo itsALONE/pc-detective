@@ -81,6 +81,12 @@ fn show_non_blocking_startup_notice(title: &str, message: &str, auto_close_secs:
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = windows::Win32::System::LibraryLoader::SetDefaultDllDirectories(
+            windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
     let startup_instant = Instant::now();
     pc_detective_x::diagnostics::crash_log::install_panic_hook();
 

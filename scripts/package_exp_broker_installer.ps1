@@ -15,7 +15,7 @@
 param(
     [string]$OutDir = "",
     [string]$IsccPath = "",
-    [string]$ReleaseVersion = "6.17.0-exp-broker",
+    [string]$ReleaseVersion = "6.17.0-exp-rc2",
     [string]$PawnIoSetupPath = "",
     [string]$IntelMsrBinPath = ""
 )
@@ -25,14 +25,15 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $RepoRoot "dist\PCDetectiveX_ThermalBroker_EXP_STAGE"
+    $OutDir = Join-Path $RepoRoot "dist\PCDetectiveX_617_EXP_RC2_STAGE"
 }
 
 $normOut = ([IO.Path]::GetFullPath($OutDir)).TrimEnd('\').ToLowerInvariant()
 if ($normOut -like "*pcdetectivex_v6158*" -or
     $normOut -like "*full_backup*" -or
     $normOut -like "*nativesensor_rc_stage*" -or
-    $normOut -like "*thermalbroker_exp_test*") {
+    $normOut -like "*thermalbroker_exp_test*" -or
+    $normOut -like "*thermalbroker_exp_stage*") {
     throw "SAFETY ABORT: Refusing to package into protected directory '$OutDir'."
 }
 
@@ -224,9 +225,14 @@ if (-not [string]::IsNullOrWhiteSpace($IsccPath)) {
     }
 
     & $IsccPath `
+        "/DMyAppVersion=$ReleaseVersion" `
+        "/DStageDir=$OutDir" `
         "/DExpectedInstallTxSha256=$installTxSha256" `
         "/DExpectedUninstallTxSha256=$uninstTxSha256" `
         "/DExpectedBrokerExeSha256=$brokerSha256" `
+        "/DExpectedManageScriptSha256=$ExpectedManageScriptSha256" `
+        "/DExpectedRollbackScriptSha256=$ExpectedRollbackScriptSha256" `
+        "/DExpectedIntelMsrSha256=$ExpectedIntelMsrSha256" `
         $issPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE"
