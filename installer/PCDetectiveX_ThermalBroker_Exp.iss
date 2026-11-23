@@ -33,13 +33,13 @@
 
 #define MyAppName "PC DETECTIVE X"
 #ifndef MyAppVersion
-  #define MyAppVersion "6.17.0-exp-rc2"
+  #define MyAppVersion "6.17.0-exp-rc3"
 #endif
 #define MyAppPublisher "PC Detective X Systems Engineering"
 #define MyAppExeName "pc-detective-x.exe"
 #define MyHelperExeName "pcdx-sensor-helper.exe"
 #ifndef StageDir
-  #define StageDir "..\dist\PCDetectiveX_617_EXP_RC2_STAGE"
+  #define StageDir "..\dist\PCDetectiveX_617_EXP_RC3_STAGE"
 #endif
 #define ExpectedPawnIoSetupSha256 "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
 
@@ -71,11 +71,11 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
-VersionInfoVersion=6.17.0.2
+VersionInfoVersion=6.17.0.3
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=PC DETECTIVE X v6.17 Experimental Thermal Broker One-Click Setup
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=6.17.0.2
+VersionInfoProductVersion=6.17.0.3
 VersionInfoProductTextVersion={#MyAppVersion}
 
 [Languages]
@@ -480,7 +480,7 @@ begin
         MsgBox(ExpandConstant('{cm:BrokerAutoConfigWarn}'), mbInformation, MB_OK);
     end;
   end
-  else if StatusOk and (JsonValueStartsWith(string(StatusAnsi), 'ExitCode', '3010') or JsonValueStartsWith(string(StatusAnsi), 'RebootRequired', 'true')) then
+  else if StatusOk and JsonValueStartsWith(string(StatusAnsi), 'TxNonce', '"' + TxNonce + '"') and (JsonValueStartsWith(string(StatusAnsi), 'ExitCode', '3010') or JsonValueStartsWith(string(StatusAnsi), 'RebootRequired', 'true')) then
   begin
     if not WizardSilent then
       MsgBox(ExpandConstant('{cm:BrokerRebootRequired}'), mbInformation, MB_OK);

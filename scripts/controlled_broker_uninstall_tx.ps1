@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_617_EXP_RC2_STAGE",
+    [string]$StageDir = "",
     [string]$ScriptsDir = "",
     [string]$AuditLogDir = "",
     [string]$ReceiptPath = "",
@@ -48,6 +48,12 @@ if ([string]::IsNullOrWhiteSpace($ScriptsDir)) {
 }
 if ([string]::IsNullOrWhiteSpace($ScriptsDir)) {
     throw "SECURITY ABORT: Unable to resolve ScriptsDir from PSScriptRoot or PSCommandPath."
+}
+if ([string]::IsNullOrWhiteSpace($StageDir)) {
+    $repoRoot = Split-Path -Parent $ScriptsDir
+    $rc3Stage = Join-Path $repoRoot "dist\PCDetectiveX_617_EXP_RC3_STAGE"
+    $rc2Stage = Join-Path $repoRoot "dist\PCDetectiveX_617_EXP_RC2_STAGE"
+    $StageDir = if (Test-Path -LiteralPath $rc3Stage -PathType Container) { $rc3Stage } else { $rc2Stage }
 }
 if ([string]::IsNullOrWhiteSpace($StageDir)) {
     throw "SECURITY ABORT: StageDir parameter is empty."
@@ -167,6 +173,66 @@ function Assert-ProtectedAcl {
     }
 }
 
+function Assert-AdminOwnedAuditFile {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+    Assert-NoReparsePoint $TargetPath
+    $acl = Get-Acl -LiteralPath $TargetPath
+    if (-not $acl.AreAccessRulesProtected) {
+        throw "SECURITY ABORT: ACL inheritance is still enabled on '$TargetPath'."
+    }
+    if ($acl.Access.Count -eq 0) {
+        throw "SECURITY ABORT: Empty DACL detected on '$TargetPath'."
+    }
+    $owner = [string]$acl.Owner
+    if ($owner -notmatch '^(?i)(NT AUTHORITY\\SYSTEM|BUILTIN\\Administrators)$') {
+        throw "SECURITY ABORT: Untrusted owner '$owner' on '$TargetPath'."
+    }
+    $forbiddenBits = @(
+        [int][System.Security.AccessControl.FileSystemRights]::Write,
+        [int][System.Security.AccessControl.FileSystemRights]::WriteData,
+        [int][System.Security.AccessControl.FileSystemRights]::AppendData,
+        [int][System.Security.AccessControl.FileSystemRights]::CreateFiles,
+        [int][System.Security.AccessControl.FileSystemRights]::CreateDirectories,
+        [int][System.Security.AccessControl.FileSystemRights]::WriteAttributes,
+        [int][System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes,
+        [int][System.Security.AccessControl.FileSystemRights]::Delete,
+        [int][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles,
+        [int][System.Security.AccessControl.FileSystemRights]::ChangePermissions,
+        [int][System.Security.AccessControl.FileSystemRights]::TakeOwnership,
+        [int][System.Security.AccessControl.FileSystemRights]::Modify,
+        [int][System.Security.AccessControl.FileSystemRights]::FullControl
+    )
+    $forbiddenMask = 0
+    foreach ($bit in $forbiddenBits) { $forbiddenMask = $forbiddenMask -bor $bit }
+
+    foreach ($ace in $acl.Access) {
+        if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        $idVal = [string]$ace.IdentityReference.Value
+        if ($idVal -match '^(?i)(NT AUTHORITY\\SYSTEM|BUILTIN\\Administrators)$') {
+            continue
+        }
+        $rightsVal = [int]$ace.FileSystemRights
+        if (($rightsVal -band $forbiddenMask) -ne 0) {
+            throw "SECURITY ABORT: Non-admin write/modify ACE ('$idVal': $($ace.FileSystemRights)) on '$TargetPath'."
+        }
+    }
+}
+
+function Get-SecuritySnapshotText {
+    $dg  = Get-CimInstance -ClassName Win32_DeviceGuard -Namespace root\Microsoft\Windows\DeviceGuard -ErrorAction SilentlyContinue
+    $sb  = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -ErrorAction SilentlyContinue).UEFISecureBootEnabled
+    $vdb = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Config' -ErrorAction SilentlyContinue).VulnerableDriverBlocklistEnable
+    $mp  = Get-MpComputerStatus -ErrorAction SilentlyContinue
+    $vbs = if ($dg) { $dg.VirtualizationBasedSecurityStatus } else { "Unknown" }
+    $hvci = if ($dg) { (@($dg.SecurityServicesRunning) -join ",") } else { "Unknown" }
+    $ci  = if ($dg) { $dg.CodeIntegrityPolicyEnforcementStatus } else { "Unknown" }
+    $rtp = if ($mp) { $mp.RealTimeProtectionEnabled } else { "Unknown" }
+    $tamper = if ($mp) { $mp.IsTamperProtected } else { "Unknown" }
+    return "VBS=$vbs | HVCI_Running={$hvci} | CI=$ci | SecureBoot=$sb | VulnDrvBlocklist=$vdb | DefenderRTP=$rtp | TamperProtection=$tamper"
+}
+
 function Assert-FastNoGamesOrAntiCheat {
     if ($SimulateOnly -and $InjectFailureAt -eq "ActiveGameOrAC") {
         throw "ABORTED: Simulated active game/anti-cheat detected before uninstall."
@@ -217,10 +283,16 @@ try {
     New-Item -ItemType Directory -Path $AuditLogDir -Force | Out-Null
     Assert-NoReparsePoint $AuditLogDir
     if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
+        foreach ($child in @(Get-ChildItem -LiteralPath $AuditLogDir -Force -ErrorAction SilentlyContinue)) {
+            if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "SECURITY ABORT: Reparse point detected inside audit directory '$($child.FullName)'."
+            }
+        }
         & $IcaclsExe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "SECURITY ABORT: Failed locking audit directory '$AuditLogDir' ($LASTEXITCODE)."
         }
+        Assert-AdminOwnedAuditFile $AuditLogDir
     }
 
     $selfHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
@@ -228,6 +300,8 @@ try {
     Write-Audit "Script Self SHA-256 : $selfHash ($PSCommandPath)"
     Write-Audit "Resolved ScriptsDir : $ScriptsDir"
     Write-Audit "Resolved StageDir   : $StageDir"
+    $preSecText = Get-SecuritySnapshotText
+    Write-Audit "Pre-Uninstall Security: $preSecText"
     Assert-FastNoGamesOrAntiCheat
 
     $srcManagePs1 = Join-Path $ScriptsDir "manage_thermal_broker_service.ps1"
@@ -315,8 +389,11 @@ try {
     $receiptOwnedPawnIo = $false
     $receiptPreExistingPawnIo = $false
     if (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
-        Assert-NoReparsePoint $ReceiptPath
         try {
+            Assert-NoReparsePoint $ReceiptPath
+            if (-not $SimulateOnly) {
+                Assert-AdminOwnedAuditFile $ReceiptPath
+            }
             $receiptObj = Get-Content -LiteralPath $ReceiptPath -Raw | ConvertFrom-Json
             if (($null -ne $receiptObj) -and
                 ($null -ne $receiptObj.PSObject.Properties["PawnIoInstalledByPcdx"]) -and
@@ -325,6 +402,7 @@ try {
                 $receiptPreExistingPawnIo = ($receiptObj.PawnIoPreExisting -eq $true)
             }
         } catch {
+            Write-Audit "SECURITY_WARNING: Ignoring untrusted ownership receipt at '$ReceiptPath': $_"
             $receiptObj = $null
             $receiptOwnedPawnIo = $false
             $receiptPreExistingPawnIo = $false
@@ -415,7 +493,6 @@ try {
         $BrokerRemoved = $true
         $PawnIoRemoved = [bool]$removePawnIO
         $PawnIoPreserved = (-not $removePawnIO)
-        $RemovedCleanly = $true
         if ($removePawnIO) {
             if (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
                 Assert-NoReparsePoint $ReceiptPath
@@ -433,10 +510,41 @@ try {
             }
             ($updated | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
             & $IcaclsExe $ReceiptPath /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" "*S-1-5-32-545:RX" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "SECURITY ABORT: Failed locking updated receipt ACL '$ReceiptPath' ($LASTEXITCODE)."
+            }
         } elseif (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
             Assert-NoReparsePoint $ReceiptPath
             Remove-Item -LiteralPath $ReceiptPath -Force -ErrorAction SilentlyContinue
         }
+
+        $brokerProgramDir = Join-Path $env:ProgramFiles "PC Detective X Thermal Broker"
+        if ($null -ne (Get-Service -Name "PcdxThermalBroker" -ErrorAction SilentlyContinue)) {
+            throw "POST-UNINSTALL CHECK FAILED: PcdxThermalBroker service still exists."
+        }
+        if (Test-Path -LiteralPath $brokerProgramDir) {
+            throw "POST-UNINSTALL CHECK FAILED: Broker directory still exists at '$brokerProgramDir'."
+        }
+        if ($removePawnIO) {
+            if ($null -ne (Get-Service -Name "PawnIO" -ErrorAction SilentlyContinue)) {
+                throw "POST-UNINSTALL CHECK FAILED: PawnIO service still exists."
+            }
+            $dsRemain = @(Get-ChildItem -Path (Join-Path $env:SystemRoot "System32\DriverStore\FileRepository") -Directory -Filter "pawnio.inf_*" -ErrorAction SilentlyContinue)
+            if ($dsRemain.Count -gt 0) {
+                throw "POST-UNINSTALL CHECK FAILED: Residual PawnIO DriverStore packages remain ($($dsRemain.Count))."
+            }
+            $pawnProgramDir = Join-Path $env:ProgramFiles "PawnIO"
+            if (Test-Path -LiteralPath $pawnProgramDir) {
+                throw "POST-UNINSTALL CHECK FAILED: PawnIO directory still exists at '$pawnProgramDir'."
+            }
+        }
+        $postSecText = Get-SecuritySnapshotText
+        Write-Audit "Post-Uninstall Security: $postSecText"
+        if ($postSecText -ne $preSecText) {
+            throw "SECURITY ABORT: Windows security protections changed unexpectedly during uninstall!"
+        }
+
+        $RemovedCleanly = $true
         $ExitCode = 0
         Write-Audit "UNINSTALL & ROLLBACK VERIFIED CLEANLY (BrokerRemoved=$BrokerRemoved | PawnIoRemoved=$PawnIoRemoved | PawnIoPreserved=$PawnIoPreserved)."
     }

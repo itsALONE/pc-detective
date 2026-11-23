@@ -1236,6 +1236,34 @@ fn exp_installer_static_security_and_honest_disclosure_audit() {
         .expect("read NATIVE_CPU_SENSOR_AND_ANTICHEAT.md");
     assert!(native_doc.contains("PcdxThermalBroker"));
     assert!(native_doc.contains("does NOT unload `PawnIO` itself"));
+
+    assert!(iss.contains("6.17.0-exp-rc3"));
+    assert!(iss.contains("6.17.0.3"));
+    assert!(iss.contains(
+        r#"JsonValueStartsWith(string(StatusAnsi), 'TxNonce', '"' + TxNonce + '"') and (JsonValueStartsWith(string(StatusAnsi), 'ExitCode', '3010')"#
+    ));
+
+    assert!(tx_install.contains("Assert-AdminOwnedAuditFile"));
+    assert!(tx_install.contains("DEMAND_START"));
+    assert!(tx_install.contains("UNRESTRICTED"));
+    assert!(tx_install.contains(r"\(A;;RPWPLC;;;IU\)"));
+    assert!(!tx_install.contains(r"C:\Program Files\PC Detective X Thermal Broker"));
+
+    assert!(tx_uninst.contains("Assert-AdminOwnedAuditFile"));
+    assert!(tx_uninst.contains("Get-SecuritySnapshotText"));
+    assert!(tx_uninst.contains("Post-Uninstall Security"));
+
+    let packager = std::fs::read_to_string("scripts/package_exp_broker_installer.ps1")
+        .expect("read package_exp_broker_installer.ps1");
+    assert!(packager.contains("617_exp_rc2_stage"));
+    assert!(packager.contains("6.17.0-exp-rc3"));
+    assert!(packager.contains("ParseFile"));
+    assert!(packager.contains(r"PrivilegesRequired\s*=\s*admin"));
+
+    let post_gaming = std::fs::read_to_string("scripts/run_rc3_post_gaming_validation.ps1")
+        .expect("read run_rc3_post_gaming_validation.ps1");
+    assert!(post_gaming.contains("GAMING_SAFE_ABORT"));
+    assert!(post_gaming.contains("TASKS=\"enablebroker\""));
 }
 
 #[test]
@@ -1771,4 +1799,115 @@ fn exp_hardening_edge_cases_config_helper_bounds_and_bilingual_ui() {
 
     drop(store);
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+#[test]
+fn exp_broker_session_nonce_rotation_and_rate_limit_preservation() {
+    let t0 = Instant::now();
+    let mut reg =
+        BrokerClientRegistry::new(t0, Duration::from_secs(15), Duration::from_millis(100));
+    let pid = 4242u32;
+    let creation = 999_999u64;
+    let nonce_1 = [0x11u8; 16];
+    let nonce_2 = [0x22u8; 16];
+    let nonce_3 = [0x33u8; 16];
+
+    // 1. Initial client connection with non-zero nonce and seq == 1 allows fresh sample
+    assert_eq!(
+        reg.authorize_session_request(pid, creation, nonce_1, BrokerOpcode::ReadSnapshot, 1, t0),
+        Ok(true)
+    );
+
+    // 2. Reconnect rotation with a new non-zero nonce and seq == 1 for the same (pid, creation_time)
+    //    within min_poll_interval succeeds cleanly WITHOUT returning Unauthorized, while preserving rate limit.
+    let t_rot = t0 + Duration::from_millis(20);
+    assert_eq!(
+        reg.authorize_session_request(pid, creation, nonce_2, BrokerOpcode::ReadSnapshot, 1, t_rot),
+        Ok(false)
+    );
+
+    // 3. Advancing past min_poll_interval under rotated nonce_2 allows fresh read cleanly
+    let t_next = t0 + Duration::from_millis(120);
+    assert_eq!(
+        reg.authorize_session_request(
+            pid,
+            creation,
+            nonce_2,
+            BrokerOpcode::ReadSnapshot,
+            2,
+            t_next
+        ),
+        Ok(true)
+    );
+
+    // 4. Reject replay of seq <= last_seq under active nonce_2
+    assert_eq!(
+        reg.authorize_session_request(
+            pid,
+            creation,
+            nonce_2,
+            BrokerOpcode::ReadSnapshot,
+            2,
+            t0 + Duration::from_millis(250)
+        ),
+        Err(HelperStatusCode::Unauthorized)
+    );
+
+    // 5. Reject rotating onto a new nonce with seq != 1
+    assert_eq!(
+        reg.authorize_session_request(
+            pid,
+            creation,
+            nonce_3,
+            BrokerOpcode::ReadSnapshot,
+            2,
+            t0 + Duration::from_millis(260)
+        ),
+        Err(HelperStatusCode::Unauthorized)
+    );
+
+    // 6. Reject rotating back to an all-zero sentinel nonce
+    assert_eq!(
+        reg.authorize_session_request(
+            pid,
+            creation,
+            [0u8; 16],
+            BrokerOpcode::ReadSnapshot,
+            1,
+            t0 + Duration::from_millis(270)
+        ),
+        Err(HelperStatusCode::Unauthorized)
+    );
+
+    // 7. Reject ReleaseClient using stale nonce_1
+    assert_eq!(
+        reg.authorize_session_request(
+            pid,
+            creation,
+            nonce_1,
+            BrokerOpcode::ReleaseClient,
+            3,
+            t0 + Duration::from_millis(280)
+        ),
+        Err(HelperStatusCode::Unauthorized)
+    );
+    assert_eq!(reg.active_client_count(), 1);
+
+    // 8. Accept ReleaseClient with active nonce_2 and monotonic seq, transitioning to AllClientsReleased
+    assert_eq!(
+        reg.authorize_session_request(
+            pid,
+            creation,
+            nonce_2,
+            BrokerOpcode::ReleaseClient,
+            3,
+            t0 + Duration::from_millis(300)
+        ),
+        Ok(true)
+    );
+    assert_eq!(reg.active_client_count(), 0);
+    assert_eq!(
+        reg.check_auto_stop(t0 + Duration::from_millis(301), false, false),
+        Some(BrokerAutoStopReason::AllClientsReleased)
+    );
 }

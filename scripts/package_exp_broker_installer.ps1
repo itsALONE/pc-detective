@@ -15,7 +15,7 @@
 param(
     [string]$OutDir = "",
     [string]$IsccPath = "",
-    [string]$ReleaseVersion = "6.17.0-exp-rc2",
+    [string]$ReleaseVersion = "6.17.0-exp-rc3",
     [string]$PawnIoSetupPath = "",
     [string]$IntelMsrBinPath = ""
 )
@@ -23,9 +23,13 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+if ($ReleaseVersion -in @("6.16.0-rc1", "6.17.0-exp-broker", "6.17.0-exp-rc2")) {
+    throw "SAFETY ABORT: Refusing to overwrite preserved release installer '$ReleaseVersion'."
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $RepoRoot "dist\PCDetectiveX_617_EXP_RC2_STAGE"
+    $OutDir = Join-Path $RepoRoot "dist\PCDetectiveX_617_EXP_RC3_STAGE"
 }
 
 $normOut = ([IO.Path]::GetFullPath($OutDir)).TrimEnd('\').ToLowerInvariant()
@@ -33,7 +37,8 @@ if ($normOut -like "*pcdetectivex_v6158*" -or
     $normOut -like "*full_backup*" -or
     $normOut -like "*nativesensor_rc_stage*" -or
     $normOut -like "*thermalbroker_exp_test*" -or
-    $normOut -like "*thermalbroker_exp_stage*") {
+    $normOut -like "*thermalbroker_exp_stage*" -or
+    $normOut -like "*617_exp_rc2_stage*") {
     throw "SAFETY ABORT: Refusing to package into protected directory '$OutDir'."
 }
 
@@ -85,6 +90,49 @@ if ($installTxText -notmatch $pinPattern) {
 
 $installTxSha256 = (Get-FileHash -LiteralPath $installTxPath -Algorithm SHA256).Hash.ToUpperInvariant()
 $uninstTxSha256  = (Get-FileHash -LiteralPath $uninstTxPath  -Algorithm SHA256).Hash.ToUpperInvariant()
+
+foreach ($psCheck in @($installTxPath, $uninstTxPath, $managePs1Path, $rollbackPs1Path)) {
+    $astTokens = $null; $astErr = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($psCheck, [ref]$astTokens, [ref]$astErr)
+    if (@($astErr).Count -gt 0) {
+        throw "SECURITY ABORT: PowerShell AST syntax error in '$psCheck'."
+    }
+}
+
+foreach ($reqPin in @(
+    @{ Name = 'ExpectedManageScriptSha256'; Hash = $ExpectedManageScriptSha256 },
+    @{ Name = 'ExpectedRollbackScriptSha256'; Hash = $ExpectedRollbackScriptSha256 },
+    @{ Name = 'ExpectedSetupSha256'; Hash = $ExpectedPawnIoSetupSha256 },
+    @{ Name = 'ExpectedMsrSha256'; Hash = $ExpectedIntelMsrSha256 },
+    @{ Name = 'ExpectedBrokerSha256'; Hash = $brokerSha256 }
+)) {
+    $p = '\$' + [regex]::Escape($reqPin.Name) + '\s*=\s*"' + [regex]::Escape($reqPin.Hash) + '"'
+    if ($installTxText -notmatch $p) {
+        throw "SECURITY ABORT: controlled_broker_install_tx.ps1 missing/mismatched pin $($reqPin.Name)."
+    }
+}
+
+$uninstTxText = Get-Content -LiteralPath $uninstTxPath -Raw
+foreach ($reqPin in @(
+    @{ Name = 'ExpectedManageScriptSha256'; Hash = $ExpectedManageScriptSha256 },
+    @{ Name = 'ExpectedRollbackScriptSha256'; Hash = $ExpectedRollbackScriptSha256 },
+    @{ Name = 'ExpectedSetupSha256'; Hash = $ExpectedPawnIoSetupSha256 }
+)) {
+    $p = '\$' + [regex]::Escape($reqPin.Name) + '\s*=\s*"' + [regex]::Escape($reqPin.Hash) + '"'
+    if ($uninstTxText -notmatch $p) {
+        throw "SECURITY ABORT: controlled_broker_uninstall_tx.ps1 missing/mismatched pin $($reqPin.Name)."
+    }
+}
+
+$issSecurityPath = Join-Path $RepoRoot "installer\PCDetectiveX_ThermalBroker_Exp.iss"
+$issText = Get-Content -LiteralPath $issSecurityPath -Raw
+if ($issText -match 'PrivilegesRequired\s*=\s*admin' -or
+    $issText -notmatch 'PrivilegesRequired\s*=\s*lowest' -or
+    $issText -notmatch 'BrokerConsentConfirmed' -or
+    $issText -notmatch 'WizardSilent' -or
+    $issText -notmatch 'Flags:\s*unchecked') {
+    throw "SECURITY ABORT: installer/PCDetectiveX_ThermalBroker_Exp.iss failed consent/least-privilege gate."
+}
 
 if ([string]::IsNullOrWhiteSpace($IntelMsrBinPath)) {
     foreach ($cand in @(

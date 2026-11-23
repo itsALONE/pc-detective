@@ -24,7 +24,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_617_EXP_RC2_STAGE",
+    [string]$StageDir = "",
     [string]$ScriptsDir = "",
     [string]$AuditLogDir = "",
     [string]$ReceiptPath = "",
@@ -75,6 +75,12 @@ if ([string]::IsNullOrWhiteSpace($ScriptsDir)) {
 }
 if ([string]::IsNullOrWhiteSpace($ScriptsDir)) {
     throw "SECURITY ABORT: Unable to resolve ScriptsDir from PSScriptRoot or PSCommandPath."
+}
+if ([string]::IsNullOrWhiteSpace($StageDir)) {
+    $repoRoot = Split-Path -Parent $ScriptsDir
+    $rc3Stage = Join-Path $repoRoot "dist\PCDetectiveX_617_EXP_RC3_STAGE"
+    $rc2Stage = Join-Path $repoRoot "dist\PCDetectiveX_617_EXP_RC2_STAGE"
+    $StageDir = if (Test-Path -LiteralPath $rc3Stage -PathType Container) { $rc3Stage } else { $rc2Stage }
 }
 if ([string]::IsNullOrWhiteSpace($StageDir)) {
     throw "SECURITY ABORT: StageDir parameter is empty."
@@ -199,6 +205,53 @@ function Assert-ProtectedAcl {
     }
 }
 
+function Assert-AdminOwnedAuditFile {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+    Assert-NoReparsePoint $TargetPath
+    $acl = Get-Acl -LiteralPath $TargetPath
+    if (-not $acl.AreAccessRulesProtected) {
+        throw "SECURITY ABORT: ACL inheritance is still enabled on '$TargetPath'."
+    }
+    if ($acl.Access.Count -eq 0) {
+        throw "SECURITY ABORT: Empty DACL detected on '$TargetPath'."
+    }
+    $owner = [string]$acl.Owner
+    if ($owner -notmatch '^(?i)(NT AUTHORITY\\SYSTEM|BUILTIN\\Administrators)$') {
+        throw "SECURITY ABORT: Untrusted owner '$owner' on '$TargetPath'."
+    }
+    $forbiddenBits = @(
+        [int][System.Security.AccessControl.FileSystemRights]::Write,
+        [int][System.Security.AccessControl.FileSystemRights]::WriteData,
+        [int][System.Security.AccessControl.FileSystemRights]::AppendData,
+        [int][System.Security.AccessControl.FileSystemRights]::CreateFiles,
+        [int][System.Security.AccessControl.FileSystemRights]::CreateDirectories,
+        [int][System.Security.AccessControl.FileSystemRights]::WriteAttributes,
+        [int][System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes,
+        [int][System.Security.AccessControl.FileSystemRights]::Delete,
+        [int][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles,
+        [int][System.Security.AccessControl.FileSystemRights]::ChangePermissions,
+        [int][System.Security.AccessControl.FileSystemRights]::TakeOwnership,
+        [int][System.Security.AccessControl.FileSystemRights]::Modify,
+        [int][System.Security.AccessControl.FileSystemRights]::FullControl
+    )
+    $forbiddenMask = 0
+    foreach ($bit in $forbiddenBits) { $forbiddenMask = $forbiddenMask -bor $bit }
+
+    foreach ($ace in $acl.Access) {
+        if ($ace.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        $idVal = [string]$ace.IdentityReference.Value
+        if ($idVal -match '^(?i)(NT AUTHORITY\\SYSTEM|BUILTIN\\Administrators)$') {
+            continue
+        }
+        $rightsVal = [int]$ace.FileSystemRights
+        if (($rightsVal -band $forbiddenMask) -ne 0) {
+            throw "SECURITY ABORT: Non-admin write/modify ACE ('$idVal': $($ace.FileSystemRights)) on '$TargetPath'."
+        }
+    }
+}
+
 function Assert-FastNoGamesOrAntiCheat {
     param([string]$StageLabel)
     if ($SimulateOnly -and $InjectFailureAt -eq "ActiveGameOrAC") {
@@ -293,10 +346,16 @@ try {
     New-Item -ItemType Directory -Path $AuditLogDir -Force | Out-Null
     Assert-NoReparsePoint $AuditLogDir
     if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
+        foreach ($child in @(Get-ChildItem -LiteralPath $AuditLogDir -Force -ErrorAction SilentlyContinue)) {
+            if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "SECURITY ABORT: Reparse point detected inside audit directory '$($child.FullName)'."
+            }
+        }
         & $IcaclsExe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "SECURITY ABORT: Failed setting tamper-resistant ACLs on audit directory '$AuditLogDir' ($LASTEXITCODE)."
         }
+        Assert-AdminOwnedAuditFile $AuditLogDir
     }
 
     $selfHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
@@ -596,7 +655,26 @@ try {
         }
         Write-Audit "Simulated post-install NTFS ACL, SCM config, SDDL, and security snapshot verified."
     } else {
-        $aclOut = (& $IcaclsExe "C:\Program Files\PC Detective X Thermal Broker") -join "`n"
+        $installedBrokerDir = Join-Path $env:ProgramFiles "PC Detective X Thermal Broker"
+        $installedBrokerExe = Join-Path $installedBrokerDir "pcdx-thermal-broker.exe"
+        $installedIntelMsr  = Join-Path $installedBrokerDir "tools\PawnIO\modules\IntelMSR.bin"
+        Assert-NoReparsePoint $installedBrokerDir
+        Assert-NoReparsePoint $installedBrokerExe
+        Assert-NoReparsePoint $installedIntelMsr
+        Assert-ProtectedAcl $installedBrokerDir
+        Assert-ProtectedAcl $installedBrokerExe
+        Assert-ProtectedAcl $installedIntelMsr
+
+        $instBrokerHash = (Get-FileHash -LiteralPath $installedBrokerExe -Algorithm SHA256).Hash
+        if ($instBrokerHash -ine $ExpectedBrokerSha256) {
+            throw "SECURITY ABORT: Installed pcdx-thermal-broker.exe SHA-256 mismatch ($instBrokerHash != $ExpectedBrokerSha256)."
+        }
+        $instMsrHash = (Get-FileHash -LiteralPath $installedIntelMsr -Algorithm SHA256).Hash
+        if ($instMsrHash -ine $ExpectedMsrSha256) {
+            throw "SECURITY ABORT: Installed IntelMSR.bin SHA-256 mismatch ($instMsrHash != $ExpectedMsrSha256)."
+        }
+
+        $aclOut = (& $IcaclsExe $installedBrokerDir) -join "`n"
         $qcOut  = (& $ScExe qc PcdxThermalBroker) -join "`n"
         $sidOut = (& $ScExe qsidtype PcdxThermalBroker) -join "`n"
         $prvOut = (& $ScExe qprivs PcdxThermalBroker) -join "`n"
@@ -604,6 +682,18 @@ try {
         Write-Audit "icacls:`n$aclOut"
         Write-Audit "sc qc:`n$qcOut"
         Write-Audit "sc qsidtype: $sidOut | sc qprivs: $prvOut | sc sdshow: $sdOut"
+        if ($qcOut -notmatch 'DEMAND_START') {
+            throw "SECURITY ABORT: PcdxThermalBroker StartType is not DEMAND_START."
+        }
+        if ($sidOut -notmatch 'UNRESTRICTED') {
+            throw "SECURITY ABORT: PcdxThermalBroker ServiceSidType is not UNRESTRICTED."
+        }
+        if ($prvOut -notmatch 'SeChangeNotifyPrivilege' -or $prvOut -match 'SeDebugPrivilege|SeTakeOwnershipPrivilege|SeLoadDriverPrivilege') {
+            throw "SECURITY ABORT: Unexpected PcdxThermalBroker RequiredPrivileges ('$prvOut')."
+        }
+        if ($sdOut -notmatch '\(A;;RPWPLC;;;IU\)' -or $sdOut -match '\(A;;[^)]*;;;WD\)') {
+            throw "SECURITY ABORT: Unexpected PcdxThermalBroker SDDL ('$sdOut')."
+        }
         $pawnNow = Get-Service -Name "PawnIO" -ErrorAction Stop
         $brkNow  = Get-Service -Name "PcdxThermalBroker" -ErrorAction Stop
         if ($pawnNow.Status -ne "Running" -or $brkNow.Status -ne "Stopped") {
@@ -623,11 +713,15 @@ try {
     } elseif (Test-Path -LiteralPath $ReceiptPath -PathType Leaf) {
         Assert-NoReparsePoint $ReceiptPath
         try {
+            if (-not $SimulateOnly) {
+                Assert-AdminOwnedAuditFile $ReceiptPath
+            }
             $priorObj = Get-Content -LiteralPath $ReceiptPath -Raw | ConvertFrom-Json
             if (($null -ne $priorObj) -and ($priorObj.PawnIoInstalledByPcdx -eq $true) -and ($priorObj.PawnIoPreExisting -eq $false)) {
                 $priorOwnedPawnIo = $true
             }
         } catch {
+            Write-Audit "SECURITY_WARNING: Ignoring untrusted ownership receipt at '$ReceiptPath': $_"
             $priorOwnedPawnIo = $false
         }
     }

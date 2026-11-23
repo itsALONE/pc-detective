@@ -700,6 +700,7 @@ pub enum BrokerAutoStopReason {
 #[derive(Debug, Clone)]
 struct RegisteredBrokerClient {
     creation_time_100ns: u64,
+    session_nonce: [u8; 16],
     last_seq: u32,
     last_poll: Instant,
     last_read_snapshot: Option<Instant>,
@@ -732,13 +733,28 @@ impl BrokerClientRegistry {
         self.clients.len()
     }
 
-    /// Validates a client's `(pid, creation_time, seq)` and enforces monotonic anti-replay,
-    /// initial `seq == 1`, bounded concurrent client count, and rate limiting.
-    /// Rejects unauthorized requests WITHOUT extending `last_activity` or setting `had_any_client`.
+    /// Validates a client's `(pid, creation_time, seq)` using a zero placeholder session nonce.
+    /// Kept for backwards compatibility with existing unit tests.
     pub fn authorize_request(
         &mut self,
         client_pid: u32,
         creation_time_100ns: u64,
+        opcode: BrokerOpcode,
+        seq: u32,
+        now: Instant,
+    ) -> Result<bool, HelperStatusCode> {
+        self.authorize_session_request(client_pid, creation_time_100ns, [0u8; 16], opcode, seq, now)
+    }
+
+    /// Validates a client's `(pid, creation_time, client_nonce, seq)` and enforces monotonic
+    /// anti-replay, initial `seq == 1`, controlled reconnect nonce rotation on `seq == 1`,
+    /// bounded concurrent client count, and rate limiting.
+    /// Rejects unauthorized requests WITHOUT extending `last_activity` or setting `had_any_client`.
+    pub fn authorize_session_request(
+        &mut self,
+        client_pid: u32,
+        creation_time_100ns: u64,
+        client_nonce: [u8; 16],
         opcode: BrokerOpcode,
         seq: u32,
         now: Instant,
@@ -752,7 +768,10 @@ impl BrokerClientRegistry {
                 let Some(entry) = self.clients.get(&client_pid) else {
                     return Err(HelperStatusCode::Unauthorized);
                 };
-                if entry.creation_time_100ns != creation_time_100ns || seq <= entry.last_seq {
+                if entry.creation_time_100ns != creation_time_100ns
+                    || entry.session_nonce != client_nonce
+                    || seq <= entry.last_seq
+                {
                     return Err(HelperStatusCode::Unauthorized);
                 }
                 self.clients.remove(&client_pid);
@@ -768,6 +787,7 @@ impl BrokerClientRegistry {
                         }
                         *entry = RegisteredBrokerClient {
                             creation_time_100ns,
+                            session_nonce: client_nonce,
                             last_seq: seq,
                             last_poll: now,
                             last_read_snapshot: Some(now),
@@ -776,7 +796,13 @@ impl BrokerClientRegistry {
                         self.had_any_client = true;
                         return Ok(true);
                     }
-                    if seq <= entry.last_seq {
+                    if entry.session_nonce != client_nonce {
+                        // Same verified process reconnected cleanly with a fresh non-zero session nonce.
+                        if seq != 1 || client_nonce == [0u8; 16] {
+                            return Err(HelperStatusCode::Unauthorized);
+                        }
+                        entry.session_nonce = client_nonce;
+                    } else if seq <= entry.last_seq {
                         return Err(HelperStatusCode::Unauthorized);
                     }
                     entry.last_seq = seq;
@@ -799,6 +825,7 @@ impl BrokerClientRegistry {
                         client_pid,
                         RegisteredBrokerClient {
                             creation_time_100ns,
+                            session_nonce: client_nonce,
                             last_seq: seq,
                             last_poll: now,
                             last_read_snapshot: Some(now),

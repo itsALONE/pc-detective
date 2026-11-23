@@ -315,9 +315,10 @@ mod win_service {
                     );
                 }
 
-                let allow_fresh = match registry.authorize_request(
+                let allow_fresh = match registry.authorize_session_request(
                     client.pid,
                     client.creation_time_100ns,
+                    req.client_nonce,
                     req.opcode,
                     req.seq,
                     Instant::now(),
