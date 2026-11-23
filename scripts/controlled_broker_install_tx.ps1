@@ -25,8 +25,9 @@
 [CmdletBinding()]
 param(
     [string]$StageDir = "C:\Users\iitsa\Downloads\pc-detective-x\dist\PCDetectiveX_ThermalBroker_EXP_TEST",
-    [string]$ScriptsDir = $PSScriptRoot,
+    [string]$ScriptsDir = "",
     [string]$AuditLogDir = "",
+    [switch]$PreflightStage2Only,
     [switch]$SimulateOnly,
     [ValidateSet(
         "None",
@@ -53,6 +54,24 @@ Add-Type -AssemblyName System.ServiceProcess
 if ((-not $SimulateOnly) -and (($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO)) {
     throw "SECURITY ABORT: Failure-injection parameters require -SimulateOnly."
 }
+if ($PreflightStage2Only -and ($SimulateOnly -or ($InjectFailureAt -ne "None") -or $SimulatedPreExistingPawnIO)) {
+    throw "SECURITY ABORT: -PreflightStage2Only cannot be combined with simulation flags."
+}
+
+# PowerShell 5.1 with [CmdletBinding()] evaluates param() defaults before $PSScriptRoot is bound.
+if ([string]::IsNullOrWhiteSpace($ScriptsDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        $ScriptsDir = $PSScriptRoot
+    } elseif (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        $ScriptsDir = Split-Path -Parent $PSCommandPath
+    }
+}
+if ([string]::IsNullOrWhiteSpace($ScriptsDir)) {
+    throw "SECURITY ABORT: Unable to resolve ScriptsDir from PSScriptRoot or PSCommandPath."
+}
+if ([string]::IsNullOrWhiteSpace($StageDir)) {
+    throw "SECURITY ABORT: StageDir parameter is empty."
+}
 
 $ExpectedThumb                 = "F380DCC9F706E2756A5047B832FFE719E1BC35F5"
 $ExpectedSetupSha256           = "1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032"
@@ -60,12 +79,12 @@ $ExpectedBrokerSha256          = "7361ADCF3840DC656AB546C829523B87C2317B7CF44311
 $ExpectedMsrSha256             = "30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12"
 $ExpectedDllSha256             = "D71F62627D66983BB9F5B1C269F27BCD8C1B8A46E794377A6330F84C198F4443"
 $ExpectedSysSha256             = "FCA6E7D58B0CF38DBB913A2B9E532F48629145D395F454B16A9F58E97B8D3940"
-$ExpectedManageScriptSha256    = "6457E3A40B2331AA6CD7713364EC1FFA8F3A61FA6A566CA21575F11B7EFE96BD"
+$ExpectedManageScriptSha256    = "DC22FBA45AC8FFBE28372E3AA099552171A2234FD9FD041BAED4BAF368BD8D29"
 $ExpectedRollbackScriptSha256  = "C8FDBF246520298083E2A453E4CD18B2A3CB67EA08C9B5EC9920A246EC7E9129"
 
 if ([string]::IsNullOrWhiteSpace($AuditLogDir)) {
-    if ($SimulateOnly) {
-        $AuditLogDir = Join-Path ([IO.Path]::GetTempPath()) ("PCDX_SimAudit_" + [Guid]::NewGuid().ToString("N"))
+    if ($SimulateOnly -or $PreflightStage2Only) {
+        $AuditLogDir = Join-Path ([IO.Path]::GetTempPath()) ("PCDX_PreflightAudit_" + [Guid]::NewGuid().ToString("N"))
     } else {
         $AuditLogDir = Join-Path $env:ProgramData "PCDetectiveX_Audit"
     }
@@ -111,6 +130,54 @@ function Assert-NoReparsePoint {
             break
         }
         $cur = $parent
+    }
+}
+
+function Set-ProtectedAclTree {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootDir,
+        [Parameter(Mandatory = $true)][string[]]$GrantSids
+    )
+    $dirArgs = @($RootDir, "/inheritance:r")
+    foreach ($s in $GrantSids) { $dirArgs += @("/grant:r", "${s}:(OI)(CI)F") }
+    & icacls.exe @dirArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking directory '$RootDir' ($LASTEXITCODE)." }
+
+    foreach ($subDir in @(Get-ChildItem -LiteralPath $RootDir -Directory -Recurse -Force -ErrorAction SilentlyContinue)) {
+        if (($subDir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "SECURITY ABORT: Reparse point detected at '$($subDir.FullName)'."
+        }
+        $subArgs = @($subDir.FullName, "/inheritance:r")
+        foreach ($s in $GrantSids) { $subArgs += @("/grant:r", "${s}:(OI)(CI)F") }
+        & icacls.exe @subArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking subdirectory '$($subDir.FullName)' ($LASTEXITCODE)." }
+    }
+
+    foreach ($file in @(Get-ChildItem -LiteralPath $RootDir -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+        if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "SECURITY ABORT: Reparse point detected at '$($file.FullName)'."
+        }
+        $fileArgs = @($file.FullName, "/inheritance:r")
+        foreach ($s in $GrantSids) { $fileArgs += @("/grant:r", "${s}:F") }
+        & icacls.exe @fileArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking file '$($file.FullName)' ($LASTEXITCODE)." }
+    }
+}
+
+function Assert-ProtectedAcl {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+    $acl = Get-Acl -LiteralPath $TargetPath
+    if (-not $acl.AreAccessRulesProtected) {
+        throw "SECURITY ABORT: ACL inheritance is still enabled on '$TargetPath'."
+    }
+    if ($acl.Access.Count -eq 0) {
+        throw "SECURITY ABORT: Empty DACL detected on '$TargetPath'."
+    }
+    $badAce = @($acl.Access | Where-Object {
+        $_.IdentityReference.Value -match '^(?i)(Everyone|BUILTIN\\Users|NT AUTHORITY\\Authenticated Users)$'
+    })
+    if ($badAce.Count -gt 0) {
+        throw "SECURITY ABORT: Unexpected broad ACE on '$TargetPath': $($badAce.IdentityReference.Value -join ', ')"
     }
 }
 
@@ -165,6 +232,11 @@ function Test-AnyPawnIoPresence {
 }
 
 $VaultDir = $null
+$vManagePs1 = ""
+$vRollPs1 = ""
+$vPawnSetup = ""
+$VaultAclProtected = $false
+$PreflightPassed = $false
 $ExitCode = 1
 $PreExistingPawnIO = $false
 $PreExistingBroker = $false
@@ -187,16 +259,16 @@ $SimState = [ordered]@{
 try {
     :txLoop do {
     # === Stage 0: Elevation check, tamper-resistant audit dir, security snapshot, & Game/AC check ===
-    if (-not $SimulateOnly) {
+    if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
         if (-not (Test-IsElevated)) {
-            throw "Administrator elevation is required to run controlled_broker_install_tx.ps1 without -SimulateOnly."
+            throw "Administrator elevation is required to run controlled_broker_install_tx.ps1 without -SimulateOnly or -PreflightStage2Only."
         }
     }
 
     Assert-NoReparsePoint $AuditLogDir
     New-Item -ItemType Directory -Path $AuditLogDir -Force | Out-Null
     Assert-NoReparsePoint $AuditLogDir
-    if (-not $SimulateOnly) {
+    if ((-not $SimulateOnly) -and (-not $PreflightStage2Only)) {
         & icacls.exe $AuditLogDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             throw "SECURITY ABORT: Failed setting tamper-resistant ACLs on audit directory '$AuditLogDir' ($LASTEXITCODE)."
@@ -204,8 +276,10 @@ try {
     }
 
     $selfHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
-    Write-Audit "=== STAGE 0: TRANSACTION START (SimulateOnly=$SimulateOnly | InjectFailureAt=$InjectFailureAt) ==="
+    Write-Audit "=== STAGE 0: TRANSACTION START (SimulateOnly=$SimulateOnly | PreflightStage2Only=$PreflightStage2Only | InjectFailureAt=$InjectFailureAt) ==="
     Write-Audit "Script Self SHA-256 : $selfHash ($PSCommandPath)"
+    Write-Audit "Resolved ScriptsDir : $ScriptsDir"
+    Write-Audit "Resolved StageDir   : $StageDir"
     Write-Audit "Audit Log Path      : $AuditLogPath"
 
     $preSecText = Get-SecuritySnapshotText
@@ -242,16 +316,20 @@ try {
 
     if ($SimulateOnly) {
         $VaultDir = Join-Path ([IO.Path]::GetTempPath()) ("PCDX_SimVault_" + [Guid]::NewGuid().ToString("N"))
+    } elseif ($PreflightStage2Only) {
+        $VaultDir = Join-Path ([IO.Path]::GetTempPath()) ("PCDX_PreflightVault_" + [Guid]::NewGuid().ToString("N"))
     } else {
         $VaultDir = Join-Path (Join-Path $env:SystemRoot "Temp") ("PCDX_TxVault_" + [Guid]::NewGuid().ToString("N"))
     }
     New-Item -ItemType Directory -Path (Join-Path $VaultDir "scripts") -Force | Out-Null
     Assert-NoReparsePoint $VaultDir
+    $vaultGrantSids = if ($PreflightStage2Only) {
+        @("*$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)")
+    } else {
+        @("*S-1-5-18", "*S-1-5-32-544")
+    }
     if (-not $SimulateOnly) {
-        & icacls.exe $VaultDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "SECURITY ABORT: icacls.exe failed locking staging vault '$VaultDir' ($LASTEXITCODE)."
-        }
+        Set-ProtectedAclTree -RootDir $VaultDir -GrantSids $vaultGrantSids
     }
 
     $vPawnSetup = Join-Path $VaultDir "PawnIO_setup.exe"
@@ -267,13 +345,19 @@ try {
     Copy-Item -LiteralPath $srcRollPs1   -Destination $vRollPs1   -Force
 
     if (-not $SimulateOnly) {
-        & icacls.exe $VaultDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "SECURITY ABORT: icacls.exe failed locking copied vault artifacts ($LASTEXITCODE)."
-        }
+        Set-ProtectedAclTree -RootDir $VaultDir -GrantSids $vaultGrantSids
     }
     foreach ($vp in @($vPawnSetup, $vBrokerExe, $vIntelMsr, $vManagePs1, $vRollPs1)) {
         Assert-NoReparsePoint $vp
+    }
+
+    if (-not $SimulateOnly) {
+        Assert-ProtectedAcl $VaultDir
+        foreach ($vp in @($vPawnSetup, $vBrokerExe, $vIntelMsr, $vManagePs1, $vRollPs1)) {
+            Assert-ProtectedAcl $vp
+        }
+        $VaultAclProtected = $true
+        Write-Audit "Vault NTFS ACL verified (protected directory & explicit file DACLs, $VaultDir)."
     }
 
     if ($SimulateOnly) {
@@ -311,6 +395,13 @@ try {
         throw "SECURITY ABORT: Locked uninstall_pawnio_rollback.ps1 SHA-256 mismatch ($hRoll != $ExpectedRollbackScriptSha256)."
     }
     Write-Audit "All 5 locked vault artifacts passed SHA-256 + Authenticode verification."
+
+    if ($PreflightStage2Only) {
+        $PreflightPassed = $true
+        Write-Audit "PREFLIGHT_STAGE2_VERIFIED: Real Stage 0/1/2 vault, ACLs, reparse checks, SHA-256 & Authenticode passed. Stopping safely before Stage 3 (zero system changes)."
+        $ExitCode = 0
+        break txLoop
+    }
 
     # === Stage 3: Official signed PawnIO v2.2.0 install (ONLY if not pre-existing) ===
     Write-Audit "=== STAGE 3: OFFICIAL PAWNIO V2.2.0 SETUP ==="
@@ -460,8 +551,18 @@ try {
     } while ($false)
 }
 catch {
-    $errMsg = $_.Exception.Message
+    $errRec   = $_
+    $errMsg   = $errRec.Exception.Message
+    $errType  = $errRec.Exception.GetType().FullName
+    $errFile  = if ($errRec.InvocationInfo -and $errRec.InvocationInfo.ScriptName) { $errRec.InvocationInfo.ScriptName } else { $PSCommandPath }
+    $errLine  = if ($errRec.InvocationInfo) { $errRec.InvocationInfo.ScriptLineNumber } else { 0 }
+    $errCmd   = if ($errRec.InvocationInfo -and $errRec.InvocationInfo.Line) { $errRec.InvocationInfo.Line.Trim() } else { "" }
+    $errStack = if ($errRec.ScriptStackTrace) { $errRec.ScriptStackTrace } else { "" }
     Write-Audit "FAILURE DETECTED: $errMsg"
+    Write-Audit "Exception Type  : $errType"
+    Write-Audit "Error Location  : ${errFile}:Line $errLine"
+    Write-Audit "Failing Line    : $errCmd"
+    Write-Audit "ScriptStackTrace: $errStack"
     if (-not $Tx.RebootRequired) {
         Write-Audit "=== STAGE R: TRANSACTIONAL ROLLBACK STARTED ==="
         if ($Tx.BrokerInstalledByThisRun -and (-not $PreExistingBroker)) {
@@ -518,9 +619,14 @@ finally {
         }
     }
     $SimState.VaultDeleted = ([string]::IsNullOrWhiteSpace($VaultDir) -or (-not (Test-Path -LiteralPath $VaultDir)))
-    if ($SimulateOnly) {
+    if ($SimulateOnly -or $PreflightStage2Only) {
         $summary = [ordered]@{
             ExitCode                 = $ExitCode
+            PreflightStage2Only      = [bool]$PreflightStage2Only
+            PreflightPassed          = $PreflightPassed
+            VaultAclProtected        = $VaultAclProtected
+            ResolvedScriptsDir       = $ScriptsDir
+            ResolvedStageDir         = $StageDir
             PreExistingPawnIO        = $PreExistingPawnIO
             RebootRequired           = $Tx.RebootRequired
             PawnIoInstalledByThisRun = $Tx.PawnIoInstalledByThisRun

@@ -82,6 +82,54 @@ function Assert-NoReparsePoint {
     }
 }
 
+function Set-ProtectedAclTree {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootDir,
+        [Parameter(Mandatory = $true)][string[]]$GrantSids
+    )
+    $dirArgs = @($RootDir, "/inheritance:r")
+    foreach ($s in $GrantSids) { $dirArgs += @("/grant:r", "${s}:(OI)(CI)F") }
+    & icacls.exe @dirArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking directory '$RootDir' ($LASTEXITCODE)." }
+
+    foreach ($subDir in @(Get-ChildItem -LiteralPath $RootDir -Directory -Recurse -Force -ErrorAction SilentlyContinue)) {
+        if (($subDir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "SECURITY ABORT: Reparse point detected at '$($subDir.FullName)'."
+        }
+        $subArgs = @($subDir.FullName, "/inheritance:r")
+        foreach ($s in $GrantSids) { $subArgs += @("/grant:r", "${s}:(OI)(CI)F") }
+        & icacls.exe @subArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking subdirectory '$($subDir.FullName)' ($LASTEXITCODE)." }
+    }
+
+    foreach ($file in @(Get-ChildItem -LiteralPath $RootDir -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+        if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "SECURITY ABORT: Reparse point detected at '$($file.FullName)'."
+        }
+        $fileArgs = @($file.FullName, "/inheritance:r")
+        foreach ($s in $GrantSids) { $fileArgs += @("/grant:r", "${s}:F") }
+        & icacls.exe @fileArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "SECURITY ABORT: icacls.exe failed locking file '$($file.FullName)' ($LASTEXITCODE)." }
+    }
+}
+
+function Assert-ProtectedAcl {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+    $acl = Get-Acl -LiteralPath $TargetPath
+    if (-not $acl.AreAccessRulesProtected) {
+        throw "SECURITY ABORT: ACL inheritance is still enabled on '$TargetPath'."
+    }
+    if ($acl.Access.Count -eq 0) {
+        throw "SECURITY ABORT: Empty DACL detected on '$TargetPath'."
+    }
+    $badAce = @($acl.Access | Where-Object {
+        $_.IdentityReference.Value -match '^(?i)(Everyone|BUILTIN\\Users|NT AUTHORITY\\Authenticated Users)$'
+    })
+    if ($badAce.Count -gt 0) {
+        throw "SECURITY ABORT: Unexpected broad ACE on '$TargetPath': $($badAce.IdentityReference.Value -join ', ')"
+    }
+}
+
 function Get-BrokerStatusReport {
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     $pawnSvc = Get-Service -Name "PawnIO" -ErrorAction SilentlyContinue
@@ -195,12 +243,12 @@ if ($Install) {
     $scArgs = "$scVerb $ServiceName binPath= `"$escapedBinPath`" start= demand DisplayName= `"$DisplayName`""
 
     try {
+        $adminSids = @("*S-1-5-18", "*S-1-5-32-544")
         if (-not $dirExistedBefore) {
             New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         }
         Assert-NoReparsePoint $InstallDir
-        & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed locking $InstallDir ($LASTEXITCODE)" }
+        Set-ProtectedAclTree -RootDir $InstallDir -GrantSids $adminSids
 
         Assert-NoReparsePoint (Join-Path $InstallDir "tools")
         Assert-NoReparsePoint (Join-Path $InstallDir "tools\PawnIO")
@@ -209,11 +257,13 @@ if ($Install) {
 
         Copy-Item -LiteralPath $BrokerExeSource -Destination $TargetExe -Force
         Copy-Item -LiteralPath $IntelMsrSource  -Destination $TargetMod -Force
-        & icacls.exe $InstallDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed locking copied broker files ($LASTEXITCODE)" }
+        Set-ProtectedAclTree -RootDir $InstallDir -GrantSids $adminSids
 
         Assert-NoReparsePoint $TargetExe
         Assert-NoReparsePoint $TargetMod
+        Assert-ProtectedAcl $InstallDir
+        Assert-ProtectedAcl $TargetExe
+        Assert-ProtectedAcl $TargetMod
 
         # Post-lock Zero-TOCTOU SHA-256 verification on the locked destination binaries before SCM registration
         $lockedBrokerHash = (Get-FileHash -LiteralPath $TargetExe -Algorithm SHA256).Hash

@@ -152,7 +152,8 @@ fn exp_broker_fixed_wire_schema_and_static_security_audit() {
     assert!(script.contains("ExpectedBrokerSha256"));
     assert!(script.contains("Assert-NoReparsePoint"));
     assert!(script.contains("icacls.exe"));
-    assert!(script.contains("/T"));
+    assert!(script.contains("Set-ProtectedAclTree"));
+    assert!(script.contains("Assert-ProtectedAcl"));
     assert!(script.contains("lockedBrokerHash"));
     assert!(script.contains("ImagePath"));
     assert!(script.contains("if ($vStart -ne 3)"));
@@ -183,6 +184,15 @@ fn exp_broker_fixed_wire_schema_and_static_security_audit() {
     assert!(tx_install_ps1.contains("ROLLBACK_GUARD: Pre-existing PawnIO preserved untouched."));
     assert!(tx_install_ps1.contains("ServiceController]::GetDevices()"));
     assert!(!tx_install_ps1.contains("Win32_SystemDriver"));
+    let install_param_header = tx_install_ps1
+        .split("Set-StrictMode")
+        .next()
+        .expect("param header before Set-StrictMode");
+    assert!(!install_param_header.contains("$PSScriptRoot"));
+    assert!(tx_install_ps1.contains("[string]$ScriptsDir = \"\""));
+    assert!(tx_install_ps1.contains("ScriptStackTrace"));
+    assert!(tx_install_ps1.contains("ScriptLineNumber"));
+    assert!(tx_install_ps1.contains("PreflightStage2Only"));
 
     let tx_uninst_ps1 = std::fs::read_to_string("scripts/controlled_broker_uninstall_tx.ps1")
         .expect("read controlled_broker_uninstall_tx.ps1");
@@ -190,6 +200,15 @@ fn exp_broker_fixed_wire_schema_and_static_security_audit() {
     assert!(tx_uninst_ps1.contains("ExpectedRollbackScriptSha256"));
     assert!(tx_uninst_ps1.contains("ServiceController]::GetDevices()"));
     assert!(!tx_uninst_ps1.contains("Win32_SystemDriver"));
+    let uninst_param_header = tx_uninst_ps1
+        .split("Set-StrictMode")
+        .next()
+        .expect("param header before Set-StrictMode");
+    assert!(!uninst_param_header.contains("$PSScriptRoot"));
+    assert!(tx_uninst_ps1.contains("[string]$ScriptsDir = \"\""));
+    assert!(tx_uninst_ps1.contains("ScriptStackTrace"));
+    assert!(tx_uninst_ps1.contains("ScriptLineNumber"));
+    assert!(tx_uninst_ps1.contains("PreflightStage2Only"));
 }
 
 #[test]

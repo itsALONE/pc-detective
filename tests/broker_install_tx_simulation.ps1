@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Offline AST + 14-scenario failure-injection test suite for controlled_broker_install_tx.ps1
+    Offline AST + 17-scenario failure-injection & real Stage 2 regression suite for controlled_broker_install_tx.ps1
     and controlled_broker_uninstall_tx.ps1. Zero UAC, zero SCM/driver/Windows mutations.
 #>
 Set-StrictMode -Version Latest
@@ -43,7 +43,6 @@ function Invoke-InstallSim {
     $argList = @(
         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallTx,
         "-StageDir", $StageDir,
-        "-ScriptsDir", (Join-Path $RepoRoot "scripts"),
         "-AuditLogDir", $caseDir,
         "-SimulateOnly",
         "-InjectFailureAt", $Inject
@@ -73,7 +72,6 @@ function Invoke-UninstallSim {
     $argList = @(
         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $UninstTx,
         "-StageDir", $StageDir,
-        "-ScriptsDir", (Join-Path $RepoRoot "scripts"),
         "-AuditLogDir", $caseDir,
         "-SimulateOnly",
         "-InjectFailureAt", $Inject
@@ -98,7 +96,7 @@ function Assert-True {
 }
 
 try {
-    Write-Output "`n=== 2. FAILURE-INJECTION & ROLLBACK TESTS (14 SCENARIOS) ==="
+    Write-Output "`n=== 2. FAILURE-INJECTION, REAL STAGE 2 VAULT, & ROLLBACK TESTS (17 SCENARIOS) ==="
 
     # 1. ActiveGameOrAC
     $r = Invoke-InstallSim "01_ActiveGameOrAC" "ActiveGameOrAC"
@@ -107,7 +105,7 @@ try {
     Assert-True (-not $r.Result.SimState.BrokerPresent) "01 BrokerPresent=false"
     Assert-True ($r.Result.SimState.VaultDeleted) "01 VaultDeleted=true"
     Assert-True ($r.Log -match "Simulated active game/anti-cheat") "01 log message"
-    Write-Output "PASS [01/14] ActiveGameOrAC -> aborted immediately in Stage 0"
+    Write-Output "PASS [01/17] ActiveGameOrAC -> aborted immediately in Stage 0"
 
     # 2. ReparseSource
     $r = Invoke-InstallSim "02_ReparseSource" "ReparseSource"
@@ -116,15 +114,19 @@ try {
     Assert-True (-not $r.Result.SimState.BrokerPresent) "02 BrokerPresent=false"
     Assert-True ($r.Result.SimState.VaultDeleted) "02 VaultDeleted=true"
     Assert-True ($r.Log -match "Reparse point") "02 log message"
-    Write-Output "PASS [02/14] ReparseSource -> blocked before vault copy"
+    Write-Output "PASS [02/17] ReparseSource -> blocked before vault copy"
 
-    # 3. TamperManageScript
+    # 3. TamperManageScript (+ detailed stack trace verification)
     $r = Invoke-InstallSim "03_TamperManageScript" "TamperManageScript"
     Assert-True ($r.ExitCode -eq 1) "03 exit=1"
     Assert-True (-not $r.Result.SimState.PawnIoPresent) "03 PawnIoPresent=false"
     Assert-True ($r.Result.SimState.VaultDeleted) "03 VaultDeleted=true"
     Assert-True ($r.Log -match "Locked manage_thermal_broker_service\.ps1 SHA-256 mismatch") "03 hash check"
-    Write-Output "PASS [03/14] TamperManageScript -> caught on locked vault copy before execution"
+    Assert-True ($r.Log -match "Exception Type\s*:") "03 exception type logged"
+    Assert-True ($r.Log -match "Error Location\s*:.*:Line \d+") "03 line number logged"
+    Assert-True ($r.Log -match "Failing Line\s*:") "03 failing line logged"
+    Assert-True ($r.Log -match "ScriptStackTrace\s*:") "03 stack trace logged"
+    Write-Output "PASS [03/17] TamperManageScript -> caught on locked vault copy + detailed stack trace"
 
     # 4. TamperRollbackScript
     $r = Invoke-InstallSim "04_TamperRollbackScript" "TamperRollbackScript"
@@ -132,7 +134,7 @@ try {
     Assert-True (-not $r.Result.SimState.PawnIoPresent) "04 PawnIoPresent=false"
     Assert-True ($r.Result.SimState.VaultDeleted) "04 VaultDeleted=true"
     Assert-True ($r.Log -match "Locked uninstall_pawnio_rollback\.ps1 SHA-256 mismatch") "04 hash check"
-    Write-Output "PASS [04/14] TamperRollbackScript -> caught on locked vault copy before execution"
+    Write-Output "PASS [04/17] TamperRollbackScript -> caught on locked vault copy before execution"
 
     # 5. TamperBrokerExe
     $r = Invoke-InstallSim "05_TamperBrokerExe" "TamperBrokerExe"
@@ -140,7 +142,7 @@ try {
     Assert-True (-not $r.Result.SimState.PawnIoPresent) "05 PawnIoPresent=false"
     Assert-True ($r.Result.SimState.VaultDeleted) "05 VaultDeleted=true"
     Assert-True ($r.Log -match "Locked pcdx-thermal-broker\.exe SHA-256 mismatch") "05 hash check"
-    Write-Output "PASS [05/14] TamperBrokerExe -> caught before any driver installation"
+    Write-Output "PASS [05/17] TamperBrokerExe -> caught before any driver installation"
 
     # 6. TamperPawnIoSetup
     $r = Invoke-InstallSim "06_TamperPawnIoSetup" "TamperPawnIoSetup"
@@ -148,7 +150,7 @@ try {
     Assert-True (-not $r.Result.SimState.PawnIoPresent) "06 PawnIoPresent=false"
     Assert-True ($r.Result.SimState.VaultDeleted) "06 VaultDeleted=true"
     Assert-True ($r.Log -match "Locked PawnIO_setup\.exe SHA-256 mismatch") "06 hash check"
-    Write-Output "PASS [06/14] TamperPawnIoSetup -> caught before PawnIO execution"
+    Write-Output "PASS [06/17] TamperPawnIoSetup -> caught before PawnIO execution"
 
     # 7. PawnIoExit3010
     $r = Invoke-InstallSim "07_PawnIoExit3010" "PawnIoExit3010"
@@ -160,7 +162,7 @@ try {
     Assert-True ($r.Result.SimState.VaultDeleted) "07 VaultDeleted=true"
     Assert-True ($r.Log -match "REBOOT_REQUIRED \(3010\)") "07 REBOOT_REQUIRED message"
     Assert-True ($r.Log -notmatch "STAGE R: TRANSACTIONAL ROLLBACK") "07 skipped destructive rollback on 3010"
-    Write-Output "PASS [07/14] PawnIoExit3010 -> stopped with code 3010 before broker install"
+    Write-Output "PASS [07/17] PawnIoExit3010 -> stopped with code 3010 before broker install"
 
     # 8. PawnIoExitFail (fresh)
     $r = Invoke-InstallSim "08_PawnIoExitFail" "PawnIoExitFail"
@@ -170,7 +172,7 @@ try {
     Assert-True (-not $r.Result.SimState.BrokerPresent) "08 BrokerPresent=false"
     Assert-True (@($r.Result.RollbackActions) -contains "Uninstalled newly installed PawnIO") "08 rollback log"
     Assert-True ($r.Result.SimState.VaultDeleted) "08 VaultDeleted=true"
-    Write-Output "PASS [08/14] PawnIoExitFail (fresh) -> rolled back partial PawnIO"
+    Write-Output "PASS [08/17] PawnIoExitFail (fresh) -> rolled back partial PawnIO"
 
     # 9. PawnIoVerifyFail (fresh)
     $r = Invoke-InstallSim "09_PawnIoVerifyFail" "PawnIoVerifyFail"
@@ -179,7 +181,7 @@ try {
     Assert-True (-not $r.Result.SimState.BrokerPresent) "09 BrokerPresent=false"
     Assert-True (@($r.Result.RollbackActions) -contains "Uninstalled newly installed PawnIO") "09 rollback log"
     Assert-True ($r.Result.SimState.VaultDeleted) "09 VaultDeleted=true"
-    Write-Output "PASS [09/14] PawnIoVerifyFail (fresh) -> rolled back newly installed PawnIO"
+    Write-Output "PASS [09/17] PawnIoVerifyFail (fresh) -> rolled back newly installed PawnIO"
 
     # 10. BrokerInstallFail with PreExistingPawnIO=false
     $r = Invoke-InstallSim "10_BrokerInstallFail_Fresh" "BrokerInstallFail"
@@ -189,7 +191,7 @@ try {
     Assert-True (@($r.Result.RollbackActions) -contains "Uninstalled PcdxThermalBroker (partial/this run)") "10 broker rollback"
     Assert-True (@($r.Result.RollbackActions) -contains "Uninstalled newly installed PawnIO") "10 PawnIO rollback"
     Assert-True ($r.Result.SimState.VaultDeleted) "10 VaultDeleted=true"
-    Write-Output "PASS [10/14] BrokerInstallFail (fresh) -> rolled back BOTH broker and PawnIO"
+    Write-Output "PASS [10/17] BrokerInstallFail (fresh) -> rolled back BOTH broker and PawnIO"
 
     # 11. BrokerInstallFail with PreExistingPawnIO=true
     $r = Invoke-InstallSim "11_BrokerInstallFail_PreExistingPawnIO" "BrokerInstallFail" -PreExistingPawnIO
@@ -201,7 +203,7 @@ try {
     Assert-True (@($r.Result.RollbackActions) -contains "Preserved pre-existing PawnIO") "11 preserve action"
     Assert-True ($r.Log -match "ROLLBACK_GUARD: Pre-existing PawnIO preserved untouched\.") "11 ROLLBACK_GUARD log"
     Assert-True ($r.Result.SimState.VaultDeleted) "11 VaultDeleted=true"
-    Write-Output "PASS [11/14] BrokerInstallFail (pre-existing PawnIO) -> removed partial broker & PRESERVED PawnIO"
+    Write-Output "PASS [11/17] BrokerInstallFail (pre-existing PawnIO) -> removed partial broker & PRESERVED PawnIO"
 
     # 12. PostVerifyFail (fresh)
     $r = Invoke-InstallSim "12_PostVerifyFail" "PostVerifyFail"
@@ -212,7 +214,7 @@ try {
     Assert-True ($r.Result.RollbackActions[0] -eq "Uninstalled PcdxThermalBroker (partial/this run)") "12 reverse order #1"
     Assert-True ($r.Result.RollbackActions[1] -eq "Uninstalled newly installed PawnIO") "12 reverse order #2"
     Assert-True ($r.Result.SimState.VaultDeleted) "12 VaultDeleted=true"
-    Write-Output "PASS [12/14] PostVerifyFail -> reverse-order full rollback to clean state"
+    Write-Output "PASS [12/17] PostVerifyFail -> reverse-order full rollback to clean state"
 
     # 13. Install HappyPath
     $r = Invoke-InstallSim "13_HappyPath" "None"
@@ -221,7 +223,7 @@ try {
     Assert-True ($r.Result.SimState.BrokerPresent) "13 Broker present"
     Assert-True ($r.Result.SimState.VaultDeleted) "13 VaultDeleted=true"
     Assert-True ($r.Log -match "TRANSACTION COMMITTED SUCCESSFULLY\.") "13 commit log"
-    Write-Output "PASS [13/14] HappyPath -> verified vault commit & audit log"
+    Write-Output "PASS [13/17] HappyPath -> verified vault commit & audit log"
 
     # 14. UninstallTx checks (ActiveGameOrAC, TamperRollbackScript, Exit3010, Clean)
     $u1 = Invoke-UninstallSim "14a_Uninst_AC" "ActiveGameOrAC"
@@ -232,11 +234,89 @@ try {
     Assert-True ($u3.ExitCode -eq 3010 -and $u3.Result.VaultDeleted) "14c 3010 preserved"
     $u4 = Invoke-UninstallSim "14d_Uninst_OK" "None"
     Assert-True ($u4.ExitCode -eq 0 -and $u4.Result.RemovedCleanly -and $u4.Result.VaultDeleted) "14d clean uninstall"
-    Write-Output "PASS [14/14] UninstallTx -> AC block, tamper block, 3010 handling, and clean path all PASS"
+    Write-Output "PASS [14/17] UninstallTx -> AC block, tamper block, 3010 handling, and clean path all PASS"
 
-    Write-Output "`nALL 14 TRANSACTIONAL SECURITY & FAILURE-INJECTION TESTS PASSED."
+    # 15. REAL (Non-Mocked) Stage 2 Preflight for Install (omitting -ScriptsDir and -SimulateOnly!)
+    $case15 = Join-Path $SimRoot "15_RealStage2_Install"
+    New-Item -ItemType Directory -Path $case15 -Force | Out-Null
+    $p15 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallTx,
+        "-StageDir", $StageDir,
+        "-AuditLogDir", $case15,
+        "-PreflightStage2Only"
+    ) -NoNewWindow -Wait -PassThru
+    $res15 = Get-Content -LiteralPath (Join-Path $case15 "sim_result.json") -Raw | ConvertFrom-Json
+    $log15 = Get-Content -LiteralPath $res15.AuditLogPath -Raw
+    Assert-True ($p15.ExitCode -eq 0) "15 real Stage 2 preflight exit=0 (got $($p15.ExitCode))"
+    Assert-True ($res15.PreflightPassed) "15 PreflightPassed=true"
+    Assert-True ($res15.VaultAclProtected) "15 VaultAclProtected=true"
+    Assert-True ($res15.SimState.VaultDeleted) "15 VaultDeleted=true"
+    Assert-True ($res15.ResolvedScriptsDir -ieq (Join-Path $RepoRoot "scripts")) "15 ResolvedScriptsDir=$($res15.ResolvedScriptsDir)"
+    Assert-True ($log15 -match "All 5 locked vault artifacts passed SHA-256 \+ Authenticode verification\.") "15 SHA256/Sig log"
+    Assert-True ($log15 -match "PREFLIGHT_STAGE2_VERIFIED") "15 verified log"
+    Write-Output "PASS [15/17] RealStage2Preflight_Install -> default PSScriptRoot + real icacls + real Get-Acl + real SHA-256/Sig"
+
+    # 16. REAL (Non-Mocked) Stage 2 Preflight for Uninstall (omitting -ScriptsDir and -SimulateOnly!)
+    $case16 = Join-Path $SimRoot "16_RealStage2_Uninstall"
+    New-Item -ItemType Directory -Path $case16 -Force | Out-Null
+    $p16 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $UninstTx,
+        "-StageDir", $StageDir,
+        "-AuditLogDir", $case16,
+        "-PreflightStage2Only"
+    ) -NoNewWindow -Wait -PassThru
+    $res16 = Get-Content -LiteralPath (Join-Path $case16 "sim_uninstall_result.json") -Raw | ConvertFrom-Json
+    $log16 = Get-Content -LiteralPath $res16.AuditLogPath -Raw
+    Assert-True ($p16.ExitCode -eq 0) "16 real uninstall Stage 2 preflight exit=0 (got $($p16.ExitCode))"
+    Assert-True ($res16.PreflightPassed) "16 PreflightPassed=true"
+    Assert-True ($res16.VaultAclProtected) "16 VaultAclProtected=true"
+    Assert-True ($res16.VaultDeleted) "16 VaultDeleted=true"
+    Assert-True ($res16.ResolvedScriptsDir -ieq (Join-Path $RepoRoot "scripts")) "16 ResolvedScriptsDir=$($res16.ResolvedScriptsDir)"
+    Assert-True ($log16 -match "PREFLIGHT_UNINSTALL_STAGE2_VERIFIED") "16 verified log"
+    Write-Output "PASS [16/17] RealStage2Preflight_Uninstall -> default PSScriptRoot + real icacls + real SHA-256/Sig"
+
+    # 17. REAL NTFS Junction Rejection in Stage 2 (no mocks!)
+    $juncTarget = Join-Path $SimRoot "17_junction_target"
+    $juncStage  = Join-Path $SimRoot "17_junction_stage"
+    $juncLink   = Join-Path $juncStage "tools\PawnIO"
+    $case17     = Join-Path $SimRoot "17_RealNtfsJunction"
+    New-Item -ItemType Directory -Path (Join-Path $juncTarget "modules") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $juncStage "tools") -Force | Out-Null
+    New-Item -ItemType Directory -Path $case17 -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $StageDir "pcdx-thermal-broker.exe") -Destination (Join-Path $juncStage "pcdx-thermal-broker.exe") -Force
+    Copy-Item -LiteralPath (Join-Path $StageDir "tools\PawnIO\PawnIO_setup.exe") -Destination (Join-Path $juncTarget "PawnIO_setup.exe") -Force
+    Copy-Item -LiteralPath (Join-Path $StageDir "tools\PawnIO\modules\IntelMSR.bin") -Destination (Join-Path $juncTarget "modules\IntelMSR.bin") -Force
+    & cmd.exe /c "mklink /J `"$juncLink`" `"$juncTarget`"" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Failed creating real NTFS junction '$juncLink'" }
+    try {
+        $p17 = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+            "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $InstallTx,
+            "-StageDir", $juncStage,
+            "-AuditLogDir", $case17,
+            "-PreflightStage2Only"
+        ) -NoNewWindow -Wait -PassThru
+        $res17 = Get-Content -LiteralPath (Join-Path $case17 "sim_result.json") -Raw | ConvertFrom-Json
+        $log17 = Get-Content -LiteralPath $res17.AuditLogPath -Raw
+        Assert-True ($p17.ExitCode -eq 1) "17 real NTFS junction rejected exit=1 (got $($p17.ExitCode))"
+        Assert-True (-not $res17.PreflightPassed) "17 PreflightPassed=false"
+        Assert-True ($log17 -match "SECURITY ABORT: Reparse point / junction detected") "17 reparse detection logged"
+        Assert-True ($log17 -match "Error Location\s*:.*:Line \d+") "17 exception line number logged"
+        Assert-True ($log17 -match "ScriptStackTrace\s*:") "17 stack trace logged"
+        Write-Output "PASS [17/17] RealNtfsJunction_ReparseRejection -> real mklink /J junction blocked cleanly"
+    }
+    finally {
+        if (Test-Path -LiteralPath $juncLink) {
+            & cmd.exe /c "rmdir `"$juncLink`"" | Out-Null
+        }
+    }
+
+    Write-Output "`nALL 17 TRANSACTIONAL SECURITY, REAL STAGE-2, & FAILURE-INJECTION TESTS PASSED."
 }
 finally {
+    $leftoverJunc = Join-Path $SimRoot "17_junction_stage\tools\PawnIO"
+    if (Test-Path -LiteralPath $leftoverJunc) {
+        & cmd.exe /c "rmdir `"$leftoverJunc`"" 2>$null | Out-Null
+    }
     if (Test-Path -LiteralPath $SimRoot) {
         Remove-Item -LiteralPath $SimRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
