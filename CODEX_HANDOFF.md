@@ -1,6 +1,8 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
-**Last Updated:** 2026-11-25 (+03:00)  
+**V7 current state (supersedes historical RC3 next steps below):** See docs/V7_PHASE1.md and the newest entry in Section 10. The existing V7 branch includes the handoff commit. Resume only after checking validation authorization and single-writer ownership.
+
+**RC3 baseline last updated:** 2026-11-25 (+03:00)
 **Prepared By:** Antigravity (Post-Reset Recovery & RC3 Non-Elevated Validation)  
 **Primary Workspace:** `C:\PCDX\pc-detective-x`  
 **Active Branch:** `exp/thermal-broker-installer`  
@@ -102,7 +104,7 @@ After a clean Windows 11 Pro reset (`10.0.26300` x64), the verified pre-format b
 | **`dist\installer_output\PCDetectiveX-6.17.0-exp-rc3-Setup.exe`** *(new RC3)* | `10,766,774` | `72D0A4DE17DAA4AC9BE09436E1FFB0C800D004BB595F6B9D19750BB0D85E7EC1` (`asInvoker=True`, matches `.sha256`) |
 | `target\release\pc-detective-x.exe` *(RC3)* | `15,600,640` | `00D3E2CA96E23C5A4DE9DE61AE25B80F8060A32A6FADDB431A9A4BC97E53F2C2` |
 | `target\release\pcdx-thermal-broker.exe` *(RC3)* | `381,440` | `6B74E733412C0DC6A68C605F0EC4B11DF493696F4B755E93ED40C9CFA46BDFFC` |
-| `target\release\pcdx-sensor-helper.exe` *(RC3)* | `381,440` | `1F449C8E9A1DA79345E0E8A3B5A0AF7242458793687ECAA803ABB646B8D1D32` |
+| `target\release\pcdx-sensor-helper.exe` *(RC3)* | `381,440` | `1F449C8E9A1DA79345E40E8A3B5A0AF7242458793687ECAA803ABB646B8D1D32` |
 | `target\release\native_cpu_temp_probe.exe` *(RC3)* | `397,824` | `5411042F3DE41347BAA79B5E95F4828324D197AD8F4314A9CA4C06297065529A` |
 | `dist\PCDetectiveX_V6158\pc-detective-x.exe` *(preserved stable)* | `14,159,872` | `EFDE919A6ACAB89F42B01F44855903F827C3A1936539CE8F2258CD4DA338A4A6` |
 | `dist\installer_output\PCDetectiveX-6.16.0-rc1-Setup.exe` *(preserved)* | `10,694,826` | `5CE0A784FDB4F8AD91E2BA00DE2C7CEFDECEF7E71CA79A8390B6EDB75F663C3A` |
@@ -299,8 +301,8 @@ Do **NOT** bloat `src/app.rs` (10k lines), `src/ui/screens_game.rs` (10.7k lines
 2. **Align With User Before Starting Implementation:**
    - Ask the user whether they want to:
      - **(Option A — Recommended before V7.0 if targeting v6.17 GA):** Execute optional privileged RC3 live opt-in validation (`docs/CONTROLLED_LIVE_V617_INSTALLER_TEST_PLAN.md`) and/or clean Windows 10/11 VM checks (`docs/WINDOWS_10_11_CLEAN_ENVIRONMENT_CHECKLIST_V617.md`), OR
-     - **(Option B — Begin V7.0 Planning & Architecture):** Create a dedicated branch from the verified RC3 tag:
-       `git checkout -b feat/v7-detective-optimizer v6.17.0-exp-rc3-nonpriv-verified`
+     - **(Option B — Begin V7.0 Planning & Architecture):** Create a dedicated branch from the verified handoff commit:
+       `git checkout -b feat/v7-detective-optimizer ebc3276fbfea5e507b6f04dce75807463b6ad093`
        *(Never develop V7.0 directly on `master` or `exp/thermal-broker-installer`.)*
 3. **V7.0 Phase 1 (Design First — Zero Code Until Approved):**
    - Produce a detailed V7.0 Technical Design Specification covering:
