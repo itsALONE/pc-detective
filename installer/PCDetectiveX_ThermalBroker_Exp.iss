@@ -368,13 +368,20 @@ function NextButtonClick(CurPageID: Integer): Boolean;
 var
   I: Integer;
   TaskText: string;
+  AllowBrokerConsent: Boolean;
 begin
   Result := True;
   if CurPageID = wpSelectTasks then
   begin
     if WizardIsTaskSelected('enablebroker') then
     begin
-      if MsgBox(ExpandConstant('{cm:BrokerConfirmBody}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      AllowBrokerConsent := False;
+      if not WizardSilent then
+      begin
+        if MsgBox(ExpandConstant('{cm:BrokerConfirmBody}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+          AllowBrokerConsent := True;
+      end;
+      if AllowBrokerConsent then
         BrokerConsentConfirmed := True
       else
       begin
