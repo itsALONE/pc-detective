@@ -1,0 +1,327 @@
+# PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
+
+**Last Updated:** 2026-11-25 (+03:00)  
+**Prepared By:** Antigravity (Post-Reset Recovery & RC3 Non-Elevated Validation)  
+**Primary Workspace:** `C:\PCDX\pc-detective-x`  
+**Active Branch:** `exp/thermal-broker-installer`  
+**Verified RC3 Code Commit:** `728f0d7658325bf539095ec1febf2b30861b0f93` (`728f0d7`)  
+**Verified RC3 Annotated Tag:** `v6.17.0-exp-rc3-nonpriv-verified`  
+**Public Release Status:** **NOT Public GA Ready** (non-elevated RC3 validation passed 100%; privileged live opt-in installer testing, clean Windows 10/11 VMs, and Authenticode code signing remain outstanding)
+
+> **Purpose of This File:**  
+> Development alternates between **Codex** and **Antigravity**. Either agent MUST read this document before taking action and MUST update the **Handoff State Log** (Section 10) after every verified milestone so full technical, security, Git, and verification context is never lost.
+
+---
+
+## 1. Workspace & Backup Topology (`C:\PCDX`)
+
+After a clean Windows 11 Pro reset (`10.0.26300` x64), the verified pre-format backup archive was restored to `C:\PCDX`:
+
+| Path | Description & Integrity Status |
+|---|---|
+| `C:\PCDX\pc-detective-x` | Main Rust repository (`.git` verified via `git fsck --full --strict`, 5 local branches, 7 tags including `v6.17.0-exp-rc3-nonpriv-verified`). |
+| `C:\PCDX\pc-detective-x-public` | Public GitHub mirror repository (`main` at `05165d4f56fc570f89d6681d59c10dcba773f1a6`, `git fsck --full --strict` PASS, clean). |
+| `C:\PCDX\PC_DETECTIVE_X_FULL_BACKUP_V617_RC3.zip` | Verified pre-format full backup (`8,362,914,929` bytes, SHA-256 `8A5D2E5AC5851668B990EEA593051AA404D2C286DDE87B7A457DE13048215E14` MATCH). **NEVER delete or modify.** |
+| `C:\PCDX\git_bundle\` | Two verified portable `--all` Git bundles (`pc-detective-x_all_refs_599c980.bundle` and `pc-detective-x-public_all_refs_05165d4.bundle`, both `git bundle verify` PASS). |
+| `C:\PCDX\antigravity_dev_artifacts\` | 125 visual verification PNGs + `scratch\inno_tool\is6\ISCC.exe` (portable Inno Setup 6.7.3) + `innosetup-6.7.3.exe` + validation logs. |
+| `C:\PCDX\user_settings_and_data\` | Preserved historical `AppData_Local_PCDetectiveX` (`settings.json`, `telemetry.redb`, `blackbox_flight.ring`, game sessions) and `AppData_Roaming_PC_DETECTIVE_X`. **Not yet restored** to live `%LOCALAPPDATA%`/`%APPDATA%` on the clean OS. |
+| `C:\PCDX\previous_backups\` | Untouched historical backups (`V6.15.7` and `V6.15.8`). **NEVER delete or modify.** |
+| `C:\PCDX\audit_logs\ProgramData_PCDetectiveX_Audit\` | 4 historical live transactional broker audit logs from 2026-11-23. |
+
+---
+
+## 2. Complete Project Architecture & Development History
+
+### 2.1 Technology Stack & Footprint
+- **Language & UI:** 100% native Windows Rust (`edition = "2021"`, `Cargo.toml` package `pc-detective-x v3.0.0`, product UX lineage `v6.17.0-exp-rc3`). Zero webview/Electron/browser runtime.
+- **Core Crates (`Cargo.lock` locked — do NOT upgrade unnecessarily):**
+  - GUI / Graphics: `eframe 0.29.1`, `egui 0.29.1`, `egui_plot 0.29.0`, `wgpu 22.1.0` (`dx12` feature enabled on Windows; ordered `DX12 -> Vulkan -> GL -> WARP` fallback).
+  - Windows & Hardware: `windows 0.58.0` (Win32, DXGI, ToolHelp, EventLog, Services, Pipes, Security/Auth/Crypto, Registry, Perf, IPHelper/NDIS/WinSock), `sysinfo 0.32.0`, `nvml-wrapper 0.10.0`, `tray-icon 0.19`.
+  - Storage & Serialization: `redb 2.1.4`, `memmap2 0.9` (4 MiB BlackBox flight ring), `serde 1.0.215`, `serde_json 1.0.133`, `bincode 1.3.3`, `quick-xml 0.37`.
+  - Arabic RTL & BiDi: `ar-reshaper 1.5` (aliased as `arabic_reshaper`), `unicode-bidi 0.3.17`, `unicode-normalization 0.1.24`.
+  - Concurrency / Logging / Optional AI: `crossbeam-channel 0.5.13`, `tracing 0.1.40`, `tracing-subscriber 0.3.18`, `chrono 0.4.38`, `directories 5.0`, `ureq 2.10`, `url 2.5`.
+- **Static CRT & Manifest Build Policy:**
+  - `.cargo/config.toml` sets `rustflags = ["-C", "target-feature=+crt-static"]` on `x86_64-pc-windows-msvc` so all release executables have **zero `VCRUNTIME140.dll` dependency** on clean Windows 10/11 machines.
+  - `build.rs` embeds `assets/app.manifest` (`level="asInvoker" uiAccess="false"`) into all 4 binaries via `/MANIFEST:EMBED` + `/MANIFESTINPUT:...`.
+- **Codebase Size (at `728f0d7`):**
+  - `src/`: **44 `.rs` files, 63,448 lines**.
+  - `tests/`: **32 `.rs` integration test files, 25,808 lines** + PowerShell transactional simulation suite (`tests/broker_install_tx_simulation.ps1`, 29 scenarios).
+
+### 2.2 Complete Source Module Map (`src/`)
+
+| Module / Binary | Lines | Responsibility |
+|---|---:|---|
+| `src/main.rs` | 284 | Windows subsystem entry point, DLL search-path hardening (`SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`), CLI flags (`--enable-authorized-thermal-broker`, `--disable-thermal-broker-config`, `--hist-range`), `pcdx_startup.log` & DX12 graphics init, `eframe` bootstrap. |
+| `src/app.rs` | 10,092 | Main `eframe::App` state machine, 15 primary tabs, top toolbar, sidebar, Simple/Advanced view toggle, theme/RTL wiring, lifecycle shutdown, settings panel, self-check. *(Large file — do NOT add V7.0 optimizer logic directly here; isolate V7.0 in dedicated modules!)* |
+| `src/collectors/mod.rs` | 1,155 | Background telemetry collector (Eco / Balanced / DeepDiagnostic cadences), logical-core-normalized CPU %, NVML/DXGI GPU, RAM/Commit, storage, network, HWiNFO64 SM2, thermal broker/helper polling. |
+| `src/diagnostics/game_perf.rs` | 9,122 | PresentMon 2.6.0 uninjected `--process_id` live capture, focus-aware aggregator (`Focused / Manual / Full`), canonical `1% Low` / `0.1% Low` / `P99`, Smart Auto Capture, launcher wrapper exclusion, delayed-child promotion. |
+| `src/diagnostics/stutter_evidence.rs` | 3,159 | Synchronized hardware-correlation root-cause engine for frame-time stutters, conservative evidence grading, Alt+Tab exclusion. |
+| `src/diagnostics/mod.rs` / `memory_pressure.rs` / `deep_scan.rs` / `crash_log.rs` / `stutter.rs` | 1,276 | Evidence-based 5-state memory pressure classifier, Deep Scan stages, local rotating crash log + breadcrumbs, freeze/incident synthesis. |
+| `src/storage/game_sessions.rs` / `mod.rs` / `blackbox.rs` | 4,024 | `.pcdxs` game session container with compaction & async checkpoint writer, bounded `telemetry.redb` (2-tier 24h pruning to 3,600 rows), 4 MiB mmap `blackbox_flight.ring`. |
+| `src/ui/screens_game.rs` / `screens_game_history.rs` / `spike_explorer.rs` | 14,767 | Tab 15 (`Games & FPS Detective`) 8 subpages: Game Selection, Live FPS Monitor, Gameplay & Stutters, Hardware Correlation, Crash & Freeze Analysis, Session Summary, Saved Sessions History, A/B Compare Sessions + Spike Explorer. |
+| `src/ui/dashboard.rs` | 2,187 | 6-card Command Center (`CPU, GPU, RAM, SSD, Gaming, Network`), 24-segment bar meters, unified Health Interpretation & single top-priority warning. |
+| `src/ui/rtl.rs` / `i18n.rs` / `locale_catalog.rs` / `charts.rs` / `theme.rs` / `mod.rs` | 4,040 | Full Arabic RTL mirroring + `ar-reshaper`/BiDi shaping, bilingual EN/AR catalog, synchronized `egui_plot` helpers, theme system. |
+| `src/windows/native_cpu_sensor.rs` | 2,234 | GenuineIntel `CPUID.06H` Package/Core DTS decoding (`MSR 0x1A2`, `0x1B1`, `0x19C` strict read-only allowlist — zero write IOCTLs), `PawnIO` SHA-256/signature verification, game/anti-cheat detection. |
+| `src/windows/thermal_broker_ipc.rs` | 1,602 | Hardened local Named Pipe (`\\.\pipe\pcdx_thermal_broker_v1`) IPC protocol, anti-squatting, session nonce rotation, rate limiting, PID/image/creation-time pinning, 500ms bounded overlapped I/O. |
+| `src/windows/native_helper_ipc.rs` | 1,307 | Standalone on-demand helper pipe (`\\.\pipe\PCDX_NativeThermal_<pid>_<16hex>`) with 128-bit CNG session token & parent `SYNCHRONIZE` watchdog. |
+| `src/windows/hwinfo_shm.rs` | 1,127 | Permanent read-only `Global\HWiNFO_SENS_SM2` (`FILE_MAP_READ`) CPU Package temperature integration with 25ms mutex sync, `poll_time` edge-sync, and 15s freshness/DEAD guard. |
+| `src/windows/mod.rs` / `classify.rs` / `network.rs` / `emi_power.rs` / `graphics.rs` / `storage_io.rs` / `disk_latency.rs` / `startup_tray.rs` / `credentials.rs` / `dxgi.rs` | 3,754 | Windows Event Log XPath analyzer & WER/RADAR classifier, read-only `GetIfTable2` Network Monitor + opt-in ICMP Ping, Windows 11 EMI v2 power parser, DX12/DXGI adapter probe, read-only storage IOCTLs & PDH disk latency, tray & `HKCU\Run` opt-in startup, Windows Credential Manager. |
+| `src/settings/mod.rs` | 1,040 | Backwards-compatible `AppSettings` persistence (`#[serde(default)]`, UTF-8 BOM stripping, partial/corrupt JSON backup & recovery, `PCDX_DATA_DIR` isolation). |
+| `src/reports/mod.rs` & `src/ai/mod.rs` | 816 | PII-redacted (default ON) JSON/HTML/CSV report exporter & offline-by-default AI Diagnostic Assistant (localhost/explicit-HTTPS allowlist). |
+| `src/bin/pcdx_thermal_broker.rs` | 417 | Optional Windows Service (`DemandStart`, `SERVICE_SID_TYPE_UNRESTRICTED`, `SeChangeNotifyPrivilege` only, fail-closed token stripping, auto-stops on app exit / 15s idle / game launch). |
+| `src/bin/pcdx_sensor_helper.rs` | 378 | Optional standalone on-demand elevated helper fallback when `PawnIO` is present without the broker service. |
+| `src/bin/native_cpu_temp_probe.rs` | 397 | Read-only CLI diagnostic probe for native CPU DTS verification. |
+
+### 2.3 Git Branch & Milestone Lineage
+
+| Branch | Tip Commit | Milestone |
+|---|---|---|
+| `master` | `43cbd54` | Stable **`V6.15.8`** (tagged `v6.15.8` & `v6.15.8-pre-native-sensors`): Permanent read-only HWiNFO64 Shared Memory CPU Package temp, 6-card Command Center, read-only Network Monitor, Smart Auto Capture, `228` tests passing. |
+| `release/public-github-rc` | `20290ba` | `v6.15.8-rc2`: Windows DX12 `wgpu` backend (`DX12 -> Vulkan -> GL -> WARP`), cutting RAM nearly in half. |
+| `feature/native-cpu-sensors` | `6785b03` | `v6.16.0-rc1`: Native Intel DTS sensor PoC (`MSR 0x1A2`/`0x1B1` read-only), static CRT (`+crt-static`), bilingual Inno Setup 6 `asInvoker` installer. |
+| `exp/demand-start-thermal-broker` | `adfe006` | Experimental Demand-Start Thermal Broker prototype, zero-TOCTOU admin-locked staging vault, `UNRESTRICTED` SID + `SeChangeNotifyPrivilege`, live Intel Package DTS validation (`46°C` without HWiNFO or repeated UAC, clean `STATE=STOPPED` auto-stop). |
+| `exp/thermal-broker-installer` *(HEAD)* | `728f0d7` *(code tag `v6.17.0-exp-rc3-nonpriv-verified`)* | **`v6.17.0-exp-rc3`**: Hardened transactional install/uninstall scripts, `Assert-AdminOwnedAuditFile`, Stage 6 service/SDDL/SHA-256 verification, `TxNonce` symmetry on `3010`, session nonce rotation, Scenario 29 corrupt-receipt guard, silent `NextButtonClick` `WizardSilent` guard, post-reset non-elevated E2E & DX12 verification. |
+
+---
+
+## 3. Final RC3 Status, Commit, Tag & Verified Hashes
+
+### 3.1 Git References
+- **Active Branch:** `exp/thermal-broker-installer`
+- **Verified RC3 Code Commit:** `728f0d7658325bf539095ec1febf2b30861b0f93` (`728f0d7`)
+- **Verified Annotated Tag:** `v6.17.0-exp-rc3-nonpriv-verified` → `728f0d7658325bf539095ec1febf2b30861b0f93`
+- **Changes in `728f0d7` (strictly minimal RC3-specific fixes from `599c980`):**
+  1. `installer/PCDetectiveX_ThermalBroker_Exp.iss` (`+8/-1` lines): Guarded `NextButtonClick(wpSelectTasks)` with `if not WizardSilent` so silent `/VERYSILENT /SUPPRESSMSGBOXES /TASKS="enablebroker"` invocations fail closed immediately (`BrokerConsentConfirmed := False` and uncheck `enablebroker`) without blocking on an interactive `MsgBox`.
+  2. `scripts/controlled_broker_install_tx.ps1` (`$ExpectedBrokerSha256` sync): Updated pinned broker SHA-256 to `6B74E733412C0DC6A68C605F0EC4B11DF493696F4B755E93ED40C9CFA46BDFFC` matching the verified Rust 1.94.1 post-reset build of `pcdx-thermal-broker.exe`.
+- **`Cargo.lock` Changes:** `0` bytes changed.
+
+### 3.2 Verified RC3 & Preserved Artifact Hashes (`SHA-256`)
+
+| Artifact | Size (bytes) | Verified `SHA-256` |
+|---|---:|---|
+| **`dist\installer_output\PCDetectiveX-6.17.0-exp-rc3-Setup.exe`** *(new RC3)* | `10,766,774` | `72D0A4DE17DAA4AC9BE09436E1FFB0C800D004BB595F6B9D19750BB0D85E7EC1` (`asInvoker=True`, matches `.sha256`) |
+| `target\release\pc-detective-x.exe` *(RC3)* | `15,600,640` | `00D3E2CA96E23C5A4DE9DE61AE25B80F8060A32A6FADDB431A9A4BC97E53F2C2` |
+| `target\release\pcdx-thermal-broker.exe` *(RC3)* | `381,440` | `6B74E733412C0DC6A68C605F0EC4B11DF493696F4B755E93ED40C9CFA46BDFFC` |
+| `target\release\pcdx-sensor-helper.exe` *(RC3)* | `381,440` | `1F449C8E9A1DA79345E0E8A3B5A0AF7242458793687ECAA803ABB646B8D1D32` |
+| `target\release\native_cpu_temp_probe.exe` *(RC3)* | `397,824` | `5411042F3DE41347BAA79B5E95F4828324D197AD8F4314A9CA4C06297065529A` |
+| `dist\PCDetectiveX_V6158\pc-detective-x.exe` *(preserved stable)* | `14,159,872` | `EFDE919A6ACAB89F42B01F44855903F827C3A1936539CE8F2258CD4DA338A4A6` |
+| `dist\installer_output\PCDetectiveX-6.16.0-rc1-Setup.exe` *(preserved)* | `10,694,826` | `5CE0A784FDB4F8AD91E2BA00DE2C7CEFDECEF7E71CA79A8390B6EDB75F663C3A` |
+| `dist\installer_output\PCDetectiveX-6.17.0-exp-broker-Setup.exe` *(preserved)* | `10,763,806` | `33DE06AB85B6DBBAA63326F1B5CD46761984D344BC1269B70F20033251F62C9D` |
+| `dist\installer_output\PCDetectiveX-6.17.0-exp-rc2-Setup.exe` *(preserved)* | `10,764,721` | `C448C73357F861B189A08233FBA7E59794F524411A62A94C00FAB765CE19E540` |
+| `tools\PresentMon\PresentMon-2.6.0-x64.exe` *(bundled MIT)* | `980,320` | `B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF` |
+| `dist\PCDetectiveX_617_EXP_RC3_STAGE\tools\PawnIO\PawnIO_setup.exe` *(optional v2.2.0)* | — | `1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032` |
+| `dist\PCDetectiveX_617_EXP_RC3_STAGE\tools\PawnIO\modules\IntelMSR.bin` *(v0.2.12 LGPL-2.1)* | — | `30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12` |
+| `scripts\manage_thermal_broker_service.ps1` *(pinned)* | — | `DC22FBA45AC8FFBE28372E3AA099552171A2234FD9FD041BAED4BAF368BD8D29` |
+| `scripts\uninstall_pawnio_rollback.ps1` *(pinned)* | — | `C8FDBF246520298083E2A453E4CD18B2A3CB67EA08C9B5EC9920A246EC7E9129` |
+| `C:\PCDX\antigravity_dev_artifacts\scratch\inno_tool\is6\ISCC.exe` *(Inno 6.7.3)* | `1,456,272` | `0A8757031B33777E4C9CBFFEE40F11A5062B36D25CBE144C1DB73B6102B80AD7` |
+
+---
+
+## 4. Complete RC3 Verification Results & Remaining Limitations
+
+### 4.1 Passing Checks (Verified 2026-11-25 on Windows 11 Pro 26300, i9-14900KF 24C/32T, 32 GB RAM, RTX 4070 Ti SUPER)
+- **Formatting:** `cargo fmt -- --check` → **PASS** (`ExitCode=0`).
+- **Clippy (Rust 1.94.1):** `cargo clippy --all-targets --locked -- -D warnings` → **PASS** (`0` warnings).
+- **Thermal Broker Suite:** `cargo test --test thermal_broker_exp_test` → **13 passed, 0 failed**.
+- **Native CPU Sensor Suite:** `cargo test --test native_cpu_sensor_poc_test` → **15 passed, 0 failed**.
+- **Full Release Test Suite:** `cargo test --release --locked` → **33 active suites: 256 passed, 0 failed, 2 ignored** (`ExitCode=0`; the 2 ignored tests are the explicit live-host HWiNFO SM2 smoke test and visual seeding helper).
+- **Transactional Security Simulation:** `tests\broker_install_tx_simulation.ps1 -StageDir dist\PCDetectiveX_617_EXP_RC3_STAGE` → **29 / 29 PASS** (zero-TOCTOU vault, tampering rejection, reparse-point blocking, `3010` reboot receipt continuity, partial-failure rollback, pre-existing PawnIO protection, Scenario 29 corrupt receipt guard).
+- **Non-Elevated E2E Suite:**
+  - `E2E-1` (Fresh non-elevated RC3 install, no PawnIO): **PASS** (`14/14` `SHA256SUMS.txt`, 19 files, `24.23 MB`, `PawnIO`/`PcdxThermalBroker` absent `1060`).
+  - `E2E-2` (Silent `/VERYSILENT /SUPPRESSMSGBOXES /TASKS="enablebroker"` bypass guard): **PASS** (blocked cleanly after `WizardSilent` fix, zero UAC, zero PawnIO/broker, clean uninstall).
+  - `E2E-3a` (Real in-place upgrade `6.17.0-exp-rc2 -> 6.17.0-exp-rc3`): **PASS** (`14/14` `SHA256SUMS.txt`, UTF-8 BOM + `Arabic`/`Eco`/`Advanced`/`120`/`custom_user_key`/`native_thermal_broker_enabled` preserved, selective `--disable-thermal-broker-config` OK, clean uninstall leaving isolated data intact).
+  - `E2E-4` (Live DX12 GUI Launches):
+    - `Launch1_Arabic`: `ExitCode=0`, `Dx12Logged=true`, `WS=162.06 MB`, `Private=191.79 MB`, `CPU=1.047s`, `LeftoverProcs=0`.
+    - `Launch2_English`: `ExitCode=0`, `Dx12Logged=true`, `WS=151.91 MB`, `Private=189.48 MB`, `CPU=0.562s`, `LeftoverProcs=0`.
+    - Language/preference persistence across launches: **PASS**.
+  - `E2E-5` (Clean uninstall): `ExitCode=0`, install directory removed, isolated settings preserved.
+- **Sustained DX12 Overhead (Balanced Mode, 10s warmup + 30s / 6x5s samples, 32 logical threads):**
+  - `AvgCpuPct = 0.065%` | `MaxCpuPct = 0.263%` (vs `0.075%` on V4.2 Balanced).
+  - `WorkingSet = 151.30 -> 152.26 MB` (`-54%` vs V6.14.1 Vulkan `328–337 MB`).
+  - `PrivateMemory = 188.68 -> 189.69 MB` (`-46%` vs V6.14.1 Vulkan `352–355 MB`).
+  - `Threads = 57` (vs `77`), `Handles = 945` (vs `1,185`), flat memory trend (`+0.96 MB` over 30s).
+- **Host Cleanliness Verified Post-Validation:** `PawnIO` (`1060` absent), `PcdxThermalBroker` (`1060` absent), `DriverStore` PawnIO packages = `0`, `%LOCALAPPDATA%\PCDetectiveX` absent (`False`), `%APPDATA%\PC DETECTIVE X` absent (`False`), all 6 preserved release/script hashes 100% intact.
+
+### 4.2 Remaining Limitations & Known Technical Notes
+1. **NOT Public GA Ready Yet — Outstanding Before Any Public v6.17 Release:**
+   - Controlled live privileged opt-in setup, Zero-UAC launch, auto-stop, and selective uninstall validation (`docs/CONTROLLED_LIVE_V617_INSTALLER_TEST_PLAN.md`, Phases A–C) — requires explicit user approval with zero games/anti-cheat running.
+   - Clean Windows 10 (22H2) & Windows 11 (23H2/24H2) VM testing checklist without VC++ Redistributable (`docs/WINDOWS_10_11_CLEAN_ENVIRONMENT_CHECKLIST_V617.md`, `W10/11-01..W10/11-14`).
+   - EV/OV Authenticode code signing + RFC 3161 timestamping on `Setup.exe`, all shipped `.exe` binaries, and shipped `.ps1` scripts (unsigned installers trigger SmartScreen when downloaded with MotW).
+2. **Rust `1.100.0` vs `1.94.1` Clippy Compatibility:**
+   - Global default Rust is `1.100.0`, which adds 88 new Clippy style lints (`clippy::unnecessary_sort_by`, `clippy::chunks_exact_to_as_chunks`, etc.) under `-D warnings`.
+   - Directory-local `rustup override` pins `C:\PCDX\pc-detective-x` to **`1.94.1-x86_64-pc-windows-msvc`** (0 warnings). Before migrating V7.0 to `1.100.0+`, address those lints deliberately in a dedicated cleanup commit on the V7.0 branch.
+3. **Minor Automation Notes on `scripts/run_rc3_post_gaming_validation.ps1`:**
+   - Line 17 default `$IsccPath` still points to a pre-format Antigravity scratch folder; always pass `-IsccPath "C:\PCDX\antigravity_dev_artifacts\scratch\inno_tool\is6\ISCC.exe"`.
+   - On Windows 11 Build `26300`, `.NET Process.CloseMainWindow()` (line 146) can target the empty-title `UAC_InputIndicatorOverlayWnd` instead of `Window Class` (`PC DETECTIVE X`). Sending `WM_CLOSE` directly to the visible `PC DETECTIVE X` window closes cleanly with `ExitCode=0`.
+4. **Honest Anti-Cheat & Sensor Disclosure (Must NEVER Be Weakened):**
+   - Native Intel CPU Package DTS without HWiNFO64 relies on optional signed `PawnIO v2.2.0` + `IntelMSR.bin` (it is **NOT driver-free** when opted in).
+   - Stopping/disabling `PcdxThermalBroker` pauses MSR reads cleanly, **does NOT unload `PawnIO` itself**, and **does NOT guarantee compatibility** with strict kernel anti-cheats (`Riot Vanguard`, `FACEIT AC`, or future `EAC`/`BattlEye`/`Ricochet` policies).
+   - AMD CPUs cleanly report `UnsupportedCpu` and can use HWiNFO64 Shared Memory or standard OS telemetry.
+
+---
+
+## 5. Existing Functionality That MUST Be Preserved (V7.0 Non-Regression Contract)
+
+Every V7.0 change MUST keep all existing diagnostic capabilities intact and passing (`256+` tests):
+1. **All 15 Primary Diagnostic Tabs:** Command Center (6-card layout), Live Hardware Monitor, CPU Detective, GPU Detective, RAM Detective (5-state memory pressure classifier), SSD & Storage Health, Freeze & Crash Detective, Windows Event Analyzer, Process Explorer, Bottleneck Analyzer, Historical Timeline, AI Diagnostic Assistant (offline by default), Professional Report Center (PII redaction ON by default), Settings & Performance, and Games & FPS Detective (all 8 subpages).
+2. **PresentMon 2.6.0 & Smart Auto Capture:** Uninjected `--process_id` capture, canonical `1% Low` / `0.1% Low` / `P99`, launcher wrapper exclusion, delayed-child promotion, Alt+Tab/background exclusion, `.pcdxs` compaction, 72h / 500 MiB / 20-session retention, pinning protection, and A/B Session Compare.
+3. **Bilingual Parity & UX Modes:** Complete Arabic RTL (`ar-reshaper` + BiDi mirroring) & English LTR, Simple/Advanced view modes, Eco/Balanced/DeepDiagnostic sampling modes, and Safe Mode.
+4. **Telemetry & Crash Storage:** `telemetry.redb` bounded 2-tier 24h pruning (3,600 rows), 4 MiB mmap `blackbox_flight.ring`, UTF-8 BOM & partial/corrupt `settings.json` recovery, `PCDX_DATA_DIR` test isolation.
+5. **CPU Temp & Network Collectors:** Read-only HWiNFO64 Shared Memory (`Global\HWiNFO_SENS_SM2`), optional `PcdxThermalBroker` / `pcdx-sensor-helper` read-only MSR allowlist, read-only `GetIfTable2` Network Monitor + opt-in ICMP Ping.
+6. **Least-Privilege Diagnostic Default:** Main GUI runs strictly as `asInvoker`, links `+crt-static` (zero `VCRUNTIME140.dll`), runs 100% offline by default, and never mutates BIOS/UEFI/voltages/clocks/fan curves.
+
+---
+
+## 6. Development Environment, Toolchain & Build Commands
+
+### 6.1 Installed & Verified Local Toolchain
+- **OS:** Windows 11 Pro (`10.0.26300` x64)
+- **Git:** `git version 2.56.1.windows.1` (`C:\Program Files\Git\cmd\git.exe`)
+- **MSVC Build Tools:** Visual Studio Build Tools 2022 (`17.14.37906.3`), MSVC Toolset `14.44.35207` (`cl.exe`, `link.exe 14.44.35230.0`, `libcmt.lib`)
+- **Windows SDK:** Windows 11 SDK `10.0.26100.0` (`kernel32.lib`, `libucrt.lib`, `mt.exe`, `rc.exe`)
+- **Rustup:** `1.29.3 (edbc831ce 2026-11-02)`
+- **Active Project Toolchain (`rustup override` in `C:\PCDX\pc-detective-x`):**
+  - `1.94.1-x86_64-pc-windows-msvc` (`rustc 1.94.1 (e408947bf 2026-03-25)`, `cargo 1.94.1`, `rustfmt 1.8.0-stable`, `clippy 0.1.94`)
+  - *(Global default `stable-x86_64-pc-windows-msvc` is `1.100.0`, also installed.)*
+- **Inno Setup 6.7.3 Compiler:** `C:\PCDX\antigravity_dev_artifacts\scratch\inno_tool\is6\ISCC.exe`
+- **PresentMon 2.6.0:** `C:\PCDX\pc-detective-x\tools\PresentMon\PresentMon-2.6.0-x64.exe`
+
+### 6.2 Standard Verification & Build Commands
+```powershell
+Set-Location C:\PCDX\pc-detective-x
+
+# 1. Verify active toolchain (should show rustc 1.94.1 inside C:\PCDX\pc-detective-x)
+rustc --version; cargo --version; cargo clippy --version
+
+# 2. Format & Clippy (strict zero warnings, respect Cargo.lock)
+cargo fmt -- --check
+cargo clippy --all-targets --locked -- -D warnings
+
+# 3. Targeted & full release test suites
+cargo test --test thermal_broker_exp_test --locked
+cargo test --test native_cpu_sensor_poc_test --locked
+cargo test --release --locked
+
+# 4. Release binary build (all 4 bins, static CRT + asInvoker manifest)
+cargo build --release --bins --locked
+
+# 5. Package single-file bilingual Inno Setup installer
+$Iscc = "C:\PCDX\antigravity_dev_artifacts\scratch\inno_tool\is6\ISCC.exe"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_exp_broker_installer.ps1 `
+    -ReleaseVersion "6.17.0-exp-rc3" -IsccPath $Iscc
+
+# 6. Run full 29-scenario transactional security simulation suite
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\broker_install_tx_simulation.ps1 `
+    -StageDir .\dist\PCDetectiveX_617_EXP_RC3_STAGE
+
+# 7. Post-gaming safety gate check (must return POST_GAMING_GATE_CLEAR, ExitCode=0)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_rc3_post_gaming_validation.ps1 -CheckGateOnly
+```
+> **Relocation Cache Note:** If the repository path ever moves again, run `cargo clean -p pc-detective-x && cargo clean -p pc-detective-x --release` so `build.rs` regenerates `/MANIFESTINPUT:<new_path>\assets\app.manifest`.
+
+---
+
+## 7. Agreed Roadmap — `PC DETECTIVE X V7.0 — Detective & Optimizer Edition`
+
+> **Status:** Planned only — **DO NOT begin implementation without explicit user authorization and on a separate Git branch.**
+
+### 7.1 Required V7.0 Feature Set
+1. **100% Diagnostic Preservation:** Preserve every existing diagnostic tab, collector, PresentMon workflow, BlackBox, `redb` telemetry, HWiNFO64 SM2, and optional thermal broker functionality with zero regressions.
+2. **Comprehensive Windows Tweaks with Individual ON/OFF Controls:**
+   - Categories: **Services**, **Scheduled Tasks**, **Startup**, **Gaming**, **Network**, **CPU**, **GPU**, **Memory**, **Power**, **Privacy**, and **Windows Features**.
+   - Every single tweak MUST have an individual toggle, risk/impact classification, current-vs-recommended state readout, and **simple, honest Arabic (RTL) and English (LTR) explanations** (what it changes, why, expected benefit, and potential trade-offs).
+3. **Mandatory Safety & Backup Gates (Fail-Closed):**
+   - **Mandatory verified Windows System Restore Point** creation & verification **AND** complete **original settings snapshot backup** (exact Registry values/types/absence, Service start types, Scheduled Task states, Power GUID values, Windows Feature states) BEFORE applying any tweak.
+   - **Optional Full System Backup** guidance/workflow integration.
+   - **Dry Run** mode (full preview of every exact Registry/Service/Task/Power mutation before execution) and **Pre-Application Warnings**.
+   - **Restart, Sign-Out, and Administrator Permission Detection** per tweak and per batch.
+4. **Profiles & Performance Verification:**
+   - **Gaming Profiles** (curated, hardware-aware, inspectable bundles — never opaque black boxes).
+   - **Before & After Performance Benchmarking** leveraging the existing native `PresentMon 2.6.0` + hardware telemetry engine (Avg FPS, 1% Low, 0.1% Low, P99, stutter count, CPU/RAM/GPU metrics).
+   - **Post-Tweak Health Check** verifying system stability, critical services, Windows Event Log anomalies, and expected applied states after optimization.
+5. **Reversibility & Recovery Suite:**
+   - **Undo Last Optimization** (atomic single-click rollback of the most recent transaction batch).
+   - **Individual Tweak Restoration** and **Restore All** (return every touched setting to its exact pre-tweak original state, including deleting keys/values that did not previously exist).
+   - **Crash-Safe Rollback** (Write-Ahead Rollback Journal flushed to disk before each mutation so an unexpected crash/power loss mid-apply can still roll back cleanly on next launch).
+   - **Emergency Recovery** (standalone offline CLI/PowerShell recovery tool bundled in the install folder that restores original snapshots even if the GUI cannot start or Windows is in Safe Mode).
+   - **Export & Import Tweaks** (signed/schema-validated JSON profile exchange with compatibility & Dry Run preview before applying imported tweaks).
+6. **Intelligence & Safety Analysis:**
+   - **Tweak Detective** (read-only scanner inspecting current Windows settings, identifying already-applied tweaks, risky third-party tweaks, conflicting policies, and safe optimization opportunities).
+   - **Smart Hardware Detection** (CPU vendor/hybrid P+E cores, GPU vendor/VRAM, RAM size, NVMe/SSD vs HDD, laptop battery vs desktop AC, Windows 10 vs 11 edition/build) to filter inapplicable or harmful tweaks automatically.
+   - **Dependency and Compatibility Checker** (prevents disabling services/features required by Wi-Fi, Bluetooth, Printer, Xbox/Game Pass, Windows Update, Store, Audio, Defender, or anti-cheat).
+7. **Distribution & Efficiency:**
+   - **100% Offline Functionality** (zero required cloud/network dependency).
+   - **Low CPU & RAM Overhead** (preserve DX12 `~150–190 MB` RAM and `<0.2%` idle CPU budget).
+   - **Single All-in-One Installer for GitHub Distribution** (unified bilingual Inno Setup 6 installer).
+
+### 7.2 Recommended Modular Architecture for V7.0
+Do **NOT** bloat `src/app.rs` (10k lines), `src/ui/screens_game.rs` (10.7k lines), or `src/diagnostics/game_perf.rs` (9.1k lines). Isolate V7.0 cleanly:
+- `src/optimizer/mod.rs` — Public facade & transaction orchestrator
+- `src/optimizer/catalog.rs` — Declarative, data-driven bilingual tweak definitions (EN/AR simple explanations, category, risk level, admin/reboot/sign-out flags, hardware & OS preconditions, dependency graph, exact inspect/apply/revert descriptors)
+- `src/optimizer/hardware.rs` — Smart Hardware Detection profile (CPU/GPU/RAM/Disk/Chassis/OS build)
+- `src/optimizer/dependency.rs` — Dependency & Compatibility Checker
+- `src/optimizer/detective.rs` — Read-only Tweak Detective scanner
+- `src/optimizer/restore_point.rs` — Verified Windows System Restore Point creation & confirmation
+- `src/optimizer/snapshot.rs` — Pre-tweak original-state capture (exact value existence, type, data) & immutable backup store
+- `src/optimizer/journal.rs` — Crash-Safe Write-Ahead Rollback Journal (`PENDING -> APPLIED -> COMMITTED / ROLLED_BACK`)
+- `src/optimizer/executor.rs` — Dry Run engine + audited on-demand elevated transactional worker
+- `src/optimizer/health_check.rs` — Post-Tweak Health Check
+- `src/optimizer/profiles.rs` — Gaming Profiles + Export & Import Tweaks (schema validation + Dry Run preview)
+- `src/optimizer/benchmark.rs` — Bridge to existing `game_perf` / `PresentMon 2.6.0` for Before & After benchmarking
+- `src/ui/screens_optimizer.rs` — Bilingual RTL/LTR UI for Optimizer, Tweak Detective, Dry Run, Profiles, Before/After Benchmark, Rollback & Health Check
+- `src/bin/pcdx_emergency_recovery.rs` *(or standalone audited PowerShell + Rust CLI)* — Offline Emergency Recovery tool
+
+---
+
+## 8. Security, Performance & Rollback Invariants (Non-Negotiable)
+
+1. **Least Privilege (`asInvoker` Default):** Main GUI and all read-only diagnostics, Dry Run, Tweak Detective, Smart Hardware Detection, and Dependency Checks MUST run as standard user (`asInvoker`). Elevation (`UAC`) is requested strictly on-demand when creating a restore point or executing/reverting privileged tweaks.
+2. **Never Weaken Core Windows Security:** V7.0 MUST NEVER offer or apply tweaks that disable Windows Defender, Tamper Protection, SmartScreen, VBS/HVCI, Secure Boot, Kernel DMA Protection, or the Microsoft Vulnerable Driver Blocklist, and MUST NEVER touch anti-cheat drivers/services or hardware voltages/BIOS.
+3. **Fail-Closed Pre-Tweak Safety Gate:** If Windows System Restore Point verification fails OR original settings snapshot write/fsync fails, **ABORT before mutating any setting**.
+4. **Exact Original-State Restoration:** Distinguish cleanly between *"key/value did not exist"* (delete on restore) vs *"existed with value X"* (restore exact type and value X). Never hardcode "Windows default" assumptions as a substitute for the captured pre-tweak state.
+5. **Anti-Cheat & Gaming Safety:** Never run elevated tweaks, driver operations, or service changes while a game or anti-cheat process/driver is active (reuse the proven fast ToolHelp + `ServiceController::GetDevices()` guard).
+6. **Zero Unrequested Remote/GitHub Actions:** Never push, publish releases, restore personal AppData backups, or delete preserved backups (`V6.15.8`, `PC_DETECTIVE_X_FULL_BACKUP_V617_RC3.zip`, earlier installers) without explicit user instruction.
+7. **Performance Budget:** Maintain idle DX12 overhead near `<= 0.15%` normalized CPU and `~150–190 MB` RAM; zero persistent background optimizer services; zero leftover processes on exit; full offline operation.
+
+---
+
+## 9. Exact Next Steps for Codex (or Antigravity on Next Session)
+
+1. **Orient & Verify Clean State (Read-Only):**
+   ```powershell
+   Set-Location C:\PCDX\pc-detective-x
+   git status -s
+   git rev-parse --abbrev-ref HEAD
+   git show --stat v6.17.0-exp-rc3-nonpriv-verified
+   rustc --version
+   ```
+   Confirm `git status -s` is empty, tag `v6.17.0-exp-rc3-nonpriv-verified` resolves to `728f0d7658325bf539095ec1febf2b30861b0f93`, and `rustc` is `1.94.1`.
+2. **Align With User Before Starting Implementation:**
+   - Ask the user whether they want to:
+     - **(Option A — Recommended before V7.0 if targeting v6.17 GA):** Execute optional privileged RC3 live opt-in validation (`docs/CONTROLLED_LIVE_V617_INSTALLER_TEST_PLAN.md`) and/or clean Windows 10/11 VM checks (`docs/WINDOWS_10_11_CLEAN_ENVIRONMENT_CHECKLIST_V617.md`), OR
+     - **(Option B — Begin V7.0 Planning & Architecture):** Create a dedicated branch from the verified RC3 tag:
+       `git checkout -b feat/v7-detective-optimizer v6.17.0-exp-rc3-nonpriv-verified`
+       *(Never develop V7.0 directly on `master` or `exp/thermal-broker-installer`.)*
+3. **V7.0 Phase 1 (Design First — Zero Code Until Approved):**
+   - Produce a detailed V7.0 Technical Design Specification covering:
+     - Tweak catalog schema & exact initial safe tweak list across all 11 categories (with simple EN/AR explanations and dependency rules),
+     - Fail-closed Restore Point + Original Snapshot + Write-Ahead Rollback Journal format,
+     - On-demand elevated worker IPC/CLI security design (reusing `v6.17` Zero-TOCTOU/ACL/nonce hardening),
+     - Standalone Emergency Recovery design,
+     - Before & After Benchmark workflow reusing `PresentMon 2.6.0`,
+     - Test plan (unit, crash-simulation rollback tests, Dry Run tests, Arabic RTL UI tests, non-regression on all 256 existing tests).
+4. **V7.0 Incremental Vertical Slices (After Design Approval):**
+   - **Slice 1:** `src/optimizer/` core engine (`hardware`, `dependency`, `snapshot`, `journal`, `restore_point`, `detective`, Dry Run) + exhaustive offline unit/simulation tests.
+   - **Slice 2:** Bilingual tweak catalog (all 11 categories) + safe elevated transactional executor + Undo Last / Individual Restore / Restore All + Crash-Safe Rollback tests + standalone Emergency Recovery CLI.
+   - **Slice 3:** Gaming Profiles, Export & Import Tweaks, Post-Tweak Health Check, and PresentMon Before & After Benchmark bridge.
+   - **Slice 4:** Bilingual EN/AR RTL Optimizer UI (`src/ui/screens_optimizer.rs`) + full regression suite (`256+` existing tests + new V7.0 tests) + DX12 overhead verification + All-in-One Inno Setup 6 installer packaging.
+5. **Maintain Continuous Handoff Discipline:**
+   - Before ending any coding session, run `cargo fmt -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --release --locked`, commit cleanly locally, and append a dated entry to Section 10 below.
+
+---
+
+## 10. Handoff State Log (Update Every Milestone)
+
+| Date (+03:00) | Agent | Branch / Commit / Tag | Summary of Completed Work & Next Action |
+|---|---|---|---|
+| `2026-11-25` | Antigravity | `exp/thermal-broker-installer` / `728f0d7` / tag `v6.17.0-exp-rc3-nonpriv-verified` | Completed post-format recovery in `C:\PCDX`, verified backup archive SHA-256 + 23 critical hashes + both Git repos/bundles, set up Git 2.56.1 + VS 2022 Build Tools (MSVC 14.44 + Win11 SDK 26100) + Rustup (`1.94.1` active override in project + `1.100.0` global), fixed real `WizardSilent` MsgBox hang in `PCDetectiveX_ThermalBroker_Exp.iss`, synced verified broker SHA-256, passed `cargo fmt`, `cargo clippy` (`0` warnings), `256/256` release tests (`33` suites, `2` ignored), `29/29` tx security sims, `E2E-1..5` (including `RC2->RC3` upgrade & DX12 AR/EN GUI + `0.065%` CPU / `152 MB` WS overhead), tagged `v6.17.0-exp-rc3-nonpriv-verified`, and authored `CODEX_HANDOFF.md`. **Next:** User chooses between optional privileged RC3 live/VM testing or branching `feat/v7-detective-optimizer` for V7.0 design. |
