@@ -5,6 +5,14 @@ edition = "2021"
 rust-version = "1.94.1"
 publish = false
 
+[[bin]]
+name = "pcdx-optimizer"
+path = "src/main.rs"
+
+[[bin]]
+name = "pcdx-optimizer-worker"
+path = "src/bin/pcdx_worker.rs"
+
 [dependencies]
 pcdx-recovery = { path = "../recovery" }
 serde = { version = "=1.0.229", features = ["derive"] }

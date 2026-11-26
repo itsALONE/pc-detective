@@ -449,17 +449,24 @@ fn missing_ethernet_marks_adapter_tweaks_unsupported() {
 
 #[test]
 fn dry_run_warnings_and_phase1_recovery_store_integration() {
+    use pcdx_optimizer::ExecutionReadiness;
     use pcdx_recovery::{ResourceId, Store, TransactionState, Value};
     let c = catalog().unwrap();
     let s = fixture();
     let sel = pick("visual.animation", false);
     let p = preview(&c, &s, &sel);
     assert!(p.dry_run);
-    assert!(p.ready_for_execution);
+    assert!(p.dry_run_valid);
+    assert!(p.all_items_eligible);
+    assert!(!p.recovery_checkpoint_verified);
+    assert!(!p.authorized_for_execution);
+    assert_eq!(p.readiness, ExecutionReadiness::DryRunValidOnly);
+    assert_eq!(p.plan_digest.len(), 64);
     assert!(p.prerequisites.gaming_gate_clear);
     assert!(p.prerequisites.restore_point_required);
     assert!(p.prerequisites.original_snapshot_required);
     assert!(!p.prerequisites.elevation_required);
+    assert!(p.prerequisites.restore_point_elevation_required);
     assert!(p.prerequisites.reapproval_required_on_change);
     assert!(p.warnings.iter().any(|w| w.en.contains("Dry Run")));
 
@@ -495,7 +502,9 @@ fn dry_run_warnings_and_phase1_recovery_store_integration() {
     let mut s_xps = fixture();
     s_xps.insert("xps".into(), known(vec![r("xps", Some(false))]));
     let p_cond = preview(&c, &s_xps, &pick("features.xps", true));
-    assert!(!p_cond.ready_for_execution);
+    assert!(!p_cond.dry_run_valid);
+    assert!(!p_cond.authorized_for_execution);
+    assert_eq!(p_cond.readiness, ExecutionReadiness::Blocked);
     assert!(p_cond.prerequisites.elevation_required);
     assert!(p_cond
         .warnings

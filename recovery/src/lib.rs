@@ -1,5 +1,9 @@
-//! Recovery protocol for an explicitly initialized, file-backed simulator.
+//! Recovery protocol for an explicitly initialized, file-backed simulator
+//! plus Phase 3 authenticated Windows safety & recovery infrastructure.
+pub mod crypto;
+pub mod engine;
 mod log;
+pub mod restore_point;
 use log::Log;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -52,6 +56,9 @@ impl ResourceId {
             return Err(Error::Invalid("invalid simulated resource identifier"));
         }
         Ok(Self(name.into()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

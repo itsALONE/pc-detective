@@ -1,21 +1,29 @@
+pub mod adapters;
 pub mod catalog;
 pub mod detective;
 pub mod diagnostics;
 pub mod hardware;
 pub mod scan;
+pub mod worker;
+
+use adapters::has_executable_adapter;
 use catalog::{Catalog, Category, Class, Copy, Definition, Impact, Source, VERSION};
-use pcdx_recovery::{Change, ResourceId, Value};
+use pcdx_recovery::{
+    crypto::sha256_hex, restore_point::RestorePointVerification, Change, ResourceId, Value,
+};
 use scan::{gaming_clear, observe, supported, Observation, Scan, Status};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Selection = BTreeMap<String, bool>;
+
 #[derive(Debug, Serialize)]
 pub struct DefaultNote {
     pub value: &'static str,
     pub scope: &'static str,
     pub source: &'static str,
 }
+
 #[derive(Debug, Serialize)]
 pub struct Card<'a> {
     pub definition: &'a Definition,
@@ -26,6 +34,7 @@ pub struct Card<'a> {
     pub history: &'static str,
     pub advanced_expanded: bool,
 }
+
 #[derive(Default)]
 pub struct Filter<'a> {
     pub category: Option<Category>,
@@ -33,6 +42,7 @@ pub struct Filter<'a> {
     pub status: Option<Status>,
     pub query: &'a str,
 }
+
 pub fn cards<'a>(
     catalog: &'a Catalog,
     s: &Scan,
@@ -69,9 +79,11 @@ pub fn cards<'a>(
             "BluetoothUserService_*" => Some("Manual"),
             "WpnUserService_*" => Some("Automatic"),
             _ => None,
-        }.map(|value| DefaultNote {
-            value, scope:"Microsoft client template reference; edition-specific effective default unverified",
-            source:"https://learn.microsoft.com/windows/application-management/per-user-services-in-windows"
+        }
+        .map(|value| DefaultNote {
+            value,
+            scope: "Microsoft client template reference; edition-specific effective default unverified",
+            source: "https://learn.microsoft.com/windows/application-management/per-user-services-in-windows",
         });
         let default_policy = d.id == "background.policy"
             && supported(d, s)
@@ -83,14 +95,45 @@ pub fn cards<'a>(
                     )
                 })
             });
-        result.push(Card{
-            definition:d, observed, desired:selected.get(&d.id).copied(),
-            documented_default: if default_policy {Some(DefaultNote{value:"0 (user control)",scope:"Device Privacy CSP default; per-app policy can override",source:"https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#letappsruninbackground"})}else{documented_default},
-            last_recorded_change:None, history:"Unknown origin; Phase 1 transactions affect simulated resources only",advanced_expanded:false
+        result.push(Card {
+            definition: d,
+            observed,
+            desired: selected.get(&d.id).copied(),
+            documented_default: if default_policy {
+                Some(DefaultNote {
+                    value: "0 (user control)",
+                    scope: "Device Privacy CSP default; per-app policy can override",
+                    source: "https://learn.microsoft.com/windows/client-management/mdm/policy-csp-privacy#letappsruninbackground",
+                })
+            } else {
+                documented_default
+            },
+            last_recorded_change: None,
+            history: "Unknown origin; Phase 3 live host writes remain disabled until VM acceptance",
+            advanced_expanded: false,
         });
     }
     result
 }
+
+/// Distinct multi-stage execution readiness state.
+///
+/// A conflict-free Dry Run plan NEVER advances beyond `DryRunValidOnly` on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionReadiness {
+    /// Plan has blockers, unknown states, protected/conditional/non-adapted targets,
+    /// active gaming, or produces zero changes.
+    Blocked,
+    /// Dry Run plan has zero blockers and every item is supported, eligible, and backed by an
+    /// allowlisted adapter, but NO verified recovery checkpoint or execution authorization exists yet.
+    DryRunValidOnly,
+    /// Valid eligible plan plus a verified Windows System Restore checkpoint exist, awaiting
+    /// explicit user and elevated worker UAC authorization.
+    CheckpointVerifiedAwaitingAuthorization,
+    /// Valid eligible plan + verified recovery checkpoint + explicit authorization satisfied.
+    AuthorizedExecutable,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct PlannedItem {
     pub resource: ResourceId,
@@ -98,26 +141,44 @@ pub struct PlannedItem {
     pub observed: Observation,
     pub adapter: &'static str,
     pub conditional: bool,
+    pub executable_adapter_available: bool,
 }
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Issue {
     pub id: String,
     pub reason: String,
     pub reason_ar: String,
 }
+
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DryRunPrerequisites {
     pub gaming_gate_clear: bool,
     pub restore_point_required: bool,
     pub original_snapshot_required: bool,
+    /// Whether any selected tweak itself targets machine-scoped administrator settings.
     pub elevation_required: bool,
+    /// Whether creating the mandatory verified Windows System Restore checkpoint requires UAC.
+    pub restore_point_elevation_required: bool,
     pub reapproval_required_on_change: bool,
 }
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Preview {
     pub version: u16,
     pub dry_run: bool,
-    pub ready_for_execution: bool,
+    /// True only when Dry Run produced at least one planned item with zero blockers.
+    pub dry_run_valid: bool,
+    /// True only when all planned items are Eligible (non-conditional) and backed by an allowlisted adapter.
+    pub all_items_eligible: bool,
+    /// Always `false` during Dry Run; becomes true only after verified restore point + original snapshot capture.
+    pub recovery_checkpoint_verified: bool,
+    /// Always `false` during Dry Run; becomes true only after verified checkpoint AND explicit UAC/worker authorization.
+    pub authorized_for_execution: bool,
+    /// Explicit multi-stage readiness classification (never `AuthorizedExecutable` from Dry Run alone).
+    pub readiness: ExecutionReadiness,
+    /// Deterministic SHA-256 hex digest binding this plan to its catalog version, selection, items, and observed basis.
+    pub plan_digest: String,
     pub selected: Selection,
     pub items: Vec<PlannedItem>,
     pub issues: Vec<Issue>,
@@ -126,12 +187,33 @@ pub struct Preview {
     pub warnings: Vec<Copy>,
     pub basis: BTreeMap<String, Observation>,
 }
+
 impl Preview {
     pub fn stale(&self, c: &Catalog, s: &Scan, selected: &Selection) -> bool {
         preview(c, s, selected) != *self
     }
 
-    /// Convert an unblocked, eligible Dry Run preview into Phase 1 `pcdx_recovery::Change` items
+    /// Evaluate the exact readiness stage given an optional verified restore point checkpoint
+    /// and explicit user + elevated worker authorization.
+    pub fn evaluate_authorization(
+        &self,
+        checkpoint: Option<&RestorePointVerification>,
+        explicitly_authorized: bool,
+    ) -> ExecutionReadiness {
+        if !self.dry_run_valid || !self.all_items_eligible {
+            return ExecutionReadiness::Blocked;
+        }
+        let checkpoint_ok = checkpoint.is_some_and(RestorePointVerification::is_valid);
+        if !checkpoint_ok {
+            return ExecutionReadiness::DryRunValidOnly;
+        }
+        if !explicitly_authorized {
+            return ExecutionReadiness::CheckpointVerifiedAwaitingAuthorization;
+        }
+        ExecutionReadiness::AuthorizedExecutable
+    }
+
+    /// Convert an unblocked, eligible Dry Run preview into `pcdx_recovery::Change` items
     /// ordered topologically (prerequisites before dependants). Performs zero Windows writes.
     pub fn to_recovery_changes(&self, c: &Catalog) -> Result<Vec<Change>, String> {
         if !self.issues.is_empty() {
@@ -143,15 +225,16 @@ impl Preview {
         if self.items.iter().any(|item| item.conditional) {
             return Err("conditional items require qualification before recovery export".into());
         }
+        if !self.all_items_eligible {
+            return Err("one or more planned items lack a verified executable adapter".into());
+        }
         catalog::validate_graph(c)?;
         let by_id: BTreeMap<&str, &PlannedItem> = self
             .items
             .iter()
             .filter_map(|item| {
-                serde_json::to_value(&item.resource)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .and_then(|k| c.get_key_value(&k).map(|(key, _)| (key.as_str(), item)))
+                c.get_key_value(item.resource.as_str())
+                    .map(|(key, _)| (key.as_str(), item))
             })
             .collect();
         if by_id.len() != self.items.len() {
@@ -200,11 +283,33 @@ impl Preview {
         Ok(changes)
     }
 }
+
+fn compute_plan_digest(p: &Preview) -> String {
+    let canonical = serde_json::json!({
+        "version": p.version,
+        "selected": &p.selected,
+        "items": &p.items,
+        "issues": &p.issues,
+        "impact": &p.impact,
+        "basis": &p.basis,
+    });
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    let mut preimage = Vec::with_capacity(bytes.len() + 16);
+    preimage.extend_from_slice(b"PCDX_PLAN_V1:");
+    preimage.extend_from_slice(&bytes);
+    sha256_hex(&preimage)
+}
+
 pub fn preview(c: &Catalog, s: &Scan, selected: &Selection) -> Preview {
     let mut p = Preview {
         version: VERSION,
         dry_run: true,
-        ready_for_execution: false,
+        dry_run_valid: false,
+        all_items_eligible: false,
+        recovery_checkpoint_verified: false,
+        authorized_for_execution: false,
+        readiness: ExecutionReadiness::Blocked,
+        plan_digest: String::new(),
         selected: selected.clone(),
         items: vec![],
         issues: vec![],
@@ -214,6 +319,7 @@ pub fn preview(c: &Catalog, s: &Scan, selected: &Selection) -> Preview {
             restore_point_required: false,
             original_snapshot_required: false,
             elevation_required: false,
+            restore_point_elevation_required: false,
             reapproval_required_on_change: true,
         },
         warnings: vec![],
@@ -245,6 +351,9 @@ pub fn preview(c: &Catalog, s: &Scan, selected: &Selection) -> Preview {
                     "يتطلب التفعيل تحديد نوع بدء تشغيل الخدمة."
                 }
                 "choose an explicit alternative power plan" => "يتطلب تعطيل الخطة تحديد خطة بديلة.",
+                "no verified executable adapter available in current phase" => {
+                    "لا يتوفر محوّل تنفيذ موثّق لهذا الخيار في المرحلة الحالية."
+                }
                 "PolicyControlled" => "تتحكم سياسة الجهاز في هذا الإعداد.",
                 "AccessDenied" => "رفض ويندوز قراءة هذا الإعداد.",
                 "Unavailable" => "لم يظهر المورد ضمن العناصر المتاحة للقراءة.",
@@ -315,6 +424,13 @@ pub fn preview(c: &Catalog, s: &Scan, selected: &Selection) -> Preview {
         if disabling_without_alt {
             block(id, "choose an explicit alternative power plan")
         }
+        let adapter_available = has_executable_adapter(id);
+        if d.class == Class::Eligible && !adapter_available {
+            block(
+                id,
+                "no verified executable adapter available in current phase",
+            );
+        }
         let Ok(resource) = ResourceId::new(id) else {
             block(id, "invalid recovery identity");
             continue;
@@ -326,6 +442,7 @@ pub fn preview(c: &Catalog, s: &Scan, selected: &Selection) -> Preview {
             observed: state,
             adapter: d.recovery,
             conditional: d.class == Class::Conditional,
+            executable_adapter_available: adapter_available,
         });
     }
     // An enabled dependent needs an enabled prerequisite, including dependants outside the selection.
@@ -373,10 +490,20 @@ pub fn preview(c: &Catalog, s: &Scan, selected: &Selection) -> Preview {
         }
     }
     p.issues = issues;
-    p.ready_for_execution = p.issues.is_empty() && !p.items.is_empty();
+    p.dry_run_valid = p.issues.is_empty() && !p.items.is_empty();
+    p.all_items_eligible = !p.items.is_empty()
+        && p.items
+            .iter()
+            .all(|item| !item.conditional && item.executable_adapter_available);
+    // Dry Run NEVER creates a recovery checkpoint and NEVER authorizes execution.
+    p.recovery_checkpoint_verified = false;
+    p.authorized_for_execution = false;
+    p.readiness = p.evaluate_authorization(None, false);
+
     p.prerequisites.restore_point_required = !p.items.is_empty();
     p.prerequisites.original_snapshot_required = !p.items.is_empty();
     p.prerequisites.elevation_required = p.impact.admin;
+    p.prerequisites.restore_point_elevation_required = !p.items.is_empty();
     if p.impact.admin {
         p.warnings.push(Copy::new(
             "Administrator approval (UAC) will be required when execution is enabled in a later phase.",
@@ -408,8 +535,9 @@ pub fn preview(c: &Catalog, s: &Scan, selected: &Selection) -> Preview {
         ));
     }
     p.warnings.push(Copy::new(
-        "Dry Run preview only: zero Windows settings were modified.",
-        "معاينة تجريبية فقط (Dry Run): لم يتم تعديل أي إعداد في ويندوز.",
+        "Dry Run preview only: zero Windows settings were modified; no restore point or execution authorization has occurred.",
+        "معاينة تجريبية فقط (Dry Run): لم يتم تعديل أي إعداد في ويندوز ولم تُنشأ نقطة استعادة أو تفويض تنفيذ بعد.",
     ));
+    p.plan_digest = compute_plan_digest(&p);
     p
 }
