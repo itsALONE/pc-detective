@@ -14,6 +14,9 @@ use crate::ui::i18n::tr_logical;
 use crate::ui::rtl;
 use crate::ui::screens_optimizer::{category_label_logical, OptimizerSubView, OptimizerUiState};
 use crate::ui::theme::{card_frame, subcard_frame, ButtonVariant, Palette, SeverityTone};
+use crate::windows::file_dialog::{
+    FileDialogOutcome, NativeWin32FileDialogProvider, ProfileFileDialogProvider,
+};
 use egui::{Color32, TextEdit, Ui};
 use pcdx_optimizer::{
     catalog::Catalog,
@@ -23,6 +26,7 @@ use pcdx_optimizer::{
         ImportReview, OptimizerProfile, ProfileCompatibilityReport, ProfileLibrary, ProfileOrigin,
         ProfileStore, StoreLoadWarning,
     },
+    scan::Scan,
     ExecutionReadiness,
 };
 use std::path::PathBuf;
@@ -129,6 +133,114 @@ impl OptimizerProfilesUiState {
         ar: impl Into<String>,
     ) {
         self.last_feedback = Some((tone, en.into(), ar.into()));
+    }
+
+    /// Open a native Windows Save File dialog and atomically export a data-only JSON profile.
+    pub fn export_with_dialog(
+        &mut self,
+        dialog: &dyn ProfileFileDialogProvider,
+        profile: &OptimizerProfile,
+        catalog: &Catalog,
+        title: &str,
+    ) -> bool {
+        match dialog.save_profile_json(title, &profile.name) {
+            FileDialogOutcome::Selected(dest) => {
+                match export_profile_to_path(profile, catalog, &dest) {
+                    Ok(json) => {
+                        self.export_file_path = dest.display().to_string();
+                        self.export_json_preview = json;
+                        self.set_feedback(
+                            SeverityTone::Ok,
+                            format!(
+                                "Exported data-only profile JSON atomically to '{}'.",
+                                dest.display()
+                            ),
+                            format!("تم تصدير ملف JSON الآمن بشكل ذري إلى «{}».", dest.display()),
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        let b = e.bilingual();
+                        self.set_feedback(SeverityTone::Critical, b.en.clone(), b.ar.clone());
+                        false
+                    }
+                }
+            }
+            FileDialogOutcome::Cancelled => {
+                self.set_feedback(
+                    SeverityTone::Neutral,
+                    "Save dialog cancelled; no file was written.",
+                    "تم إلغاء نافذة الحفظ؛ لم يُكتب أي ملف.",
+                );
+                false
+            }
+            FileDialogOutcome::Error(err) => {
+                self.set_feedback(
+                    SeverityTone::Critical,
+                    format!("Native Save dialog error: {err}"),
+                    format!("تعذّر فتح نافذة الحفظ في ويندوز: {err}"),
+                );
+                false
+            }
+        }
+    }
+
+    /// Open a native Windows Open File dialog and strictly validate the selected JSON file
+    /// into `pending_import_review` (NEVER auto-imports, NEVER auto-loads, NEVER executes).
+    pub fn import_with_dialog(
+        &mut self,
+        dialog: &dyn ProfileFileDialogProvider,
+        catalog: &Catalog,
+        scan: Option<&Scan>,
+        title: &str,
+    ) -> bool {
+        match dialog.open_profile_json(title) {
+            FileDialogOutcome::Selected(src) => {
+                self.import_file_path = src.display().to_string();
+                match parse_and_validate_import_file(&src, catalog, scan, &self.library) {
+                    Ok(review) => {
+                        self.import_chosen_name = review.suggested_unique_name.clone();
+                        self.import_strip_readonly = review.compatibility.protected_count > 0
+                            || review.compatibility.informational_count > 0;
+                        self.pending_import_review = Some(review);
+                        self.set_feedback(
+                            SeverityTone::Info,
+                            format!(
+                                "File '{}' passed Phase 4B security validation. Review compatibility details below before confirming import (never auto-applied).",
+                                src.display()
+                            ),
+                            format!(
+                                "اجتاز الملف «{}» الفحص الأمني بنجاح. راجع تفاصيل التوافق أدناه قبل تأكيد الاستيراد (دون تطبيق تلقائي).",
+                                src.display()
+                            ),
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        self.pending_import_review = None;
+                        let b = e.bilingual();
+                        self.set_feedback(SeverityTone::Critical, b.en.clone(), b.ar.clone());
+                        false
+                    }
+                }
+            }
+            FileDialogOutcome::Cancelled => {
+                self.set_feedback(
+                    SeverityTone::Neutral,
+                    "Open dialog cancelled; no profile was loaded or modified.",
+                    "تم إلغاء نافذة فتح الملف؛ لم يتم تحميل أو تعديل أي ملف.",
+                );
+                false
+            }
+            FileDialogOutcome::Error(err) => {
+                self.set_feedback(
+                    SeverityTone::Critical,
+                    format!("Native Open dialog error: {err}"),
+                    format!("تعذّر فتح نافذة اختيار الملف في ويندوز: {err}"),
+                );
+                false
+            }
+        }
     }
 }
 
@@ -1835,6 +1947,38 @@ fn render_export_panel(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language
                     ui,
                     lang,
                     ButtonVariant::Primary,
+                    tr_logical(
+                        lang,
+                        "Save As... (Windows Dialog)",
+                        "حفظ باسم... (نافذة ويندوز)",
+                    ),
+                    false,
+                    selected_prof.is_some(),
+                    Some(tr_logical(
+                        lang,
+                        "Open native Windows Save File dialog to export data-only JSON",
+                        "فتح نافذة الحفظ الأصلية في ويندوز لتصدير ملف JSON الآمن",
+                    )),
+                    None,
+                )
+                .clicked()
+                {
+                    if let Some(ref p) = selected_prof {
+                        let dialog = NativeWin32FileDialogProvider;
+                        let title = tr_logical(
+                            lang,
+                            "Export PC Detective X Profile (JSON)",
+                            "تصدير ملف إعدادات PC Detective X (JSON)",
+                        );
+                        state
+                            .profiles
+                            .export_with_dialog(&dialog, p, &state.catalog, title);
+                    }
+                }
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
                     tr_logical(lang, "Save Export File", "حفظ ملف التصدير"),
                     false,
                     selected_prof.is_some() && !state.profiles.export_file_path.trim().is_empty(),
@@ -1906,6 +2050,39 @@ fn render_import_panel(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language
             );
             ui.add_space(4.0);
             rtl::row_wrapped(ui, lang, |ui| {
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(
+                        lang,
+                        "Browse & Validate... (Windows Dialog)",
+                        "تصفّح وفحص... (نافذة ويندوز)",
+                    ),
+                    false,
+                    true,
+                    Some(tr_logical(
+                        lang,
+                        "Open native Windows File Picker; strictly validates JSON and requires explicit review (never auto-applies)",
+                        "فتح نافذة اختيار الملف الأصلية في ويندوز؛ يفحص JSON بصرامة ويتطلب مراجعة صريحة دون أي تطبيق تلقائي",
+                    )),
+                    None,
+                )
+                .clicked()
+                {
+                    let dialog = NativeWin32FileDialogProvider;
+                    let title = tr_logical(
+                        lang,
+                        "Import PC Detective X Profile (JSON)",
+                        "استيراد ملف إعدادات PC Detective X (JSON)",
+                    );
+                    state.profiles.import_with_dialog(
+                        &dialog,
+                        &state.catalog,
+                        state.scan.as_ref(),
+                        title,
+                    );
+                }
                 if rtl::button_styled(
                     ui,
                     lang,

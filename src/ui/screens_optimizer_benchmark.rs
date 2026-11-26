@@ -1,0 +1,993 @@
+//! PC DETECTIVE X V7.0 (Phase 4C) — Bilingual Before & After Benchmark GUI.
+//!
+//! Reuses existing `GameSessionStore` `.pcdxs` summaries & records directly alongside
+//! `crate::diagnostics::v7_benchmark` statistical comparison & A/A noise calibration.
+//! Zero background polling; never fabricates benchmark results; never claims causality
+//! from incomparable sessions or background process count.
+
+use crate::diagnostics::v7_benchmark::{
+    compare_benchmark_groups, BenchmarkComparisonReport, BenchmarkLibraryState,
+    BenchmarkNetworkMetrics, BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning,
+    BenchmarkVerdict, MetricOutcome, SavedBenchmarkComparison, SessionConditionAnnotations,
+};
+use crate::diagnostics::v7_health_check::read_current_gpu_driver_version_readonly;
+use crate::settings::Language;
+use crate::ui::i18n::tr_logical;
+use crate::ui::rtl;
+use crate::ui::screens_optimizer::{OptimizerHostContext, OptimizerUiState};
+use crate::ui::theme::{card_frame, subcard_frame, ButtonVariant, Palette, SeverityTone};
+use egui::{Color32, TextEdit, Ui};
+use egui_plot::{Bar, BarChart, Legend, Plot};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+pub struct OptimizerBenchmarkUiState {
+    pub store: BenchmarkStore,
+    pub library: BenchmarkLibraryState,
+    pub store_warning: Option<BenchmarkStoreWarning>,
+    pub selected_baseline_ids: BTreeSet<String>,
+    pub selected_candidate_ids: BTreeSet<String>,
+    /// Optional test-injected runs (strictly flagged `is_synthetic_fixture` when used in tests).
+    pub injected_runs_for_test: Vec<BenchmarkRunSnapshot>,
+    pub active_annotation_session_id: Option<String>,
+    pub edit_game_version: String,
+    pub edit_resolution: String,
+    pub edit_graphics: String,
+    pub edit_fps_cap: String,
+    pub save_label_input: String,
+    pub cached_driver_version: Option<String>,
+    pub last_feedback: Option<(SeverityTone, String, String)>,
+}
+
+impl OptimizerBenchmarkUiState {
+    pub fn load_from_dir(data_dir: PathBuf) -> Self {
+        let store = BenchmarkStore::new(data_dir);
+        let (library, store_warning) = store.load();
+        let selected_baseline_ids: BTreeSet<String> =
+            library.baseline_session_ids.iter().cloned().collect();
+        Self {
+            store,
+            library,
+            store_warning,
+            selected_baseline_ids,
+            selected_candidate_ids: BTreeSet::new(),
+            injected_runs_for_test: Vec::new(),
+            active_annotation_session_id: None,
+            edit_game_version: String::new(),
+            edit_resolution: String::new(),
+            edit_graphics: String::new(),
+            edit_fps_cap: String::new(),
+            save_label_input: String::new(),
+            cached_driver_version: None,
+            last_feedback: None,
+        }
+    }
+
+    pub fn persist(&mut self) -> bool {
+        self.library.baseline_session_ids = self.selected_baseline_ids.iter().cloned().collect();
+        match self.store.save(&self.library) {
+            Ok(()) => true,
+            Err(e) => {
+                self.last_feedback = Some((
+                    SeverityTone::Critical,
+                    format!("Failed to save benchmark history: {e}"),
+                    format!("تعذّر حفظ سجل قياسات الأداء: {e}"),
+                ));
+                false
+            }
+        }
+    }
+
+    /// Collect available comparable runs from the live `GameSessionStore` (and any explicit test runs).
+    pub fn collect_available_runs(
+        &mut self,
+        state_hw_power: Option<&str>,
+        host: &OptimizerHostContext<'_>,
+    ) -> Vec<BenchmarkRunSnapshot> {
+        if self.cached_driver_version.is_none() {
+            self.cached_driver_version = read_current_gpu_driver_version_readonly();
+        }
+        let mut runs = Vec::new();
+        if let Some(store) = host.session_store {
+            let summaries = store.list_summaries();
+            let linked_net = host
+                .last_ping
+                .map(BenchmarkNetworkMetrics::from_ping_result);
+            let default_cpu = host.inventory.map(|i| i.cpu_brand.clone());
+            let default_gpu = host
+                .latest_frame
+                .map(|f| f.gpu.model_name.clone())
+                .filter(|s| !s.trim().is_empty());
+            let bg_count = host
+                .latest_frame
+                .map(|f| f.top_processes.len())
+                .filter(|&n| n > 0);
+
+            for summary in summaries {
+                let mut ann = self
+                    .library
+                    .annotations
+                    .get(&summary.session_id)
+                    .cloned()
+                    .unwrap_or_default();
+                if ann.cpu_model.is_none() {
+                    ann.cpu_model = default_cpu.clone();
+                }
+                if ann.gpu_model.is_none() {
+                    ann.gpu_model = default_gpu.clone();
+                }
+                if ann.gpu_driver_version.is_none() {
+                    ann.gpu_driver_version = self.cached_driver_version.clone();
+                }
+                if ann.active_power_plan.is_none() {
+                    ann.active_power_plan = state_hw_power.map(ToString::to_string);
+                }
+                runs.push(BenchmarkRunSnapshot::from_saved_summary(
+                    summary,
+                    &ann,
+                    linked_net.clone(),
+                    bg_count,
+                ));
+            }
+        }
+        runs.extend(self.injected_runs_for_test.iter().cloned());
+        runs
+    }
+}
+
+fn verdict_badge(verdict: BenchmarkVerdict, lang: Language) -> (&'static str, SeverityTone) {
+    match (verdict, lang) {
+        (BenchmarkVerdict::MeasurableImprovement, Language::English) => {
+            ("Measurable Improvement", SeverityTone::Ok)
+        }
+        (BenchmarkVerdict::MeasurableImprovement, Language::Arabic) => {
+            ("تحسّن قابل للقياس", SeverityTone::Ok)
+        }
+        (BenchmarkVerdict::MeasurableRegression, Language::English) => {
+            ("Measurable Regression", SeverityTone::Critical)
+        }
+        (BenchmarkVerdict::MeasurableRegression, Language::Arabic) => {
+            ("تراجع قابل للقياس", SeverityTone::Critical)
+        }
+        (BenchmarkVerdict::NoMeaningfulDifference, Language::English) => {
+            ("No Meaningful Difference", SeverityTone::Info)
+        }
+        (BenchmarkVerdict::NoMeaningfulDifference, Language::Arabic) => {
+            ("لا يوجد فرق ذو دلالة", SeverityTone::Info)
+        }
+        (BenchmarkVerdict::InsufficientEvidence, Language::English) => {
+            ("Insufficient Evidence", SeverityTone::Warn)
+        }
+        (BenchmarkVerdict::InsufficientEvidence, Language::Arabic) => {
+            ("أدلة غير كافية", SeverityTone::Warn)
+        }
+        (BenchmarkVerdict::InvalidComparison, Language::English) => {
+            ("Invalid Comparison", SeverityTone::Critical)
+        }
+        (BenchmarkVerdict::InvalidComparison, Language::Arabic) => {
+            ("مقارنة غير صالحة", SeverityTone::Critical)
+        }
+    }
+}
+
+fn outcome_badge(outcome: MetricOutcome, lang: Language) -> (&'static str, SeverityTone) {
+    match (outcome, lang) {
+        (MetricOutcome::Improved, Language::English) => ("Improved", SeverityTone::Ok),
+        (MetricOutcome::Improved, Language::Arabic) => ("تحسّن", SeverityTone::Ok),
+        (MetricOutcome::Regressed, Language::English) => ("Regressed", SeverityTone::Critical),
+        (MetricOutcome::Regressed, Language::Arabic) => ("تراجع", SeverityTone::Critical),
+        (MetricOutcome::WithinNoise, Language::English) => ("Within Noise", SeverityTone::Neutral),
+        (MetricOutcome::WithinNoise, Language::Arabic) => ("ضمن الضجيج", SeverityTone::Neutral),
+        (MetricOutcome::Contextual, Language::English) => ("Contextual Only", SeverityTone::Info),
+        (MetricOutcome::Contextual, Language::Arabic) => ("سياقي فقط", SeverityTone::Info),
+        (MetricOutcome::Unavailable, Language::English) => ("Unavailable", SeverityTone::Neutral),
+        (MetricOutcome::Unavailable, Language::Arabic) => ("غير متاح", SeverityTone::Neutral),
+    }
+}
+
+pub fn render_benchmark_subview(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    host: &OptimizerHostContext<'_>,
+) {
+    let active_power = state
+        .hardware
+        .as_ref()
+        .and_then(|h| h.active_power_plan.clone());
+    let runs = state
+        .benchmark
+        .collect_available_runs(active_power.as_deref(), host);
+    let run_map: BTreeMap<String, BenchmarkRunSnapshot> = runs
+        .iter()
+        .map(|r| (r.session_id.clone(), r.clone()))
+        .collect();
+
+    // 0. Header & Honesty Card
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Before & After Performance Benchmark (PresentMon 2.6.0)",
+                        "قياس ومقارنة الأداء قبل وبعد التحسين (PresentMon 2.6.0)",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::pill(
+                    ui,
+                    lang,
+                    SeverityTone::Info,
+                    tr_logical(
+                        lang,
+                        "A/A NOISE & PAIRED A/B",
+                        "معايرة ضجيج A/A وتحليل A/B المزدوج",
+                    ),
+                );
+            });
+            ui.add_space(4.0);
+            rtl::label_colored(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Reuses your recorded PresentMon game sessions and canonical FPS/frame-time math. Select 1+ Baseline (Before) runs and 1+ Candidate (After) runs. Missing conditions are disclosed honestly; reducing process count is strictly contextual and never claims FPS improvement.",
+                    "يعيد استخدام جلسات PresentMon المسجّلة ومعادلات الإطارات المعتمدة. اختر جلسة أساس (قبل) أو أكثر وجلسة مقارنة (بعد) أو أكثر. تُعرض البيانات الناقصة بوضوح، وعدد عمليات الخلفية مؤشر سياقي فقط لا يثبت تحسّن الأداء.",
+                ),
+                Palette::TEXT_SECONDARY,
+            );
+        });
+    });
+
+    if let Some(ref warn) = state.benchmark.store_warning.clone() {
+        ui.add_space(6.0);
+        subcard_frame(false).show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::small(
+                    ui,
+                    lang,
+                    if lang == Language::Arabic {
+                        &warn.message_ar
+                    } else {
+                        &warn.message_en
+                    },
+                    Palette::ACCENT_ROSE,
+                );
+            });
+        });
+    }
+
+    if let Some((tone, ref en, ref ar)) = state.benchmark.last_feedback.clone() {
+        ui.add_space(6.0);
+        subcard_frame(false).show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        tone,
+                        if lang == Language::Arabic {
+                            "الحالة"
+                        } else {
+                            "STATUS"
+                        },
+                    );
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        if lang == Language::Arabic { ar } else { en },
+                        Palette::TEXT_PRIMARY,
+                    );
+                });
+            });
+        });
+    }
+
+    ui.add_space(8.0);
+
+    // 1. Session Picker & Baseline Controls
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Select Baseline (Before) & Candidate (After) Sessions",
+                        "اختيار جلسات الأساس (قبل) وجلسات المقارنة (بعد)",
+                    ),
+                    Palette::ACCENT_TEAL,
+                );
+                let cnt_lbl = if lang == Language::Arabic {
+                    format!("الجلسات المتاحة: {}", runs.len())
+                } else {
+                    format!("Available Sessions: {}", runs.len())
+                };
+                rtl::pill(ui, lang, SeverityTone::Neutral, &cnt_lbl);
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(lang, "Save Baseline Selection", "حفظ جلسات الأساس"),
+                    false,
+                    !state.benchmark.selected_baseline_ids.is_empty(),
+                    None,
+                    None,
+                )
+                .clicked()
+                    && state.benchmark.persist()
+                {
+                    let n = state.benchmark.selected_baseline_ids.len();
+                    state.benchmark.last_feedback = Some((
+                        SeverityTone::Ok,
+                        format!("Saved {n} baseline session(s) to local benchmark store."),
+                        format!("تم حفظ {n} جلسة أساس في سجل القياسات المحلي."),
+                    ));
+                }
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    tr_logical(lang, "Clear Selection", "مسح الاختيار"),
+                    false,
+                    !state.benchmark.selected_baseline_ids.is_empty()
+                        || !state.benchmark.selected_candidate_ids.is_empty(),
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    state.benchmark.selected_baseline_ids.clear();
+                    state.benchmark.selected_candidate_ids.clear();
+                }
+            });
+
+            ui.add_space(6.0);
+
+            if runs.is_empty() {
+                subcard_frame(false).show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "No recorded game sessions found yet (zero synthetic results fabricated).",
+                                "لا توجد جلسات ألعاب مسجّلة بعد (لا يتم اختلاق أي نتائج اصطناعية).",
+                            ),
+                            Palette::ACCENT_AMBER,
+                        );
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Record matched gameplay sessions in Detective -> Games & FPS (PresentMon 2.6.0), then return here to save a Baseline (Before) and compare subsequent sessions (After).",
+                                "سجّل جلسات لعب متطابقة من المحقق ← أداء الألعاب وFPS عبر PresentMon 2.6.0، ثم عد إلى هنا لحفظ جلسة الأساس (قبل) ومقارنتها بالجلسات اللاحقة (بعد).",
+                            ),
+                            Palette::TEXT_SECONDARY,
+                        );
+                    });
+                });
+            } else {
+                for run in &runs {
+                    let in_base = state.benchmark.selected_baseline_ids.contains(&run.session_id);
+                    let in_cand = state
+                        .benchmark
+                        .selected_candidate_ids
+                        .contains(&run.session_id);
+                    subcard_frame(in_base || in_cand).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::strong(ui, lang, &run.conditions.game_name, Palette::TEXT_PRIMARY);
+                                if run.conditions.is_synthetic_fixture {
+                                    rtl::pill(
+                                        ui,
+                                        lang,
+                                        SeverityTone::Warn,
+                                        tr_logical(lang, "SYNTHETIC FIXTURE", "عينة اختبار اصطناعية"),
+                                    );
+                                }
+                                let fps_lbl = match (run.avg_fps, run.low_1_pct_fps) {
+                                    (Some(a), Some(l1)) => format!("Avg {a:.1} FPS • 1% Low {l1:.1}"),
+                                    (Some(a), None) => format!("Avg {a:.1} FPS"),
+                                    _ => tr_logical(lang, "No FPS data", "بلا بيانات إطارات").to_string(),
+                                };
+                                rtl::pill(ui, lang, SeverityTone::Info, &fps_lbl);
+                                let meta = format!(
+                                    "{} frames • {:.0}s • {:?}",
+                                    run.conditions.sample_count,
+                                    run.conditions.capture_duration_s,
+                                    run.conditions.capture_quality
+                                );
+                                rtl::small(ui, lang, &meta, Palette::TEXT_MUTED);
+                            });
+                            ui.add_space(4.0);
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    if in_base {
+                                        tr_logical(lang, "✓ Baseline (Before)", "✓ أساس (قبل)")
+                                    } else {
+                                        tr_logical(lang, "Set Baseline (Before)", "تعيين كأساس (قبل)")
+                                    },
+                                    in_base,
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    if in_base {
+                                        state.benchmark.selected_baseline_ids.remove(&run.session_id);
+                                    } else {
+                                        state.benchmark.selected_candidate_ids.remove(&run.session_id);
+                                        state
+                                            .benchmark
+                                            .selected_baseline_ids
+                                            .insert(run.session_id.clone());
+                                    }
+                                }
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    if in_cand {
+                                        tr_logical(lang, "✓ Candidate (After)", "✓ مقارنة (بعد)")
+                                    } else {
+                                        tr_logical(lang, "Set Candidate (After)", "تعيين للمقارنة (بعد)")
+                                    },
+                                    in_cand,
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    if in_cand {
+                                        state
+                                            .benchmark
+                                            .selected_candidate_ids
+                                            .remove(&run.session_id);
+                                    } else {
+                                        state.benchmark.selected_baseline_ids.remove(&run.session_id);
+                                        state
+                                            .benchmark
+                                            .selected_candidate_ids
+                                            .insert(run.session_id.clone());
+                                    }
+                                }
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(lang, "Annotate Conditions", "توثيق ظروف القياس"),
+                                    state.benchmark.active_annotation_session_id.as_deref()
+                                        == Some(&run.session_id),
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    let ann = state
+                                        .benchmark
+                                        .library
+                                        .annotations
+                                        .get(&run.session_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    state.benchmark.edit_game_version =
+                                        ann.game_version.unwrap_or_default();
+                                    state.benchmark.edit_resolution =
+                                        ann.resolution.unwrap_or_default();
+                                    state.benchmark.edit_graphics =
+                                        ann.graphics_settings.unwrap_or_default();
+                                    state.benchmark.edit_fps_cap =
+                                        ann.fps_cap.map(|v| v.to_string()).unwrap_or_default();
+                                    state.benchmark.active_annotation_session_id =
+                                        Some(run.session_id.clone());
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+
+                // Optional per-session metadata annotation editor
+                if let Some(ref sid) = state.benchmark.active_annotation_session_id.clone() {
+                    ui.add_space(4.0);
+                    subcard_frame(true).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            let hdr = if lang == Language::Arabic {
+                                format!("توثيق ظروف الجلسة ({sid}) — الحقول الفارغة تبقى غير موثّقة بصدق")
+                            } else {
+                                format!("Annotate Session Conditions ({sid}) — empty fields stay honestly unverified")
+                            };
+                            rtl::strong(ui, lang, &hdr, Palette::ACCENT_CYAN);
+                            ui.add_space(4.0);
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                let h1 = rtl::visual_str(lang, tr_logical(lang, "Resolution (e.g. 2560x1440)", "الدقة (مثل 2560x1440)"));
+                                ui.add(TextEdit::singleline(&mut state.benchmark.edit_resolution).desired_width(170.0).hint_text(h1.as_str()));
+                                let h2 = rtl::visual_str(lang, tr_logical(lang, "Graphics Preset (e.g. Low)", "إعدادات الرسوميات"));
+                                ui.add(TextEdit::singleline(&mut state.benchmark.edit_graphics).desired_width(170.0).hint_text(h2.as_str()));
+                                let h3 = rtl::visual_str(lang, tr_logical(lang, "FPS Cap (e.g. 240)", "حد الإطارات (FPS Cap)"));
+                                ui.add(TextEdit::singleline(&mut state.benchmark.edit_fps_cap).desired_width(130.0).hint_text(h3.as_str()));
+                                let h4 = rtl::visual_str(lang, tr_logical(lang, "Game Version", "إصدار اللعبة"));
+                                ui.add(TextEdit::singleline(&mut state.benchmark.edit_game_version).desired_width(140.0).hint_text(h4.as_str()));
+                            });
+                            ui.add_space(4.0);
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Primary,
+                                    tr_logical(lang, "Save Annotations", "حفظ التوثيق"),
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    let opt_trim = |s: &str| {
+                                        let t = s.trim();
+                                        (!t.is_empty()).then(|| t.to_string())
+                                    };
+                                    let fps_cap = state.benchmark.edit_fps_cap.trim().parse::<u32>().ok().filter(|&v| v > 0);
+                                    let ann = SessionConditionAnnotations {
+                                        game_version: opt_trim(&state.benchmark.edit_game_version),
+                                        resolution: opt_trim(&state.benchmark.edit_resolution),
+                                        graphics_settings: opt_trim(&state.benchmark.edit_graphics),
+                                        fps_cap,
+                                        ..Default::default()
+                                    };
+                                    state.benchmark.library.annotations.insert(sid.clone(), ann);
+                                    let _ = state.benchmark.persist();
+                                    state.benchmark.active_annotation_session_id = None;
+                                }
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(lang, "Close", "إغلاق"),
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    state.benchmark.active_annotation_session_id = None;
+                                }
+                            });
+                        });
+                    });
+                }
+            }
+        });
+    });
+
+    // 2. Live Comparison Result + Charts + Metric Table
+    let base_runs: Vec<BenchmarkRunSnapshot> = state
+        .benchmark
+        .selected_baseline_ids
+        .iter()
+        .filter_map(|id| run_map.get(id).cloned())
+        .collect();
+    let cand_runs: Vec<BenchmarkRunSnapshot> = state
+        .benchmark
+        .selected_candidate_ids
+        .iter()
+        .filter_map(|id| run_map.get(id).cloned())
+        .collect();
+
+    if !base_runs.is_empty() && !cand_runs.is_empty() {
+        ui.add_space(10.0);
+        let report = compare_benchmark_groups(&base_runs, &cand_runs);
+        render_comparison_report_cards(ui, state, lang, &report);
+    }
+
+    // 3. Saved Local Comparison History
+    if !state.benchmark.library.history.is_empty() {
+        ui.add_space(10.0);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Saved Local Comparison History",
+                        "سجل المقارنات المحفوظ محلياً",
+                    ),
+                    Palette::ACCENT_TEAL,
+                );
+                ui.add_space(4.0);
+                for entry in state.benchmark.library.history.iter().rev().take(8) {
+                    let (v_lbl, v_tone) = verdict_badge(entry.report.verdict, lang);
+                    subcard_frame(false).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::strong(ui, lang, &entry.label, Palette::TEXT_PRIMARY);
+                                rtl::pill(ui, lang, v_tone, v_lbl);
+                                rtl::small(ui, lang, &entry.created_at_utc, Palette::TEXT_MUTED);
+                            });
+                            rtl::small(
+                                ui,
+                                lang,
+                                if lang == Language::Arabic {
+                                    &entry.report.verdict_explanation_ar
+                                } else {
+                                    &entry.report.verdict_explanation_en
+                                },
+                                Palette::TEXT_SECONDARY,
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        });
+    }
+}
+
+fn render_comparison_report_cards(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    report: &BenchmarkComparisonReport,
+) {
+    let (v_lbl, v_tone) = verdict_badge(report.verdict, lang);
+
+    // Verdict + Methodology + Validity + Save History
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Comparison Verdict & Measurement Integrity",
+                        "نتيجة المقارنة وسلامة القياس",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::pill(ui, lang, v_tone, v_lbl);
+                if report.contains_synthetic_fixtures {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Warn,
+                        tr_logical(lang, "SYNTHETIC FIXTURE ONLY", "بيانات اختبار اصطناعية فقط"),
+                    );
+                }
+            });
+            ui.add_space(4.0);
+            rtl::strong(
+                ui,
+                lang,
+                if lang == Language::Arabic {
+                    &report.verdict_explanation_ar
+                } else {
+                    &report.verdict_explanation_en
+                },
+                Palette::TEXT_PRIMARY,
+            );
+            ui.add_space(3.0);
+            rtl::small(
+                ui,
+                lang,
+                if lang == Language::Arabic {
+                    &report.methodology_summary_ar
+                } else {
+                    &report.methodology_summary_en
+                },
+                Palette::TEXT_SECONDARY,
+            );
+
+            let blockers = if lang == Language::Arabic {
+                &report.validity_blockers_ar
+            } else {
+                &report.validity_blockers_en
+            };
+            if !blockers.is_empty() {
+                ui.add_space(6.0);
+                for b in blockers {
+                    rtl::small(ui, lang, b, Palette::ACCENT_ROSE);
+                }
+            }
+
+            let missing = if lang == Language::Arabic {
+                &report.missing_metadata_notes_ar
+            } else {
+                &report.missing_metadata_notes_en
+            };
+            if !missing.is_empty() {
+                ui.add_space(4.0);
+                let note = if lang == Language::Arabic {
+                    format!("بيانات غير موثّقة (لم تُختلق): {}", missing.join(" • "))
+                } else {
+                    format!(
+                        "Unverified / missing metadata (honestly omitted): {}",
+                        missing.join(" • ")
+                    )
+                };
+                rtl::small(ui, lang, &note, Palette::ACCENT_AMBER);
+            }
+
+            // Save live comparison to history (refuses mixing synthetic fixtures into live history)
+            if !report.contains_synthetic_fixtures {
+                ui.add_space(6.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    let h = rtl::visual_str(
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Comparison label (optional)",
+                            "اسم المقارنة للحفظ (اختياري)",
+                        ),
+                    );
+                    ui.add(
+                        TextEdit::singleline(&mut state.benchmark.save_label_input)
+                            .desired_width(240.0)
+                            .hint_text(h.as_str()),
+                    );
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Primary,
+                        tr_logical(lang, "Save Comparison to History", "حفظ المقارنة في السجل"),
+                        false,
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                        let label = if state.benchmark.save_label_input.trim().is_empty() {
+                            format!("Comparison {now}")
+                        } else {
+                            state.benchmark.save_label_input.trim().to_string()
+                        };
+                        state
+                            .benchmark
+                            .library
+                            .history
+                            .push(SavedBenchmarkComparison {
+                                id: format!("cmp-{}", now.replace([':', '-'], "")),
+                                created_at_utc: now,
+                                label,
+                                baseline_session_ids: state
+                                    .benchmark
+                                    .selected_baseline_ids
+                                    .iter()
+                                    .cloned()
+                                    .collect(),
+                                candidate_session_ids: state
+                                    .benchmark
+                                    .selected_candidate_ids
+                                    .iter()
+                                    .cloned()
+                                    .collect(),
+                                report: report.clone(),
+                            });
+                        state.benchmark.save_label_input.clear();
+                        if state.benchmark.persist() {
+                            state.benchmark.last_feedback = Some((
+                                SeverityTone::Ok,
+                                "Saved benchmark comparison to local history.".into(),
+                                "تم حفظ المقارنة في السجل المحلي.".into(),
+                            ));
+                        }
+                    }
+                });
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Performance Charts (FPS Bar Chart + Frame-Time Bar Chart side-by-side)
+    let use_two_cols = ui.available_width() >= 900.0;
+    if use_two_cols {
+        ui.columns(2, |cols| {
+            render_fps_chart_card(&mut cols[0], report, lang);
+            render_frametime_chart_card(&mut cols[1], report, lang);
+        });
+    } else {
+        render_fps_chart_card(ui, report, lang);
+        ui.add_space(8.0);
+        render_frametime_chart_card(ui, report, lang);
+    }
+
+    ui.add_space(8.0);
+
+    // Complete Bilingual Metric Table
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Detailed Before vs After Metrics (Absolute, %, and Repeatability Band)",
+                    "تفاصيل مؤشرات قبل وبعد (الفرق المطلق، النسبة المئوية، ونطاق الضجيج)",
+                ),
+                Palette::ACCENT_TEAL,
+            );
+            ui.add_space(6.0);
+
+            for m in &report.metrics {
+                let (o_lbl, o_tone) = outcome_badge(m.outcome, lang);
+                subcard_frame(false).show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        let name = if lang == Language::Arabic {
+                            &m.label_ar
+                        } else {
+                            &m.label_en
+                        };
+                        let fmt_val = |v: Option<f64>| match v {
+                            Some(x) => format!("{x:.2} {}", m.unit),
+                            None => tr_logical(lang, "N/A", "غير متاح").to_string(),
+                        };
+                        let delta_str = match (m.delta_abs, m.delta_pct) {
+                            (Some(da), Some(dp)) => format!("{da:+.2} {} ({dp:+.2}%)", m.unit),
+                            (Some(da), None) => format!("{da:+.2} {}", m.unit),
+                            _ => tr_logical(lang, "—", "—").to_string(),
+                        };
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            rtl::strong(ui, lang, name, Palette::TEXT_PRIMARY);
+                            rtl::pill(ui, lang, o_tone, o_lbl);
+                            let line = if lang == Language::Arabic {
+                                format!(
+                                    "قبل: {} • بعد: {} • الفرق: {}",
+                                    fmt_val(m.baseline_mean),
+                                    fmt_val(m.candidate_mean),
+                                    delta_str
+                                )
+                            } else {
+                                format!(
+                                    "Before: {} • After: {} • Delta: {}",
+                                    fmt_val(m.baseline_mean),
+                                    fmt_val(m.candidate_mean),
+                                    delta_str
+                                )
+                            };
+                            rtl::small(ui, lang, &line, Palette::TEXT_SECONDARY);
+                            if let Some(t) = m.paired_t_stat {
+                                rtl::small(ui, lang, &format!("t={t:+.2}"), Palette::TEXT_MUTED);
+                            }
+                        });
+                        if let Some(note) = if lang == Language::Arabic {
+                            m.note_ar.as_deref().or(m.note_en.as_deref())
+                        } else {
+                            m.note_en.as_deref()
+                        } {
+                            rtl::small(ui, lang, note, Palette::TEXT_MUTED);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
+    });
+}
+
+fn find_metric(report: &BenchmarkComparisonReport, key: &str) -> (f64, f64) {
+    report
+        .metrics
+        .iter()
+        .find(|m| m.key == key)
+        .map(|m| {
+            (
+                m.baseline_mean.unwrap_or(0.0),
+                m.candidate_mean.unwrap_or(0.0),
+            )
+        })
+        .unwrap_or((0.0, 0.0))
+}
+
+fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: Language) {
+    let (avg_a, avg_b) = find_metric(report, "avg_fps");
+    let (l1_a, l1_b) = find_metric(report, "low_1_pct_fps");
+    let (l01_a, l01_b) = find_metric(report, "low_0_1_pct_fps");
+
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::strong(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "FPS Comparison Chart (Higher is Better: 1=Avg, 2=1% Low, 3=0.1% Low)",
+                    "مخطط مقارنة الإطارات FPS (الأعلى أفضل: 1=المتوسط، 2=أدنى 1%، 3=أدنى 0.1%)",
+                ),
+                Palette::ACCENT_CYAN,
+            );
+            ui.add_space(4.0);
+            let before_bars = BarChart::new(vec![
+                Bar::new(0.82, avg_a).width(0.32),
+                Bar::new(1.82, l1_a).width(0.32),
+                Bar::new(2.82, l01_a).width(0.32),
+            ])
+            .name("Before (Baseline)")
+            .color(Color32::from_rgb(56, 189, 248));
+            let after_bars = BarChart::new(vec![
+                Bar::new(1.18, avg_b).width(0.32),
+                Bar::new(2.18, l1_b).width(0.32),
+                Bar::new(3.18, l01_b).width(0.32),
+            ])
+            .name("After (Candidate)")
+            .color(Color32::from_rgb(16, 185, 129));
+
+            Plot::new("v7_bench_fps_plot")
+                .height(190.0)
+                .legend(Legend::default())
+                .allow_drag(false)
+                .allow_zoom(false)
+                .allow_scroll(false)
+                .include_y(0.0)
+                .show(ui, |plot_ui| {
+                    plot_ui.bar_chart(before_bars);
+                    plot_ui.bar_chart(after_bars);
+                });
+        });
+    });
+}
+
+fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: Language) {
+    let (p50_a, p50_b) = find_metric(report, "p50_frame_time_ms");
+    let (p95_a, p95_b) = find_metric(report, "p95_frame_time_ms");
+    let (p99_a, p99_b) = find_metric(report, "p99_frame_time_ms");
+
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::strong(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Frame-Time Percentiles Chart in ms (Lower is Better: 1=P50, 2=P95, 3=P99)",
+                    "مخطط زمن الإطار بالمللي ثانية (الأقل أفضل: 1=P50، 2=P95، 3=P99)",
+                ),
+                Palette::ACCENT_AMBER,
+            );
+            ui.add_space(4.0);
+            let before_bars = BarChart::new(vec![
+                Bar::new(0.82, p50_a).width(0.32),
+                Bar::new(1.82, p95_a).width(0.32),
+                Bar::new(2.82, p99_a).width(0.32),
+            ])
+            .name("Before (ms)")
+            .color(Color32::from_rgb(245, 158, 11));
+            let after_bars = BarChart::new(vec![
+                Bar::new(1.18, p50_b).width(0.32),
+                Bar::new(2.18, p95_b).width(0.32),
+                Bar::new(3.18, p99_b).width(0.32),
+            ])
+            .name("After (ms)")
+            .color(Color32::from_rgb(139, 92, 246));
+
+            Plot::new("v7_bench_ft_plot")
+                .height(190.0)
+                .legend(Legend::default())
+                .allow_drag(false)
+                .allow_zoom(false)
+                .allow_scroll(false)
+                .include_y(0.0)
+                .show(ui, |plot_ui| {
+                    plot_ui.bar_chart(before_bars);
+                    plot_ui.bar_chart(after_bars);
+                });
+        });
+    });
+}

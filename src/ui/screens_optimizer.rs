@@ -9,12 +9,20 @@
 //!   read-only scans run on demand in a single-shot worker thread that exits immediately on completion.
 //! - Supports Arabic RTL and English LTR across 1280x800 and 2560x1440 viewports.
 
+use crate::collectors::TelemetryFrame;
 use crate::settings::Language;
+use crate::storage::game_sessions::GameSessionStore;
 use crate::ui::i18n::tr_logical;
 use crate::ui::rtl;
+use crate::ui::screens_optimizer_benchmark::{render_benchmark_subview, OptimizerBenchmarkUiState};
+use crate::ui::screens_optimizer_health::{render_health_check_subview, OptimizerHealthUiState};
 use crate::ui::screens_optimizer_profiles::{render_profiles_subview, OptimizerProfilesUiState};
 use crate::ui::theme::{
     card_frame, responsive_cols, subcard_frame, ButtonVariant, Palette, SeverityTone,
+};
+use crate::windows::{
+    network::{NetworkTelemetrySample, PingTestResult},
+    HardwareInventory, WindowsSystemEvent,
 };
 use crossbeam_channel::Receiver;
 use egui::{Color32, RichText, TextEdit, Ui};
@@ -44,20 +52,36 @@ use std::{
 
 static SIM_SERIAL: AtomicU64 = AtomicU64::new(0);
 
+/// Read-only live diagnostic references passed from `PcDetectiveApp` to Optimizer sub-views
+/// (zero per-frame cloning, zero writes).
+#[derive(Default)]
+pub struct OptimizerHostContext<'a> {
+    pub session_store: Option<&'a GameSessionStore>,
+    pub latest_frame: Option<&'a TelemetryFrame>,
+    pub events: &'a [WindowsSystemEvent],
+    pub inventory: Option<&'a HardwareInventory>,
+    pub latest_network: Option<&'a NetworkTelemetrySample>,
+    pub last_ping: Option<&'a PingTestResult>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OptimizerSubView {
     #[default]
     Tweaks,
     Profiles,
+    Benchmark,
+    HealthCheck,
     Hardware,
     Detective,
     Review,
 }
 
 impl OptimizerSubView {
-    pub const ALL: [OptimizerSubView; 5] = [
+    pub const ALL: [OptimizerSubView; 7] = [
         OptimizerSubView::Tweaks,
         OptimizerSubView::Profiles,
+        OptimizerSubView::Benchmark,
+        OptimizerSubView::HealthCheck,
         OptimizerSubView::Hardware,
         OptimizerSubView::Detective,
         OptimizerSubView::Review,
@@ -69,6 +93,10 @@ impl OptimizerSubView {
             (Self::Tweaks, Language::Arabic) => "التحسينات (145)",
             (Self::Profiles, Language::English) => "Gaming Profiles",
             (Self::Profiles, Language::Arabic) => "ملفات الألعاب",
+            (Self::Benchmark, Language::English) => "Before & After",
+            (Self::Benchmark, Language::Arabic) => "قبل وبعد الأداء",
+            (Self::HealthCheck, Language::English) => "Health Check",
+            (Self::HealthCheck, Language::Arabic) => "فحص السلامة",
             (Self::Hardware, Language::English) => "Smart Hardware",
             (Self::Hardware, Language::Arabic) => "كشف العتاد الذكي",
             (Self::Detective, Language::English) => "Tweak Detective",
@@ -82,6 +110,8 @@ impl OptimizerSubView {
         match raw.trim().to_ascii_lowercase().as_str() {
             "tweaks" | "catalog" | "all" => Some(Self::Tweaks),
             "profiles" | "profile" | "gaming-profiles" | "export-import" => Some(Self::Profiles),
+            "benchmark" | "bench" | "before-after" | "compare" => Some(Self::Benchmark),
+            "health" | "health-check" | "healthcheck" => Some(Self::HealthCheck),
             "hardware" | "hw" => Some(Self::Hardware),
             "detective" | "tweak-detective" => Some(Self::Detective),
             "review" | "dryrun" | "dry-run" | "preview" => Some(Self::Review),
@@ -528,6 +558,10 @@ pub struct OptimizerUiState {
     pub sim_error: Option<String>,
     /// Integrated Gaming Profiles & Safe Export/Import UI state (versioned atomic store).
     pub profiles: OptimizerProfilesUiState,
+    /// Integrated Before & After Benchmark comparison UI state (versioned atomic store).
+    pub benchmark: OptimizerBenchmarkUiState,
+    /// Integrated Read-Only Post-Tweak Health Check UI state (versioned atomic store).
+    pub health: OptimizerHealthUiState,
     /// Prevents auto-spawning host PowerShell scans inside deterministic headless unit tests.
     pub disable_auto_scan_for_test: bool,
 }
@@ -545,7 +579,9 @@ impl OptimizerUiState {
 
     pub fn new_with_data_dir(data_dir: PathBuf) -> Self {
         let cat = catalog().expect("compiled optimizer catalog must be valid");
-        let profiles = OptimizerProfilesUiState::load_from_dir(data_dir, &cat);
+        let profiles = OptimizerProfilesUiState::load_from_dir(data_dir.clone(), &cat);
+        let benchmark = OptimizerBenchmarkUiState::load_from_dir(data_dir.clone());
+        let health = OptimizerHealthUiState::load_from_dir(data_dir);
         Self {
             catalog: cat,
             sub_view: OptimizerSubView::Tweaks,
@@ -569,6 +605,8 @@ impl OptimizerUiState {
             sim_sandbox: None,
             sim_error: None,
             profiles,
+            benchmark,
+            health,
             disable_auto_scan_for_test: false,
         }
     }
@@ -652,7 +690,8 @@ impl OptimizerUiState {
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
         }
-        self.pending_scan_rx.is_some() || self.pending_recovery_rx.is_some()
+        let health_busy = self.health.poll_async();
+        self.pending_scan_rx.is_some() || self.pending_recovery_rx.is_some() || health_busy
     }
 
     /// Apply a completed or test-injected read-only `Scan` without touching Windows.
@@ -725,6 +764,8 @@ pub fn render_optimizer_sidebar(
             match view {
                 OptimizerSubView::Tweaks => "TW",
                 OptimizerSubView::Profiles => "PR",
+                OptimizerSubView::Benchmark => "BM",
+                OptimizerSubView::HealthCheck => "HC",
                 OptimizerSubView::Hardware => "HW",
                 OptimizerSubView::Detective => "TD",
                 OptimizerSubView::Review => "DR",
@@ -900,8 +941,19 @@ fn render_simulation_safety_banner(ui: &mut Ui, lang: Language) {
         });
 }
 
-/// Main entry point for the Optimizer workspace (`AppArea::Optimizer`).
+/// Main entry point for the Optimizer workspace (`AppArea::Optimizer`) without live host context
+/// (preserved for backwards-compatible headless unit tests).
 pub fn render_optimizer_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    render_optimizer_screen_with_context(ui, state, lang, &OptimizerHostContext::default());
+}
+
+/// Full entry point passing read-only host diagnostic references (`GameSessionStore`, telemetry, events).
+pub fn render_optimizer_screen_with_context(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    host: &OptimizerHostContext<'_>,
+) {
     if !state.scan_requested_once && state.scan.is_none() && !state.disable_auto_scan_for_test {
         state.trigger_async_readonly_scan();
     }
@@ -1042,6 +1094,8 @@ pub fn render_optimizer_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: 
     match state.sub_view {
         OptimizerSubView::Tweaks => render_tweaks_subview(ui, state, lang),
         OptimizerSubView::Profiles => render_profiles_subview(ui, state, lang),
+        OptimizerSubView::Benchmark => render_benchmark_subview(ui, state, lang, host),
+        OptimizerSubView::HealthCheck => render_health_check_subview(ui, state, lang, host),
         OptimizerSubView::Hardware => render_hardware_subview(ui, state, lang),
         OptimizerSubView::Detective => render_detective_subview(ui, state, lang),
         OptimizerSubView::Review => render_review_subview(ui, state, lang),

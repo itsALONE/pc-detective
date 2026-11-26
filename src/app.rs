@@ -41,8 +41,8 @@ use crate::ui::screens_game::{
     GameDetectiveState, GameSubPage,
 };
 use crate::ui::screens_optimizer::{
-    render_optimizer_screen, render_optimizer_sidebar, render_recovery_screen,
-    render_recovery_sidebar, OptimizerSubView, OptimizerUiState,
+    render_optimizer_screen_with_context, render_optimizer_sidebar, render_recovery_screen,
+    render_recovery_sidebar, OptimizerHostContext, OptimizerSubView, OptimizerUiState,
 };
 use crate::ui::theme::{
     card_frame, responsive_cols, section_spacer, sidebar_width_mode, subcard_frame, ButtonVariant,
@@ -3160,7 +3160,20 @@ impl PcDetectiveApp {
             }
             scroll_area.show(ui, |ui| match self.active_area {
                 AppArea::Optimizer => {
-                    render_optimizer_screen(ui, &mut self.optimizer_ui, lang);
+                    let host_ctx = OptimizerHostContext {
+                        session_store: Some(&self.session_store),
+                        latest_frame: self.history.back(),
+                        events: &self.events,
+                        inventory: self.inventory.as_ref(),
+                        latest_network: self.network_history.back(),
+                        last_ping: self.ping_history.back(),
+                    };
+                    render_optimizer_screen_with_context(
+                        ui,
+                        &mut self.optimizer_ui,
+                        lang,
+                        &host_ctx,
+                    );
                 }
                 AppArea::Recovery => {
                     render_recovery_screen(ui, &mut self.optimizer_ui, lang);

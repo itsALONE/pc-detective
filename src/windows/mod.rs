@@ -3,6 +3,7 @@ pub mod credentials;
 pub mod disk_latency;
 pub mod dxgi;
 pub mod emi_power;
+pub mod file_dialog;
 pub mod graphics;
 pub mod hwinfo_shm;
 pub mod native_cpu_sensor;
