@@ -1,3 +1,5 @@
+Add-Type -AssemblyName System.ServiceProcess -ErrorAction SilentlyContinue
+
 function Test-IsElevated {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p  = New-Object Security.Principal.WindowsPrincipal($id)
