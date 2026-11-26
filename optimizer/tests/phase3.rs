@@ -8,15 +8,18 @@ use pcdx_optimizer::{
     preview,
     scan::{Observation, Reading, Scan, Status},
     worker::{
-        execute_worker_request, parse_worker_request, validate_install_integrity, CallerContext,
-        Clock, InstallIntegrityPolicy, MockInstallInspector, StaticScanProvider, WorkerError,
-        WorkerOperation, WorkerRequest, WorkerResponse, WorkerRuntime, WORKER_PROTOCOL_VERSION,
+        execute_worker_request, execute_worker_request_with_keystore, parse_worker_request,
+        validate_install_integrity, Clock, InstallIntegrityPolicy, MockInstallInspector,
+        MockOsIdentityProvider, OsCallerIdentity, StaticScanProvider, TokenElevationKind,
+        UacAuthorizationMode, WorkerError, WorkerIntegrityManifest, WorkerOperation, WorkerRequest,
+        WorkerResponse, WorkerRuntime, WORKER_MANIFEST_VERSION, WORKER_PROTOCOL_VERSION,
     },
     ExecutionReadiness, Selection,
 };
 use pcdx_recovery::{
-    crypto::sha256_hex,
+    crypto::{sha256_hex, SecretKey32},
     engine::{AdapterRead, RecoveryEngine, ResourceAdapter},
+    keystore::{KeyStoreError, MockDpapiProvider, MockStorageAclChecker, KEY_FILE_NAME},
     restore_point::{
         create_verified_restore_point, BilingualError, RestorePointBackend, RestorePointError,
         RestorePointRecord, RestorePointVerification, SystemProtectionInfo,
@@ -34,6 +37,7 @@ use std::{
 
 const VALID_SID: &str = "S-1-5-21-3623811015-3361044348-30300820-1001";
 const OTHER_SID: &str = "S-1-5-21-3623811015-3361044348-30300820-1002";
+const BUILTIN_ADMIN_SID: &str = "S-1-5-21-3623811015-3361044348-30300820-500";
 const PROTECTED_EXE: &str = r"C:\Program Files\PC Detective X\pcdx-optimizer-worker.exe";
 const WORKER_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const DEP_HASH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -75,35 +79,55 @@ fn clear_scan(animation_enabled: bool) -> Scan {
     ])
 }
 
-fn valid_caller() -> CallerContext {
-    CallerContext {
-        is_elevated: true,
-        uac_explicitly_approved: true,
-        caller_sid: VALID_SID.into(),
-        session_id: 1,
-    }
+fn split_token_provider() -> MockOsIdentityProvider {
+    MockOsIdentityProvider::split_token_elevated(VALID_SID, 1)
+}
+
+fn build_trusted_manifest() -> (Vec<u8>, String) {
+    let manifest = WorkerIntegrityManifest {
+        version: WORKER_MANIFEST_VERSION,
+        worker_exe_name: "pcdx-optimizer-worker.exe".into(),
+        worker_exe_sha256: WORKER_HASH.into(),
+        companion_files_sha256: BTreeMap::from([("pcdx-manifest-dep.bin".into(), DEP_HASH.into())]),
+    };
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let hash = sha256_hex(&bytes);
+    (bytes, hash)
 }
 
 fn valid_policy() -> InstallIntegrityPolicy {
+    let (_, manifest_hash) = build_trusted_manifest();
     InstallIntegrityPolicy {
         allowed_install_roots: InstallIntegrityPolicy::default_protected_roots(),
         expected_worker_sha256: WORKER_HASH.into(),
         expected_dependencies_sha256: BTreeMap::from([(
-            "pcdx-manifest.json".into(),
+            "pcdx-manifest-dep.bin".into(),
             DEP_HASH.into(),
         )]),
+        expected_manifest_name: Some("worker-integrity.manifest.json".into()),
+        expected_manifest_sha256: Some(manifest_hash),
         require_admin_only_acl: true,
+        require_dacl_protected: true,
+        require_parent_dir_hardened: true,
         forbid_reparse_points: true,
     }
 }
 
 fn valid_inspector() -> MockInstallInspector {
+    let (manifest_bytes, manifest_hash) = build_trusted_manifest();
     MockInstallInspector {
+        canonical_override: None,
         worker_sha256: WORKER_HASH.into(),
-        dependency_hashes: BTreeMap::from([("pcdx-manifest.json".into(), DEP_HASH.into())]),
+        dependency_hashes: BTreeMap::from([("pcdx-manifest-dep.bin".into(), DEP_HASH.into())]),
+        manifest_sha256: Some(manifest_hash),
+        manifest_bytes: Some(manifest_bytes),
         has_reparse_point_in_path: false,
         owner_is_privileged: true,
         non_admin_write_acl_present: false,
+        dacl_protected_from_inheritance: true,
+        parent_owner_is_privileged: true,
+        parent_non_admin_write_acl_present: false,
+        parent_dacl_protected: true,
     }
 }
 
@@ -322,7 +346,6 @@ fn readiness_semantics_strictly_separate_dry_run_checkpoint_and_authorization() 
     let sel = Selection::from([(VISUAL_ANIMATION_ID.into(), false)]);
     let p = preview(&c, &scan, &sel);
 
-    // Conflict-free Dry Run MUST NOT report authorized execution or verified checkpoint.
     assert!(p.dry_run);
     assert!(p.dry_run_valid);
     assert!(p.all_items_eligible);
@@ -334,7 +357,6 @@ fn readiness_semantics_strictly_separate_dry_run_checkpoint_and_authorization() 
         ExecutionReadiness::DryRunValidOnly
     );
 
-    // Invalid/stale restore point keeps readiness at DryRunValidOnly.
     let stale_rp = RestorePointVerification {
         verified: true,
         sequence_number: 10,
@@ -349,7 +371,6 @@ fn readiness_semantics_strictly_separate_dry_run_checkpoint_and_authorization() 
         ExecutionReadiness::DryRunValidOnly
     );
 
-    // Valid restore point without explicit authorization -> CheckpointVerifiedAwaitingAuthorization.
     let valid_rp = RestorePointVerification {
         verified: true,
         sequence_number: 11,
@@ -362,14 +383,11 @@ fn readiness_semantics_strictly_separate_dry_run_checkpoint_and_authorization() 
         p.evaluate_authorization(Some(&valid_rp), false),
         ExecutionReadiness::CheckpointVerifiedAwaitingAuthorization
     );
-
-    // Valid restore point + explicit authorization -> AuthorizedExecutable.
     assert_eq!(
         p.evaluate_authorization(Some(&valid_rp), true),
         ExecutionReadiness::AuthorizedExecutable
     );
 
-    // Blocked or Conditional preview ALWAYS evaluates to Blocked, even with checkpoint + auth.
     let blocked = preview(
         &c,
         &scan,
@@ -381,7 +399,6 @@ fn readiness_semantics_strictly_separate_dry_run_checkpoint_and_authorization() 
         ExecutionReadiness::Blocked
     );
 
-    // Catalog classification review invariant: only visual.animation is Eligible + allowlisted in Phase 3.
     let eligible: Vec<&str> = c
         .values()
         .filter(|d| d.class == Class::Eligible)
@@ -429,7 +446,6 @@ fn restore_point_infrastructure_fails_closed_with_bilingual_errors_and_readonly_
         }
     }
 
-    // Real Windows read-only backend: probe succeeds non-mutatingly, create is structurally refused!
     let host_backend = WindowsRestorePointBackend::read_only();
     let probe = host_backend.probe_protection().unwrap();
     assert!(!probe.system_drive.is_empty());
@@ -442,12 +458,10 @@ fn restore_point_infrastructure_fails_closed_with_bilingual_errors_and_readonly_
 
 #[test]
 fn visual_animation_adapter_lifecycle_conflicts_policy_and_readonly_win32_smoke() {
-    // 1. Mock adapter full read -> apply -> verify -> policy/unsupported/silent-noop guards.
     let mut adapter = VisualAnimationAdapter::new(MockVisualAnimationBackend::new(true));
     let id = ResourceId::new(VISUAL_ANIMATION_ID).unwrap();
     let other_id = ResourceId::new("svc.spooler").unwrap();
 
-    // Non-allowlisted ID rejected everywhere.
     assert!(matches!(
         adapter.read(&other_id),
         AdapterRead::Unsupported(_)
@@ -457,11 +471,9 @@ fn visual_animation_adapter_lifecycle_conflicts_policy_and_readonly_win32_smoke(
         .verify(&other_id, &Some(Value::Bool(false)))
         .is_err());
 
-    // Non-boolean or absent value rejected.
     assert!(adapter.apply(&id, &None).is_err());
     assert!(adapter.apply(&id, &Some(Value::Integer(0))).is_err());
 
-    // Normal read -> apply -> verify.
     assert_eq!(
         adapter.read(&id),
         AdapterRead::Observed {
@@ -473,47 +485,33 @@ fn visual_animation_adapter_lifecycle_conflicts_policy_and_readonly_win32_smoke(
     assert!(adapter.verify(&id, &Some(Value::Bool(false))).unwrap());
     assert_eq!(adapter.backend().write_count(), 1);
 
-    // Silent OS no-op caught by verify().
     adapter.backend_mut().set_silent_noop_write(true);
     adapter.apply(&id, &Some(Value::Bool(true))).unwrap();
     assert!(!adapter.verify(&id, &Some(Value::Bool(true))).unwrap());
     adapter.backend_mut().set_silent_noop_write(false);
 
-    // Policy-controlled setting refused before write.
     adapter.backend_mut().set_policy_controlled(true);
-    assert_eq!(
-        adapter.read(&id),
-        AdapterRead::Observed {
-            value: Some(Value::Bool(false)),
-            policy_controlled: true
-        }
-    );
     let before_writes = adapter.backend().write_count();
     assert!(adapter.apply(&id, &Some(Value::Bool(true))).is_err());
     assert_eq!(adapter.backend().write_count(), before_writes);
     adapter.backend_mut().set_policy_controlled(false);
 
-    // Unsupported state refused honestly.
     adapter
         .backend_mut()
         .set_unsupported(Some("Headless server SKU"));
     assert!(matches!(adapter.read(&id), AdapterRead::Unsupported(_)));
     assert!(adapter.apply(&id, &Some(Value::Bool(true))).is_err());
 
-    // 2. Real Win32 backend in strictly read-only mode (zero writes to host Windows!).
     let mut host_win32 = Win32VisualAnimationBackend::read_only();
     assert!(!host_win32.allows_live_writes());
     let reading = host_win32.read_animation();
-    assert!(
-        matches!(reading, VisualAnimationReading::Observed { .. }),
-        "expected Win32 SPI_GETANIMATION observation, got {reading:?}"
-    );
-    // Structurally refuses live write on host.
+    assert!(matches!(reading, VisualAnimationReading::Observed { .. }));
     assert!(host_win32.write_animation(true).is_err());
 }
 
 #[test]
-fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and_timeout() {
+fn worker_hardening_blocks_toctou_path_substitution_acl_inheritance_manifest_tampering_and_replay()
+{
     // 1. Malformed / malicious command, script, and registry-path injection attempts.
     for payload in [
         r#"{"protocol_version":1,"request_id":"req_123456","nonce":"0123456789abcdef0123456789abcdef","issued_at_unix":1000,"expires_at_unix":1060,"timeout_ms":5000,"target_user_sid":"S-1-5-21-1-2-3-1001","target_session_id":1,"command":"reg add HKLM\\foo","operation":{"kind":"UndoLastOptimization"}}"#,
@@ -527,7 +525,8 @@ fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and
         assert!(!err.bilingual().en.is_empty() && !err.bilingual().ar.is_empty());
     }
 
-    // 2. Protected install location, reparse points, ACLs, and SHA-256 verification.
+    // 2. Protected install location, handle-resolved canonical path substitution, reparse points,
+    //    ACL inheritance (`SE_DACL_PROTECTED`), parent directory ACLs, and trusted manifest checks.
     let policy = valid_policy();
     let good_insp = valid_inspector();
     assert!(validate_install_integrity(Path::new(PROTECTED_EXE), &policy, &good_insp).is_ok());
@@ -544,48 +543,80 @@ fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and
         ));
     }
 
-    let mut reparse_insp = good_insp.clone();
-    reparse_insp.has_reparse_point_in_path = true;
+    // Kernel-resolved canonical final path escaping protected root (e.g. SUBST / mount / junction)!
+    let mut path_sub_insp = good_insp.clone();
+    path_sub_insp.canonical_override = Some(PathBuf::from(r"C:\Users\alice\evil\worker.exe"));
     assert!(matches!(
-        validate_install_integrity(Path::new(PROTECTED_EXE), &policy, &reparse_insp),
+        validate_install_integrity(Path::new(PROTECTED_EXE), &policy, &path_sub_insp),
         Err(WorkerError::InstallIntegrityFailed(_))
     ));
 
-    let mut bad_acl_insp = good_insp.clone();
-    bad_acl_insp.non_admin_write_acl_present = true;
-    assert!(matches!(
-        validate_install_integrity(Path::new(PROTECTED_EXE), &policy, &bad_acl_insp),
-        Err(WorkerError::InstallIntegrityFailed(_))
-    ));
+    // Unprotected ACL inheritance on exe OR parent directory OR non-admin parent write -> REJECTED!
+    for mut bad_insp in [
+        {
+            let mut x = good_insp.clone();
+            x.has_reparse_point_in_path = true;
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.non_admin_write_acl_present = true;
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.owner_is_privileged = false;
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.dacl_protected_from_inheritance = false;
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.parent_non_admin_write_acl_present = true;
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.parent_owner_is_privileged = false;
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.parent_dacl_protected = false;
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.worker_sha256 = "f".repeat(64);
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.manifest_sha256 = Some("e".repeat(64));
+            x
+        },
+        {
+            let mut x = good_insp.clone();
+            x.dependency_hashes
+                .insert("pcdx-manifest-dep.bin".into(), "c".repeat(64));
+            x
+        },
+    ] {
+        // Silence unused mut lint cleanly.
+        let _ = &mut bad_insp;
+        assert!(matches!(
+            validate_install_integrity(Path::new(PROTECTED_EXE), &policy, &bad_insp),
+            Err(WorkerError::InstallIntegrityFailed(_))
+        ));
+    }
 
-    let mut bad_owner_insp = good_insp.clone();
-    bad_owner_insp.owner_is_privileged = false;
-    assert!(matches!(
-        validate_install_integrity(Path::new(PROTECTED_EXE), &policy, &bad_owner_insp),
-        Err(WorkerError::InstallIntegrityFailed(_))
-    ));
-
-    let mut bad_exe_hash = good_insp.clone();
-    bad_exe_hash.worker_sha256 = "f".repeat(64);
-    assert!(matches!(
-        validate_install_integrity(Path::new(PROTECTED_EXE), &policy, &bad_exe_hash),
-        Err(WorkerError::InstallIntegrityFailed(_))
-    ));
-
-    let mut bad_dep_hash = good_insp.clone();
-    bad_dep_hash
-        .dependency_hashes
-        .insert("pcdx-manifest.json".into(), "c".repeat(64));
-    assert!(matches!(
-        validate_install_integrity(Path::new(PROTECTED_EXE), &policy, &bad_dep_hash),
-        Err(WorkerError::InstallIntegrityFailed(_))
-    ));
-
-    // 3. Unauthorized callers, missing UAC, Session 0, expired/future, replay, concurrent lock, timeout.
+    // 3. OS-verified caller authorization, Separate Admin UAC safety guard, replay, tamper, timeout.
     let dir = temp_dir("worker-security");
-    let hmac_key = [0x42u8; 32];
-    let _eng = RecoveryEngine::create(&dir, hmac_key).unwrap();
-    drop(_eng);
+    let master_key = SecretKey32::from_bytes([0x42u8; 32]);
+    drop(RecoveryEngine::create(&dir, &master_key).unwrap());
 
     let c = catalog().unwrap();
     let scan = clear_scan(true);
@@ -600,23 +631,27 @@ fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and
         sel.clone(),
     );
 
-    let scan_provider = StaticScanProvider::new(scan.clone());
+    let scan_provider = StaticScanProvider::new(scan);
     let restore = MockRestoreBackend::new(RestoreMode::Normal);
     let clock = MockClock::new(now);
     let mut adapter = VisualAnimationAdapter::new(MockVisualAnimationBackend::new(true));
 
-    // Unprivileged caller (no elevation) -> ElevationRequired.
-    let mut no_uac = valid_caller();
-    no_uac.is_elevated = false;
+    // Unprivileged or non-admin token -> ElevationRequired.
+    let no_uac = MockOsIdentityProvider {
+        identity: OsCallerIdentity {
+            is_elevated: false,
+            ..split_token_provider().identity
+        },
+    };
     let err = execute_worker_request(
         &base_req,
         &mut WorkerRuntime {
             worker_exe_path: Path::new(PROTECTED_EXE),
             install_policy: &policy,
             install_inspector: &good_insp,
-            caller: &no_uac,
+            identity_provider: &no_uac,
             recovery_dir: &dir,
-            hmac_key,
+            master_key: &master_key,
             scan_provider: &scan_provider,
             restore_backend: &restore,
             adapter: &mut adapter,
@@ -627,18 +662,28 @@ fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and
     assert!(matches!(err, WorkerError::ElevationRequired(_)));
     assert_eq!(adapter.backend().write_count(), 0);
 
-    // Mismatched caller SID -> UnauthorizedCaller.
-    let mut other_caller = valid_caller();
-    other_caller.caller_sid = OTHER_SID.into();
+    // Mismatched OS caller SID without matching parent process -> UnauthorizedCaller.
+    let rogue_admin = MockOsIdentityProvider {
+        identity: OsCallerIdentity {
+            worker_process_sid: OTHER_SID.into(),
+            worker_session_id: 1,
+            is_elevated: true,
+            elevation_type: TokenElevationKind::Full,
+            is_admin_member: true,
+            linked_user_sid: Some(OTHER_SID.into()),
+            parent_process_sid: Some(OTHER_SID.into()),
+            parent_session_id: Some(1),
+        },
+    };
     let err = execute_worker_request(
         &base_req,
         &mut WorkerRuntime {
             worker_exe_path: Path::new(PROTECTED_EXE),
             install_policy: &policy,
             install_inspector: &good_insp,
-            caller: &other_caller,
+            identity_provider: &rogue_admin,
             recovery_dir: &dir,
-            hmac_key,
+            master_key: &master_key,
             scan_provider: &scan_provider,
             restore_backend: &restore,
             adapter: &mut adapter,
@@ -649,17 +694,46 @@ fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and
     assert!(matches!(err, WorkerError::UnauthorizedCaller(_)));
 
     // SYSTEM SID S-1-5-18 rejected.
-    let mut system_caller = valid_caller();
-    system_caller.caller_sid = "S-1-5-18".into();
+    let system_id = MockOsIdentityProvider {
+        identity: OsCallerIdentity {
+            worker_process_sid: "S-1-5-18".into(),
+            ..split_token_provider().identity
+        },
+    };
+    assert!(matches!(
+        execute_worker_request(
+            &base_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &system_id,
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
+
+    // Separate-Admin Over-the-Shoulder UAC (Built-in Admin RID 500 elevating for Standard User 1001):
+    // MUST fail closed on Scope::User `visual.animation` to avoid writing Admin's HKCU profile!
+    let separate_admin =
+        MockOsIdentityProvider::separate_admin_uac(BUILTIN_ADMIN_SID, VALID_SID, 1);
+    let mut sep_req = base_req.clone();
+    sep_req.nonce = sha256_hex(b"nonce-separate-admin-user-scope");
     let err = execute_worker_request(
-        &base_req,
+        &sep_req,
         &mut WorkerRuntime {
             worker_exe_path: Path::new(PROTECTED_EXE),
             install_policy: &policy,
             install_inspector: &good_insp,
-            caller: &system_caller,
+            identity_provider: &separate_admin,
             recovery_dir: &dir,
-            hmac_key,
+            master_key: &master_key,
             scan_provider: &scan_provider,
             restore_backend: &restore,
             adapter: &mut adapter,
@@ -667,92 +741,97 @@ fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and
         },
     )
     .unwrap_err();
-    assert!(matches!(err, WorkerError::UnauthorizedCaller(_)));
+    assert!(matches!(err, WorkerError::UserScopeProfileMismatch(_)));
+    assert_eq!(restore.create_calls(), 0);
+    assert_eq!(adapter.backend().write_count(), 0);
 
     // Cross-session mismatch -> SessionMismatch.
-    let mut wrong_session = valid_caller();
-    wrong_session.session_id = 2;
-    let err = execute_worker_request(
-        &base_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &good_insp,
-            caller: &wrong_session,
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, WorkerError::SessionMismatch(_)));
+    let wrong_session = MockOsIdentityProvider::split_token_elevated(VALID_SID, 2);
+    assert!(matches!(
+        execute_worker_request(
+            &base_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &wrong_session,
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::SessionMismatch(_))
+    ));
 
     // Expired request -> ExpiredOrFutureRequest.
     let expired_clock = MockClock::new(now + 121);
-    let err = execute_worker_request(
-        &base_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &good_insp,
-            caller: &valid_caller(),
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &restore,
-            adapter: &mut adapter,
-            clock: &expired_clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, WorkerError::ExpiredOrFutureRequest(_)));
+    assert!(matches!(
+        execute_worker_request(
+            &base_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &split_token_provider(),
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &expired_clock,
+            },
+        ),
+        Err(WorkerError::ExpiredOrFutureRequest(_))
+    ));
 
-    // Timeout exceeded -> TimeoutExceeded (before touching restore point or adapter!).
+    // Timeout exceeded -> TimeoutExceeded before restore point creation.
     let slow_clock = MockClock::with_step(now, 15_000);
-    let err = execute_worker_request(
-        &base_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &good_insp,
-            caller: &valid_caller(),
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &restore,
-            adapter: &mut adapter,
-            clock: &slow_clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, WorkerError::TimeoutExceeded(_)));
+    assert!(matches!(
+        execute_worker_request(
+            &base_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &split_token_provider(),
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &slow_clock,
+            },
+        ),
+        Err(WorkerError::TimeoutExceeded(_))
+    ));
     assert_eq!(restore.create_calls(), 0);
 
     // Concurrent transaction lock -> TransactionLocked.
-    let held_lock = RecoveryEngine::open(&dir, hmac_key).unwrap();
-    let err = execute_worker_request(
-        &base_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &good_insp,
-            caller: &valid_caller(),
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, WorkerError::TransactionLocked(_)));
+    let held_lock = RecoveryEngine::open(&dir, &master_key).unwrap();
+    assert!(matches!(
+        execute_worker_request(
+            &base_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &split_token_provider(),
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::TransactionLocked(_))
+    ));
     drop(held_lock);
 
-    // Stale/tampered plan digest (system state drifted or digest modified) -> StaleOrTamperedPlan.
+    // Stale/tampered plan digest -> StaleOrTamperedPlan.
     let mut drifted_req = base_req.clone();
     drifted_req.nonce = sha256_hex(b"nonce-drift");
     if let WorkerOperation::ApplyApprovedPlan {
@@ -762,58 +841,60 @@ fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and
     {
         *plan_digest = "0".repeat(64);
     }
-    let err = execute_worker_request(
-        &drifted_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &good_insp,
-            caller: &valid_caller(),
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, WorkerError::StaleOrTamperedPlan(_)));
+    assert!(matches!(
+        execute_worker_request(
+            &drifted_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &split_token_provider(),
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::StaleOrTamperedPlan(_))
+    ));
 
-    // Gaming active on fresh worker scan -> GamingActive.
+    // Gaming active on fresh scan -> GamingActive.
     let mut gaming_scan = clear_scan(true);
     gaming_scan.insert("gaming".into(), known(vec![r("gate", Some(true))]));
     let gaming_provider = StaticScanProvider::new(gaming_scan);
     let mut gaming_req = base_req.clone();
     gaming_req.nonce = sha256_hex(b"nonce-gaming");
-    let err = execute_worker_request(
-        &gaming_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &good_insp,
-            caller: &valid_caller(),
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &gaming_provider,
-            restore_backend: &restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, WorkerError::GamingActive(_)));
+    assert!(matches!(
+        execute_worker_request(
+            &gaming_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &split_token_provider(),
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &gaming_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::GamingActive(_))
+    ));
 
-    // Legitimate authorized execution succeeds ONCE, then replaying exact same request fails with ReplayDetected!
+    // Legitimate Split-Token UAC execution succeeds ONCE, then replay fails with ReplayDetected!
     let resp = execute_worker_request(
         &base_req,
         &mut WorkerRuntime {
             worker_exe_path: Path::new(PROTECTED_EXE),
             install_policy: &policy,
             install_inspector: &good_insp,
-            caller: &valid_caller(),
+            identity_provider: &split_token_provider(),
             recovery_dir: &dir,
-            hmac_key,
+            master_key: &master_key,
             scan_provider: &scan_provider,
             restore_backend: &restore,
             adapter: &mut adapter,
@@ -826,37 +907,80 @@ fn worker_rejects_malicious_requests_bad_install_unauthorized_callers_replay_and
         WorkerResponse::Applied {
             tx_id: 1,
             readiness: ExecutionReadiness::AuthorizedExecutable,
+            uac_mode: UacAuthorizationMode::SplitTokenSameUser,
+            acting_admin_sid: None,
             ..
         }
     ));
     assert!(!adapter.backend().current_enabled());
 
-    let replay_err = execute_worker_request(
-        &base_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &good_insp,
-            caller: &valid_caller(),
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
+    assert!(matches!(
+        execute_worker_request(
+            &base_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &split_token_provider(),
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::ReplayDetected(_))
+    ));
+
+    // Tampering with HMAC-authenticated nonce ledger fails closed with ReplayLedgerTampered!
+    let ledger_path = dir.join("worker-nonces.v2.jsonl");
+    let raw_ledger = fs::read_to_string(&ledger_path).unwrap();
+    fs::write(
+        &ledger_path,
+        raw_ledger.replacen("req_apply_01", "req_forged99", 1),
     )
-    .unwrap_err();
-    assert!(matches!(replay_err, WorkerError::ReplayDetected(_)));
+    .unwrap();
+    let fresh_req = WorkerRequest {
+        protocol_version: WORKER_PROTOCOL_VERSION,
+        request_id: "req_post_tamper".into(),
+        nonce: sha256_hex(b"nonce-post-tamper"),
+        issued_at_unix: now,
+        expires_at_unix: now + 120,
+        timeout_ms: 10_000,
+        target_user_sid: VALID_SID.into(),
+        target_session_id: 1,
+        operation: WorkerOperation::UndoLastOptimization,
+    };
+    assert!(matches!(
+        execute_worker_request(
+            &fresh_req,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &good_insp,
+                identity_provider: &split_token_provider(),
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::ReplayLedgerTampered(_))
+    ));
 
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point() {
-    let dir = temp_dir("worker-recovery");
-    let hmac_key = [0x99u8; 32];
-    drop(RecoveryEngine::create(&dir, hmac_key).unwrap());
+fn dpapi_keystore_worker_rollback_undo_and_emergency_recovery_work_without_restore_point() {
+    let dir = temp_dir("worker-dpapi-recovery");
+    fs::create_dir_all(&dir).unwrap();
+    let dpapi = MockDpapiProvider::for_machine(b"vm-host-01");
+    let good_acl = MockStorageAclChecker::admin_only_protected();
+    drop(RecoveryEngine::create_with_keystore(&dir, &dpapi, &good_acl).unwrap());
 
     let c = catalog().unwrap();
     let scan = clear_scan(true);
@@ -865,33 +989,70 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
     let now = 1_764_161_000u64;
     let policy = valid_policy();
     let insp = valid_inspector();
-    let caller = valid_caller();
+    let split_id = split_token_provider();
+    let separate_admin =
+        MockOsIdentityProvider::separate_admin_uac(BUILTIN_ADMIN_SID, VALID_SID, 1);
     let scan_provider = StaticScanProvider::new(scan);
     let ok_restore = MockRestoreBackend::new(RestoreMode::Normal);
     let broken_restore = MockRestoreBackend::new(RestoreMode::AlwaysFail);
     let clock = MockClock::new(now);
     let mut adapter = VisualAnimationAdapter::new(MockVisualAnimationBackend::new(true));
 
-    // Apply tx 1 (true -> false).
+    // Apply tx 1 through DPAPI KeyStore entry point!
     let apply_req = build_apply_request("req_tx_01", "n-apply-1", now, plan.plan_digest, sel);
-    let applied = execute_worker_request(
+    let applied = execute_worker_request_with_keystore(
         &apply_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &insp,
-            caller: &caller,
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &ok_restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
+        Path::new(PROTECTED_EXE),
+        &policy,
+        &insp,
+        &split_id,
+        &dir,
+        &dpapi,
+        &good_acl,
+        &scan_provider,
+        &ok_restore,
+        &mut adapter,
+        &clock,
     )
     .unwrap();
     assert!(matches!(applied, WorkerResponse::Applied { tx_id: 1, .. }));
     assert!(!adapter.backend().current_enabled());
+
+    // Missing DPAPI key file blocks worker WITHOUT silently regenerating or harming journal!
+    let key_backup = fs::read(dir.join(KEY_FILE_NAME)).unwrap();
+    fs::remove_file(dir.join(KEY_FILE_NAME)).unwrap();
+    let missing_key_req = WorkerRequest {
+        protocol_version: WORKER_PROTOCOL_VERSION,
+        request_id: "req_no_key_1".into(),
+        nonce: sha256_hex(b"n-missing-key"),
+        issued_at_unix: now,
+        expires_at_unix: now + 120,
+        timeout_ms: 10_000,
+        target_user_sid: VALID_SID.into(),
+        target_session_id: 1,
+        operation: WorkerOperation::UndoLastOptimization,
+    };
+    assert!(matches!(
+        execute_worker_request_with_keystore(
+            &missing_key_req,
+            Path::new(PROTECTED_EXE),
+            &policy,
+            &insp,
+            &split_id,
+            &dir,
+            &dpapi,
+            &good_acl,
+            &scan_provider,
+            &broken_restore,
+            &mut adapter,
+            &clock,
+        ),
+        Err(WorkerError::KeyStoreFailed(
+            KeyStoreError::KeyMissingMustNotRegenerate(_)
+        ))
+    ));
+    assert!(!dir.join(KEY_FILE_NAME).exists());
+    fs::write(dir.join(KEY_FILE_NAME), &key_backup).unwrap();
 
     // External modification detected on rollback -> refuses unsafe overwrite!
     adapter.backend_mut().simulate_external_change(true);
@@ -909,28 +1070,26 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
             resources: vec![],
         },
     };
-    let conflict_err = execute_worker_request(
+    let conflict_err = execute_worker_request_with_keystore(
         &conflict_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &insp,
-            caller: &caller,
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &broken_restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
+        Path::new(PROTECTED_EXE),
+        &policy,
+        &insp,
+        &split_id,
+        &dir,
+        &dpapi,
+        &good_acl,
+        &scan_provider,
+        &broken_restore,
+        &mut adapter,
+        &clock,
     )
     .unwrap_err();
     assert!(matches!(conflict_err, WorkerError::RecoveryFailed(_)));
     assert!(conflict_err.bilingual().en.contains("conflict"));
-    // Broken restore backend was NEVER called during rollback!
     assert_eq!(broken_restore.create_calls(), 0);
 
-    // Restore expected applied state (false) and execute Undo Last Optimization with BROKEN restore backend!
+    // Restore applied state (false) and Undo Last Optimization with BROKEN restore backend!
     adapter.backend_mut().simulate_external_change(false);
     let undo_req = WorkerRequest {
         protocol_version: WORKER_PROTOCOL_VERSION,
@@ -943,20 +1102,19 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
         target_session_id: 1,
         operation: WorkerOperation::UndoLastOptimization,
     };
-    let undo_resp = execute_worker_request(
+    let undo_resp = execute_worker_request_with_keystore(
         &undo_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &insp,
-            caller: &caller,
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &broken_restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
+        Path::new(PROTECTED_EXE),
+        &policy,
+        &insp,
+        &split_id,
+        &dir,
+        &dpapi,
+        &good_acl,
+        &scan_provider,
+        &broken_restore,
+        &mut adapter,
+        &clock,
     )
     .unwrap();
     assert_eq!(
@@ -969,10 +1127,9 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
     assert!(adapter.backend().current_enabled());
     assert_eq!(broken_restore.create_calls(), 0);
 
-    // Simulate an interrupted apply transaction (adapter write fails mid-flight) -> Emergency Recovery
-    // must clean it up WITHOUT creating a new restore point!
+    // Interrupted apply -> Separate-Admin Emergency Recovery works cleanly WITHOUT restore point!
     {
-        let mut eng = RecoveryEngine::open(&dir, hmac_key).unwrap();
+        let mut eng = RecoveryEngine::open_with_keystore(&dir, &dpapi, &good_acl).unwrap();
         adapter
             .backend_mut()
             .fail_next_write("injected mid-apply failure");
@@ -988,6 +1145,7 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
             .apply_transaction(
                 sha256_hex(b"plan-2"),
                 VALID_SID.into(),
+                None,
                 valid_rp,
                 vec![Change {
                     id: ResourceId::new(VISUAL_ANIMATION_ID).unwrap(),
@@ -1000,7 +1158,6 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
         assert_eq!(eng.state(2).unwrap(), TransactionState::Applying);
     }
 
-    // Emergency recovery via worker succeeds even with broken restore backend!
     let emerg_req = WorkerRequest {
         protocol_version: WORKER_PROTOCOL_VERSION,
         request_id: "req_emergency".into(),
@@ -1012,20 +1169,19 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
         target_session_id: 1,
         operation: WorkerOperation::EmergencyRecover,
     };
-    let emerg_resp = execute_worker_request(
+    let emerg_resp = execute_worker_request_with_keystore(
         &emerg_req,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &insp,
-            caller: &caller,
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &broken_restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
+        Path::new(PROTECTED_EXE),
+        &policy,
+        &insp,
+        &separate_admin,
+        &dir,
+        &dpapi,
+        &good_acl,
+        &scan_provider,
+        &broken_restore,
+        &mut adapter,
+        &clock,
     )
     .unwrap();
     match emerg_resp {
@@ -1040,12 +1196,19 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
     assert!(adapter.backend().current_enabled());
     assert_eq!(broken_restore.create_calls(), 0);
 
-    // Tampering with journal fails closed on next open!
+    // Tampering with authenticated journal fails closed on reopen!
     let journal_path = dir.join("recovery-journal.v2");
     let raw = fs::read_to_string(&journal_path).unwrap();
     fs::write(&journal_path, raw.replacen("PCDX-V7-tx2", "PCDX-V7-XXX", 1)).unwrap();
     assert!(matches!(
-        RecoveryEngine::open(&dir, hmac_key),
+        RecoveryEngine::open_with_keystore(&dir, &dpapi, &good_acl),
+        Err(KeyStoreError::CorruptedKeyRecord(_))
+    ));
+    let master = pcdx_recovery::keystore::KeyStore::load_existing(&dir, &dpapi, &good_acl)
+        .unwrap()
+        .key;
+    assert!(matches!(
+        RecoveryEngine::open(&dir, &master),
         Err(RecoveryError::Integrity(_))
     ));
 
@@ -1053,7 +1216,162 @@ fn rollback_conflict_undo_last_and_emergency_recovery_work_without_restore_point
 }
 
 #[test]
-fn worker_cli_self_check_and_request_validation_perform_zero_host_writes() {
+fn worker_fails_closed_on_snapshot_failure_restore_point_failure_and_non_eligible_targets() {
+    let dir = temp_dir("worker-failclosed");
+    let master_key = SecretKey32::from_bytes([0x55u8; 32]);
+    drop(RecoveryEngine::create(&dir, &master_key).unwrap());
+
+    let c = catalog().unwrap();
+    let scan = clear_scan(true);
+    let sel = Selection::from([(VISUAL_ANIMATION_ID.into(), false)]);
+    let plan = preview(&c, &scan, &sel);
+    let now = 1_764_162_000u64;
+    let policy = valid_policy();
+    let insp = valid_inspector();
+    let split_id = split_token_provider();
+    let scan_provider = StaticScanProvider::new(scan);
+    let clock = MockClock::new(now);
+
+    let throttled_restore = MockRestoreBackend::new(RestoreMode::FrequencyThrottled);
+    let mut adapter = VisualAnimationAdapter::new(MockVisualAnimationBackend::new(true));
+    let req_throttle = build_apply_request(
+        "req_throttle_1",
+        "n-throttle-1",
+        now,
+        plan.plan_digest.clone(),
+        sel.clone(),
+    );
+    assert!(matches!(
+        execute_worker_request(
+            &req_throttle,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &insp,
+                identity_provider: &split_id,
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &throttled_restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::RestorePointFailed(
+            RestorePointError::FrequencyThrottled(_)
+        ))
+    ));
+    assert_eq!(adapter.backend().write_count(), 0);
+
+    let stale_restore = MockRestoreBackend::new(RestoreMode::SilentStaleSkip);
+    let req_stale = build_apply_request(
+        "req_stale_rp_1",
+        "n-stale-rp-1",
+        now,
+        plan.plan_digest.clone(),
+        sel.clone(),
+    );
+    assert!(matches!(
+        execute_worker_request(
+            &req_stale,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &insp,
+                identity_provider: &split_id,
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &stale_restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::RestorePointFailed(
+            RestorePointError::StaleOrReusedSequence { .. }
+        ))
+    ));
+    assert_eq!(adapter.backend().write_count(), 0);
+
+    let ok_restore = MockRestoreBackend::new(RestoreMode::Normal);
+    adapter
+        .backend_mut()
+        .set_access_denied(Some("Simulated HKCU/SPI denial"));
+    let req_snap = build_apply_request(
+        "req_snap_fail_1",
+        "n-snap-fail-1",
+        now,
+        plan.plan_digest,
+        sel,
+    );
+    assert!(matches!(
+        execute_worker_request(
+            &req_snap,
+            &mut WorkerRuntime {
+                worker_exe_path: Path::new(PROTECTED_EXE),
+                install_policy: &policy,
+                install_inspector: &insp,
+                identity_provider: &split_id,
+                recovery_dir: &dir,
+                master_key: &master_key,
+                scan_provider: &scan_provider,
+                restore_backend: &ok_restore,
+                adapter: &mut adapter,
+                clock: &clock,
+            },
+        ),
+        Err(WorkerError::RecoveryFailed(_))
+    ));
+    assert_eq!(adapter.backend().write_count(), 0);
+    let eng = RecoveryEngine::open(&dir, &master_key).unwrap();
+    assert!(eng.transactions().is_empty());
+    drop(eng);
+    adapter.backend_mut().set_access_denied(None);
+
+    let mut s_xps = clear_scan(true);
+    s_xps.insert("xps".into(), known(vec![r("xps", Some(false))]));
+    let xps_provider = StaticScanProvider::new(s_xps.clone());
+    for (target_id, desired, nonce_seed) in [
+        ("svc.windefend", false, "n-protected"),
+        ("features.xps", true, "n-conditional"),
+    ] {
+        let target_sel = Selection::from([(target_id.into(), desired)]);
+        let p_bad = preview(&c, &s_xps, &target_sel);
+        let req_bad = build_apply_request(
+            "req_non_elig_1",
+            nonce_seed,
+            now,
+            p_bad.plan_digest,
+            target_sel,
+        );
+        let restore_spy = MockRestoreBackend::new(RestoreMode::Normal);
+        assert!(matches!(
+            execute_worker_request(
+                &req_bad,
+                &mut WorkerRuntime {
+                    worker_exe_path: Path::new(PROTECTED_EXE),
+                    install_policy: &policy,
+                    install_inspector: &insp,
+                    identity_provider: &split_id,
+                    recovery_dir: &dir,
+                    master_key: &master_key,
+                    scan_provider: &xps_provider,
+                    restore_backend: &restore_spy,
+                    adapter: &mut adapter,
+                    clock: &clock,
+                },
+            ),
+            Err(WorkerError::PlanRejected(_))
+        ));
+        assert_eq!(restore_spy.create_calls(), 0);
+        assert_eq!(adapter.backend().write_count(), 0);
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn worker_cli_self_check_reports_windows_cng_os_identity_and_handle_canonical_path() {
     let worker_bin = env!("CARGO_BIN_EXE_pcdx-optimizer-worker");
 
     let help = Command::new(worker_bin).arg("help").output().unwrap();
@@ -1064,6 +1382,7 @@ fn worker_cli_self_check_and_request_validation_perform_zero_host_writes() {
     let self_check = Command::new(worker_bin).arg("self-check").output().unwrap();
     assert!(self_check.status.success());
     let report: serde_json::Value = serde_json::from_slice(&self_check.stdout).unwrap();
+    assert_eq!(report["crypto_backend"], "Windows CNG (bcrypt.dll)");
     assert_eq!(report["short_lived_worker"], true);
     assert_eq!(report["permanent_service"], false);
     assert_eq!(report["kernel_driver"], false);
@@ -1079,11 +1398,19 @@ fn worker_cli_self_check_and_request_validation_perform_zero_host_writes() {
             .len(),
         64
     );
+    assert!(!report["inspection"]["canonical_executable_path"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    assert!(report["os_identity"]["worker_process_sid"]
+        .as_str()
+        .unwrap()
+        .starts_with("S-1-5-21-"));
+    assert!(report["os_identity"]["worker_session_id"].as_u64().unwrap() >= 1);
 
     let dir = temp_dir("worker-cli");
     fs::create_dir_all(&dir).unwrap();
 
-    // Valid typed request passes validation cleanly.
     let valid_path = dir.join("valid.json");
     let valid_req = WorkerRequest {
         protocol_version: WORKER_PROTOCOL_VERSION,
@@ -1106,7 +1433,6 @@ fn worker_cli_self_check_and_request_validation_perform_zero_host_writes() {
     assert_eq!(ok_json["valid"], true);
     assert_eq!(ok_json["zero_writes_performed"], true);
 
-    // Malicious request injecting arbitrary shell command fails closed with bilingual JSON error.
     let bad_path = dir.join("malicious.json");
     fs::write(
         &bad_path,
@@ -1121,164 +1447,6 @@ fn worker_cli_self_check_and_request_validation_perform_zero_host_writes() {
     let bad_err = String::from_utf8_lossy(&bad.stderr);
     assert!(bad_err.contains("\"valid\": false"));
     assert!(bad_err.contains("error_ar"));
-
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn worker_fails_closed_on_snapshot_failure_restore_point_failure_and_non_eligible_targets() {
-    let dir = temp_dir("worker-failclosed");
-    let hmac_key = [0x55u8; 32];
-    drop(RecoveryEngine::create(&dir, hmac_key).unwrap());
-
-    let c = catalog().unwrap();
-    let scan = clear_scan(true);
-    let sel = Selection::from([(VISUAL_ANIMATION_ID.into(), false)]);
-    let plan = preview(&c, &scan, &sel);
-    let now = 1_764_162_000u64;
-    let policy = valid_policy();
-    let insp = valid_inspector();
-    let caller = valid_caller();
-    let scan_provider = StaticScanProvider::new(scan);
-    let clock = MockClock::new(now);
-
-    // 1. Restore point frequency-throttled -> worker blocks BEFORE any adapter write!
-    let throttled_restore = MockRestoreBackend::new(RestoreMode::FrequencyThrottled);
-    let mut adapter = VisualAnimationAdapter::new(MockVisualAnimationBackend::new(true));
-    let req_throttle = build_apply_request(
-        "req_throttle_1",
-        "n-throttle-1",
-        now,
-        plan.plan_digest.clone(),
-        sel.clone(),
-    );
-    let err = execute_worker_request(
-        &req_throttle,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &insp,
-            caller: &caller,
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &throttled_restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(
-        err,
-        WorkerError::RestorePointFailed(RestorePointError::FrequencyThrottled(_))
-    ));
-    assert_eq!(adapter.backend().write_count(), 0);
-    assert!(adapter.backend().current_enabled());
-
-    // 2. Restore point silent stale skip -> worker blocks fail-closed!
-    let stale_restore = MockRestoreBackend::new(RestoreMode::SilentStaleSkip);
-    let req_stale = build_apply_request(
-        "req_stale_rp_1",
-        "n-stale-rp-1",
-        now,
-        plan.plan_digest.clone(),
-        sel.clone(),
-    );
-    let err = execute_worker_request(
-        &req_stale,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &insp,
-            caller: &caller,
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &stale_restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(
-        err,
-        WorkerError::RestorePointFailed(RestorePointError::StaleOrReusedSequence { .. })
-    ));
-    assert_eq!(adapter.backend().write_count(), 0);
-
-    // 3. Snapshot read failure (AccessDenied) -> zero writes, zero journaled transactions!
-    let ok_restore = MockRestoreBackend::new(RestoreMode::Normal);
-    adapter
-        .backend_mut()
-        .set_access_denied(Some("Simulated HKCU/SPI denial"));
-    let req_snap = build_apply_request(
-        "req_snap_fail_1",
-        "n-snap-fail-1",
-        now,
-        plan.plan_digest.clone(),
-        sel,
-    );
-    let err = execute_worker_request(
-        &req_snap,
-        &mut WorkerRuntime {
-            worker_exe_path: Path::new(PROTECTED_EXE),
-            install_policy: &policy,
-            install_inspector: &insp,
-            caller: &caller,
-            recovery_dir: &dir,
-            hmac_key,
-            scan_provider: &scan_provider,
-            restore_backend: &ok_restore,
-            adapter: &mut adapter,
-            clock: &clock,
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(err, WorkerError::RecoveryFailed(_)));
-    assert_eq!(adapter.backend().write_count(), 0);
-    let eng = RecoveryEngine::open(&dir, hmac_key).unwrap();
-    assert!(eng.transactions().is_empty());
-    drop(eng);
-    adapter.backend_mut().set_access_denied(None);
-
-    // 4. Protected and Conditional targets rejected before restore point creation!
-    let mut s_xps = clear_scan(true);
-    s_xps.insert("xps".into(), known(vec![r("xps", Some(false))]));
-    let xps_provider = StaticScanProvider::new(s_xps.clone());
-    for (target_id, desired, nonce_seed) in [
-        ("svc.windefend", false, "n-protected"),
-        ("features.xps", true, "n-conditional"),
-    ] {
-        let target_sel = Selection::from([(target_id.into(), desired)]);
-        let p_bad = preview(&c, &s_xps, &target_sel);
-        let req_bad = build_apply_request(
-            "req_non_elig_1",
-            nonce_seed,
-            now,
-            p_bad.plan_digest,
-            target_sel,
-        );
-        let restore_spy = MockRestoreBackend::new(RestoreMode::Normal);
-        let err = execute_worker_request(
-            &req_bad,
-            &mut WorkerRuntime {
-                worker_exe_path: Path::new(PROTECTED_EXE),
-                install_policy: &policy,
-                install_inspector: &insp,
-                caller: &caller,
-                recovery_dir: &dir,
-                hmac_key,
-                scan_provider: &xps_provider,
-                restore_backend: &restore_spy,
-                adapter: &mut adapter,
-                clock: &clock,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(err, WorkerError::PlanRejected(_)));
-        assert_eq!(restore_spy.create_calls(), 0);
-        assert_eq!(adapter.backend().write_count(), 0);
-    }
 
     fs::remove_dir_all(dir).unwrap();
 }

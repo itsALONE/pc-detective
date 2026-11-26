@@ -1,246 +1,318 @@
-//! Pure-Rust RFC 6234 SHA-256, RFC 2104 HMAC-SHA256, constant-time tag verification,
-//! and OS CSPRNG helpers for tamper-evident recovery journals and request nonces.
+//! OS-backed Cryptography (Windows CNG `bcrypt.dll`), zeroizing secret key wrapper,
+//! constant-time tag verification, and OS CSPRNG helpers.
+//!
+//! On Windows, SHA-256, HMAC-SHA256, and CSPRNG delegate directly to Microsoft's
+//! Windows Cryptography API: Next Generation (`bcrypt.dll`) rather than custom
+//! hand-rolled primitives, eliminating custom crypto implementation risk while
+//! adding zero third-party crate dependencies.
 
-const K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
+use std::{
+    fmt,
+    hint::black_box,
+    ptr,
+    sync::atomic::{compiler_fence, Ordering},
+};
 
-const H0: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
-
-pub struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
-}
-
-impl Default for Sha256 {
-    fn default() -> Self {
-        Self::new()
+/// Returns the active cryptographic backend identifier.
+pub fn crypto_backend_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "Windows CNG (bcrypt.dll)"
+    }
+    #[cfg(not(windows))]
+    {
+        "Fallback non-Windows test stub"
     }
 }
 
-impl Sha256 {
-    pub fn new() -> Self {
+/// Overwrite sensitive memory with zeros using volatile writes + compiler fence
+/// so the optimizer cannot elide key clearing.
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+        unsafe {
+            ptr::write_volatile(b as *mut u8, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// 256-bit secret key material with redacted `Debug` formatting and automatic
+/// volatile zeroization on `Drop`. Intentionally does NOT implement `Serialize`
+/// or `Display` to prevent accidental plaintext key leakage into logs or reports.
+#[derive(Clone)]
+pub struct SecretKey32 {
+    bytes: [u8; 32],
+}
+
+impl SecretKey32 {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self { bytes }
+    }
+
+    pub fn from_slice(slice: &[u8]) -> Option<Self> {
+        if slice.len() != 32 {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(slice);
+        Some(Self { bytes })
+    }
+
+    pub fn generate() -> std::io::Result<Self> {
+        let mut bytes = [0u8; 32];
+        fill_random(&mut bytes)?;
+        Ok(Self { bytes })
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
+    /// Derive a domain-separated 256-bit subkey via OS-backed HMAC-SHA256.
+    pub fn derive_subkey(&self, domain: &[u8]) -> Self {
         Self {
-            state: H0,
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_len: 0,
+            bytes: hmac_sha256(&self.bytes, domain),
         }
     }
 
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
+    /// Compute a non-secret verification fingerprint of this key (`SHA-256("PCDX_KEY_FP_V1:" || key)`).
+    /// Safe to store in metadata for key-mismatch detection without revealing key bytes.
+    pub fn fingerprint_sha256_hex(&self) -> String {
+        let mut buf = [0u8; 47];
+        buf[..15].copy_from_slice(b"PCDX_KEY_FP_V1:");
+        buf[15..].copy_from_slice(&self.bytes);
+        let fp = sha256_hex(&buf);
+        zeroize_bytes(&mut buf);
+        fp
+    }
+}
 
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
+impl Drop for SecretKey32 {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+    }
+}
+
+impl fmt::Debug for SecretKey32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretKey32([REDACTED])")
+    }
+}
+
+impl PartialEq for SecretKey32 {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq(&self.bytes, &other.bytes)
+    }
+}
+
+impl Eq for SecretKey32 {}
+
+#[cfg(windows)]
+mod cng {
+    use std::ffi::c_void;
+
+    const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x0000_0008;
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    const SHA256_ALG_W: &[u16] = &[
+        b'S' as u16,
+        b'H' as u16,
+        b'A' as u16,
+        b'2' as u16,
+        b'5' as u16,
+        b'6' as u16,
+        0,
+    ];
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            ph_algorithm: *mut *mut c_void,
+            psz_alg_id: *const u16,
+            psz_implementation: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptCloseAlgorithmProvider(h_algorithm: *mut c_void, dw_flags: u32) -> i32;
+        fn BCryptCreateHash(
+            h_algorithm: *mut c_void,
+            ph_hash: *mut *mut c_void,
+            pb_hash_object: *mut u8,
+            cb_hash_object: u32,
+            pb_secret: *const u8,
+            cb_secret: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptHashData(
+            h_hash: *mut c_void,
+            pb_input: *const u8,
+            cb_input: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptFinishHash(
+            h_hash: *mut c_void,
+            pb_output: *mut u8,
+            cb_output: u32,
+            dw_flags: u32,
+        ) -> i32;
+        fn BCryptDestroyHash(h_hash: *mut c_void) -> i32;
+        fn BCryptGenRandom(
+            h_algorithm: *mut c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
     }
 
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
+    struct AlgGuard(*mut c_void);
+    impl Drop for AlgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    BCryptCloseAlgorithmProvider(self.0, 0);
+                }
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.state, &block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+    }
+
+    struct HashGuard(*mut c_void);
+    impl Drop for HashGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    BCryptDestroyHash(self.0);
+                }
+            }
         }
     }
 
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        if self.buf_len > 56 {
-            let mut pad = [0u8; 64];
-            let rem = 64 - self.buf_len;
-            pad[..rem].fill(0);
-            self.update(&pad[..rem]);
+    fn run_cng_sha256(key: Option<&[u8]>, data: &[u8]) -> Result<[u8; 32], i32> {
+        let mut alg: *mut c_void = std::ptr::null_mut();
+        let flags = if key.is_some() {
+            BCRYPT_ALG_HANDLE_HMAC_FLAG
+        } else {
+            0
+        };
+        let st = unsafe {
+            BCryptOpenAlgorithmProvider(&mut alg, SHA256_ALG_W.as_ptr(), std::ptr::null(), flags)
+        };
+        if st != 0 {
+            return Err(st);
         }
-        let zeros = 56 - self.buf_len;
-        let pad = [0u8; 56];
-        self.update(&pad[..zeros]);
-        self.update(&bit_len.to_be_bytes());
+        let _alg_guard = AlgGuard(alg);
+
+        // Provide a valid non-null pointer even when secret length is 0.
+        let empty = [0u8; 1];
+        let (sec_ptr, sec_len) = match key {
+            Some([]) => (empty.as_ptr(), 0u32),
+            Some(k) => {
+                let len = u32::try_from(k.len()).map_err(|_| -1073741811i32)?;
+                (k.as_ptr(), len)
+            }
+            None => (std::ptr::null(), 0u32),
+        };
+
+        let mut hash: *mut c_void = std::ptr::null_mut();
+        // Passing pb_hash_object = null / cb_hash_object = 0 lets Windows 10/11 CNG manage
+        // the hash object allocation safely inside bcrypt.dll.
+        let st = unsafe {
+            BCryptCreateHash(alg, &mut hash, std::ptr::null_mut(), 0, sec_ptr, sec_len, 0)
+        };
+        if st != 0 {
+            return Err(st);
+        }
+        let _hash_guard = HashGuard(hash);
+
+        // Stream chunks safely even for inputs larger than u32::MAX (bounded chunking).
+        const CHUNK: usize = 64 * 1024 * 1024;
+        for chunk in data.chunks(CHUNK) {
+            let st = unsafe { BCryptHashData(hash, chunk.as_ptr(), chunk.len() as u32, 0) };
+            if st != 0 {
+                return Err(st);
+            }
+        }
+
         let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        let st = unsafe { BCryptFinishHash(hash, out.as_mut_ptr(), 32, 0) };
+        if st != 0 {
+            return Err(st);
         }
-        out
+        Ok(out)
+    }
+
+    pub fn sha256(data: &[u8]) -> [u8; 32] {
+        run_cng_sha256(None, data).expect("Windows CNG SHA-256 failed unexpectedly")
+    }
+
+    pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        run_cng_sha256(Some(key), data).expect("Windows CNG HMAC-SHA256 failed unexpectedly")
+    }
+
+    pub fn fill_random(dest: &mut [u8]) -> std::io::Result<()> {
+        let len = u32::try_from(dest.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "buffer too large")
+        })?;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                dest.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(std::io::Error::other(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{:08X}",
+                status as u32
+            )));
+        }
+        Ok(())
     }
 }
 
+/// Compute SHA-256 using Windows CNG (`bcrypt.dll`) on Windows.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize()
+    #[cfg(windows)]
+    {
+        cng::sha256(data)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data;
+        panic!("PCDX recovery cryptography requires Windows CNG");
+    }
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
     to_hex(&sha256(data))
 }
 
+/// Compute HMAC-SHA256 using Windows CNG (`bcrypt.dll`) on Windows.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = sha256(key);
-        k_block[..32].copy_from_slice(&digest);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
+    #[cfg(windows)]
+    {
+        cng::hmac_sha256(key, data)
     }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
+    #[cfg(not(windows))]
+    {
+        let _ = (key, data);
+        panic!("PCDX recovery cryptography requires Windows CNG");
     }
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_hash);
-    outer.finalize()
 }
 
 pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
     to_hex(&hmac_sha256(key, data))
 }
 
+/// Constant-time slice equality hardened with `black_box` to deter compiler short-circuiting.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= black_box(x) ^ black_box(y);
     }
-    diff == 0
+    black_box(diff) == 0
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {
@@ -275,37 +347,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-#[cfg(windows)]
-#[link(name = "bcrypt")]
-extern "system" {
-    fn BCryptGenRandom(
-        h_algorithm: isize,
-        pb_buffer: *mut u8,
-        cb_buffer: u32,
-        dw_flags: u32,
-    ) -> i32;
-}
-
 /// Fill `dest` with OS cryptographically secure random bytes (`BCryptGenRandom` on Windows).
 pub fn fill_random(dest: &mut [u8]) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        let status = unsafe {
-            BCryptGenRandom(
-                0,
-                dest.as_mut_ptr(),
-                dest.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status != 0 {
-            return Err(std::io::Error::other(format!(
-                "BCryptGenRandom failed with NTSTATUS 0x{:08X}",
-                status as u32
-            )));
-        }
-        Ok(())
+        cng::fill_random(dest)
     }
     #[cfg(not(windows))]
     {
@@ -315,10 +361,8 @@ pub fn fill_random(dest: &mut [u8]) -> std::io::Result<()> {
     }
 }
 
-pub fn generate_key_32() -> std::io::Result<[u8; 32]> {
-    let mut key = [0u8; 32];
-    fill_random(&mut key)?;
-    Ok(key)
+pub fn generate_key_32() -> std::io::Result<SecretKey32> {
+    SecretKey32::generate()
 }
 
 pub fn generate_nonce_hex() -> std::io::Result<String> {

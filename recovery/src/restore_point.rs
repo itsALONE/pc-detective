@@ -299,14 +299,16 @@ $disableSr = if ($reg -and $null -ne $reg.DisableSR) { [int]$reg.DisableSR } els
 $rps = if ($reg -and $null -ne $reg.RPSessionInterval) { [int]$reg.RPSessionInterval } else { 0 }
 $freq = if ($reg -and $null -ne $reg.SystemRestorePointCreationFrequency) { [int]$reg.SystemRestorePointCreationFrequency } else { $null }
 $vss = Get-Service VSS -ErrorAction SilentlyContinue
+$vssCim = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction SilentlyContinue
+$vssDisabled = ($null -ne $vssCim -and $vssCim.StartMode -eq 'Disabled')
 $protEnabled = ($disableSr -eq 0 -and $rps -ge 1)
-$avail = if ($null -eq $vss) { 'ServiceUnavailable' } elseif ($disableSr -ne 0 -or -not $protEnabled) { 'SystemProtectionDisabled' } else { 'Available' }
+$avail = if ($null -eq $vss -or $vssDisabled) { 'ServiceUnavailable' } elseif ($disableSr -ne 0 -or -not $protEnabled) { 'SystemProtectionDisabled' } else { 'Available' }
 [ordered]@{
     availability = $avail
     system_drive = $sysDrive
     protection_enabled = $protEnabled
     frequency_limit_minutes = $freq
-    detail = "DisableSR=$disableSr; RPSessionInterval=$rps; VSS=$($vss.Status)"
+    detail = "DisableSR=$disableSr; RPSessionInterval=$rps; VSS=$($vss.Status); VssStartMode=$($vssCim.StartMode)"
 } | ConvertTo-Json -Compress
 "#;
         let out = std::process::Command::new(ps)

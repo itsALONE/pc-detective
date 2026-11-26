@@ -2,6 +2,7 @@
 //! plus Phase 3 authenticated Windows safety & recovery infrastructure.
 pub mod crypto;
 pub mod engine;
+pub mod keystore;
 mod log;
 pub mod restore_point;
 use log::Log;

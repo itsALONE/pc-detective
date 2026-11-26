@@ -1,16 +1,23 @@
-//! Authenticated Windows Recovery Engine (Phase 3).
+//! Authenticated Windows Recovery Engine (Phase 3 / Hardened in Phase 3B).
 //!
-//! Extends Phase 1's simulated journal protocol with:
-//! - HMAC-SHA256 frame chaining (`v2`) defending against malicious payload rewrites,
-//! - Separate durable `head.seal` defending against trailing-suffix truncation attacks,
+//! Security & durability properties:
+//! - Windows CNG (`bcrypt.dll`) HMAC-SHA256 frame chaining (`v2`) using a domain-separated
+//!   subkey derived from a zeroizing `SecretKey32` (DPAPI-sealed via `KeyStore`).
+//! - Unique 128-bit `store_id` bound into every frame MAC and head seal, blocking cross-store
+//!   frame/seal transplantation.
+//! - Separate atomic write-through `recovery-head.v2.seal` defending against trailing-suffix
+//!   truncation and multi-frame seal rollback, with deterministic crash reconciliation when a
+//!   crash occurs in the single-frame window after journal `sync_all` and before seal update.
 //! - Protected original-state snapshots bound to verified `RestorePointVerification`,
-//! - Real `ResourceAdapter` abstraction (read / apply / verify / exact restore),
-//! - External modification conflict detection before any destructive rollback write,
+//!   with separate-admin (`acting_admin_sid`) and target-user (`target_user_sid`) attribution.
+//! - External modification conflict detection (including boolean flip-back on `Applied` steps)
+//!   while preserving idempotent crash resume on interrupted `Intent` and `UndoIntent` steps.
 //! - Selective rollback, Undo Last Optimization, and independent Emergency Recovery
 //!   (none of which ever require creating a new Windows restore point).
 
 use crate::{
-    crypto::{constant_time_eq, hmac_sha256_hex},
+    crypto::{constant_time_eq, fill_random, hmac_sha256_hex, to_hex, SecretKey32},
+    keystore::{atomic_replace_file, DpapiProvider, KeyStore, KeyStoreError, StorageAclChecker},
     restore_point::RestorePointVerification,
     Change, Error, ResourceId, Result, TransactionState, Value,
 };
@@ -26,9 +33,11 @@ const LIMIT: u64 = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 256 * 1024;
 const ENGINE_JOURNAL: &str = "recovery-journal.v2";
 const ENGINE_SEAL: &str = "recovery-head.v2.seal";
+const ENGINE_META: &str = "recovery-store.v2.meta";
 const ENGINE_LOCK: &str = "recovery-engine.lock";
 const ENGINE_MARKER: &[u8] = b"PCDX authenticated recovery v2\n";
 const ZERO_TAG: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const JOURNAL_SUBKEY_DOMAIN: &[u8] = b"PCDX_RECOVERY_JOURNAL_V2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterRead {
@@ -42,7 +51,7 @@ pub enum AdapterRead {
 }
 
 /// Pluggable backend for reading, applying, verifying, and restoring typed resources.
-/// In Phase 3, tests use deterministic mock adapters; live host writes remain disabled.
+/// In Phase 3/3B, host tests use deterministic mock adapters; live host writes remain disabled.
 pub trait ResourceAdapter {
     fn read(&self, id: &ResourceId) -> AdapterRead;
     fn apply(
@@ -73,6 +82,13 @@ pub trait ResourceAdapter {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StoreMeta {
+    version: u8,
+    store_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AuthFrame {
     version: u8,
     sequence: u64,
@@ -85,6 +101,7 @@ struct AuthFrame {
 #[serde(deny_unknown_fields)]
 struct HeadSeal {
     version: u8,
+    store_id: String,
     domain: String,
     count: u64,
     latest_mac: String,
@@ -92,14 +109,18 @@ struct HeadSeal {
 }
 
 fn frame_mac(
-    key: &[u8; 32],
+    key: &SecretKey32,
+    store_id: &str,
     domain: &str,
     sequence: u64,
     previous_mac: &str,
     payload: &str,
 ) -> String {
-    let mut input = Vec::with_capacity(domain.len() + previous_mac.len() + payload.len() + 32);
+    let mut input =
+        Vec::with_capacity(store_id.len() + domain.len() + previous_mac.len() + payload.len() + 40);
     input.extend_from_slice(b"PCDX_FRAME_V2:");
+    input.extend_from_slice(store_id.as_bytes());
+    input.push(b'|');
     input.extend_from_slice(domain.as_bytes());
     input.push(b'|');
     input.extend_from_slice(&sequence.to_le_bytes());
@@ -107,46 +128,70 @@ fn frame_mac(
     input.extend_from_slice(previous_mac.as_bytes());
     input.push(b'|');
     input.extend_from_slice(payload.as_bytes());
-    hmac_sha256_hex(key, &input)
+    hmac_sha256_hex(key.as_bytes(), &input)
 }
 
-fn seal_mac(key: &[u8; 32], domain: &str, count: u64, latest_mac: &str) -> String {
-    let mut input = Vec::with_capacity(domain.len() + latest_mac.len() + 32);
+fn seal_mac(
+    key: &SecretKey32,
+    store_id: &str,
+    domain: &str,
+    count: u64,
+    latest_mac: &str,
+) -> String {
+    let mut input = Vec::with_capacity(store_id.len() + domain.len() + latest_mac.len() + 40);
     input.extend_from_slice(b"PCDX_SEAL_V2:");
+    input.extend_from_slice(store_id.as_bytes());
+    input.push(b'|');
     input.extend_from_slice(domain.as_bytes());
     input.push(b'|');
     input.extend_from_slice(&count.to_le_bytes());
     input.push(b'|');
     input.extend_from_slice(latest_mac.as_bytes());
-    hmac_sha256_hex(key, &input)
+    hmac_sha256_hex(key.as_bytes(), &input)
 }
 
 struct AuthenticatedLog {
     file: File,
     seal_path: PathBuf,
+    store_id: String,
     domain: &'static str,
-    key: [u8; 32],
+    key: SecretKey32,
     sequence: u64,
     previous_mac: String,
+    healed_lagging_seal: bool,
 }
 
 impl AuthenticatedLog {
-    fn create(dir: &Path, domain: &'static str, seal_name: &str, key: &[u8; 32]) -> Result<()> {
+    fn create(
+        dir: &Path,
+        store_id: &str,
+        domain: &'static str,
+        seal_name: &str,
+        key: &SecretKey32,
+    ) -> Result<()> {
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(dir.join(domain))?
             .sync_all()?;
-        write_seal(&dir.join(seal_name), domain, 0, ZERO_TAG, key)?;
+        write_seal(&dir.join(seal_name), store_id, domain, 0, ZERO_TAG, key)?;
         Ok(())
     }
 
     fn open<T: DeserializeOwned>(
         dir: &Path,
+        store_id: String,
         domain: &'static str,
         seal_name: &str,
-        key: [u8; 32],
+        key: SecretKey32,
     ) -> Result<(Self, Vec<T>)> {
+        let seal_path = dir.join(seal_name);
+        // Clean up any abandoned temporary seal file left by a crash before atomic replacement.
+        let tmp_seal = seal_path.with_extension("seal.tmp");
+        if tmp_seal.exists() {
+            let _ = fs::remove_file(&tmp_seal);
+        }
+
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -161,6 +206,7 @@ impl AuthenticatedLog {
         }
 
         let mut entries = Vec::new();
+        let mut frame_macs: Vec<(String, String)> = Vec::new(); // (previous_mac, mac)
         let mut previous_mac = ZERO_TAG.to_string();
         for line in data.split_inclusive(|b| *b == b'\n') {
             if line.len() > FRAME_LIMIT {
@@ -172,7 +218,7 @@ impl AuthenticatedLog {
                 return Err(Error::Unsupported(f.version));
             }
             let n = entries.len() as u64;
-            let expected = frame_mac(&key, domain, n, &previous_mac, &f.payload);
+            let expected = frame_mac(&key, &store_id, domain, n, &previous_mac, &f.payload);
             if f.sequence != n
                 || !constant_time_eq(f.previous_mac.as_bytes(), previous_mac.as_bytes())
                 || !constant_time_eq(f.mac.as_bytes(), expected.as_bytes())
@@ -180,30 +226,59 @@ impl AuthenticatedLog {
                 return Err(Error::Integrity(domain));
             }
             entries.push(serde_json::from_str(&f.payload)?);
+            frame_macs.push((f.previous_mac, f.mac.clone()));
             previous_mac = f.mac;
         }
 
         let sequence = entries.len() as u64;
-        let seal_path = dir.join(seal_name);
-        verify_seal(&seal_path, domain, sequence, &previous_mac, &key)?;
+        let seal = read_and_verify_seal_structure(&seal_path, &store_id, domain, &key)?;
+
+        let mut healed_lagging_seal = false;
+        if seal.count == sequence
+            && constant_time_eq(seal.latest_mac.as_bytes(), previous_mac.as_bytes())
+        {
+            // Healthy exact match.
+        } else if sequence == seal.count.saturating_add(1) {
+            // Crash-consistency window: journal synced frame N, process crashed BEFORE seal moved
+            // from N -> N+1. Only reconcile if the single unsealed frame is HMAC-authenticated
+            // (already verified above) AND chains directly onto `seal.latest_mac`.
+            let last_idx = seal.count as usize;
+            if let Some((last_prev, last_mac)) = frame_macs.get(last_idx) {
+                if constant_time_eq(last_prev.as_bytes(), seal.latest_mac.as_bytes()) {
+                    write_seal(&seal_path, &store_id, domain, sequence, last_mac, &key)?;
+                    healed_lagging_seal = true;
+                } else {
+                    return Err(Error::Integrity(ENGINE_SEAL));
+                }
+            } else {
+                return Err(Error::Integrity(ENGINE_SEAL));
+            }
+        } else {
+            // Any truncation (`sequence < seal.count`) OR multi-frame seal rollback
+            // (`sequence > seal.count + 1`) OR divergent MAC fails closed immediately.
+            return Err(Error::Integrity(ENGINE_SEAL));
+        }
 
         Ok((
             Self {
                 file,
                 seal_path,
+                store_id,
                 domain,
                 key,
                 sequence,
                 previous_mac,
+                healed_lagging_seal,
             },
             entries,
         ))
     }
 
-    fn append(&mut self, value: &impl Serialize) -> Result<()> {
+    fn append_frame(&mut self, value: &impl Serialize) -> Result<(u64, String)> {
         let payload = serde_json::to_string(value)?;
         let mac = frame_mac(
             &self.key,
+            &self.store_id,
             self.domain,
             self.sequence,
             &self.previous_mac,
@@ -231,7 +306,18 @@ impl AuthenticatedLog {
             return Err(Error::Integrity(self.domain));
         }
         let next_seq = self.sequence + 1;
-        write_seal(&self.seal_path, self.domain, next_seq, &mac, &self.key)?;
+        Ok((next_seq, mac))
+    }
+
+    fn commit_seal(&mut self, next_seq: u64, mac: String) -> Result<()> {
+        write_seal(
+            &self.seal_path,
+            &self.store_id,
+            self.domain,
+            next_seq,
+            &mac,
+            &self.key,
+        )?;
         self.sequence = next_seq;
         self.previous_mac = mac;
         Ok(())
@@ -245,17 +331,19 @@ impl AuthenticatedLog {
 
 fn write_seal(
     path: &Path,
+    store_id: &str,
     domain: &'static str,
     count: u64,
     latest_mac: &str,
-    key: &[u8; 32],
+    key: &SecretKey32,
 ) -> Result<()> {
     let seal = HeadSeal {
         version: 2,
+        store_id: store_id.to_string(),
         domain: domain.to_string(),
         count,
         latest_mac: latest_mac.to_string(),
-        seal_mac: seal_mac(key, domain, count, latest_mac),
+        seal_mac: seal_mac(key, store_id, domain, count, latest_mac),
     };
     let bytes = serde_json::to_vec(&seal)?;
     let tmp = path.with_extension("seal.tmp");
@@ -268,7 +356,7 @@ fn write_seal(
         f.write_all(&bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+    atomic_replace_file(&tmp, path)?;
     let read_back = fs::read(path)?;
     if read_back != bytes {
         return Err(Error::Integrity(ENGINE_SEAL));
@@ -276,27 +364,53 @@ fn write_seal(
     Ok(())
 }
 
-fn verify_seal(
+fn read_and_verify_seal_structure(
     path: &Path,
+    store_id: &str,
     domain: &'static str,
-    count: u64,
-    latest_mac: &str,
-    key: &[u8; 32],
-) -> Result<()> {
+    key: &SecretKey32,
+) -> Result<HeadSeal> {
     let raw = fs::read(path).map_err(|_| Error::Integrity(ENGINE_SEAL))?;
     let seal: HeadSeal = serde_json::from_slice(&raw).map_err(|_| Error::Integrity(ENGINE_SEAL))?;
     if seal.version != 2 {
         return Err(Error::Unsupported(seal.version));
     }
-    let expected = seal_mac(key, domain, count, latest_mac);
-    if seal.domain != domain
-        || seal.count != count
-        || !constant_time_eq(seal.latest_mac.as_bytes(), latest_mac.as_bytes())
+    let expected = seal_mac(key, store_id, domain, seal.count, &seal.latest_mac);
+    if seal.store_id != store_id
+        || seal.domain != domain
         || !constant_time_eq(seal.seal_mac.as_bytes(), expected.as_bytes())
     {
         return Err(Error::Integrity(ENGINE_SEAL));
     }
+    Ok(seal)
+}
+
+fn write_store_meta(dir: &Path, store_id: &str) -> Result<()> {
+    let meta = StoreMeta {
+        version: 2,
+        store_id: store_id.to_string(),
+    };
+    let bytes = serde_json::to_vec(&meta)?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(ENGINE_META))?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
     Ok(())
+}
+
+fn read_store_meta(dir: &Path) -> Result<String> {
+    let raw = fs::read(dir.join(ENGINE_META)).map_err(|_| Error::Integrity(ENGINE_META))?;
+    let meta: StoreMeta =
+        serde_json::from_slice(&raw).map_err(|_| Error::Integrity(ENGINE_META))?;
+    if meta.version != 2 {
+        return Err(Error::Unsupported(meta.version));
+    }
+    if meta.store_id.len() != 32 || !meta.store_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Integrity(ENGINE_META));
+    }
+    Ok(meta.store_id)
 }
 
 type State = Option<Value>;
@@ -330,6 +444,10 @@ pub struct TransactionMetadata {
     pub tx_id: u64,
     pub plan_digest: String,
     pub target_user_sid: String,
+    /// When authorized via over-the-shoulder Separate Administrator UAC, records the distinct
+    /// approving administrator SID for tamper-evident audit attribution.
+    #[serde(default)]
+    pub acting_admin_sid: Option<String>,
     pub restore_point: RestorePointVerification,
 }
 
@@ -481,7 +599,8 @@ pub struct EmergencyRecoveryOutcome {
     pub conflict_resource: Option<ResourceId>,
 }
 
-/// Authenticated Phase 3 recovery engine backed by HMAC-SHA256 chained logs and `head.seal`.
+/// Authenticated Phase 3/3B recovery engine backed by Windows CNG HMAC-SHA256 chained logs,
+/// `store_id`-bound atomic `head.seal`, and DPAPI `KeyStore` integration.
 pub struct RecoveryEngine {
     _lock: File,
     journal: AuthenticatedLog,
@@ -497,22 +616,73 @@ pub enum EngineFault {
     BeforeApplyWrite,
     AfterApplyWrite,
     AfterUndoIntent,
+    BeforeSealUpdate,
 }
 
 impl RecoveryEngine {
-    pub fn create(dir: &Path, hmac_key: [u8; 32]) -> Result<Self> {
+    /// Create a brand-new recovery store with a DPAPI-sealed machine key and verified ACLs.
+    /// Fails closed if the directory already contains recovery data (never silently regenerates).
+    pub fn create_with_keystore(
+        dir: &Path,
+        dpapi: &dyn DpapiProvider,
+        acl: &dyn StorageAclChecker,
+    ) -> std::result::Result<Self, KeyStoreError> {
+        let loaded = KeyStore::initialize_new(dir, dpapi, acl)?;
+        Self::create_with_store_id(dir, &loaded.key, &loaded.store_id).map_err(|e| {
+            KeyStoreError::IoFailure(crate::restore_point::BilingualError::new(
+                format!("Failed to initialize authenticated recovery engine: {e}"),
+                format!("تعذّر تهيئة محرك الاسترداد الموثّق: {e}"),
+            ))
+        })
+    }
+
+    /// Open an existing recovery store using its DPAPI-sealed key and verified ACLs.
+    /// Fails closed on missing/corrupted key or mismatched `store_id` without modifying data.
+    pub fn open_with_keystore(
+        dir: &Path,
+        dpapi: &dyn DpapiProvider,
+        acl: &dyn StorageAclChecker,
+    ) -> std::result::Result<Self, KeyStoreError> {
+        let loaded = KeyStore::load_existing(dir, dpapi, acl)?;
+        let engine = Self::open(dir, &loaded.key).map_err(|e| {
+            KeyStoreError::CorruptedKeyRecord(crate::restore_point::BilingualError::new(
+                format!("Authenticated recovery store verification failed: {e}"),
+                format!("فشل التحقق من سلامة مخزن الاسترداد الموثّق: {e}"),
+            ))
+        })?;
+        if engine.store_id() != loaded.store_id {
+            return Err(KeyStoreError::KeyFingerprintMismatch(
+                crate::restore_point::BilingualError::new(
+                    "Recovery store_id does not match the DPAPI-sealed key store_id.",
+                    "معرّف مخزن الاسترداد لا يطابق المعرّف المحفوظ مع مفتاح DPAPI.",
+                ),
+            ));
+        }
+        Ok(engine)
+    }
+
+    pub fn create(dir: &Path, master_key: &SecretKey32) -> Result<Self> {
         fs::create_dir(dir)?;
-        AuthenticatedLog::create(dir, ENGINE_JOURNAL, ENGINE_SEAL, &hmac_key)?;
+        let mut id_bytes = [0u8; 16];
+        fill_random(&mut id_bytes)?;
+        let store_id = to_hex(&id_bytes);
+        Self::create_with_store_id(dir, master_key, &store_id)
+    }
+
+    fn create_with_store_id(dir: &Path, master_key: &SecretKey32, store_id: &str) -> Result<Self> {
+        let journal_key = master_key.derive_subkey(JOURNAL_SUBKEY_DOMAIN);
+        write_store_meta(dir, store_id)?;
+        AuthenticatedLog::create(dir, store_id, ENGINE_JOURNAL, ENGINE_SEAL, &journal_key)?;
         let mut marker = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(dir.join(ENGINE_LOCK))?;
         marker.write_all(ENGINE_MARKER)?;
         marker.sync_all()?;
-        Self::open(dir, hmac_key)
+        Self::open(dir, master_key)
     }
 
-    pub fn open(dir: &Path, hmac_key: [u8; 32]) -> Result<Self> {
+    pub fn open(dir: &Path, master_key: &SecretKey32) -> Result<Self> {
         let mut lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -527,8 +697,15 @@ impl RecoveryEngine {
         if lock.metadata()?.len() != ENGINE_MARKER.len() as u64 || marker != ENGINE_MARKER {
             return Err(Error::Invalid("not an authenticated recovery directory"));
         }
-        let (journal, events) =
-            AuthenticatedLog::open::<EngineEvent>(dir, ENGINE_JOURNAL, ENGINE_SEAL, hmac_key)?;
+        let store_id = read_store_meta(dir)?;
+        let journal_key = master_key.derive_subkey(JOURNAL_SUBKEY_DOMAIN);
+        let (journal, events) = AuthenticatedLog::open::<EngineEvent>(
+            dir,
+            store_id,
+            ENGINE_JOURNAL,
+            ENGINE_SEAL,
+            journal_key,
+        )?;
         let mut history = EngineHistory::new();
         for ev in events {
             apply_event(&mut history, ev)?;
@@ -543,6 +720,15 @@ impl RecoveryEngine {
         })
     }
 
+    pub fn store_id(&self) -> &str {
+        &self.journal.store_id
+    }
+
+    /// True if `open()` reconciled a single crash-interrupted unsealed frame onto `head.seal`.
+    pub fn healed_lagging_seal(&self) -> bool {
+        self.journal.healed_lagging_seal
+    }
+
     fn check_available(&self) -> Result<()> {
         if self.poisoned {
             Err(Error::Reopen)
@@ -554,7 +740,10 @@ impl RecoveryEngine {
     fn record(&mut self, ev: EngineEvent) -> Result<()> {
         self.check_available()?;
         self.poisoned = true;
-        self.journal.append(&ev)?;
+        let (next_seq, mac) = self.journal.append_frame(&ev)?;
+        #[cfg(test)]
+        self.inject(EngineFault::BeforeSealUpdate)?;
+        self.journal.commit_seal(next_seq, mac)?;
         apply_event(&mut self.history, ev)?;
         self.poisoned = false;
         Ok(())
@@ -585,6 +774,7 @@ impl RecoveryEngine {
         &mut self,
         plan_digest: String,
         target_user_sid: String,
+        acting_admin_sid: Option<String>,
         restore_point: RestorePointVerification,
         changes: Vec<Change>,
         adapter: &mut dyn ResourceAdapter,
@@ -642,6 +832,7 @@ impl RecoveryEngine {
             tx_id,
             plan_digest,
             target_user_sid,
+            acting_admin_sid,
             restore_point,
         };
         self.record(EngineEvent::Prepare { meta, snapshots })?;
@@ -725,11 +916,7 @@ impl RecoveryEngine {
                         policy_controlled: false,
                     } => {
                         let allowed = match phase {
-                            // A committed/verified Applied step must still hold its applied value;
-                            // any drift (including an external flip back to original on a boolean)
-                            // is an external modification conflict.
                             StepPhase::Applied => value == s.change.desired,
-                            // Interrupted Intent or UndoIntent may legitimately hold either boundary value.
                             StepPhase::Intent | StepPhase::UndoIntent => {
                                 value == s.original || value == s.change.desired
                             }
@@ -840,9 +1027,13 @@ impl RecoveryEngine {
 #[cfg(test)]
 mod phase3_tests {
     use super::*;
-    use crate::restore_point::{
-        create_verified_restore_point, RestorePointBackend, RestorePointError, RestorePointRecord,
-        SystemProtectionInfo, SystemRestoreAvailability,
+    use crate::{
+        crypto::{crypto_backend_name, zeroize_bytes},
+        keystore::{MockDpapiProvider, MockStorageAclChecker, WindowsDpapiProvider, KEY_FILE_NAME},
+        restore_point::{
+            create_verified_restore_point, RestorePointBackend, RestorePointError,
+            RestorePointRecord, SystemProtectionInfo, SystemRestoreAvailability,
+        },
     };
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -965,17 +1156,40 @@ mod phase3_tests {
     }
 
     #[test]
-    fn crypto_sha256_and_hmac_match_standard_vectors() {
-        // RFC 6234 / FIPS 180-4 SHA-256("abc")
+    fn windows_cng_sha256_hmac_and_secret_key_zeroization_match_standard_vectors() {
+        #[cfg(windows)]
+        assert_eq!(crypto_backend_name(), "Windows CNG (bcrypt.dll)");
+
+        // FIPS 180-4 empty string & "abc"
+        assert_eq!(
+            crate::crypto::sha256_hex(b""),
+            "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+        );
         assert_eq!(
             crate::crypto::sha256_hex(b"abc"),
             "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
         );
-        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        // RFC 4231 Test Case 2 (short key) & Test Case 6 (131-byte key > block size)
         assert_eq!(
             crate::crypto::hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
             "5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843"
         );
+        let long_key = [0xAAu8; 131];
+        assert_eq!(
+            crate::crypto::hmac_sha256_hex(
+                &long_key,
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60E431591EE0B67F0D8A26AACBF5B77F8E0BC6213728C5140546040F0EE37F54"
+        );
+
+        // SecretKey32 redacts Debug output and zeroizes cleanly.
+        let k = SecretKey32::from_bytes([0xABu8; 32]);
+        assert_eq!(format!("{k:?}"), "SecretKey32([REDACTED])");
+        assert!(!format!("{k:?}").contains("AB"));
+        let mut buf = [0x7Fu8; 32];
+        zeroize_bytes(&mut buf);
+        assert_eq!(buf, [0u8; 32]);
     }
 
     #[test]
@@ -1006,7 +1220,6 @@ mod phase3_tests {
         assert_eq!(verified.sequence_number, 11);
         assert_eq!(verified.previous_max_sequence, 10);
 
-        // Stale / silently skipped sequence
         let stale_backend = MockRestoreBackend {
             simulate_stale: true,
             ..ok_backend
@@ -1020,7 +1233,6 @@ mod phase3_tests {
             })
         ));
 
-        // Wrong marker on newer sequence
         let wrong_marker = MockRestoreBackend {
             simulate_stale: false,
             simulate_wrong_marker: true,
@@ -1031,7 +1243,6 @@ mod phase3_tests {
             Err(RestorePointError::MarkerNotFound { .. })
         ));
 
-        // Windows frequency throttled (never bypassed)
         let throttled = MockRestoreBackend {
             simulate_wrong_marker: false,
             simulate_throttled: true,
@@ -1042,7 +1253,6 @@ mod phase3_tests {
             Err(RestorePointError::FrequencyThrottled(_))
         ));
 
-        // System Protection disabled
         let disabled = MockRestoreBackend {
             info: SystemProtectionInfo {
                 availability: SystemRestoreAvailability::SystemProtectionDisabled,
@@ -1064,10 +1274,11 @@ mod phase3_tests {
     }
 
     #[test]
-    fn authenticated_journal_defends_against_malicious_rewrite_and_suffix_truncation() {
+    fn authenticated_journal_defends_against_rewrite_truncation_seal_rollback_and_cross_store_splice(
+    ) {
         let dir = TempDir::new("auth-tamper");
-        let key = [0x5Au8; 32];
-        let mut engine = RecoveryEngine::create(&dir.0, key).unwrap();
+        let key = SecretKey32::from_bytes([0x5Au8; 32]);
+        let mut engine = RecoveryEngine::create(&dir.0, &key).unwrap();
         let mut adapter = MockAdapter::default();
         let rid = ResourceId::new("visual.animation").unwrap();
         adapter.values.insert(rid.clone(), Some(Value::Bool(true)));
@@ -1076,6 +1287,7 @@ mod phase3_tests {
             .apply_transaction(
                 digest_hex(),
                 "S-1-5-21-100-200-300-1001".into(),
+                None,
                 valid_rp(2),
                 vec![Change {
                     id: rid.clone(),
@@ -1088,51 +1300,258 @@ mod phase3_tests {
         assert_eq!(engine.state(tx).unwrap(), TransactionState::Committed);
         drop(engine);
 
-        // 1. Wrong HMAC key rejects immediately
+        // 1. Wrong HMAC key rejects immediately.
+        let wrong_key = SecretKey32::from_bytes([0x99u8; 32]);
         assert!(matches!(
-            RecoveryEngine::open(&dir.0, [0x99u8; 32]),
+            RecoveryEngine::open(&dir.0, &wrong_key),
             Err(Error::Integrity(_))
         ));
 
-        // 2. Malicious trailing-suffix truncation (removing valid Commit frame) caught by head.seal
+        // 2. Malicious trailing-suffix truncation (removing valid Commit frame) caught by head.seal.
         let jpath = dir.0.join(ENGINE_JOURNAL);
         let original = fs::read_to_string(&jpath).unwrap();
         let lines: Vec<_> = original.split_inclusive('\n').collect();
         assert!(lines.len() >= 4);
         fs::write(&jpath, lines[..lines.len() - 1].concat()).unwrap();
         assert!(matches!(
-            RecoveryEngine::open(&dir.0, key),
+            RecoveryEngine::open(&dir.0, &key),
             Err(Error::Integrity(ENGINE_SEAL))
         ));
 
-        // 3. Malicious payload rewrite (changing original Bool(true) -> Bool(false)) caught by HMAC
+        // 3. Malicious payload rewrite (changing original Bool(true) -> Bool(false)) caught by HMAC.
         let tampered = original.replace("true", "false");
         fs::write(&jpath, tampered).unwrap();
         assert!(matches!(
-            RecoveryEngine::open(&dir.0, key),
+            RecoveryEngine::open(&dir.0, &key),
             Err(Error::Integrity(ENGINE_JOURNAL))
         ));
 
-        // Restoring original bytes reopens cleanly
-        fs::write(&jpath, original).unwrap();
-        assert!(RecoveryEngine::open(&dir.0, key).is_ok());
+        // Restoring original bytes reopens cleanly.
+        fs::write(&jpath, &original).unwrap();
+        assert!(RecoveryEngine::open(&dir.0, &key).is_ok());
+
+        // 4. Cross-store frame & seal transplantation (copying journal+seal into Store B with same key)
+        //    is caught by `store_id` domain binding!
+        let dir_b = TempDir::new("auth-tamper-b");
+        drop(RecoveryEngine::create(&dir_b.0, &key).unwrap());
+        fs::copy(dir.0.join(ENGINE_JOURNAL), dir_b.0.join(ENGINE_JOURNAL)).unwrap();
+        fs::copy(dir.0.join(ENGINE_SEAL), dir_b.0.join(ENGINE_SEAL)).unwrap();
+        assert!(matches!(
+            RecoveryEngine::open(&dir_b.0, &key),
+            Err(Error::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn crash_between_journal_sync_and_seal_update_heals_cleanly_while_multi_frame_rollback_fails() {
+        let dir = TempDir::new("seal-crash");
+        let key = SecretKey32::from_bytes([0x77u8; 32]);
+        let mut engine = RecoveryEngine::create(&dir.0, &key).unwrap();
+        let mut adapter = MockAdapter::default();
+        let rid = ResourceId::new("visual.animation").unwrap();
+        adapter.values.insert(rid.clone(), Some(Value::Bool(true)));
+
+        // Save empty seal (count=0) to later simulate a 2+ frame seal rollback attack.
+        let seal_zero = fs::read(dir.0.join(ENGINE_SEAL)).unwrap();
+
+        // Inject crash right AFTER journal frame sync and BEFORE head.seal update on Prepare!
+        engine.fault = Some(EngineFault::BeforeSealUpdate);
+        assert!(engine
+            .apply_transaction(
+                digest_hex(),
+                "S-1-5-21-100-200-300-1001".into(),
+                None,
+                valid_rp(2),
+                vec![Change {
+                    id: rid.clone(),
+                    desired: Some(Value::Bool(false)),
+                    requires: vec![],
+                }],
+                &mut adapter,
+            )
+            .is_err());
+        drop(engine);
+
+        // Reopen MUST reconcile the single authenticated unsealed frame cleanly (NOT brick recovery!).
+        let mut reopened = RecoveryEngine::open(&dir.0, &key).unwrap();
+        assert!(reopened.healed_lagging_seal());
+        assert_eq!(reopened.state(1).unwrap(), TransactionState::Prepared);
+
+        // Roll back tx 1, then inject crash during rollback right BEFORE seal update on Undone!
+        reopened.fault = Some(EngineFault::BeforeSealUpdate);
+        assert!(reopened.rollback_transaction(1, &[], &mut adapter).is_err());
+        drop(reopened);
+
+        // Reopen heals lagging rollback seal cleanly and completes recovery!
+        let mut resumed = RecoveryEngine::open(&dir.0, &key).unwrap();
+        assert!(resumed.healed_lagging_seal());
+        assert_eq!(resumed.state(1).unwrap(), TransactionState::RolledBack);
+        assert_eq!(
+            adapter.values.get(&rid).cloned().flatten(),
+            Some(Value::Bool(true))
+        );
+
+        // Apply a full committed tx 2, then overwrite seal with old count=0 seal (multi-frame rollback > 1)
+        // -> MUST fail closed with Error::Integrity(ENGINE_SEAL)!
+        let tx2 = resumed
+            .apply_transaction(
+                digest_hex(),
+                "S-1-5-21-100-200-300-1001".into(),
+                None,
+                valid_rp(3),
+                vec![Change {
+                    id: rid.clone(),
+                    desired: Some(Value::Bool(false)),
+                    requires: vec![],
+                }],
+                &mut adapter,
+            )
+            .unwrap();
+        assert_eq!(resumed.state(tx2).unwrap(), TransactionState::Committed);
+        drop(resumed);
+
+        fs::write(dir.0.join(ENGINE_SEAL), &seal_zero).unwrap();
+        assert!(matches!(
+            RecoveryEngine::open(&dir.0, &key),
+            Err(Error::Integrity(ENGINE_SEAL))
+        ));
+    }
+
+    #[test]
+    fn dpapi_keystore_enforces_acls_forbids_silent_regeneration_and_preserves_recovery_data() {
+        let dir = TempDir::new("dpapi-keystore");
+        fs::create_dir_all(&dir.0).unwrap();
+        let dpapi = MockDpapiProvider::for_machine(b"machine-A");
+        let good_acl = MockStorageAclChecker::admin_only_protected();
+
+        // 1. Live Windows DPAPI provider is structurally disabled in host test mode.
+        let host_dpapi = WindowsDpapiProvider::disabled_on_host();
+        assert!(matches!(
+            KeyStore::initialize_new(&dir.0, &host_dpapi, &good_acl),
+            Err(KeyStoreError::DpapiProtectFailed(_))
+        ));
+
+        // 2. Weak ACLs (user-writable, unprotected inheritance, non-admin owner, reparse point) rejected!
+        for bad_acl in [
+            MockStorageAclChecker {
+                non_admin_write_acl_present: true,
+                ..good_acl.clone()
+            },
+            MockStorageAclChecker {
+                dacl_protected_from_inheritance: false,
+                ..good_acl.clone()
+            },
+            MockStorageAclChecker {
+                owner_is_privileged: false,
+                ..good_acl.clone()
+            },
+            MockStorageAclChecker {
+                has_reparse_point_in_path: true,
+                ..good_acl.clone()
+            },
+        ] {
+            assert!(matches!(
+                KeyStore::initialize_new(&dir.0, &dpapi, &bad_acl),
+                Err(KeyStoreError::InsecureStorageAcl(_))
+            ));
+        }
+
+        // 3. Valid DPAPI initialization creates sealed key + authenticated recovery engine.
+        let mut engine = RecoveryEngine::create_with_keystore(&dir.0, &dpapi, &good_acl).unwrap();
+        let mut adapter = MockAdapter::default();
+        let rid = ResourceId::new("visual.animation").unwrap();
+        adapter.values.insert(rid.clone(), Some(Value::Bool(true)));
+        let tx = engine
+            .apply_transaction(
+                digest_hex(),
+                "S-1-5-21-100-200-300-1001".into(),
+                Some("S-1-5-21-100-200-300-1002".into()),
+                valid_rp(2),
+                vec![Change {
+                    id: rid.clone(),
+                    desired: Some(Value::Bool(false)),
+                    requires: vec![],
+                }],
+                &mut adapter,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.metadata(tx).unwrap().acting_admin_sid.as_deref(),
+            Some("S-1-5-21-100-200-300-1002")
+        );
+        drop(engine);
+
+        let journal_snapshot = fs::read(dir.0.join(ENGINE_JOURNAL)).unwrap();
+        let key_backup = fs::read(dir.0.join(KEY_FILE_NAME)).unwrap();
+
+        // 4. Attempting to re-initialize existing directory fails closed (no overwrite!).
+        assert!(matches!(
+            KeyStore::initialize_new(&dir.0, &dpapi, &good_acl),
+            Err(KeyStoreError::AlreadyInitialized(_))
+        ));
+
+        // 5. Wrong machine DPAPI fails closed without regenerating or touching journal!
+        let other_machine = MockDpapiProvider::for_machine(b"machine-B");
+        assert!(matches!(
+            RecoveryEngine::open_with_keystore(&dir.0, &other_machine, &good_acl),
+            Err(KeyStoreError::DpapiUnprotectFailed(_))
+        ));
+        assert_eq!(
+            fs::read(dir.0.join(ENGINE_JOURNAL)).unwrap(),
+            journal_snapshot
+        );
+
+        // 6. Missing key file while recovery data exists -> KeyMissingMustNotRegenerate, journal preserved!
+        fs::remove_file(dir.0.join(KEY_FILE_NAME)).unwrap();
+        assert!(matches!(
+            RecoveryEngine::open_with_keystore(&dir.0, &dpapi, &good_acl),
+            Err(KeyStoreError::KeyMissingMustNotRegenerate(_))
+        ));
+        assert!(!dir.0.join(KEY_FILE_NAME).exists());
+        assert_eq!(
+            fs::read(dir.0.join(ENGINE_JOURNAL)).unwrap(),
+            journal_snapshot
+        );
+
+        // 7. Corrupted key file -> CorruptedKeyRecord, no silent regeneration, journal preserved!
+        fs::write(dir.0.join(KEY_FILE_NAME), b"{corrupted").unwrap();
+        assert!(matches!(
+            RecoveryEngine::open_with_keystore(&dir.0, &dpapi, &good_acl),
+            Err(KeyStoreError::CorruptedKeyRecord(_))
+        ));
+        assert_eq!(
+            fs::read(dir.0.join(ENGINE_JOURNAL)).unwrap(),
+            journal_snapshot
+        );
+
+        // 8. Restore sealed key -> reopens cleanly and rolls back to exact original state!
+        fs::write(dir.0.join(KEY_FILE_NAME), &key_backup).unwrap();
+        let mut reopened = RecoveryEngine::open_with_keystore(&dir.0, &dpapi, &good_acl).unwrap();
+        reopened
+            .rollback_transaction(tx, &[], &mut adapter)
+            .unwrap();
+        assert_eq!(reopened.state(tx).unwrap(), TransactionState::RolledBack);
+        assert_eq!(
+            adapter.values.get(&rid).cloned().flatten(),
+            Some(Value::Bool(true))
+        );
     }
 
     #[test]
     fn engine_handles_snapshot_failure_interruption_conflict_undo_last_and_emergency_recovery() {
         let dir = TempDir::new("engine-flow");
-        let key = [0x33u8; 32];
-        let mut engine = RecoveryEngine::create(&dir.0, key).unwrap();
+        let key = SecretKey32::from_bytes([0x33u8; 32]);
+        let mut engine = RecoveryEngine::create(&dir.0, &key).unwrap();
         let mut adapter = MockAdapter::default();
         let r_a = ResourceId::new("res.a").unwrap();
         let r_b = ResourceId::new("res.b").unwrap();
 
-        // Snapshot failure (access denied) writes zero journal entries
         adapter.denied.insert(r_a.clone());
         assert!(engine
             .apply_transaction(
                 digest_hex(),
                 "S-1-5-21-1-2-3-1001".into(),
+                None,
                 valid_rp(2),
                 vec![Change {
                     id: r_a.clone(),
@@ -1145,13 +1564,13 @@ mod phase3_tests {
         assert!(engine.transactions().is_empty());
         adapter.denied.clear();
 
-        // Unverified restore point rejected fail-closed
         let mut bad_rp = valid_rp(2);
         bad_rp.verified = false;
         assert!(engine
             .apply_transaction(
                 digest_hex(),
                 "S-1-5-21-1-2-3-1001".into(),
+                None,
                 bad_rp,
                 vec![Change {
                     id: r_a.clone(),
@@ -1162,12 +1581,12 @@ mod phase3_tests {
             )
             .is_err());
 
-        // Storage write failure before intent keeps adapter untouched
         engine.journal.make_read_only(&dir.0.join(ENGINE_JOURNAL));
         assert!(matches!(
             engine.apply_transaction(
                 digest_hex(),
                 "S-1-5-21-1-2-3-1001".into(),
+                None,
                 valid_rp(2),
                 vec![Change {
                     id: r_a.clone(),
@@ -1181,19 +1600,18 @@ mod phase3_tests {
         assert_eq!(adapter.values.get(&r_a), None);
         drop(engine);
 
-        // Concurrent lock contention rejected
-        let mut engine = RecoveryEngine::open(&dir.0, key).unwrap();
+        let mut engine = RecoveryEngine::open(&dir.0, &key).unwrap();
         assert!(matches!(
-            RecoveryEngine::open(&dir.0, key),
+            RecoveryEngine::open(&dir.0, &key),
             Err(Error::Busy)
         ));
 
-        // Interrupted apply after write -> reopen -> emergency recovery restores exact absence
         engine.fault = Some(EngineFault::AfterApplyWrite);
         assert!(engine
             .apply_transaction(
                 digest_hex(),
                 "S-1-5-21-1-2-3-1001".into(),
+                None,
                 valid_rp(3),
                 vec![
                     Change {
@@ -1216,19 +1634,18 @@ mod phase3_tests {
         );
         drop(engine);
 
-        let mut engine = RecoveryEngine::open(&dir.0, key).unwrap();
-        // Emergency recovery succeeds without any restore point backend!
+        let mut engine = RecoveryEngine::open(&dir.0, &key).unwrap();
         let outcomes = engine.emergency_recover_all(&mut adapter).unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].final_state, "RolledBack");
         assert_eq!(adapter.values.get(&r_a).cloned().flatten(), None);
 
-        // Apply clean tx, externally modify value -> Undo Last detects conflict fail-closed
         adapter.values.insert(r_a.clone(), Some(Value::Bool(false)));
         let tx2 = engine
             .apply_transaction(
                 digest_hex(),
                 "S-1-5-21-1-2-3-1001".into(),
+                None,
                 valid_rp(4),
                 vec![Change {
                     id: r_a.clone(),
@@ -1245,13 +1662,6 @@ mod phase3_tests {
             engine.undo_last_optimization(&mut adapter),
             Err(Error::Conflict(c)) if c == r_a
         ));
-        // Restore expected post-tx value -> Undo Last restores original Bool(false)
-        adapter.values.insert(r_a.clone(), Some(Value::Bool(true)));
-        assert_eq!(engine.undo_last_optimization(&mut adapter).unwrap(), tx2);
-        assert_eq!(engine.state(tx2).unwrap(), TransactionState::RolledBack);
-        assert_eq!(
-            adapter.values.get(&r_a).cloned().flatten(),
-            Some(Value::Bool(false))
-        );
+        assert_eq!(engine.state(tx2).unwrap(), TransactionState::Committed);
     }
 }

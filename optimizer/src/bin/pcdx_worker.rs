@@ -3,16 +3,17 @@
 //! Architecture invariants:
 //! - Short-lived on-demand process (NO permanent Windows service, NO kernel driver).
 //! - Main PC DETECTIVE X application stays non-elevated (`asInvoker`).
-//! - Phase 3 CLI modes (`help`, `self-check`, `validate-request FILE`) are strictly non-mutating
+//! - Phase 3/3B CLI modes (`help`, `self-check`, `validate-request FILE`) are strictly non-mutating
 //!   on the host machine; live host Windows mutations remain disabled until disposable VM acceptance.
 
 use pcdx_optimizer::{
     adapters::PHASE3_EXECUTABLE_ALLOWLIST,
     worker::{
-        current_process_is_elevated, parse_worker_request, InstallInspector,
-        InstallIntegrityPolicy, WindowsInstallInspector, WORKER_PROTOCOL_VERSION,
+        parse_worker_request, InstallInspector, InstallIntegrityPolicy, OsIdentityProvider,
+        WindowsInstallInspector, WindowsOsIdentityProvider, WORKER_PROTOCOL_VERSION,
     },
 };
+use pcdx_recovery::crypto::crypto_backend_name;
 use std::{fs, path::PathBuf, process::ExitCode};
 
 fn run() -> Result<(), String> {
@@ -30,9 +31,11 @@ fn run() -> Result<(), String> {
         "self-check" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let inspector = WindowsInstallInspector;
-            let inspection = inspector.inspect(&exe, &[])?;
+            let inspection = inspector.inspect(&exe, &[], None)?;
+            let os_identity = WindowsOsIdentityProvider.inspect_current_caller()?;
             let roots = InstallIntegrityPolicy::default_protected_roots();
-            let exe_lower = exe
+            let exe_lower = inspection
+                .canonical_executable_path
                 .to_string_lossy()
                 .replace('/', "\\")
                 .to_ascii_lowercase();
@@ -45,11 +48,13 @@ fn run() -> Result<(), String> {
             });
             let report = serde_json::json!({
                 "protocol_version": WORKER_PROTOCOL_VERSION,
+                "crypto_backend": crypto_backend_name(),
                 "short_lived_worker": true,
                 "permanent_service": false,
                 "kernel_driver": false,
                 "live_host_writes_enabled": false,
-                "is_elevated": current_process_is_elevated(),
+                "is_elevated": os_identity.is_elevated,
+                "os_identity": os_identity,
                 "under_protected_install_root": under_protected_root,
                 "executable_allowlist": PHASE3_EXECUTABLE_ALLOWLIST,
                 "inspection": inspection,

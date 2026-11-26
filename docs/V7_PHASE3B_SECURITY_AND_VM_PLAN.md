@@ -1,0 +1,101 @@
+# V7 Milestone 3B — Security Hardening Audit, DPAPI Key Protection & Disposable Windows VM Validation Plan (2026-11-26)
+
+Owner: Antigravity. Branch: `feat/v7-detective-optimizer`. Base: `38751efc77945b805a42b656475491c5bea35a7e`.  
+See the newest entry in `CODEX_HANDOFF.md` Section 10 for the exact Phase 3B implementation commit SHA.
+
+> **Honest Readiness Statement:** Phase 3B hardens cryptography, DPAPI machine key storage, journal crash consistency, OS-verified caller authorization, TOCTOU-resistant install checks, and replay authentication — verified through isolated simulations and strictly read-only host probes (zero host modifications, zero host UAC elevations, zero host restore points, zero live DPAPI host calls). **Live Windows mutation readiness remains PENDING execution of `VM-01..VM-14` inside an approved disposable Windows 10/11 VM.**
+
+---
+
+## 1. Independent Security Review Findings & Implemented Fixes
+
+A critical line-by-line audit of the Phase 3 source code (`recovery/src/{crypto,engine,restore_point}.rs`, `optimizer/src/{worker,bin/pcdx_worker,adapters/visual_animation}.rs`) identified **7 concrete security & durability weaknesses**, all of which were fixed and covered by automated regression tests:
+
+| ID | Finding in Phase 3 Code | Concrete Security / Reliability Risk | Implemented Phase 3B Fix | Regression Test Proof |
+|---|---|---|---|---|
+| **SEC-01** | Custom hand-rolled SHA-256 & HMAC-SHA256 in `recovery/src/crypto.rs`; raw `[u8; 32]` key arrays without zeroization or `Debug` redaction. | Custom crypto implementation risk; key bytes could linger in heap/stack memory or leak via `Debug` formatting. | Migrated SHA-256, HMAC-SHA256, and CSPRNG on Windows to Microsoft **Windows CNG (`bcrypt.dll`)** (zero new third-party dependencies, `Cargo.lock` untouched). Introduced `SecretKey32` (redacted `Debug`, no `Serialize`/`Display`, volatile `Drop` zeroization via `write_volatile` + `compiler_fence`, domain-separated subkey derivation) and `black_box`-hardened `constant_time_eq`. | `windows_cng_sha256_hmac_and_secret_key_zeroization_match_standard_vectors` (FIPS 180-4 & RFC 4231 incl. 131-byte key) |
+| **SEC-02** | Crash-consistency gap in `recovery/src/engine.rs` between journal `sync_all()` and `recovery-head.v2.seal` replacement (`seal.count != sequence` always errored); no cross-store frame binding. | A genuine crash/power loss right after flushing a valid HMAC journal frame and before updating `head.seal` permanently bricked recovery with `Error::Integrity(ENGINE_SEAL)`. Also lacked `store_id` binding against cross-store frame/seal splicing. | Added unique 128-bit `store_id` (`recovery-store.v2.meta`) bound into every frame MAC and seal MAC; switched seal placement to Win32 `MoveFileExW(MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)`; added deterministic **single-frame crash reconciliation** when `sequence == seal.count + 1` and the single trailing HMAC-authenticated frame chains directly onto `seal.latest_mac` (healing `head.seal` atomically on open), while still failing closed on any truncation (`sequence < seal.count`) or multi-frame rollback (`sequence > seal.count + 1`). | `crash_between_journal_sync_and_seal_update_heals_cleanly_while_multi_frame_rollback_fails`; `authenticated_journal_defends_against_rewrite_truncation_seal_rollback_and_cross_store_splice` |
+| **SEC-03** | No production DPAPI key protection or lifecycle guard against silent key regeneration (`recovery/` took raw key argument directly). | Risk of insecure plaintext key storage, or accidental silent regeneration wiping/orphaning existing recovery journals after DPAPI or disk failure. | Implemented `recovery/src/keystore.rs`: `KeyStore` + `WindowsDpapiProvider` (`crypt32!CryptProtectData`/`CryptUnprotectData` with `CRYPTPROTECT_LOCAL_MACHINE \| CRYPTPROTECT_UI_FORBIDDEN` + application entropy + volatile unseal buffer zeroization) + `WindowsStorageAclChecker` (`SE_DACL_PROTECTED`, privileged owner, zero non-admin writes, zero reparse points). Strictly forbids silent regeneration (`KeyMissingMustNotRegenerate`, `AlreadyInitialized`, `CorruptedKeyRecord`, `DpapiUnprotectFailed`, `KeyFingerprintMismatch`) and preserves all recovery data untouched on error. | `dpapi_keystore_enforces_acls_forbids_silent_regeneration_and_preserves_recovery_data`; `dpapi_keystore_worker_rollback_undo_and_emergency_recovery_work_without_restore_point` |
+| **SEC-04** | Worker trusted caller-supplied `CallerContext` booleans/SIDs and failed to handle **Separate Administrator ("Over-the-Shoulder") UAC** safely (`optimizer/src/worker.rs`). | Untrusted caller identity claims; under Separate-Admin UAC, standard user `Alice` elevating via admin `Bob` would either be blocked or cause `SystemParametersInfoW` to mutate **Bob's** HKCU profile instead of **Alice's**. | Replaced caller-supplied context with `OsIdentityProvider` + real read-only `WindowsOsIdentityProvider` (`OpenProcessToken`, `TokenUser`, `TokenElevation`, `TokenElevationType`, `TokenLinkedToken`, `CheckTokenMembership`, `ProcessIdToSessionId`). Supports both `SplitTokenSameUser` and `SeparateAdminOverTheShoulder` (requiring OS-verified parent SID + session, supporting built-in Admin RID `500`, recording `acting_admin_sid` in journal metadata, and **failing closed with `UserScopeProfileMismatch`** before a separate admin could mutate a `Scope::User` target in the wrong user profile). | `worker_hardening_blocks_toctou_path_substitution_acl_inheritance_manifest_tampering_and_replay`; `worker_cli_self_check_reports_windows_cng_os_identity_and_handle_canonical_path` |
+| **SEC-05** | Path-lookup TOCTOU, missing `SE_DACL_PROTECTED` inheritance checks, missing parent-directory ACL checks, and missing pinned manifest verification in `WindowsInstallInspector`. | Path swap / symlink / SUBST redirection between ACL check and hash read; permissive inherited parent ACLs enabling DLL/companion hijacking. | Opened worker binary ONCE (`File::open`) and performed **`GetFinalPathNameByHandleW`**, **`GetSecurityInfo` on the open handle**, and **CNG SHA-256 hashing on the same open handle** (zero TOCTOU). Enforced `SE_DACL_PROTECTED` on executable AND hardened owner/ACL/`SE_DACL_PROTECTED` on the parent install directory, plus pinned `WorkerIntegrityManifest` JSON verification (`version`, `worker_exe_sha256`, `companion_files_sha256`). | `worker_hardening_blocks_toctou_path_substitution_acl_inheritance_manifest_tampering_and_replay` |
+| **SEC-06** | `NonceLedger` (`worker-nonces.v1.jsonl`) was unauthenticated plaintext with no file-size cap. | Tampering or line deletion could weaken replay defenses; unbounded growth risked storage DoS. | Upgraded to `worker-nonces.v2.jsonl` where every entry binds `(nonce, request_id, expires_at_unix)` with a domain-separated Windows CNG **HMAC-SHA256** tag (`PCDX_WORKER_NONCE_LEDGER_V1`), capped at `4 MiB`, failing closed with `WorkerError::ReplayLedgerTampered` on any modification. | `worker_hardening_blocks_toctou_path_substitution_acl_inheritance_manifest_tampering_and_replay` |
+| **SEC-07** | `WindowsRestorePointBackend::probe_protection` checked `Get-Service VSS` existence without checking whether `VSS` `StartMode` was `Disabled`. | Could misclassify a system with a disabled Volume Shadow Copy service as `Available` until creation failed later. | Added read-only `Win32_Service` `StartMode -eq 'Disabled'` check returning `SystemRestoreAvailability::ServiceUnavailable` fail-closed. | `restore_point_infrastructure_fails_closed_with_bilingual_errors_and_readonly_host_probe` |
+
+---
+
+## 2. Production DPAPI Key Protection Architecture (`recovery/src/keystore.rs`)
+
+- **Protected Storage Location (VM / Production):** `%ProgramData%\PCDetectiveX\Recovery\recovery-key.v1.dpapi`
+- **Required ACL Posture (verified BEFORE every create & load):**
+  - `SE_DACL_PROTECTED` enabled (`/inheritance:r` — no inherited ACEs).
+  - Owner is `SYSTEM` (`S-1-5-18`), `BUILTIN\Administrators` (`S-1-5-32-544`), or `TrustedInstaller`.
+  - Zero write/modify/delete/DACL/owner ACEs for any non-privileged SID.
+  - Zero symlink or junction reparse points on any ancestor directory.
+- **Key Lifecycle Rules:**
+  - `initialize_new`: Refuses to run if ANY of `recovery-key.v1.dpapi`, `recovery-journal.v2`, `recovery-head.v2.seal`, or `recovery-engine.lock` exists.
+  - `load_existing`: Verifies ACL -> validates JSON schema & `record_sha256` -> calls `CryptUnprotectData` (`CRYPTPROTECT_UI_FORBIDDEN`, matching `PCDX-V7-RECOVERY-KEY-ENTROPY-V1`) -> zeroizes raw DPAPI buffer immediately after constructing `SecretKey32` -> verifies constant-time `key_fingerprint_sha256` -> verifies `store_id` matches `recovery-store.v2.meta`.
+  - **Failure Behavior:** Any missing key, corrupted blob, machine mismatch, or ACL violation returns a bilingual `KeyStoreError`, **NEVER silently regenerates a key**, and leaves all existing recovery files byte-identical on disk.
+  - **No Plaintext Exposure:** `SecretKey32` has redacted `Debug` (`SecretKey32([REDACTED])`), does not implement `Display` or `Serialize`, is never passed on CLI arguments, and zeroizes on `Drop`.
+
+---
+
+## 3. Disposable Windows 10 & Windows 11 VM Acceptance Runbook (`VM-01..VM-14`)
+
+Target test images (both required before Phase 4 real-write expansion):
+- **VM Image A:** Clean Windows 10 Pro `22H2` (`19045`) x64 — fresh snapshot taken before any test.
+- **VM Image B:** Clean Windows 11 Pro `24H2` / `26300` x64 — fresh snapshot taken before any test.
+
+Reproducible harness: [`scripts/v7_vm_acceptance_harness.ps1`](../scripts/v7_vm_acceptance_harness.ps1) (validated on host by [`optimizer/tests/vm_scripts_guard.ps1`](../optimizer/tests/vm_scripts_guard.ps1)).
+
+### Mandatory Triple Safety Lock (Blocks Accidental Host Execution)
+Live VM modes (`PrepareVmAcl`, `RunLiveVmSuite`, `PostPowerCutVerify`, `SafeModeVerify`) refuse to execute unless ALL FOUR checks pass:
+1. `-ConfirmDisposableVm` switch passed explicitly.
+2. `$env:PCDX_DISPOSABLE_VM_APPROVED = 'YES_DISPOSABLE_VM_ONLY'` set in the disposable VM shell.
+3. Read-only BIOS/Chassis VM probe detects a virtualized hypervisor guest (`Hyper-V`, `VirtualBox`, `VMware`, `QEMU`/`KVM`, etc.).
+4. Shared gaming safety gate (`scripts/game_safety.ps1`) confirms zero active games/anti-cheat processes or drivers.
+
+### Step-by-Step VM Acceptance Matrix
+
+| Scenario | Accounts & Boot Mode | Exact Procedure Inside Disposable VM | Expected Pass Criteria |
+|---|---|---|---|
+| **VM-01** | Standard User (`pcdx_user`) + Separate Admin (`pcdx_admin`) | Create both local accounts in VM. Sign into `pcdx_user`, run `v7_vm_acceptance_harness.ps1 -Mode PlanAndPreflightOnly` and `pcdx-optimizer.exe hardware` / `detective`. | `is_elevated=false`, `detected_vm=true`, `gaming_gate_clear=true`, `zero_writes_performed=true`, all 145 definitions read cleanly. |
+| **VM-02** | Admin (`pcdx_admin`) | Run `v7_vm_acceptance_harness.ps1 -Mode PrepareVmAcl -ConfirmDisposableVm -ArtifactBinDir <STAGE>`. Verify `pcdx-optimizer-worker.exe self-check`. Also test negative copies in `%TEMP%`, NTFS junction redirect, permissive ACL (`Users:M`), and 1-byte modified binary/manifest. | Protected install passes (`under_protected_install_root=true`, `dacl_protected_from_inheritance=true`, `parent_dacl_protected=true`, `non_admin_write_acl_present=false`, `has_reparse_point_in_path=false`); ALL 4 negative probes rejected fail-closed. |
+| **VM-03** | Both accounts | Test (a) Split-Token UAC approval, (b) UAC dialog **Cancel**, and (c) Standard User `pcdx_user` triggering Over-the-Shoulder UAC with `pcdx_admin` credentials. | (a) Succeeds with `SplitTokenSameUser`; (b) UAC cancel produces zero registry/OS/journal writes; (c) Separate Admin UAC records `acting_admin_sid` for Machine/Recovery ops and **rejects direct `Scope::User` `visual.animation` with `UserScopeProfileMismatch`** rather than mutating `pcdx_admin`'s desktop! |
+| **VM-04** | Elevated VM Admin | Enable System Protection on `C:` (5% allocation). Run `-Mode RunLiveVmSuite -ConfirmDisposableVm`. | Official `Checkpoint-Computer` creates point matching `PCDX-V7-{tx_tag}` with strictly newer WMI `SequenceNumber > previous_max`. |
+| **VM-05** | Elevated VM Admin | Immediately attempt a second restore point creation within Windows' 24-hour frequency cooldown **without** touching `SystemRestorePointCreationFrequency`. | Windows skips/throttles creation; `create_verified_restore_point` detects `FrequencyThrottled` or `StaleOrReusedSequence` and **blocks optimization batch fail-closed** with bilingual EN/AR message. |
+| **VM-06** | Elevated VM Admin | Test (a) System Protection turned OFF on `C:`, and (b) `VSS` service set to `Disabled` inside VM. | `probe_protection` reports `SystemProtectionDisabled` / `ServiceUnavailable`; optimization batch blocked with zero writes. |
+| **VM-07** | Split-Token Admin (`pcdx_admin` desktop) | Record initial `SPI_GETANIMATION` (`true`). Run approved `visual.animation=false` transaction via protected worker. Verify `SPI_GETANIMATION == false`, sign out & back in, re-verify persistence. | Applied and verified (`false`), persists across sign-out, journal records `Prepare -> Intent -> Applied -> Commit` + `head.seal` + DPAPI-protected key. |
+| **VM-08** | Split-Token Admin | Execute `UndoLastOptimization` / `RollbackTransaction` while System Protection is disabled or throttled. | Exact original value (`true`) restored and verified **without creating any new restore point**. |
+| **VM-09** | Split-Token Admin | Apply `visual.animation=false`, then manually toggle "Animate windows when minimizing and maximizing" back to `true` via Windows `SystemPropertiesPerformance.exe`. Attempt rollback. | Engine detects `StepPhase::Applied` drift on boolean setting and fails closed with `Error::Conflict("visual.animation")`; refuses silent overwrite. |
+| **VM-10** | Split-Token Admin | Terminate worker process mid-apply (`Intent` written) and mid-rollback (`UndoIntent` written), and verify single-frame seal-lag healing. | Reopen detects interrupted transaction, heals single unsealed authenticated frame if needed, blocks new transactions until recovered, and resumes rollback cleanly to exact original state. |
+| **VM-11** | Elevated CLI (No GUI) | Disable System Protection, close GUI, run standalone emergency recovery CLI against `%ProgramData%\PCDetectiveX\Recovery`. | All active/interrupted transactions rolled back to exact original values without GUI and without System Restore. |
+| **VM-12** | Hypervisor Hard Power-Off | Trigger hypervisor **Power Off** (not graceful shutdown) immediately after transaction write/sync. Boot VM, run `-Mode PostPowerCutVerify -ConfirmDisposableVm` and reopen recovery engine. | NTFS files intact; journal + `head.seal` either match cleanly or reconcile single trailing HMAC frame (`healed_lagging_seal=true`); emergency recovery restores exact pre-tweak state; zero corruption. |
+| **VM-13** | Safe Mode Minimal | Inside disposable VM only: `bcdedit /set {current} safeboot minimal`, reboot into Safe Mode, run `-Mode SafeModeVerify -ConfirmDisposableVm`, verify `CryptUnprotectData(CRYPTPROTECT_LOCAL_MACHINE)` availability and offline rollback in Safe Mode, then `bcdedit /deletevalue {current} safeboot` and reboot normal. | Confirms exact Safe Mode DPAPI & offline recovery feasibility on both Win10 and Win11 (if DPAPI machine unseal encounters any Safe Mode restriction on a specific build, document exact Win32 error before Phase 4 release!). |
+| **VM-14** | Elevated VM Admin | Uninstall binaries from `C:\Program Files\PC Detective X` without invoking explicit user recovery-data purge. | Binaries removed cleanly; `%ProgramData%\PCDetectiveX\Recovery` (`recovery-key.v1.dpapi`, `recovery-journal.v2`, `recovery-head.v2.seal`, `recovery-store.v2.meta`) preserved byte-identically for post-uninstall recovery or audit. |
+
+---
+
+## 4. Residual Limitations (Honest Disclosure)
+
+1. **No Local Hypervisor / Disposable VM Installed:** All real-write scenarios (`VM-02..VM-14`) remain **pending** execution on clean Windows 10 22H2 and Windows 11 24H2/26300 VMs; simulation and host read-only tests alone do NOT grant production readiness.
+2. **Parent Process OS Handle Inspection:** `WindowsOsIdentityProvider` currently verifies the worker process's own kernel token (`TokenUser`, `TokenElevation`, `TokenElevationType`, `TokenLinkedToken`, `CheckTokenMembership`, `ProcessIdToSessionId`). Full Separate-Admin Over-the-Shoulder parent-PID verification (`NtQueryInformationProcess` + parent token/image SHA-256 verification before parent exit) will be wired when the non-elevated GUI spawns the worker with an inherited verification pipe/handle in Phase 4.
+3. **Separate-Admin User-Scope Tweaks:** Under Over-the-Shoulder Separate-Admin UAC, `Scope::User` tweaks (`visual.animation`) intentionally fail closed (`UserScopeProfileMismatch`) to guarantee the worker never mutates the administrator's profile instead of the standard user's profile. Supporting standard-user `Scope::User` writes under Separate-Admin UAC safely requires either running user-scoped writes in the non-elevated standard-user process (after the elevated worker creates the verified Restore Point) or secure target-user token impersonation — to be finalized during VM acceptance / Phase 4.
+4. **Local `SYSTEM` / Full Administrator Threat Boundary:** Software-only HMAC + DPAPI `LocalMachine` protects against standard-user tampering, accidental corruption, cross-machine replay, and cross-store splicing, but cannot defend against a malicious adversary who already possesses `SYSTEM` or Administrator control on the local OS.
+5. **Safe Mode DPAPI Verification:** `CRYPTPROTECT_LOCAL_MACHINE` generally functions in Windows Safe Mode Minimal because `LSASS` starts locally, but empirical verification on clean Windows 10 22H2 and Windows 11 VMs (`VM-13`) is mandatory before claiming Safe Mode recovery support.
+
+---
+
+## 5. Phase 3B Verification Evidence — 2026-11-26 (Rust `1.94.1` x64 MSVC, Non-Admin Token, Gaming Gate Clear)
+
+| Verification Command / Probe | Observed Result |
+|---|---|
+| `scripts/run_rc3_post_gaming_validation.ps1 -CheckGateOnly` | **PASS** (`POST_GAMING_GATE_CLEAR`, ExitCode `0`) |
+| `optimizer/tests/read_only.ps1` (AST read-only command allowlist) | **PASS** (`PASS: fixed provider command inventory and script syntax`, ExitCode `0`) |
+| `optimizer/tests/vm_scripts_guard.ps1` (VM harness AST + 14-scenario check + triple-lock negative test) | **PASS** (`PASS: v7_vm_acceptance_harness.ps1 syntax, 14-scenario matrix, and triple host-protection lock verified`, ExitCode `0`) |
+| `cargo fmt -- --check` (root, `recovery/`, `optimizer/`) | **PASS** (all 3 ExitCode `0`) |
+| `cargo clippy --offline --locked --all-targets -- -D warnings` (`CARGO_INCREMENTAL=0`, all 3 manifests) | **PASS** (all 3 ExitCode `0`, **0 warnings**) |
+| `cargo test --release --offline --locked --manifest-path recovery/Cargo.toml` | **PASS** (**16 unit + 1 CLI integration = 17 passed; 0 failed; 0 ignored**) |
+| `cargo test --release --offline --locked --manifest-path optimizer/Cargo.toml` | **PASS** (**21 Phase 2 + 7 Phase 3/3B = 28 passed; 0 failed; 0 ignored**) |
+| Targeted root diagnostic & security regression suites (`--lib`, `arabic_translation_coverage_test`, `blackbox_test`, `native_cpu_sensor_poc_test`, `safety_audit_v5_test`, `stutter_evidence_v614_test`, `thermal_broker_exp_test`) | **PASS** (**7 suites: 68 passed; 0 failed; 0 ignored**) |
+| Release binary build & live read-only `pcdx-optimizer-worker.exe self-check` | **PASS** (`crypto_backend="Windows CNG (bcrypt.dll)"`, real OS-verified `worker_process_sid`, `worker_session_id=1`, `elevation_type="Limited"`, `is_elevated=false`, handle-resolved `canonical_executable_path`, `dacl_protected_from_inheritance=false`, `parent_dacl_protected=false`, SHA-256 `E3E348AF18765EBC1125ACE8CE7573BBA8DA1570096CAD141107657DB344E8E3`) |
+| Host cleanliness & lockfile check | **PASS** (`PawnIO` `1060`, `PcdxThermalBroker` `1060`, `DriverStore` PawnIO `0`, `%LOCALAPPDATA%\PCDetectiveX` `False`, `%ProgramData%\PCDetectiveX\Recovery` `False`, host `visual.animation` unchanged `False`, `Cargo.lock` diff `0` across all 3 manifests, `git remote -v` empty) |
