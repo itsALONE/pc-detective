@@ -1,0 +1,414 @@
+use egui::{Context, RawInput, Rect, Vec2};
+use pc_detective_x::{
+    app::PcDetectiveApp,
+    settings::{AppSettings, Language},
+    storage::TelemetryStore,
+    ui::{
+        screens_optimizer::{
+            category_label_logical, class_label_logical, status_label_logical,
+            HostRecoveryReadOnlyStatus, OptimizerSubView, ALL_CATEGORIES,
+        },
+        AppArea, ScreenTab,
+    },
+};
+use pcdx_optimizer::{
+    catalog::{Category, Class},
+    scan::{Observation, Reading, Scan, Status},
+    ExecutionReadiness,
+};
+use pcdx_recovery::{
+    restore_point::{SystemProtectionInfo, SystemRestoreAvailability},
+    TransactionState,
+};
+use std::sync::Arc;
+
+fn temp_store(tag: &str) -> (std::path::PathBuf, Arc<TelemetryStore>) {
+    let dir = std::env::temp_dir().join(format!(
+        "pcdx-phase4a-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(TelemetryStore::open(&dir.join("telemetry.redb")).unwrap());
+    (dir, store)
+}
+
+fn r(key: &str, detail: &str, enabled: Option<bool>) -> Reading {
+    Reading {
+        key: key.into(),
+        detail: detail.into(),
+        enabled,
+    }
+}
+
+fn known(rows: Vec<Reading>) -> Observation {
+    Observation {
+        status: Status::Known,
+        rows,
+    }
+}
+
+fn sample_scan() -> Scan {
+    Scan::from([
+        (
+            "os".into(),
+            known(vec![r("26300", "Microsoft Windows 11 Pro", Some(true))]),
+        ),
+        ("edition".into(), known(vec![r("Professional", "", None)])),
+        (
+            "cpu".into(),
+            known(vec![r(
+                "GenuineIntel",
+                "Intel Core i9-14900KF (24C/32T)",
+                None,
+            )]),
+        ),
+        (
+            "gpu".into(),
+            known(vec![r("NVIDIA", "NVIDIA GeForce RTX 4070 Ti SUPER", None)]),
+        ),
+        ("ram".into(), known(vec![r("ram", "34103963648", None)])),
+        ("storage".into(), known(vec![r("SSD", "NVMe", None)])),
+        ("chassis".into(), known(vec![r("SMBIOS", "3", None)])),
+        ("battery".into(), known(vec![])),
+        ("ethernet".into(), known(vec![r("Intel I225-V", "", None)])),
+        ("wifi".into(), known(vec![])),
+        ("bluetooth".into(), Observation::empty(Status::Unavailable)),
+        (
+            "printers".into(),
+            known(vec![r("Microsoft Print to PDF", "", None)]),
+        ),
+        ("xbox".into(), known(vec![r("Xbox", "", None)])),
+        ("brave".into(), known(vec![])),
+        (
+            "gaming".into(),
+            known(vec![r(
+                "gate",
+                "Known name and active driver check",
+                Some(false),
+            )]),
+        ),
+        (
+            "power".into(),
+            known(vec![r(
+                "a284b342-d427-4254-9f46-3f850b1a2dc2",
+                "Power Scheme GUID: a284b342 (Custom Gaming Plan) *",
+                Some(true),
+            )]),
+        ),
+        (
+            "animation".into(),
+            known(vec![r("window animation", "False", Some(false))]),
+        ),
+        (
+            "services".into(),
+            known(vec![
+                r(
+                    "WinDefend",
+                    "startup=Automatic; runtime=Running",
+                    Some(true),
+                ),
+                r("Spooler", "startup=Automatic; runtime=Running", Some(true)),
+                r(
+                    "BluetoothUserService_a1",
+                    "startup=Manual; runtime=Stopped",
+                    Some(true),
+                ),
+            ]),
+        ),
+        (
+            "reg.allowgamedvr".into(),
+            known(vec![r("policy", "0", Some(false))]),
+        ),
+        (
+            "reg.gamedvr-enabled".into(),
+            known(vec![r("DWORD", "1", Some(true))]),
+        ),
+        ("tasks".into(), Observation::empty(Status::AccessDenied)),
+    ])
+}
+
+fn sample_host_recovery() -> HostRecoveryReadOnlyStatus {
+    HostRecoveryReadOnlyStatus {
+        checked_at_utc: "2026-11-26T12:50:00Z".into(),
+        protection: Ok(SystemProtectionInfo {
+            availability: SystemRestoreAvailability::Available,
+            system_drive: "C:".into(),
+            protection_enabled: Some(true),
+            frequency_limit_minutes: Some(1440),
+            detail: "DisableSR=0; RPSessionInterval=1; VSS=Stopped".into(),
+        }),
+        programdata_dir_exists: false,
+        key_file_exists: false,
+        journal_file_exists: false,
+        seal_file_exists: false,
+    }
+}
+
+#[test]
+fn phase4a_bilingual_labels_catalog_coverage_and_zero_auto_selection() {
+    let (dir, store) = temp_store("labels");
+    let app = PcDetectiveApp::new_headless_for_test(
+        store,
+        AppSettings::default(),
+        vec![],
+        vec![],
+        None,
+        ScreenTab::CommandCenter,
+    );
+
+    // 1. All 15 existing Detective tabs preserved and default area is Detective.
+    assert_eq!(ScreenTab::all().len(), 15);
+    assert_eq!(app.active_area_for_test(), AppArea::Detective);
+    assert_eq!(app.active_tab_for_test(), ScreenTab::CommandCenter);
+
+    // 2. All 145 definitions and 15 categories preserved with zero auto-selection!
+    let opt = app.optimizer_ui_for_test();
+    assert_eq!(opt.catalog.len(), 145);
+    assert!(opt.selections.is_empty());
+    assert!(!opt.is_scanning());
+    assert!(!opt.is_probing_recovery());
+
+    // 3. Every AppArea, OptimizerSubView, Category, Class, and Status has bilingual EN & AR labels.
+    for area in AppArea::ALL {
+        assert!(!area.label_logical(Language::English).is_empty());
+        assert!(!area.label_logical(Language::Arabic).is_empty());
+        assert!(!area.tooltip_logical(Language::English).is_empty());
+        assert!(!area.tooltip_logical(Language::Arabic).is_empty());
+    }
+    for sv in OptimizerSubView::ALL {
+        assert!(!sv.label_logical(Language::English).is_empty());
+        assert!(!sv.label_logical(Language::Arabic).is_empty());
+    }
+    assert_eq!(ALL_CATEGORIES.len(), 15);
+    for cat in ALL_CATEGORIES {
+        assert!(!category_label_logical(cat, Language::English).is_empty());
+        assert!(!category_label_logical(cat, Language::Arabic).is_empty());
+        assert!(opt.catalog.values().any(|d| d.category == cat));
+    }
+    for cls in [
+        Class::Eligible,
+        Class::Conditional,
+        Class::Informational,
+        Class::Protected,
+    ] {
+        assert!(!class_label_logical(cls, Language::English).is_empty());
+        assert!(!class_label_logical(cls, Language::Arabic).is_empty());
+    }
+    for st in [
+        Status::Known,
+        Status::Unavailable,
+        Status::Unsupported,
+        Status::PolicyControlled,
+        Status::AccessDenied,
+        Status::Unknown,
+    ] {
+        assert!(!status_label_logical(st, Language::English).is_empty());
+        assert!(!status_label_logical(st, Language::Arabic).is_empty());
+    }
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn phase4a_search_filters_selection_persistence_protected_blocking_and_simulation_recovery() {
+    let (dir, store) = temp_store("logic");
+    let mut app = PcDetectiveApp::new_headless_for_test(
+        store,
+        AppSettings::default(),
+        vec![],
+        vec![],
+        None,
+        ScreenTab::CommandCenter,
+    );
+
+    let opt = app.optimizer_ui_mut_for_test();
+    opt.apply_scan_result(sample_scan(), "2026-11-26T12:50:00Z".into());
+    opt.host_recovery_status = Some(sample_host_recovery());
+
+    // 1. HardwareProfile & DetectiveReport computed directly from pcdx_optimizer.
+    let hw = opt.hardware.as_ref().unwrap();
+    assert!(hw.windows_supported);
+    assert_eq!(hw.os_build, Some(26300));
+    assert_eq!(hw.gaming_active, Some(false));
+    assert_eq!(hw.has_bluetooth, Some(false));
+    assert!(hw
+        .active_power_plan
+        .as_deref()
+        .is_some_and(|p| p.contains("Custom Gaming Plan")));
+
+    let det = opt.detective.as_ref().unwrap();
+    assert!(det.zero_writes_performed);
+    assert_eq!(det.total_definitions, 145);
+
+    // 2. Arabic & English search via pcdx_optimizer::cards.
+    let scan = opt.scan.as_ref().unwrap();
+    let ar_hits = pcdx_optimizer::cards(
+        &opt.catalog,
+        scan,
+        &opt.selections,
+        &pcdx_optimizer::Filter {
+            query: "الطباعة",
+            ..Default::default()
+        },
+    );
+    assert!(ar_hits.iter().any(|c| c.definition.id == "svc.spooler"));
+
+    let en_hits = pcdx_optimizer::cards(
+        &opt.catalog,
+        scan,
+        &opt.selections,
+        &pcdx_optimizer::Filter {
+            category: Some(Category::Visual),
+            class: Some(Class::Eligible),
+            query: "animation",
+            ..Default::default()
+        },
+    );
+    assert_eq!(en_hits.len(), 1);
+    assert_eq!(en_hits[0].definition.id, "visual.animation");
+
+    // 3. Protected target fails closed in Dry Run & simulation.
+    opt.selections.insert("svc.windefend".into(), false);
+    let p_prot = opt.current_preview();
+    assert_eq!(p_prot.readiness, ExecutionReadiness::Blocked);
+    assert!(!p_prot.authorized_for_execution);
+    assert!(opt.run_isolated_simulation().is_err());
+
+    // 4. Conditional target previews honestly without enabling real or simulated execution.
+    opt.selections.clear();
+    opt.selections.insert("svc.spooler".into(), false);
+    let p_cond = opt.current_preview();
+    assert_eq!(p_cond.readiness, ExecutionReadiness::Blocked);
+    assert!(!p_cond.all_items_eligible);
+    assert!(!p_cond.authorized_for_execution);
+    assert!(opt.run_isolated_simulation().is_err());
+
+    // 5. Eligible visual.animation -> DryRunValidOnly (never AuthorizedExecutable from Dry Run),
+    //    selection persists across area switching, and isolated simulation + rollback work cleanly!
+    opt.selections.clear();
+    opt.selections.insert("visual.animation".into(), true);
+    let p_elig = opt.current_preview();
+    assert!(p_elig.dry_run_valid);
+    assert!(p_elig.all_items_eligible);
+    assert!(!p_elig.recovery_checkpoint_verified);
+    assert!(!p_elig.authorized_for_execution);
+    assert_eq!(p_elig.readiness, ExecutionReadiness::DryRunValidOnly);
+
+    // Switching areas releases transient details cache while preserving user selections.
+    opt.expanded_details.insert("visual.animation".into());
+    opt.release_transient_caches();
+    assert!(opt.expanded_details.is_empty());
+    assert_eq!(opt.selections.get("visual.animation"), Some(&true));
+
+    // Run isolated simulation -> Undo Last -> re-run -> Selective Restore -> re-run -> Restore All!
+    let tx1 = opt.run_isolated_simulation().unwrap();
+    assert_eq!(tx1, 1);
+    let sb = opt.sim_sandbox.as_mut().unwrap();
+    assert!(sb.verify_authenticated_reopen());
+    assert_eq!(sb.history[0].state, TransactionState::Committed);
+    assert_eq!(sb.undo_last().unwrap(), 1);
+    assert_eq!(sb.history[0].state, TransactionState::RolledBack);
+
+    let tx2 = opt.run_isolated_simulation().unwrap();
+    assert_eq!(tx2, 2);
+    let sb = opt.sim_sandbox.as_mut().unwrap();
+    sb.selected_restore_resources
+        .entry(tx2)
+        .or_default()
+        .insert("visual.animation".into());
+    sb.restore_selected(tx2).unwrap();
+    assert_eq!(sb.history[1].state, TransactionState::RolledBack);
+
+    let tx3 = opt.run_isolated_simulation().unwrap();
+    assert_eq!(tx3, 3);
+    let sb = opt.sim_sandbox.as_mut().unwrap();
+    assert_eq!(sb.restore_all_emergency().unwrap(), 1);
+    assert_eq!(sb.history[2].state, TransactionState::RolledBack);
+
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn phase4a_headless_render_matrix_1280x800_and_2560x1440_en_and_ar() {
+    use pc_detective_x::ui::{
+        configure_workstation_theme_and_fonts,
+        screens_optimizer::{
+            render_optimizer_screen, render_optimizer_sidebar, render_recovery_screen,
+            render_recovery_sidebar, OptimizerUiState,
+        },
+    };
+
+    let ctx = Context::default();
+    configure_workstation_theme_and_fonts(&ctx);
+
+    let mut state = OptimizerUiState::new();
+    state.disable_auto_scan_for_test = true;
+    state.apply_scan_result(sample_scan(), "2026-11-26T12:50:00Z".into());
+    state.host_recovery_status = Some(sample_host_recovery());
+    state.selections.insert("visual.animation".into(), true);
+    let _ = state.run_isolated_simulation().unwrap();
+
+    for (w, h) in [(1280.0f32, 800.0f32), (2560.0f32, 1440.0f32)] {
+        for lang in [Language::English, Language::Arabic] {
+            for view in OptimizerSubView::ALL {
+                state.sub_view = view;
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    let side = if lang == Language::Arabic {
+                        egui::SidePanel::right("opt_side_test").default_width(240.0)
+                    } else {
+                        egui::SidePanel::left("opt_side_test").default_width(240.0)
+                    };
+                    side.show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_optimizer_sidebar(ui, &mut state, lang, false, 210.0);
+                        });
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_optimizer_screen(ui, &mut state, lang);
+                        });
+                    });
+                });
+                assert!(
+                    !out.shapes.is_empty(),
+                    "expected painted shapes for {view:?} {lang:?} {w}x{h}"
+                );
+            }
+
+            // Recovery area render check
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let side = if lang == Language::Arabic {
+                    egui::SidePanel::right("rec_side_test").default_width(240.0)
+                } else {
+                    egui::SidePanel::left("rec_side_test").default_width(240.0)
+                };
+                side.show(ctx, |ui| {
+                    render_recovery_sidebar(ui, &mut state, lang, false, 210.0);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_recovery_screen(ui, &mut state, lang);
+                    });
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "expected painted shapes for Recovery {lang:?} {w}x{h}"
+            );
+        }
+    }
+}

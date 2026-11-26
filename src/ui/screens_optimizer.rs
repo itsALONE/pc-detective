@@ -1,0 +1,2863 @@
+//! PC DETECTIVE X V7.0 (Phase 4A) — Bilingual Optimizer, Tweak Detective, Dry Run & Recovery GUI.
+//!
+//! Safety & architecture invariants:
+//! - Reuses `pcdx_optimizer` and `pcdx_recovery` directly (zero duplicated business logic).
+//! - Real Windows modifications, UAC elevations, restore point creation, and privileged worker
+//!   execution remain STRICTLY DISABLED on the host until disposable Windows 10/11 VM acceptance
+//!   (`VM-01..VM-14`) is completed.
+//! - Zero permanent background threads and zero continuous polling when Optimizer/Recovery is closed;
+//!   read-only scans run on demand in a single-shot worker thread that exits immediately on completion.
+//! - Supports Arabic RTL and English LTR across 1280x800 and 2560x1440 viewports.
+
+use crate::settings::Language;
+use crate::ui::i18n::tr_logical;
+use crate::ui::rtl;
+use crate::ui::theme::{
+    card_frame, responsive_cols, subcard_frame, ButtonVariant, Palette, SeverityTone,
+};
+use crossbeam_channel::Receiver;
+use egui::{Color32, RichText, TextEdit, Ui};
+use pcdx_optimizer::{
+    cards,
+    catalog::{catalog, Catalog, Category, Class, Definition, Scope},
+    detective::{investigate, DetectiveReport, FindingKind},
+    hardware::{detect, HardwareProfile},
+    preview,
+    scan::{inspect, Observation, Scan, Status},
+    ExecutionReadiness, Filter, Preview, Selection,
+};
+use pcdx_recovery::{
+    crypto::SecretKey32,
+    engine::{AdapterRead, RecoveryEngine, ResourceAdapter},
+    restore_point::{
+        RestorePointBackend, RestorePointVerification, SystemProtectionInfo,
+        SystemRestoreAvailability, WindowsRestorePointBackend,
+    },
+    ResourceId, TransactionState, Value,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static SIM_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OptimizerSubView {
+    #[default]
+    Tweaks,
+    Hardware,
+    Detective,
+    Review,
+}
+
+impl OptimizerSubView {
+    pub const ALL: [OptimizerSubView; 4] = [
+        OptimizerSubView::Tweaks,
+        OptimizerSubView::Hardware,
+        OptimizerSubView::Detective,
+        OptimizerSubView::Review,
+    ];
+
+    pub const fn label_logical(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::Tweaks, Language::English) => "Tweaks (145)",
+            (Self::Tweaks, Language::Arabic) => "التحسينات (145)",
+            (Self::Hardware, Language::English) => "Smart Hardware",
+            (Self::Hardware, Language::Arabic) => "كشف العتاد الذكي",
+            (Self::Detective, Language::English) => "Tweak Detective",
+            (Self::Detective, Language::Arabic) => "محقق التعديلات",
+            (Self::Review, Language::English) => "Dry Run & Review",
+            (Self::Review, Language::Arabic) => "المعاينة الجافة والمراجعة",
+        }
+    }
+
+    pub fn from_arg(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tweaks" | "catalog" | "all" => Some(Self::Tweaks),
+            "hardware" | "hw" => Some(Self::Hardware),
+            "detective" | "tweak-detective" => Some(Self::Detective),
+            "review" | "dryrun" | "dry-run" | "preview" => Some(Self::Review),
+            _ => None,
+        }
+    }
+}
+
+pub const ALL_CATEGORIES: [Category; 15] = [
+    Category::Visual,
+    Category::Gaming,
+    Category::Power,
+    Category::Services,
+    Category::Tasks,
+    Category::Network,
+    Category::CPU,
+    Category::GPU,
+    Category::Memory,
+    Category::Storage,
+    Category::Startup,
+    Category::Background,
+    Category::Privacy,
+    Category::Updates,
+    Category::Features,
+];
+
+pub fn category_label_logical(cat: Category, lang: Language) -> &'static str {
+    match (cat, lang) {
+        (Category::Services, Language::English) => "Services",
+        (Category::Services, Language::Arabic) => "الخدمات",
+        (Category::Tasks, Language::English) => "Scheduled Tasks",
+        (Category::Tasks, Language::Arabic) => "المهام المجدولة",
+        (Category::Network, Language::English) => "Network",
+        (Category::Network, Language::Arabic) => "الشبكة",
+        (Category::Power, Language::English) => "Power",
+        (Category::Power, Language::Arabic) => "الطاقة",
+        (Category::CPU, Language::English) => "CPU",
+        (Category::CPU, Language::Arabic) => "المعالج",
+        (Category::Storage, Language::English) => "Storage",
+        (Category::Storage, Language::Arabic) => "التخزين",
+        (Category::Gaming, Language::English) => "Gaming",
+        (Category::Gaming, Language::Arabic) => "الألعاب",
+        (Category::Privacy, Language::English) => "Privacy",
+        (Category::Privacy, Language::Arabic) => "الخصوصية",
+        (Category::Updates, Language::English) => "Updates",
+        (Category::Updates, Language::Arabic) => "التحديثات",
+        (Category::Startup, Language::English) => "Startup",
+        (Category::Startup, Language::Arabic) => "بدء التشغيل",
+        (Category::Background, Language::English) => "Background",
+        (Category::Background, Language::Arabic) => "الخلفية",
+        (Category::GPU, Language::English) => "GPU",
+        (Category::GPU, Language::Arabic) => "الرسوميات",
+        (Category::Memory, Language::English) => "Memory",
+        (Category::Memory, Language::Arabic) => "الذاكرة",
+        (Category::Features, Language::English) => "Windows Features",
+        (Category::Features, Language::Arabic) => "ميزات ويندوز",
+        (Category::Visual, Language::English) => "Visual",
+        (Category::Visual, Language::Arabic) => "المؤثرات البصرية",
+    }
+}
+
+pub fn class_label_logical(class: Class, lang: Language) -> &'static str {
+    match (class, lang) {
+        (Class::Eligible, Language::English) => "Eligible (Simulation)",
+        (Class::Eligible, Language::Arabic) => "مؤهل (محاكاة)",
+        (Class::Conditional, Language::English) => "Conditional (Preview Only)",
+        (Class::Conditional, Language::Arabic) => "مشروط (معاينة فقط)",
+        (Class::Informational, Language::English) => "Informational (Read-Only)",
+        (Class::Informational, Language::Arabic) => "معلوماتي (قراءة فقط)",
+        (Class::Protected, Language::English) => "Protected (Locked)",
+        (Class::Protected, Language::Arabic) => "محمي (مقفل)",
+    }
+}
+
+pub fn class_tone(class: Class) -> SeverityTone {
+    match class {
+        Class::Eligible => SeverityTone::Ok,
+        Class::Conditional => SeverityTone::Warn,
+        Class::Informational => SeverityTone::Info,
+        Class::Protected => SeverityTone::Critical,
+    }
+}
+
+pub fn status_label_logical(status: Status, lang: Language) -> &'static str {
+    match (status, lang) {
+        (Status::Known, Language::English) => "Known",
+        (Status::Known, Language::Arabic) => "مرصود",
+        (Status::Unavailable, Language::English) => "Unavailable",
+        (Status::Unavailable, Language::Arabic) => "غير متاح",
+        (Status::Unsupported, Language::English) => "Unsupported",
+        (Status::Unsupported, Language::Arabic) => "غير مدعوم",
+        (Status::PolicyControlled, Language::English) => "Policy Controlled",
+        (Status::PolicyControlled, Language::Arabic) => "خاضع لسياسة",
+        (Status::AccessDenied, Language::English) => "Access Denied",
+        (Status::AccessDenied, Language::Arabic) => "الوصول مرفوض",
+        (Status::Unknown, Language::English) => "Unknown",
+        (Status::Unknown, Language::Arabic) => "غير معروف",
+    }
+}
+
+pub fn status_tone(status: Status) -> SeverityTone {
+    match status {
+        Status::Known => SeverityTone::Ok,
+        Status::Unavailable => SeverityTone::Neutral,
+        Status::Unsupported => SeverityTone::Warn,
+        Status::PolicyControlled => SeverityTone::Warn,
+        Status::AccessDenied => SeverityTone::Critical,
+        Status::Unknown => SeverityTone::Neutral,
+    }
+}
+
+fn readiness_label_and_tone(r: ExecutionReadiness, lang: Language) -> (&'static str, SeverityTone) {
+    match (r, lang) {
+        (ExecutionReadiness::Blocked, Language::English) => (
+            "Blocked — Resolve issues before simulation or execution",
+            SeverityTone::Critical,
+        ),
+        (ExecutionReadiness::Blocked, Language::Arabic) => (
+            "محجوب — عالج العوائق قبل أي محاكاة أو تنفيذ",
+            SeverityTone::Critical,
+        ),
+        (ExecutionReadiness::DryRunValidOnly, Language::English) => (
+            "Dry Run Valid Only — No recovery checkpoint or real execution authorization",
+            SeverityTone::Info,
+        ),
+        (ExecutionReadiness::DryRunValidOnly, Language::Arabic) => (
+            "معاينة جافة صالحة فقط — لا توجد نقطة استعادة موثّقة أو تفويض تنفيذ فعلي",
+            SeverityTone::Info,
+        ),
+        (ExecutionReadiness::CheckpointVerifiedAwaitingAuthorization, Language::English) => (
+            "Checkpoint Verified — Awaiting explicit authorization",
+            SeverityTone::Warn,
+        ),
+        (ExecutionReadiness::CheckpointVerifiedAwaitingAuthorization, Language::Arabic) => (
+            "تم التحقق من نقطة الاستعادة — بانتظار التفويض الصريح",
+            SeverityTone::Warn,
+        ),
+        (ExecutionReadiness::AuthorizedExecutable, Language::English) => (
+            "Authorized Executable (VM / Production Gate Only)",
+            SeverityTone::Ok,
+        ),
+        (ExecutionReadiness::AuthorizedExecutable, Language::Arabic) => {
+            ("مخوّل للتنفيذ (بوابة الجهاز الافتراضي فقط)", SeverityTone::Ok)
+        }
+    }
+}
+
+fn finding_kind_label(kind: FindingKind, lang: Language) -> (&'static str, SeverityTone) {
+    match (kind, lang) {
+        (FindingKind::CustomPowerPlanActive, Language::English) => {
+            ("Custom Power Plan", SeverityTone::Info)
+        }
+        (FindingKind::CustomPowerPlanActive, Language::Arabic) => {
+            ("خطة طاقة مخصصة", SeverityTone::Info)
+        }
+        (FindingKind::PolicyControlled, Language::English) => {
+            ("Policy Controlled", SeverityTone::Warn)
+        }
+        (FindingKind::PolicyControlled, Language::Arabic) => {
+            ("خاضع لسياسة الجهاز", SeverityTone::Warn)
+        }
+        (FindingKind::AccessDenied, Language::English) => ("Access Denied", SeverityTone::Critical),
+        (FindingKind::AccessDenied, Language::Arabic) => ("وصول مرفوض", SeverityTone::Critical),
+        (FindingKind::UnsupportedEnvironment, Language::English) => {
+            ("Unsupported Environment", SeverityTone::Warn)
+        }
+        (FindingKind::UnsupportedEnvironment, Language::Arabic) => {
+            ("بيئة غير مدعومة", SeverityTone::Warn)
+        }
+        (FindingKind::MissingHardwareCapability, Language::English) => {
+            ("Missing Capability", SeverityTone::Neutral)
+        }
+        (FindingKind::MissingHardwareCapability, Language::Arabic) => {
+            ("قدرة عتاد غائبة", SeverityTone::Neutral)
+        }
+        (FindingKind::MultiInstanceTarget, Language::English) => {
+            ("Multi-Instance", SeverityTone::Info)
+        }
+        (FindingKind::MultiInstanceTarget, Language::Arabic) => ("متعدد النسخ", SeverityTone::Info),
+        (FindingKind::ProtectedTargetObserved, Language::English) => {
+            ("Protected Target", SeverityTone::Neutral)
+        }
+        (FindingKind::ProtectedTargetObserved, Language::Arabic) => {
+            ("هدف محمي", SeverityTone::Neutral)
+        }
+    }
+}
+
+/// Read-only snapshot of real Windows recovery readiness (never writes to Windows).
+#[derive(Debug, Clone)]
+pub struct HostRecoveryReadOnlyStatus {
+    pub checked_at_utc: String,
+    pub protection: Result<SystemProtectionInfo, String>,
+    pub programdata_dir_exists: bool,
+    pub key_file_exists: bool,
+    pub journal_file_exists: bool,
+    pub seal_file_exists: bool,
+}
+
+impl HostRecoveryReadOnlyStatus {
+    pub fn probe_read_only() -> Self {
+        let backend = WindowsRestorePointBackend::read_only();
+        let protection = backend.probe_protection().map_err(|e| e.to_string());
+        let dir = PathBuf::from(r"C:\ProgramData\PCDetectiveX\Recovery");
+        Self {
+            checked_at_utc: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            protection,
+            programdata_dir_exists: dir.exists(),
+            key_file_exists: dir.join("recovery-key.v1.dpapi").exists(),
+            journal_file_exists: dir.join("recovery-journal.v2").exists(),
+            seal_file_exists: dir.join("recovery-head.v2.seal").exists(),
+        }
+    }
+}
+
+/// Strictly isolated in-memory + temp-dir simulated recovery store used ONLY for GUI simulation
+/// previews. Never touches Windows settings, registry, services, or `%ProgramData%`.
+#[derive(Default)]
+struct InMemorySimAdapter {
+    values: BTreeMap<ResourceId, Option<Value>>,
+}
+
+impl ResourceAdapter for InMemorySimAdapter {
+    fn read(&self, id: &ResourceId) -> AdapterRead {
+        AdapterRead::Observed {
+            value: self.values.get(id).cloned().flatten(),
+            policy_controlled: false,
+        }
+    }
+
+    fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+        self.values.insert(id.clone(), desired.clone());
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SimulatedTxSummary {
+    pub tx_id: u64,
+    pub state: TransactionState,
+    pub created_at_utc: String,
+    pub plan_digest: String,
+    pub restore_point_marker: String,
+    pub changes: Vec<(String, Option<bool>, bool)>, // (resource_id, original, desired)
+}
+
+pub struct SimulatedRecoverySandbox {
+    temp_dir: PathBuf,
+    master_key: SecretKey32,
+    engine: RecoveryEngine,
+    adapter: InMemorySimAdapter,
+    next_rp_seq: u32,
+    pub history: Vec<SimulatedTxSummary>,
+    pub selected_restore_resources: BTreeMap<u64, BTreeSet<String>>,
+    pub last_message: Option<(SeverityTone, String, String)>,
+}
+
+impl Drop for SimulatedRecoverySandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+impl SimulatedRecoverySandbox {
+    fn create_isolated() -> Result<Self, String> {
+        let serial = SIM_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("pcdx-v7-gui-sim-{}-{serial}", std::process::id()));
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let key = SecretKey32::generate().map_err(|e| e.to_string())?;
+        let engine = RecoveryEngine::create(&dir, &key).map_err(|e| e.to_string())?;
+        Ok(Self {
+            temp_dir: dir,
+            master_key: key,
+            engine,
+            adapter: InMemorySimAdapter::default(),
+            next_rp_seq: 100,
+            history: Vec::new(),
+            selected_restore_resources: BTreeMap::new(),
+            last_message: None,
+        })
+    }
+
+    fn sync_states(&mut self) {
+        for tx in &mut self.history {
+            if let Ok(st) = self.engine.state(tx.tx_id) {
+                tx.state = st;
+            }
+        }
+    }
+
+    pub fn apply_simulated_preview(
+        &mut self,
+        catalog: &Catalog,
+        preview_plan: &Preview,
+    ) -> Result<u64, String> {
+        let changes = preview_plan.to_recovery_changes(catalog)?;
+        let mut summary_rows = Vec::with_capacity(changes.len());
+        for item in &preview_plan.items {
+            let orig = item.observed.toggle();
+            let desired_bool = match item.desired {
+                Value::Bool(b) => b,
+                _ => false,
+            };
+            // Seed simulated adapter if not already tracked.
+            self.adapter
+                .values
+                .entry(item.resource.clone())
+                .or_insert_with(|| orig.map(Value::Bool));
+            summary_rows.push((item.resource.as_str().to_string(), orig, desired_bool));
+        }
+        let prev_seq = self.next_rp_seq;
+        self.next_rp_seq += 1;
+        let seq = self.next_rp_seq;
+        let now_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let marker = format!("PCDX-V7-SIM{seq}");
+        let rp = RestorePointVerification {
+            verified: true,
+            sequence_number: seq,
+            previous_max_sequence: prev_seq,
+            unique_marker: marker.clone(),
+            description: format!("SIMULATED ONLY [{marker}]"),
+            created_at_utc: now_utc.clone(),
+        };
+        let tx_id = self
+            .engine
+            .apply_transaction(
+                preview_plan.plan_digest.clone(),
+                "S-1-5-21-0-0-0-1000".into(),
+                None,
+                rp,
+                changes,
+                &mut self.adapter,
+            )
+            .map_err(|e| e.to_string())?;
+        let state = self
+            .engine
+            .state(tx_id)
+            .unwrap_or(TransactionState::Committed);
+        self.history.push(SimulatedTxSummary {
+            tx_id,
+            state,
+            created_at_utc: now_utc,
+            plan_digest: preview_plan.plan_digest.clone(),
+            restore_point_marker: marker,
+            changes: summary_rows,
+        });
+        self.last_message = Some((
+            SeverityTone::Info,
+            format!("Simulated transaction #{tx_id} recorded in isolated temp sandbox (zero Windows writes)."),
+            format!("تم تسجيل المعاملة المحاكاة #{tx_id} في صندوق محاكاة معزول (صفر تعديلات على ويندوز)."),
+        ));
+        Ok(tx_id)
+    }
+
+    pub fn undo_last(&mut self) -> Result<u64, String> {
+        let tx_id = self
+            .engine
+            .undo_last_optimization(&mut self.adapter)
+            .map_err(|e| e.to_string())?;
+        self.sync_states();
+        self.last_message = Some((
+            SeverityTone::Ok,
+            format!("Simulated Undo Last completed for transaction #{tx_id} (no restore point required)."),
+            format!("اكتمل التراجع المحاكى عن آخر تحسين للمعاملة #{tx_id} (دون الحاجة لنقطة استعادة)."),
+        ));
+        Ok(tx_id)
+    }
+
+    pub fn restore_selected(&mut self, tx_id: u64) -> Result<(), String> {
+        let names = self
+            .selected_restore_resources
+            .get(&tx_id)
+            .cloned()
+            .unwrap_or_default();
+        let rids: Vec<ResourceId> = names
+            .iter()
+            .map(|n| ResourceId::new(n).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.engine
+            .rollback_transaction(tx_id, &rids, &mut self.adapter)
+            .map_err(|e| e.to_string())?;
+        self.sync_states();
+        self.selected_restore_resources.remove(&tx_id);
+        self.last_message = Some((
+            SeverityTone::Ok,
+            format!("Simulated selective restore completed for transaction #{tx_id}."),
+            format!("اكتملت الاستعادة الانتقائية المحاكاة للمعاملة #{tx_id}."),
+        ));
+        Ok(())
+    }
+
+    pub fn restore_all_emergency(&mut self) -> Result<usize, String> {
+        let outcomes = self
+            .engine
+            .emergency_recover_all(&mut self.adapter)
+            .map_err(|e| e.to_string())?;
+        self.sync_states();
+        self.selected_restore_resources.clear();
+        let count = outcomes.len();
+        self.last_message = Some((
+            SeverityTone::Ok,
+            format!("Simulated Emergency Restore All processed {count} transaction(s) without requiring a restore point."),
+            format!("أكمل الاسترداد الطارئ المحاكى معالجة {count} معاملة دون الحاجة لنقطة استعادة."),
+        ));
+        Ok(count)
+    }
+
+    pub fn verify_authenticated_reopen(&self) -> bool {
+        // Confirm our master key is non-trivial & temp dir still has valid seal/journal files.
+        !self.master_key.fingerprint_sha256_hex().is_empty()
+            && self.temp_dir.join("recovery-journal.v2").exists()
+            && self.temp_dir.join("recovery-head.v2.seal").exists()
+    }
+}
+
+/// Complete state for the Optimizer & Recovery GUI areas inside `PcDetectiveApp`.
+pub struct OptimizerUiState {
+    pub catalog: Catalog,
+    pub sub_view: OptimizerSubView,
+    pub category_filter: Option<Category>,
+    pub class_filter: Option<Class>,
+    pub status_filter: Option<Status>,
+    pub detective_kind_filter: Option<FindingKind>,
+    pub search_query: String,
+    pub selections: Selection,
+    pub expanded_details: BTreeSet<String>,
+
+    pub scan: Option<Scan>,
+    pub scan_timestamp_utc: Option<String>,
+    pub scan_error: Option<String>,
+    pub hardware: Option<HardwareProfile>,
+    pub detective: Option<DetectiveReport>,
+    pending_scan_rx: Option<Receiver<Result<(Scan, String), String>>>,
+    pub scan_requested_once: bool,
+
+    pub host_recovery_status: Option<HostRecoveryReadOnlyStatus>,
+    pending_recovery_rx: Option<Receiver<HostRecoveryReadOnlyStatus>>,
+    pub recovery_probe_requested_once: bool,
+
+    pub sim_sandbox: Option<SimulatedRecoverySandbox>,
+    pub sim_error: Option<String>,
+    /// Prevents auto-spawning host PowerShell scans inside deterministic headless unit tests.
+    pub disable_auto_scan_for_test: bool,
+}
+
+impl Default for OptimizerUiState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OptimizerUiState {
+    pub fn new() -> Self {
+        let cat = catalog().expect("compiled optimizer catalog must be valid");
+        Self {
+            catalog: cat,
+            sub_view: OptimizerSubView::Tweaks,
+            category_filter: None,
+            class_filter: None,
+            status_filter: None,
+            detective_kind_filter: None,
+            search_query: String::new(),
+            selections: Selection::new(),
+            expanded_details: BTreeSet::new(),
+            scan: None,
+            scan_timestamp_utc: None,
+            scan_error: None,
+            hardware: None,
+            detective: None,
+            pending_scan_rx: None,
+            scan_requested_once: false,
+            host_recovery_status: None,
+            pending_recovery_rx: None,
+            recovery_probe_requested_once: false,
+            sim_sandbox: None,
+            sim_error: None,
+            disable_auto_scan_for_test: false,
+        }
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.pending_scan_rx.is_some()
+    }
+
+    pub fn is_probing_recovery(&self) -> bool {
+        self.pending_recovery_rx.is_some()
+    }
+
+    /// Trigger a single-shot asynchronous read-only Windows scan (exits immediately when done).
+    pub fn trigger_async_readonly_scan(&mut self) {
+        if self.pending_scan_rx.is_some() {
+            return;
+        }
+        self.scan_requested_once = true;
+        self.scan_error = None;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("pcdx_opt_scan".to_owned())
+            .spawn(move || {
+                let res = inspect().map(|s| {
+                    let ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    (s, ts)
+                });
+                let _ = tx.send(res);
+            });
+        match spawned {
+            Ok(_) => self.pending_scan_rx = Some(rx),
+            Err(e) => self.scan_error = Some(format!("Failed to start read-only scan thread: {e}")),
+        }
+    }
+
+    /// Trigger a single-shot read-only host recovery status probe (never creates restore points).
+    pub fn trigger_async_recovery_probe(&mut self) {
+        if self.pending_recovery_rx.is_some() {
+            return;
+        }
+        self.recovery_probe_requested_once = true;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("pcdx_rec_probe".to_owned())
+            .spawn(move || {
+                let status = HostRecoveryReadOnlyStatus::probe_read_only();
+                let _ = tx.send(status);
+            });
+        if spawned.is_ok() {
+            self.pending_recovery_rx = Some(rx);
+        }
+    }
+
+    /// Poll completed single-shot scans (returns `true` while an on-demand scan is still in flight).
+    pub fn poll_async_jobs(&mut self) -> bool {
+        if let Some(rx) = &self.pending_scan_rx {
+            match rx.try_recv() {
+                Ok(Ok((scan, ts))) => {
+                    self.apply_scan_result(scan, ts);
+                    self.pending_scan_rx = None;
+                }
+                Ok(Err(err)) => {
+                    self.scan_error = Some(err);
+                    self.pending_scan_rx = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.pending_scan_rx = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.pending_recovery_rx {
+            match rx.try_recv() {
+                Ok(status) => {
+                    self.host_recovery_status = Some(status);
+                    self.pending_recovery_rx = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.pending_recovery_rx = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        self.pending_scan_rx.is_some() || self.pending_recovery_rx.is_some()
+    }
+
+    /// Apply a completed or test-injected read-only `Scan` without touching Windows.
+    pub fn apply_scan_result(&mut self, scan: Scan, timestamp_utc: String) {
+        self.hardware = Some(detect(&scan));
+        self.detective = Some(investigate(&self.catalog, &scan));
+        self.scan = Some(scan);
+        self.scan_timestamp_utc = Some(timestamp_utc);
+        self.scan_error = None;
+    }
+
+    /// Release temporary UI expansion caches when navigating away to Detective.
+    /// Preserves user selections and the last scan snapshot while stopping any unnecessary work.
+    pub fn release_transient_caches(&mut self) {
+        self.expanded_details.clear();
+        self.sim_error = None;
+    }
+
+    pub fn current_preview(&self) -> Preview {
+        let empty = Scan::new();
+        let scan_ref = self.scan.as_ref().unwrap_or(&empty);
+        preview(&self.catalog, scan_ref, &self.selections)
+    }
+
+    pub fn run_isolated_simulation(&mut self) -> Result<u64, String> {
+        let plan = self.current_preview();
+        if !plan.dry_run_valid || !plan.all_items_eligible {
+            let msg = "Simulation requires a valid Dry Run plan with eligible, adapter-backed items only.".to_string();
+            self.sim_error = Some(msg.clone());
+            return Err(msg);
+        }
+        if self.sim_sandbox.is_none() {
+            self.sim_sandbox = Some(SimulatedRecoverySandbox::create_isolated()?);
+        }
+        let sandbox = self
+            .sim_sandbox
+            .as_mut()
+            .ok_or_else(|| "sandbox missing".to_string())?;
+        let res = sandbox.apply_simulated_preview(&self.catalog, &plan);
+        if let Err(ref e) = res {
+            self.sim_error = Some(e.clone());
+        } else {
+            self.sim_error = None;
+        }
+        res
+    }
+}
+
+/// Render the Optimizer sidebar (sub-views + 15 tweak categories with counts).
+pub fn render_optimizer_sidebar(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    compact: bool,
+    btn_w: f32,
+) {
+    if !compact {
+        rtl::small(
+            ui,
+            lang,
+            tr_logical(lang, "OPTIMIZER WORKSPACE", "مساحة المحسّن"),
+            Palette::ACCENT_TEAL,
+        );
+        ui.add_space(4.0);
+    }
+
+    for view in OptimizerSubView::ALL {
+        let active = state.sub_view == view;
+        let label = if compact {
+            match view {
+                OptimizerSubView::Tweaks => "TW",
+                OptimizerSubView::Hardware => "HW",
+                OptimizerSubView::Detective => "TD",
+                OptimizerSubView::Review => "DR",
+            }
+        } else {
+            view.label_logical(lang)
+        };
+        let tip = compact.then(|| view.label_logical(lang));
+        if rtl::button_styled_with_min_width(
+            ui,
+            lang,
+            ButtonVariant::Navigation,
+            label,
+            active,
+            true,
+            tip,
+            None,
+            Some(btn_w),
+        )
+        .clicked()
+        {
+            state.sub_view = view;
+        }
+    }
+
+    if !compact {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        rtl::small(
+            ui,
+            lang,
+            tr_logical(lang, "TWEAK CATEGORIES (15)", "فئات التحسينات (15)"),
+            Palette::TEXT_MUTED,
+        );
+        ui.add_space(2.0);
+
+        let all_label = if lang == Language::Arabic {
+            format!("الكل ({})", state.catalog.len())
+        } else {
+            format!("All Categories ({})", state.catalog.len())
+        };
+        if rtl::button_styled_with_min_width(
+            ui,
+            lang,
+            ButtonVariant::Navigation,
+            &all_label,
+            state.sub_view == OptimizerSubView::Tweaks && state.category_filter.is_none(),
+            true,
+            None,
+            None,
+            Some(btn_w),
+        )
+        .clicked()
+        {
+            state.sub_view = OptimizerSubView::Tweaks;
+            state.category_filter = None;
+        }
+
+        for cat in ALL_CATEGORIES {
+            let count = state.catalog.values().filter(|d| d.category == cat).count();
+            let sel_in_cat = state
+                .selections
+                .keys()
+                .filter(|id| state.catalog.get(*id).is_some_and(|d| d.category == cat))
+                .count();
+            let base = category_label_logical(cat, lang);
+            let label = if sel_in_cat > 0 {
+                format!("{base} ({count}) • {sel_in_cat}")
+            } else {
+                format!("{base} ({count})")
+            };
+            if rtl::button_styled_with_min_width(
+                ui,
+                lang,
+                ButtonVariant::Navigation,
+                &label,
+                state.sub_view == OptimizerSubView::Tweaks && state.category_filter == Some(cat),
+                true,
+                None,
+                None,
+                Some(btn_w),
+            )
+            .clicked()
+            {
+                state.sub_view = OptimizerSubView::Tweaks;
+                state.category_filter = Some(cat);
+            }
+        }
+    }
+}
+
+/// Render the Recovery sidebar.
+pub fn render_recovery_sidebar(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    compact: bool,
+    btn_w: f32,
+) {
+    if !compact {
+        rtl::small(
+            ui,
+            lang,
+            tr_logical(lang, "RECOVERY & ROLLBACK", "الاسترداد والتراجع"),
+            Palette::ACCENT_TEAL,
+        );
+        ui.add_space(4.0);
+        rtl::small(
+            ui,
+            lang,
+            tr_logical(
+                lang,
+                "Read-only host status + isolated simulation rollback sandbox.",
+                "حالة الجهاز للقراءة فقط مع صندوق محاكاة معزول للاسترداد.",
+            ),
+            Palette::TEXT_MUTED,
+        );
+        ui.add_space(8.0);
+    }
+
+    let refresh_lbl = if compact {
+        "RF"
+    } else {
+        tr_logical(lang, "Refresh Recovery Status", "تحديث حالة الاسترداد")
+    };
+    if rtl::button_styled_with_min_width(
+        ui,
+        lang,
+        ButtonVariant::Secondary,
+        refresh_lbl,
+        false,
+        !state.is_probing_recovery(),
+        None,
+        None,
+        Some(btn_w),
+    )
+    .clicked()
+    {
+        state.trigger_async_recovery_probe();
+    }
+}
+
+fn render_simulation_safety_banner(ui: &mut Ui, lang: Language) {
+    card_frame()
+        .fill(Color32::from_rgb(16, 30, 48))
+        .stroke(egui::Stroke::new(1.2, Palette::ACCENT_AMBER))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Warn,
+                        tr_logical(
+                            lang,
+                            "SIMULATION & READ-ONLY MODE",
+                            "وضع المحاكاة والقراءة فقط",
+                        ),
+                    );
+                    rtl::strong(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Real Windows modifications are DISABLED until disposable Windows 10/11 VM acceptance (VM-01..VM-14) passes.",
+                            "التعديلات الفعلية على ويندوز معطّلة تماماً حتى اجتياز اختبارات القبول داخل جهاز ويندوز افتراضي مؤقت (VM-01..VM-14).",
+                        ),
+                        Palette::TEXT_PRIMARY,
+                    );
+                });
+            });
+        });
+}
+
+/// Main entry point for the Optimizer workspace (`AppArea::Optimizer`).
+pub fn render_optimizer_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    if !state.scan_requested_once && state.scan.is_none() && !state.disable_auto_scan_for_test {
+        state.trigger_async_readonly_scan();
+    }
+
+    render_simulation_safety_banner(ui, lang);
+    ui.add_space(8.0);
+
+    // Top Optimizer Toolbar: Sub-view tabs, Selected counter, Reset, Refresh, Start Optimization Review
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                for view in OptimizerSubView::ALL {
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        view.label_logical(lang),
+                        state.sub_view == view,
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        state.sub_view = view;
+                    }
+                }
+
+                ui.separator();
+
+                let sel_count = state.selections.len();
+                let sel_badge = if lang == Language::Arabic {
+                    format!("التغييرات المحددة: {sel_count}")
+                } else {
+                    format!("Selected Changes: {sel_count}")
+                };
+                rtl::pill(
+                    ui,
+                    lang,
+                    if sel_count > 0 {
+                        SeverityTone::Info
+                    } else {
+                        SeverityTone::Neutral
+                    },
+                    &sel_badge,
+                );
+
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    tr_logical(lang, "Reset Selections", "إعادة ضبط الاختيارات"),
+                    false,
+                    sel_count > 0,
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    state.selections.clear();
+                    state.sim_error = None;
+                }
+
+                let refresh_text = if state.is_scanning() {
+                    tr_logical(lang, "Scanning (Read-Only)...", "جارٍ الفحص (للقراءة فقط)...")
+                } else {
+                    tr_logical(lang, "Refresh System State", "تحديث حالة النظام")
+                };
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    refresh_text,
+                    false,
+                    !state.is_scanning(),
+                    Some(tr_logical(
+                        lang,
+                        "Run a single-shot read-only Windows scan (zero writes)",
+                        "إجراء فحص واحد للقراءة فقط لحالة ويندوز (دون أي تعديل)",
+                    )),
+                    None,
+                )
+                .clicked()
+                {
+                    state.trigger_async_readonly_scan();
+                }
+
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(lang, "Start Optimization Review", "بدء مراجعة التحسين"),
+                    state.sub_view == OptimizerSubView::Review,
+                    true,
+                    Some(tr_logical(
+                        lang,
+                        "Open Dry Run review and simulated execution preview (no real Windows writes)",
+                        "فتح شاشة المعاينة الجافة والمحاكاة المعزولة (دون تعديل فعلي على ويندوز)",
+                    )),
+                    None,
+                )
+                .clicked()
+                {
+                    state.sub_view = OptimizerSubView::Review;
+                }
+            });
+
+            if let Some(ref ts) = state.scan_timestamp_utc {
+                ui.add_space(4.0);
+                let msg = if lang == Language::Arabic {
+                    format!("آخر فحص للقراءة فقط (UTC): {ts} • صفر تعديلات على ويندوز")
+                } else {
+                    format!("Last read-only scan (UTC): {ts} • Zero Windows writes performed")
+                };
+                rtl::small(ui, lang, &msg, Palette::TEXT_MUTED);
+            } else if state.is_scanning() {
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Collecting read-only system state asynchronously without freezing UI...",
+                        "جارٍ جمع حالة النظام للقراءة فقط في الخلفية دون تجميد الواجهة...",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+            }
+            if let Some(ref err) = state.scan_error {
+                ui.add_space(4.0);
+                rtl::small(ui, lang, err, Palette::ACCENT_ROSE);
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    match state.sub_view {
+        OptimizerSubView::Tweaks => render_tweaks_subview(ui, state, lang),
+        OptimizerSubView::Hardware => render_hardware_subview(ui, state, lang),
+        OptimizerSubView::Detective => render_detective_subview(ui, state, lang),
+        OptimizerSubView::Review => render_review_subview(ui, state, lang),
+    }
+}
+
+fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    // Filter & Search Bar
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::strong(
+                    ui,
+                    lang,
+                    tr_logical(lang, "Search (EN / AR):", "بحث (عربي / إنجليزي):"),
+                    Palette::TEXT_PRIMARY,
+                );
+                let hint = rtl::visual_str(
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Type name, ID, service, or Arabic term...",
+                        "ابحث بالاسم أو المعرّف أو الخدمة...",
+                    ),
+                );
+                ui.add_sized(
+                    [260.0, 28.0],
+                    TextEdit::singleline(&mut state.search_query).hint_text(hint),
+                );
+                if !state.search_query.is_empty()
+                    && rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, "Clear", "مسح"),
+                        false,
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                {
+                    state.search_query.clear();
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Class / Compatibility filter row
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(lang, "Compatibility:", "التوافقية:"),
+                    Palette::TEXT_MUTED,
+                );
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Tab,
+                    tr_logical(lang, "All", "الكل"),
+                    state.class_filter.is_none(),
+                    true,
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    state.class_filter = None;
+                }
+                for cls in [
+                    Class::Eligible,
+                    Class::Conditional,
+                    Class::Informational,
+                    Class::Protected,
+                ] {
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        class_label_logical(cls, lang),
+                        state.class_filter == Some(cls),
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        state.class_filter = Some(cls);
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+
+            // Status filter row
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(lang, "Observed State:", "الحالة المرصودة:"),
+                    Palette::TEXT_MUTED,
+                );
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Tab,
+                    tr_logical(lang, "All", "الكل"),
+                    state.status_filter.is_none(),
+                    true,
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    state.status_filter = None;
+                }
+                for st in [
+                    Status::Known,
+                    Status::Unavailable,
+                    Status::PolicyControlled,
+                    Status::Unsupported,
+                    Status::AccessDenied,
+                    Status::Unknown,
+                ] {
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        status_label_logical(st, lang),
+                        state.status_filter == Some(st),
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        state.status_filter = Some(st);
+                    }
+                }
+            });
+        });
+    });
+
+    ui.add_space(8.0);
+
+    let empty_scan = Scan::new();
+    let scan_ref = state.scan.as_ref().unwrap_or(&empty_scan);
+    let filter = Filter {
+        category: state.category_filter,
+        class: state.class_filter,
+        status: state.status_filter,
+        query: &state.search_query,
+    };
+    let rows = cards(&state.catalog, scan_ref, &state.selections, &filter);
+
+    let count_line = if lang == Language::Arabic {
+        format!(
+            "المعروض: {} من أصل {} تعريفاً عبر 15 فئة",
+            rows.len(),
+            state.catalog.len()
+        )
+    } else {
+        format!(
+            "Showing {} of {} definitions across 15 categories",
+            rows.len(),
+            state.catalog.len()
+        )
+    };
+    rtl::small(ui, lang, &count_line, Palette::TEXT_SECONDARY);
+    ui.add_space(6.0);
+
+    if rows.is_empty() {
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::label_colored(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "No tweak definitions match your current search and filter criteria.",
+                        "لا توجد خيارات تطابق معايير البحث والتصفية الحالية.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            });
+        });
+        return;
+    }
+
+    // Collect actions to apply after borrowing `state.catalog` via `rows`
+    let mut toggle_action: Option<(String, Option<bool>)> = None;
+    let mut expand_toggle: Option<String> = None;
+
+    for card in &rows {
+        let def = card.definition;
+        let is_selected = card.desired.is_some();
+        let expanded = state.expanded_details.contains(&def.id);
+
+        subcard_frame(is_selected).show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                // Header row: Name + Category + Class + Scope + Observed State
+                rtl::row_wrapped(ui, lang, |ui| {
+                    let title = match lang {
+                        Language::English => def.name.en.as_str(),
+                        Language::Arabic => def.name.ar.as_str(),
+                    };
+                    rtl::subheading(ui, lang, title, Palette::TEXT_PRIMARY);
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Neutral,
+                        category_label_logical(def.category, lang),
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        class_tone(def.class),
+                        class_label_logical(def.class, lang),
+                    );
+                    let scope_lbl = match (def.scope, lang) {
+                        (Scope::User, Language::English) => "User Scope",
+                        (Scope::User, Language::Arabic) => "نطاق المستخدم",
+                        (Scope::Machine, Language::English) => "Machine Scope",
+                        (Scope::Machine, Language::Arabic) => "نطاق الجهاز",
+                    };
+                    rtl::pill(ui, lang, SeverityTone::Neutral, scope_lbl);
+
+                    let obs_label = observed_summary_label(&card.observed, lang);
+                    rtl::pill(ui, lang, status_tone(card.observed.status), &obs_label);
+                });
+
+                ui.add_space(4.0);
+
+                // Explanation & Recommendation
+                let explanation = match lang {
+                    Language::English => def.explanation.en.as_str(),
+                    Language::Arabic => def.explanation.ar.as_str(),
+                };
+                let recommendation = match lang {
+                    Language::English => def.recommendation.en.as_str(),
+                    Language::Arabic => def.recommendation.ar.as_str(),
+                };
+                rtl::label_colored(ui, lang, explanation, Palette::TEXT_SECONDARY);
+                let rec_prefix = if lang == Language::Arabic {
+                    format!("التوصية: {recommendation}")
+                } else {
+                    format!("Recommendation: {recommendation}")
+                };
+                rtl::small(ui, lang, &rec_prefix, Palette::ACCENT_TEAL);
+
+                ui.add_space(6.0);
+
+                // Impact badges + Controls row
+                rtl::row_wrapped(ui, lang, |ui| {
+                    render_impact_pills(ui, def, lang);
+
+                    ui.separator();
+
+                    // Individual ON / OFF / Clear controls based on Class & Status
+                    match def.class {
+                        Class::Protected => {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Critical,
+                                tr_logical(
+                                    lang,
+                                    "Locked — Protected Windows security/OS target (cannot be modified)",
+                                    "مقفل — عنصر أمني أو نظامي محمي في ويندوز (التعديل محجوب نهائياً)",
+                                ),
+                            );
+                        }
+                        Class::Informational => {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Info,
+                                tr_logical(
+                                    lang,
+                                    "Read-Only Diagnostic Observation",
+                                    "قراءة تشخيصية معلوماتية فقط",
+                                ),
+                            );
+                        }
+                        Class::Eligible | Class::Conditional => {
+                            let can_toggle = card.observed.status == Status::Known
+                                && card.observed.toggle().is_some();
+                            if !can_toggle {
+                                let why = unavailable_reason_text(&card.observed, lang);
+                                rtl::pill(ui, lang, SeverityTone::Warn, &why);
+                            } else {
+                                let desired_lbl = match (card.desired, lang) {
+                                    (Some(true), Language::English) => "Desired: ON",
+                                    (Some(true), Language::Arabic) => "المطلوب: تفعيل",
+                                    (Some(false), Language::English) => "Desired: OFF",
+                                    (Some(false), Language::Arabic) => "المطلوب: تعطيل",
+                                    (None, Language::English) => "Desired: Unchanged",
+                                    (None, Language::Arabic) => "المطلوب: بدون تغيير",
+                                };
+                                rtl::small(ui, lang, desired_lbl, Palette::TEXT_PRIMARY);
+
+                                let on_tip = if def.class == Class::Conditional {
+                                    tr_logical(
+                                        lang,
+                                        "Select ON for Dry Run preview only (real writes blocked for Conditional items)",
+                                        "اختر تفعيل للمعاينة الجافة فقط (الكتابة الفعلية محجوبة للعناصر المشروطة)",
+                                    )
+                                } else {
+                                    tr_logical(
+                                        lang,
+                                        "Select ON for Dry Run & isolated simulation (zero host writes)",
+                                        "اختر تفعيل للمعاينة الجافة والمحاكاة المعزولة (صفر تعديل على الجهاز)",
+                                    )
+                                };
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(lang, "ON", "تفعيل"),
+                                    card.desired == Some(true),
+                                    true,
+                                    Some(on_tip),
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    let next = if card.desired == Some(true) {
+                                        None
+                                    } else {
+                                        Some(true)
+                                    };
+                                    toggle_action = Some((def.id.clone(), next));
+                                }
+
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(lang, "OFF", "تعطيل"),
+                                    card.desired == Some(false),
+                                    true,
+                                    Some(on_tip),
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    let next = if card.desired == Some(false) {
+                                        None
+                                    } else {
+                                        Some(false)
+                                    };
+                                    toggle_action = Some((def.id.clone(), next));
+                                }
+
+                                if card.desired.is_some()
+                                    && rtl::button_styled(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Secondary,
+                                        tr_logical(lang, "Clear", "إلغاء"),
+                                        false,
+                                        true,
+                                        None,
+                                        None,
+                                    )
+                                    .clicked()
+                                {
+                                    toggle_action = Some((def.id.clone(), None));
+                                }
+                            }
+                        }
+                    }
+
+                    let details_btn = if expanded {
+                        tr_logical(lang, "Hide Technical Details", "إخفاء التفاصيل التقنية")
+                    } else {
+                        tr_logical(lang, "Technical Details", "التفاصيل التقنية")
+                    };
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        details_btn,
+                        expanded,
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        expand_toggle = Some(def.id.clone());
+                    }
+                });
+
+                // Expandable technical details
+                if expanded {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        &format!(
+                            "ID: {} | Source: {:?} | Target: {} | Adapter: {} | Builds: {}..={}",
+                            def.id, def.source, def.target, def.recovery, def.min_build, def.max_build
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                    if let Some(ref cap) = def.capability {
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!("Required Capability: {cap}"),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
+                    if !def.requires.is_empty() || !def.conflicts.is_empty() {
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "Requires: {:?} | Conflicts: {:?}",
+                                def.requires, def.conflicts
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
+                    if let Some(ref note) = card.documented_default {
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "Documented Default: {} ({}) — {}",
+                                note.value, note.scope, note.source
+                            ),
+                            Palette::ACCENT_CYAN,
+                        );
+                    }
+                    rtl::small(
+                        ui,
+                        lang,
+                        &format!("Evidence Reference: {}", def.evidence),
+                        Palette::TEXT_MUTED,
+                    );
+                    for row in &card.observed.rows {
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "Observed Row: key='{}' enabled={:?} detail='{}'",
+                                row.key, row.enabled, row.detail
+                            ),
+                            Palette::TEXT_SECONDARY,
+                        );
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    if let Some((id, desired)) = toggle_action {
+        match desired {
+            Some(v) => {
+                state.selections.insert(id, v);
+            }
+            None => {
+                state.selections.remove(&id);
+            }
+        }
+    }
+    if let Some(id) = expand_toggle {
+        if !state.expanded_details.remove(&id) {
+            state.expanded_details.insert(id);
+        }
+    }
+}
+
+fn observed_summary_label(obs: &Observation, lang: Language) -> String {
+    match obs.status {
+        Status::Known => match obs.toggle() {
+            Some(true) => tr_logical(lang, "Actual: ON", "الفعلي: مفعّل").to_string(),
+            Some(false) => tr_logical(lang, "Actual: OFF", "الفعلي: معطّل").to_string(),
+            None if obs.rows.len() > 1 => {
+                if lang == Language::Arabic {
+                    format!("الفعلي: متعدد ({} عناصر)", obs.rows.len())
+                } else {
+                    format!("Actual: Multi-instance ({})", obs.rows.len())
+                }
+            }
+            None => {
+                tr_logical(lang, "Actual: Typed / Non-binary", "الفعلي: قيمة متعددة").to_string()
+            }
+        },
+        other => status_label_logical(other, lang).to_string(),
+    }
+}
+
+fn unavailable_reason_text(obs: &Observation, lang: Language) -> String {
+    match obs.status {
+        Status::PolicyControlled => tr_logical(
+            lang,
+            "Disabled — Controlled by Windows Group Policy / MDM",
+            "معطّل — خاضع لسياسة المجموعة في ويندوز",
+        )
+        .to_string(),
+        Status::Unsupported => tr_logical(
+            lang,
+            "Disabled — Unsupported on this Windows build or hardware",
+            "معطّل — غير مدعوم على إصدار ويندوز أو العتاد الحالي",
+        )
+        .to_string(),
+        Status::AccessDenied => tr_logical(
+            lang,
+            "Disabled — Windows denied read inspection under standard user",
+            "معطّل — رفض ويندوز القراءة بصلاحية المستخدم القياسي",
+        )
+        .to_string(),
+        Status::Unavailable => tr_logical(
+            lang,
+            "Disabled — Target not present on this system",
+            "معطّل — المورد غير موجود على هذا الجهاز",
+        )
+        .to_string(),
+        Status::Unknown => tr_logical(
+            lang,
+            "Disabled — Run Refresh System State to inspect actual value",
+            "معطّل — اضغط تحديث حالة النظام لفحص القيمة الفعلية",
+        )
+        .to_string(),
+        Status::Known => tr_logical(
+            lang,
+            "Disabled — Multi-instance or non-binary setting requires typed adapter",
+            "معطّل — خيار متعدد النسخ أو غير منطقي يتطلب محوّلاً متخصصاً",
+        )
+        .to_string(),
+    }
+}
+
+fn render_impact_pills(ui: &mut Ui, def: &Definition, lang: Language) {
+    if def.impact.admin {
+        rtl::pill(
+            ui,
+            lang,
+            SeverityTone::Warn,
+            tr_logical(lang, "Admin UAC", "صلاحية مسؤول"),
+        );
+    }
+    if def.impact.restart {
+        rtl::pill(
+            ui,
+            lang,
+            SeverityTone::Warn,
+            tr_logical(lang, "Restart", "إعادة تشغيل"),
+        );
+    }
+    if def.impact.sign_out {
+        rtl::pill(
+            ui,
+            lang,
+            SeverityTone::Info,
+            tr_logical(lang, "Sign-out", "تسجيل خروج"),
+        );
+    }
+    if def.impact.network {
+        rtl::pill(
+            ui,
+            lang,
+            SeverityTone::Warn,
+            tr_logical(lang, "Network Reset", "انقطاع شبكة مؤقت"),
+        );
+    }
+}
+
+fn render_hardware_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    let Some(ref hw) = state.hardware else {
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::heading(
+                    ui,
+                    lang,
+                    tr_logical(lang, "Smart Hardware Detection", "كشف العتاد الذكي"),
+                );
+                rtl::label_colored(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "No read-only hardware scan loaded yet. Click 'Refresh System State' above to inspect hardware and capabilities safely.",
+                        "لم يتم تحميل فحص العتاد بعد. اضغط «تحديث حالة النظام» في الأعلى لفحص العتاد والقدرات للقراءة فقط.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            });
+        });
+        return;
+    };
+
+    // System & Compatibility Overview
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::heading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Smart Hardware & Windows Compatibility Profile",
+                    "ملف العتاد الذكي وتوافقية ويندوز",
+                ),
+            );
+            ui.add_space(6.0);
+
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::pill(
+                    ui,
+                    lang,
+                    if hw.windows_supported {
+                        SeverityTone::Ok
+                    } else {
+                        SeverityTone::Warn
+                    },
+                    if hw.windows_supported {
+                        tr_logical(lang, "Windows Client Build Supported", "إصدار ويندوز مدعوم")
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Windows Build Unverified / Unsupported",
+                            "إصدار ويندوز غير موثّق أو غير مدعوم",
+                        )
+                    },
+                );
+                let gaming_clear = hw.gaming_active == Some(false);
+                rtl::pill(
+                    ui,
+                    lang,
+                    if gaming_clear {
+                        SeverityTone::Ok
+                    } else {
+                        SeverityTone::Critical
+                    },
+                    if gaming_clear {
+                        tr_logical(lang, "Gaming Gate: Clear", "بوابة اللعب: آمنة")
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Gaming Gate: Active or Unverified",
+                            "بوابة اللعب: نشطة أو غير متحققة",
+                        )
+                    },
+                );
+                let form_lbl = match (hw.is_portable, lang) {
+                    (Some(true), Language::English) => "Form Factor: Portable / Laptop",
+                    (Some(true), Language::Arabic) => "نوع الجهاز: محمول (لابتوب)",
+                    (Some(false), Language::English) => "Form Factor: Desktop Workstation",
+                    (Some(false), Language::Arabic) => "نوع الجهاز: حاسوب مكتبي",
+                    (None, Language::English) => "Form Factor: Unknown",
+                    (None, Language::Arabic) => "نوع الجهاز: غير معروف",
+                };
+                rtl::pill(ui, lang, SeverityTone::Info, form_lbl);
+            });
+
+            ui.add_space(8.0);
+            let cols = responsive_cols(ui, 360.0, 2);
+            let build_str = hw
+                .os_build
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "Unknown".to_string());
+            let facts: [(&str, &str, String); 8] = [
+                (
+                    "Windows OS",
+                    "نظام التشغيل",
+                    format!(
+                        "{} (Build {}, Edition {})",
+                        hw.os_caption.as_deref().unwrap_or("Unknown"),
+                        build_str,
+                        hw.os_edition.as_deref().unwrap_or("Unknown")
+                    ),
+                ),
+                (
+                    "Processor (CPU)",
+                    "المعالج (CPU)",
+                    hw.cpu_summary
+                        .clone()
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                ),
+                (
+                    "Graphics (GPU)",
+                    "بطاقة الرسوميات (GPU)",
+                    if hw.gpus.is_empty() {
+                        "Unknown".to_string()
+                    } else {
+                        hw.gpus.join(" | ")
+                    },
+                ),
+                (
+                    "Memory (RAM)",
+                    "الذاكرة (RAM)",
+                    hw.ram_bytes
+                        .map(|b| format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0)))
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                ),
+                (
+                    "Storage",
+                    "التخزين",
+                    if hw.storage_media.is_empty() {
+                        "Unknown".to_string()
+                    } else {
+                        hw.storage_media.join(", ")
+                    },
+                ),
+                (
+                    "Active Power Plan (powercfg)",
+                    "خطة الطاقة النشطة (powercfg)",
+                    hw.active_power_plan
+                        .clone()
+                        .unwrap_or_else(|| "Unknown".to_string()),
+                ),
+                (
+                    "Battery",
+                    "البطارية",
+                    match hw.has_battery {
+                        Some(true) => tr_logical(lang, "Present", "موجودة").to_string(),
+                        Some(false) => tr_logical(lang, "Not Present", "غير موجودة").to_string(),
+                        None => tr_logical(lang, "Unknown", "غير معروف").to_string(),
+                    },
+                ),
+                (
+                    "Degraded Probes",
+                    "المجسات المتعثرة",
+                    format!("{}", hw.degraded_probes.len()),
+                ),
+            ];
+            for row_chunk in facts.chunks(cols) {
+                ui.columns(cols, |columns| {
+                    for (col_idx, (en, ar, val)) in row_chunk.iter().enumerate() {
+                        subcard_frame(false).show(&mut columns[col_idx], |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(ui, lang, tr_logical(lang, en, ar), Palette::TEXT_MUTED);
+                                rtl::strong(ui, lang, val, Palette::TEXT_PRIMARY);
+                            });
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    // Capabilities & Degraded Probes
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Detected Capabilities & Compatibility Gates",
+                    "القدرات المرصودة وبوابات التوافقية",
+                ),
+                Palette::ACCENT_CYAN,
+            );
+            ui.add_space(6.0);
+            rtl::row_wrapped(ui, lang, |ui| {
+                for (en, ar, opt) in [
+                    ("Ethernet", "إيثرنت", hw.has_ethernet),
+                    ("Wi-Fi", "واي فاي", hw.has_wifi),
+                    ("Bluetooth", "بلوتوث", hw.has_bluetooth),
+                    ("Printers", "طابعات", hw.has_printers),
+                    ("Xbox Components", "مكونات إكس بوكس", hw.has_xbox_app),
+                    ("Brave Browser", "متصفح بريف", hw.has_brave),
+                ] {
+                    let (tone, state_txt) = match opt {
+                        Some(true) => (SeverityTone::Ok, tr_logical(lang, "Present", "متوفر")),
+                        Some(false) => (
+                            SeverityTone::Neutral,
+                            tr_logical(lang, "Absent", "غير موجود"),
+                        ),
+                        None => (
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Unknown / Unverified", "غير معروف"),
+                        ),
+                    };
+                    let txt = format!("{}: {state_txt}", tr_logical(lang, en, ar));
+                    rtl::pill(ui, lang, tone, &txt);
+                }
+            });
+
+            if !hw.degraded_probes.is_empty() {
+                ui.add_space(8.0);
+                rtl::strong(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Probes with Non-Known Status (Distinguished Honestly):",
+                        "المجسات ذات الحالة غير المرصودة (مميّزة بدقة):",
+                    ),
+                    Palette::ACCENT_AMBER,
+                );
+                for (probe_name, st) in &hw.degraded_probes {
+                    rtl::small(
+                        ui,
+                        lang,
+                        &format!(
+                            "• {probe_name}: {} ({st:?})",
+                            status_label_logical(*st, lang)
+                        ),
+                        Palette::TEXT_SECONDARY,
+                    );
+                }
+            }
+        });
+    });
+}
+
+fn render_detective_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    let Some(ref report) = state.detective else {
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::heading(ui, lang, tr_logical(lang, "Tweak Detective", "محقق التعديلات"));
+                rtl::label_colored(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "No read-only scan available yet. Click 'Refresh System State' above to inspect current configuration evidence.",
+                        "لا يوجد فحص للقراءة فقط بعد. اضغط «تحديث حالة النظام» في الأعلى لفحص أدلة الإعدادات الحالية.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            });
+        });
+        return;
+    };
+
+    // Attribution safety disclaimer + Summary KPIs
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::heading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Tweak Detective — Evidence-Based Local Configuration Audit",
+                    "محقق التعديلات — فحص محلي قائم على الأدلة دون تخمين",
+                ),
+            );
+            ui.add_space(4.0);
+            rtl::label_colored(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Reports only verified observed states, documented defaults where evidence exists, custom power plans, and policy overrides. Never falsely attributes changes to a specific external tweaker.",
+                    "يعرض فقط الحالات المرصودة والافتراضيات الموثّقة عند توفر الدليل وخطط الطاقة المخصصة والسياسات، ولا ينسب أي تعديل تخميناً لأداة خارجية بعينها.",
+                ),
+                Palette::TEXT_SECONDARY,
+            );
+            ui.add_space(6.0);
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::pill(
+                    ui,
+                    lang,
+                    SeverityTone::Ok,
+                    &format!(
+                        "{}: {}",
+                        tr_logical(lang, "Total Definitions", "إجمالي التعريفات"),
+                        report.total_definitions
+                    ),
+                );
+                rtl::pill(
+                    ui,
+                    lang,
+                    SeverityTone::Info,
+                    &format!(
+                        "{}: {} | {}: {}",
+                        tr_logical(lang, "Reference", "مرجعي"),
+                        report.reference_definitions,
+                        tr_logical(lang, "Additional", "إضافي"),
+                        report.additional_definitions
+                    ),
+                );
+                rtl::pill(
+                    ui,
+                    lang,
+                    SeverityTone::Warn,
+                    &format!(
+                        "{}: {}",
+                        tr_logical(lang, "Findings", "النتائج المرصودة"),
+                        report.findings.len()
+                    ),
+                );
+                for (st_name, cnt) in &report.counts_by_status {
+                    rtl::pill(ui, lang, SeverityTone::Neutral, &format!("{st_name}: {cnt}"));
+                }
+            });
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Filter findings by FindingKind
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(lang, "Filter Findings:", "تصفية النتائج:"),
+                    Palette::TEXT_MUTED,
+                );
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Tab,
+                    tr_logical(lang, "All", "الكل"),
+                    state.detective_kind_filter.is_none(),
+                    true,
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    state.detective_kind_filter = None;
+                }
+                for kind in [
+                    FindingKind::CustomPowerPlanActive,
+                    FindingKind::PolicyControlled,
+                    FindingKind::AccessDenied,
+                    FindingKind::UnsupportedEnvironment,
+                    FindingKind::MissingHardwareCapability,
+                    FindingKind::MultiInstanceTarget,
+                    FindingKind::ProtectedTargetObserved,
+                ] {
+                    let (lbl, _) = finding_kind_label(kind, lang);
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        lbl,
+                        state.detective_kind_filter == Some(kind),
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        state.detective_kind_filter = Some(kind);
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            let filtered: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| state.detective_kind_filter.is_none_or(|k| f.kind == k))
+                .collect();
+
+            if filtered.is_empty() {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "No configuration findings match the selected category.",
+                        "لا توجد نتائج تطابق الفئة المحددة.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            } else {
+                for f in filtered {
+                    let (kind_lbl, tone) = finding_kind_label(f.kind, lang);
+                    subcard_frame(false).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::pill(ui, lang, tone, kind_lbl);
+                                rtl::strong(ui, lang, &f.id, Palette::TEXT_PRIMARY);
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    &format!("Evidence: {}", f.evidence_source),
+                                    Palette::ACCENT_CYAN,
+                                );
+                            });
+                            let summary = match lang {
+                                Language::English => f.summary.en.as_str(),
+                                Language::Arabic => f.summary.ar.as_str(),
+                            };
+                            rtl::label_colored(ui, lang, summary, Palette::TEXT_SECONDARY);
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Documented Defaults Where Evidence Exists
+    if let Some(ref scan) = state.scan {
+        let all_cards = cards(&state.catalog, scan, &state.selections, &Filter::default());
+        let with_defaults: Vec<_> = all_cards
+            .into_iter()
+            .filter(|c| c.documented_default.is_some())
+            .collect();
+        if !with_defaults.is_empty() {
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Observed Settings with Documented Microsoft Defaults",
+                            "الإعدادات المرصودة التي لها قيم افتراضية موثّقة من مايكروسوفت",
+                        ),
+                        Palette::ACCENT_TEAL,
+                    );
+                    ui.add_space(4.0);
+                    for c in with_defaults {
+                        if let Some(note) = c.documented_default {
+                            rtl::small(
+                                ui,
+                                lang,
+                                &format!(
+                                    "• {} ({}) — {} | Default: {} ({})",
+                                    c.definition.id,
+                                    match lang {
+                                        Language::English => &c.definition.name.en,
+                                        Language::Arabic => &c.definition.name.ar,
+                                    },
+                                    observed_summary_label(&c.observed, lang),
+                                    note.value,
+                                    note.scope
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                        }
+                    }
+                });
+            });
+        }
+    }
+}
+
+fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    let plan = state.current_preview();
+    let (readiness_txt, readiness_tone) = readiness_label_and_tone(plan.readiness, lang);
+
+    // Explicit Execution Readiness & Plan Digest Card
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::heading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Start Optimization — Dry Run & Execution Readiness Review",
+                    "مراجعة التحسين — المعاينة الجافة وجاهزية التنفيذ",
+                ),
+            );
+            ui.add_space(6.0);
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::pill(ui, lang, readiness_tone, readiness_txt);
+                rtl::pill(
+                    ui,
+                    lang,
+                    if plan.dry_run_valid {
+                        SeverityTone::Ok
+                    } else {
+                        SeverityTone::Neutral
+                    },
+                    &format!("dry_run_valid={}", plan.dry_run_valid),
+                );
+                rtl::pill(
+                    ui,
+                    lang,
+                    if plan.all_items_eligible {
+                        SeverityTone::Ok
+                    } else {
+                        SeverityTone::Warn
+                    },
+                    &format!("all_items_eligible={}", plan.all_items_eligible),
+                );
+                rtl::pill(
+                    ui,
+                    lang,
+                    SeverityTone::Neutral,
+                    &format!(
+                        "checkpoint_verified={} | authorized={}",
+                        plan.recovery_checkpoint_verified, plan.authorized_for_execution
+                    ),
+                );
+            });
+            ui.add_space(4.0);
+            rtl::small(
+                ui,
+                lang,
+                &format!("Plan SHA-256 Digest: {}", plan.plan_digest),
+                Palette::TEXT_MUTED,
+            );
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Selected Changes & Original -> Desired Table
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Selected Changes (Original -> Desired)",
+                    "التغييرات المحددة (الحالة الأصلية ← المطلوبة)",
+                ),
+                Palette::TEXT_PRIMARY,
+            );
+            ui.add_space(4.0);
+
+            if state.selections.is_empty() {
+                rtl::label_colored(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "No changes selected yet. Choose one or more eligible or conditional tweaks from the Tweaks screen to generate a Dry Run preview.",
+                        "لم يتم تحديد أي تغييرات بعد. اختر خياراً أو أكثر من شاشة التحسينات لإنشاء معاينة جافة.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            } else if plan.items.is_empty() {
+                rtl::label_colored(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Selected items produced zero executable plan items (already at desired state or blocked below).",
+                        "الاختيارات الحالية لم تُنتج عناصر تغيير قابلة للتخطيط (إما مطابقة للحالة الحالية أو محجوبة أدناه).",
+                    ),
+                    Palette::ACCENT_AMBER,
+                );
+            } else {
+                for item in &plan.items {
+                    let def = state.catalog.get(item.resource.as_str());
+                    let title = def
+                        .map(|d| match lang {
+                            Language::English => d.name.en.as_str(),
+                            Language::Arabic => d.name.ar.as_str(),
+                        })
+                        .unwrap_or(item.resource.as_str());
+                    subcard_frame(true).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
+                                rtl::small(ui, lang, item.resource.as_str(), Palette::TEXT_MUTED);
+                                rtl::pill(
+                                    ui,
+                                    lang,
+                                    SeverityTone::Info,
+                                    &format!(
+                                        "{} -> {:?}",
+                                        observed_summary_label(&item.observed, lang),
+                                        item.desired
+                                    ),
+                                );
+                                rtl::pill(
+                                    ui,
+                                    lang,
+                                    if item.executable_adapter_available && !item.conditional {
+                                        SeverityTone::Ok
+                                    } else {
+                                        SeverityTone::Warn
+                                    },
+                                    if item.conditional {
+                                        tr_logical(
+                                            lang,
+                                            "Conditional (Preview Only)",
+                                            "مشروط (معاينة فقط)",
+                                        )
+                                    } else if item.executable_adapter_available {
+                                        tr_logical(
+                                            lang,
+                                            "Adapter Available (Simulation)",
+                                            "محوّل متوفر (محاكاة)",
+                                        )
+                                    } else {
+                                        tr_logical(lang, "No Adapter Yet", "لا يوجد محوّل بعد")
+                                    },
+                                );
+                            });
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Blockers / Dependencies / Conflicts
+    if !plan.issues.is_empty() {
+        card_frame()
+            .stroke(egui::Stroke::new(1.2, Palette::ACCENT_ROSE))
+            .show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Dependencies, Conflicts & Blockers",
+                            "التبعيات والتعارضات والعوائق",
+                        ),
+                        Palette::ACCENT_ROSE,
+                    );
+                    ui.add_space(4.0);
+                    for issue in &plan.issues {
+                        let reason = match lang {
+                            Language::English => issue.reason.as_str(),
+                            Language::Arabic => issue.reason_ar.as_str(),
+                        };
+                        rtl::label_colored(
+                            ui,
+                            lang,
+                            &format!("• [{}] {reason}", issue.id),
+                            Palette::TEXT_PRIMARY,
+                        );
+                    }
+                });
+            });
+        ui.add_space(8.0);
+    }
+
+    // Impact Requirements & Recovery Prerequisites
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Impact Requirements & Recovery Prerequisites",
+                    "متطلبات التأثير واشتراطات الاسترداد",
+                ),
+                Palette::ACCENT_CYAN,
+            );
+            ui.add_space(6.0);
+            rtl::row_wrapped(ui, lang, |ui| {
+                let reqs = [
+                    (
+                        "Tweak Admin UAC",
+                        "صلاحية مسؤول للتعديل",
+                        plan.prerequisites.elevation_required,
+                        SeverityTone::Warn,
+                    ),
+                    (
+                        "Restore Point UAC",
+                        "صلاحية مسؤول لنقطة الاستعادة",
+                        plan.prerequisites.restore_point_elevation_required,
+                        SeverityTone::Warn,
+                    ),
+                    (
+                        "Restart Required",
+                        "يتطلب إعادة تشغيل",
+                        plan.impact.restart,
+                        SeverityTone::Warn,
+                    ),
+                    (
+                        "Sign-out Required",
+                        "يتطلب تسجيل خروج",
+                        plan.impact.sign_out,
+                        SeverityTone::Info,
+                    ),
+                    (
+                        "Network Interruption Risk",
+                        "احتمال انقطاع الشبكة",
+                        plan.impact.network,
+                        SeverityTone::Warn,
+                    ),
+                    (
+                        "Gaming Gate Clear",
+                        "بوابة اللعب آمنة",
+                        plan.prerequisites.gaming_gate_clear,
+                        SeverityTone::Ok,
+                    ),
+                    (
+                        "Original Snapshot Required",
+                        "يتطلب نسخة أصلية",
+                        plan.prerequisites.original_snapshot_required,
+                        SeverityTone::Info,
+                    ),
+                    (
+                        "Restore Point Required",
+                        "يتطلب نقطة استعادة موثّقة",
+                        plan.prerequisites.restore_point_required,
+                        SeverityTone::Info,
+                    ),
+                ];
+                for (en, ar, flag, active_tone) in reqs {
+                    let tone = if flag {
+                        active_tone
+                    } else {
+                        SeverityTone::Neutral
+                    };
+                    let val = if flag {
+                        tr_logical(lang, "YES", "نعم")
+                    } else {
+                        tr_logical(lang, "NO", "لا")
+                    };
+                    rtl::pill(
+                        ui,
+                        lang,
+                        tone,
+                        &format!("{}: {val}", tr_logical(lang, en, ar)),
+                    );
+                }
+            });
+
+            if !plan.warnings.is_empty() {
+                ui.add_space(6.0);
+                for w in &plan.warnings {
+                    let msg = match lang {
+                        Language::English => w.en.as_str(),
+                        Language::Arabic => w.ar.as_str(),
+                    };
+                    rtl::small(ui, lang, &format!("• {msg}"), Palette::ACCENT_AMBER);
+                }
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // Simulation-Only Execution Bar (Real Apply Permanently Disabled!)
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Execution Controls (Simulation Only — Real Writes Disabled)",
+                    "أدوات التنفيذ (محاكاة فقط — الكتابة الفعلية معطّلة)",
+                ),
+                Palette::TEXT_PRIMARY,
+            );
+            ui.add_space(6.0);
+            let sim_enabled = plan.dry_run_valid && plan.all_items_eligible;
+            rtl::row_wrapped(ui, lang, |ui| {
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(
+                        lang,
+                        "Run Isolated Simulation (Zero Windows Writes)",
+                        "تشغيل محاكاة معزولة (صفر تعديلات على ويندوز)",
+                    ),
+                    false,
+                    sim_enabled,
+                    Some(tr_logical(
+                        lang,
+                        "Executes strictly against an isolated in-memory/temp RecoveryEngine sandbox; never modifies Windows",
+                        "يعمل حصرياً ضد صندوق محاكاة معزول ومؤقت ولا يمس إعدادات ويندوز",
+                    )),
+                    Some(tr_logical(
+                        lang,
+                        "Select an unblocked Eligible item (e.g. Window animation) to run isolated simulation",
+                        "اختر عنصراً مؤهلاً غير محجوب (مثل حركة النوافذ) لتشغيل المحاكاة المعزولة",
+                    )),
+                )
+                .clicked()
+                {
+                    let _ = state.run_isolated_simulation();
+                }
+
+                // Real Windows Apply button is ALWAYS DISABLED in Phase 4A!
+                let _ = rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Destructive,
+                    tr_logical(
+                        lang,
+                        "Apply to Real Windows (Disabled — Pending VM Acceptance)",
+                        "تطبيق فعلي على ويندوز (معطّل حتى قبول الجهاز الافتراضي)",
+                    ),
+                    false,
+                    false,
+                    None,
+                    Some(tr_logical(
+                        lang,
+                        "Real Windows mutations remain locked until VM-01..VM-14 acceptance passes in a disposable Windows 10/11 VM",
+                        "التعديلات الفعلية على ويندوز مقفلة حتى اجتياز اختبارات القبول VM-01..VM-14 داخل جهاز افتراضي مؤقت",
+                    )),
+                );
+            });
+
+            if let Some(ref err) = state.sim_error {
+                ui.add_space(4.0);
+                rtl::small(ui, lang, err, Palette::ACCENT_ROSE);
+            }
+            if let Some(ref sandbox) = state.sim_sandbox {
+                if let Some((tone, ref en, ref ar)) = sandbox.last_message {
+                    ui.add_space(4.0);
+                    rtl::small(ui, lang, tr_logical(lang, en, ar), tone.color());
+                }
+            }
+        });
+    });
+}
+
+/// Main entry point for the Recovery workspace (`AppArea::Recovery`).
+pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    if !state.recovery_probe_requested_once
+        && state.host_recovery_status.is_none()
+        && !state.disable_auto_scan_for_test
+    {
+        state.trigger_async_recovery_probe();
+    }
+
+    render_simulation_safety_banner(ui, lang);
+    ui.add_space(8.0);
+
+    // 1. Read-Only Real Windows Recovery Foundation Status
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::heading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Recovery Availability & Integrity Foundation (Read-Only)",
+                    "جاهزية الاسترداد وسلامة السجل (للقراءة فقط)",
+                ),
+            );
+            ui.add_space(6.0);
+
+            if let Some(ref host) = state.host_recovery_status {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    match &host.protection {
+                        Ok(info) => {
+                            let tone = match info.availability {
+                                SystemRestoreAvailability::Available => SeverityTone::Ok,
+                                SystemRestoreAvailability::SystemProtectionDisabled
+                                | SystemRestoreAvailability::ServiceUnavailable => {
+                                    SeverityTone::Critical
+                                }
+                                _ => SeverityTone::Warn,
+                            };
+                            rtl::pill(
+                                ui,
+                                lang,
+                                tone,
+                                &format!(
+                                    "{}: {:?} ({})",
+                                    tr_logical(lang, "System Restore", "استعادة النظام"),
+                                    info.availability,
+                                    info.system_drive
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Warn,
+                                &format!(
+                                    "{}: {err}",
+                                    tr_logical(lang, "System Restore Probe", "فحص استعادة النظام")
+                                ),
+                            );
+                        }
+                    }
+                    rtl::pill(
+                        ui,
+                        lang,
+                        if host.key_file_exists {
+                            SeverityTone::Ok
+                        } else {
+                            SeverityTone::Neutral
+                        },
+                        &format!(
+                            "DPAPI Key: {}",
+                            if host.key_file_exists {
+                                "Present"
+                            } else {
+                                "Not Initialized"
+                            }
+                        ),
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        if host.journal_file_exists && host.seal_file_exists {
+                            SeverityTone::Ok
+                        } else {
+                            SeverityTone::Neutral
+                        },
+                        &format!(
+                            "Authenticated Journal/Seal: {}",
+                            if host.journal_file_exists && host.seal_file_exists {
+                                "Present"
+                            } else {
+                                "None on Host"
+                            }
+                        ),
+                    );
+                });
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    &format!(
+                        "Checked (UTC): {} | Store path: C:\\ProgramData\\PCDetectiveX\\Recovery",
+                        host.checked_at_utc
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            } else {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Click 'Refresh Recovery Status' to perform a read-only System Protection and recovery store check.",
+                        "اضغط «تحديث حالة الاسترداد» لإجراء فحص للقراءة فقط لحماية النظام ومخزن الاسترداد.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            }
+
+            ui.add_space(8.0);
+
+            // Real Windows Recovery Controls — EXPLICITLY DISABLED outside disposable VM!
+            rtl::row_wrapped(ui, lang, |ui| {
+                let disabled_tip = tr_logical(
+                    lang,
+                    "Real Windows recovery controls remain disabled outside the approved disposable Windows VM",
+                    "أدوات الاسترداد الحقيقي على ويندوز معطّلة خارج الجهاز الافتراضي المعتمد",
+                );
+                for (en, ar) in [
+                    ("Undo Last Optimization (Real Host — Disabled)", "التراجع عن آخر تحسين (الجهاز الحقيقي — معطّل)"),
+                    ("Restore Selected (Real Host — Disabled)", "استعادة المحدد (الجهاز الحقيقي — معطّل)"),
+                    ("Restore All (Real Host — Disabled)", "استعادة الكل (الجهاز الحقيقي — معطّل)"),
+                ] {
+                    let _ = rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, en, ar),
+                        false,
+                        false,
+                        None,
+                        Some(disabled_tip),
+                    );
+                }
+            });
+        });
+    });
+
+    ui.add_space(10.0);
+
+    // 2. Simulated Transaction History & Rollback Sandbox
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Simulated Transaction History & Rollback Sandbox (SIMULATED ONLY)",
+                    "سجل المعاملات المحاكى وصندوق التراجع المعزول (محاكاة فقط)",
+                ),
+                Palette::ACCENT_CYAN,
+            );
+            ui.add_space(6.0);
+
+            let has_active_sim = state.sim_sandbox.as_ref().is_some_and(|s| {
+                s.history
+                    .iter()
+                    .any(|tx| tx.state != TransactionState::RolledBack)
+            });
+
+            let mut do_undo_last = false;
+            let mut do_restore_all = false;
+            let mut do_restore_selected: Option<u64> = None;
+
+            rtl::row_wrapped(ui, lang, |ui| {
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(
+                        lang,
+                        "Undo Last Optimization (Simulated)",
+                        "التراجع عن آخر تحسين (محاكاة)",
+                    ),
+                    false,
+                    has_active_sim,
+                    Some(tr_logical(
+                        lang,
+                        "Reverses the latest simulated transaction without requiring a restore point",
+                        "يعكس أحدث معاملة محاكاة دون الحاجة لإنشاء نقطة استعادة",
+                    )),
+                    None,
+                )
+                .clicked()
+                {
+                    do_undo_last = true;
+                }
+
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    tr_logical(
+                        lang,
+                        "Restore All / Emergency (Simulated)",
+                        "استعادة الكل / استرداد طارئ (محاكاة)",
+                    ),
+                    false,
+                    has_active_sim,
+                    Some(tr_logical(
+                        lang,
+                        "Runs Emergency Recovery across all simulated transactions in reverse order",
+                        "يشغّل الاسترداد الطارئ لجميع المعاملات المحاكاة بالترتيب العكسي",
+                    )),
+                    None,
+                )
+                .clicked()
+                {
+                    do_restore_all = true;
+                }
+            });
+
+            ui.add_space(6.0);
+
+            if let Some(ref mut sandbox) = state.sim_sandbox {
+                if let Some((tone, ref en, ref ar)) = sandbox.last_message {
+                    rtl::small(ui, lang, tr_logical(lang, en, ar), tone.color());
+                    ui.add_space(4.0);
+                }
+                let integrity_ok = sandbox.verify_authenticated_reopen();
+                rtl::small(
+                    ui,
+                    lang,
+                    &format!(
+                        "Simulated Authenticated Journal & Head Seal (Windows CNG HMAC-SHA256): {}",
+                        if integrity_ok { "VERIFIED" } else { "ERROR" }
+                    ),
+                    if integrity_ok {
+                        Palette::ACCENT_EMERALD
+                    } else {
+                        Palette::ACCENT_ROSE
+                    },
+                );
+                ui.add_space(6.0);
+
+                if sandbox.history.is_empty() {
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "No simulated transactions recorded yet. Run an isolated simulation from Optimizer -> Dry Run & Review.",
+                            "لا توجد معاملات محاكاة بعد. شغّل محاكاة معزولة من شاشة المحسّن ← المعاينة الجافة والمراجعة.",
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                } else {
+                    for tx in sandbox.history.iter().rev() {
+                        let active = tx.state != TransactionState::RolledBack;
+                        subcard_frame(active).show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        &format!("SIMULATED TX #{}", tx.tx_id),
+                                        Palette::TEXT_PRIMARY,
+                                    );
+                                    rtl::pill(
+                                        ui,
+                                        lang,
+                                        if active {
+                                            SeverityTone::Info
+                                        } else {
+                                            SeverityTone::Ok
+                                        },
+                                        &format!("{:?}", tx.state),
+                                    );
+                                    rtl::pill(
+                                        ui,
+                                        lang,
+                                        SeverityTone::Neutral,
+                                        &format!("RP: {}", tx.restore_point_marker),
+                                    );
+                                    rtl::small(ui, lang, &tx.created_at_utc, Palette::TEXT_MUTED);
+                                });
+
+                                let sel_set = sandbox
+                                    .selected_restore_resources
+                                    .entry(tx.tx_id)
+                                    .or_default();
+                                for (res_id, orig, desired) in &tx.changes {
+                                    let mut checked = sel_set.contains(res_id);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                active,
+                                                egui::Checkbox::new(
+                                                    &mut checked,
+                                                    RichText::new(format!(
+                                                        "{res_id} (original={orig:?} -> desired={desired})"
+                                                    ))
+                                                    .color(Palette::TEXT_SECONDARY),
+                                                ),
+                                            )
+                                            .changed()
+                                        {
+                                            if checked {
+                                                sel_set.insert(res_id.clone());
+                                            } else {
+                                                sel_set.remove(res_id);
+                                            }
+                                        }
+                                    });
+                                }
+
+                                let has_sel = !sel_set.is_empty();
+                                if active
+                                    && rtl::button_styled(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Secondary,
+                                        tr_logical(
+                                            lang,
+                                            "Restore Selected (Simulated)",
+                                            "استعادة المحدد (محاكاة)",
+                                        ),
+                                        false,
+                                        has_sel,
+                                        None,
+                                        None,
+                                    )
+                                    .clicked()
+                                {
+                                    do_restore_selected = Some(tx.tx_id);
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+            } else {
+                rtl::label_colored(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Simulation sandbox is idle (zero temporary files created until you run an isolated simulation from Optimizer -> Dry Run & Review).",
+                        "صندوق المحاكاة خامل حالياً (صفر ملفات مؤقتة حتى تشغّل محاكاة معزولة من المحسّن ← المعاينة الجافة والمراجعة).",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            }
+
+            if do_undo_last {
+                if let Some(ref mut s) = state.sim_sandbox {
+                    if let Err(e) = s.undo_last() {
+                        state.sim_error = Some(e);
+                    }
+                }
+            }
+            if do_restore_all {
+                if let Some(ref mut s) = state.sim_sandbox {
+                    if let Err(e) = s.restore_all_emergency() {
+                        state.sim_error = Some(e);
+                    }
+                }
+            }
+            if let Some(tx_id) = do_restore_selected {
+                if let Some(ref mut s) = state.sim_sandbox {
+                    if let Err(e) = s.restore_selected(tx_id) {
+                        state.sim_error = Some(e);
+                    }
+                }
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    // 3. Emergency Recovery Instructions (Offline, Independent of GUI & System Restore)
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Emergency Recovery Instructions (No GUI & No Restore Point Required)",
+                    "تعليمات الاسترداد الطارئ (يعمل بدون الواجهة الرسومية وبدون نقطة استعادة)",
+                ),
+                Palette::ACCENT_AMBER,
+            );
+            ui.add_space(4.0);
+            for (en, ar) in [
+                (
+                    "1. Emergency Recovery relies solely on the authenticated HMAC journal, head seal, and DPAPI-sealed key — it NEVER requires creating a new Windows System Restore point.",
+                    "1. يعتمد الاسترداد الطارئ فقط على السجل الموقّع بـ HMAC وختم الرأس والمفتاح المحمي بـ DPAPI ولا يتطلب أبداً إنشاء نقطة استعادة جديدة.",
+                ),
+                (
+                    "2. Standalone CLI recovery binaries (pcdx-emergency-recovery.exe / pcdx-optimizer-worker.exe) remain usable even if the main GUI cannot launch.",
+                    "2. تبقى أدوات سطر الأوامر المستقلة (pcdx-emergency-recovery.exe و pcdx-optimizer-worker.exe) صالحة للعمل حتى إذا تعذّر تشغيل الواجهة الرئيسية.",
+                ),
+                (
+                    "3. Safe Mode recovery feasibility (VM-13) and hard power-off crash recovery (VM-12) are scheduled for clean Windows 10 & Windows 11 disposable VM verification before real writes are enabled.",
+                    "3. جدوى الاسترداد في الوضع الآمن (VM-13) والتعافي بعد القطع المفاجئ للطاقة (VM-12) مجدولتان للتحقق الحي داخل أجهزة ويندوز 10 و11 افتراضية قبل تفعيل أي كتابة حقيقية.",
+                ),
+            ] {
+                rtl::label_colored(ui, lang, tr_logical(lang, en, ar), Palette::TEXT_SECONDARY);
+            }
+        });
+    });
+}

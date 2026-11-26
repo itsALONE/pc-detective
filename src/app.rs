@@ -40,11 +40,15 @@ use crate::ui::screens_game::{
     render_game_detective_screen_with_store, EpisodeFilterMode, EpisodeSortField,
     GameDetectiveState, GameSubPage,
 };
+use crate::ui::screens_optimizer::{
+    render_optimizer_screen, render_optimizer_sidebar, render_recovery_screen,
+    render_recovery_sidebar, OptimizerSubView, OptimizerUiState,
+};
 use crate::ui::theme::{
     card_frame, responsive_cols, section_spacer, sidebar_width_mode, subcard_frame, ButtonVariant,
     Palette, SeverityTone,
 };
-use crate::ui::{ScreenTab, SidebarGroup};
+use crate::ui::{AppArea, ScreenTab, SidebarGroup};
 use crate::windows::classify::{group_bursts, EventKind};
 use crate::windows::disk_latency::DiskLatencySample;
 use crate::windows::hwinfo_shm::{
@@ -252,7 +256,9 @@ pub enum HistTimeRange {
 pub struct PcDetectiveApp {
     settings: AppSettings,
     last_saved_settings: AppSettings,
+    active_area: AppArea,
     active_tab: ScreenTab,
+    optimizer_ui: OptimizerUiState,
     channels: CollectorChannels,
     store: Arc<TelemetryStore>,
     startup_duration: Duration,
@@ -402,6 +408,26 @@ fn parse_cli_or_env_game_subpage() -> Option<GameSubPage> {
     GameSubPage::from_arg(&val)
 }
 
+fn parse_cli_or_env_area() -> Option<AppArea> {
+    let args: Vec<String> = std::env::args().collect();
+    let val = args
+        .windows(2)
+        .find(|w| w[0] == "--area")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("PCDX_INITIAL_AREA").ok())?;
+    AppArea::from_arg(&val)
+}
+
+fn parse_cli_or_env_optimizer_view() -> Option<OptimizerSubView> {
+    let args: Vec<String> = std::env::args().collect();
+    let val = args
+        .windows(2)
+        .find(|w| w[0] == "--optimizer-view")
+        .map(|w| w[1].clone())
+        .or_else(|| std::env::var("PCDX_OPTIMIZER_VIEW").ok())?;
+    OptimizerSubView::from_arg(&val)
+}
+
 fn parse_cli_or_env_sidebar_compact() -> Option<bool> {
     if std::env::args().any(|a| a == "--compact-sidebar") {
         return Some(true);
@@ -509,10 +535,30 @@ impl PcDetectiveApp {
                     .expect("open fallback game session store")
             });
 
+        let mut optimizer_ui = OptimizerUiState::new();
+        if let Some(ov) = parse_cli_or_env_optimizer_view() {
+            optimizer_ui.sub_view = ov;
+        }
+        if let Ok(sel_spec) = std::env::var("PCDX_OPTIMIZER_PREVIEW_SELECT") {
+            for pair in sel_spec.split(',') {
+                if let Some((id, val)) = pair.trim().split_once('=') {
+                    let on = matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "on" | "true" | "1"
+                    );
+                    if optimizer_ui.catalog.contains_key(id.trim()) {
+                        optimizer_ui.selections.insert(id.trim().to_string(), on);
+                    }
+                }
+            }
+        }
+
         let mut app = Self {
             last_saved_settings,
             settings,
+            active_area: parse_cli_or_env_area().unwrap_or(AppArea::Detective),
             active_tab: parse_cli_or_env_tab().unwrap_or(ScreenTab::CommandCenter),
+            optimizer_ui,
             channels,
             store,
             startup_duration,
@@ -1496,10 +1542,15 @@ impl PcDetectiveApp {
         let session_store = GameSessionStore::open(test_sessions_dir, init_policy, now_init_ms)
             .expect("open isolated headless test session store");
 
+        let mut optimizer_ui = OptimizerUiState::new();
+        optimizer_ui.disable_auto_scan_for_test = true;
+
         let app = Self {
             last_saved_settings: settings.clone(),
             settings,
+            active_area: AppArea::Detective,
             active_tab,
+            optimizer_ui,
             channels,
             store,
             startup_duration: Duration::from_millis(12),
@@ -1580,6 +1631,22 @@ impl PcDetectiveApp {
 
     pub fn active_tab_for_test(&self) -> ScreenTab {
         self.active_tab
+    }
+
+    pub fn set_active_area_for_test(&mut self, area: AppArea) {
+        self.active_area = area;
+    }
+
+    pub fn active_area_for_test(&self) -> AppArea {
+        self.active_area
+    }
+
+    pub fn optimizer_ui_for_test(&self) -> &OptimizerUiState {
+        &self.optimizer_ui
+    }
+
+    pub fn optimizer_ui_mut_for_test(&mut self) -> &mut OptimizerUiState {
+        &mut self.optimizer_ui
     }
 
     pub fn hist_range_for_test(&self) -> HistTimeRange {
@@ -2742,6 +2809,10 @@ impl PcDetectiveApp {
             ctx.request_repaint_after(repaint_dur);
         }
 
+        if self.optimizer_ui.poll_async_jobs() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
         let lang = self.settings.language;
 
         let adv_view = self.settings.view_mode.is_advanced();
@@ -2777,6 +2848,28 @@ impl PcDetectiveApp {
                         .color(Palette::ACCENT_CYAN)
                         .strong(),
                 );
+
+                ui.separator();
+                for area in AppArea::ALL {
+                    let selected = self.active_area == area;
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        area.label_logical(lang),
+                        selected,
+                        true,
+                        Some(area.tooltip_logical(lang)),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        if self.active_area != area && area == AppArea::Detective {
+                            self.optimizer_ui.release_transient_caches();
+                        }
+                        self.active_area = area;
+                    }
+                }
 
                 if self.active_tab != ScreenTab::GamePerformanceDetective {
                     let top_now_ms = self
@@ -2970,51 +3063,85 @@ impl PcDetectiveApp {
                 ui.add_space(4.0);
             }
             ScrollArea::vertical()
-                .id_salt(("sidebar_scroll", compact, adv_view))
+                .id_salt(("sidebar_scroll", self.active_area, compact, adv_view))
                 .show(ui, |ui| {
                     let btn_w = (nav_w - 16.0).max(if compact { 48.0 } else { 180.0 });
-                    for group in SidebarGroup::ALL {
-                        if !compact {
-                            ui.add_space(4.0);
-                            rtl::small(ui, lang, group.title_logical(lang), Palette::TEXT_MUTED);
-                            ui.add_space(2.0);
-                        }
-                        for &tab in group.tabs() {
-                            let is_active = self.active_tab == tab;
-                            let label =
-                                tab.sidebar_label_logical(lang, self.settings.view_mode, compact);
-                            let tip = compact.then(|| tab.logical_title(lang));
-                            if rtl::button_styled_with_min_width(
-                                ui,
-                                lang,
-                                ButtonVariant::Navigation,
-                                label,
-                                is_active,
-                                true,
-                                tip,
-                                None,
-                                Some(btn_w),
-                            )
-                            .clicked()
-                            {
-                                self.active_tab = tab;
+                    match self.active_area {
+                        AppArea::Detective => {
+                            for group in SidebarGroup::ALL {
+                                if !compact {
+                                    ui.add_space(4.0);
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        group.title_logical(lang),
+                                        Palette::TEXT_MUTED,
+                                    );
+                                    ui.add_space(2.0);
+                                }
+                                for &tab in group.tabs() {
+                                    let is_active = self.active_tab == tab;
+                                    let label = tab.sidebar_label_logical(
+                                        lang,
+                                        self.settings.view_mode,
+                                        compact,
+                                    );
+                                    let tip = compact.then(|| tab.logical_title(lang));
+                                    if rtl::button_styled_with_min_width(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Navigation,
+                                        label,
+                                        is_active,
+                                        true,
+                                        tip,
+                                        None,
+                                        Some(btn_w),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.active_tab = tab;
+                                    }
+                                }
                             }
+                        }
+                        AppArea::Optimizer => {
+                            render_optimizer_sidebar(
+                                ui,
+                                &mut self.optimizer_ui,
+                                lang,
+                                compact,
+                                btn_w,
+                            );
+                        }
+                        AppArea::Recovery => {
+                            render_recovery_sidebar(
+                                ui,
+                                &mut self.optimizer_ui,
+                                lang,
+                                compact,
+                                btn_w,
+                            );
                         }
                     }
                 });
         });
 
         // Release historical timeline cache immediately when navigating off Tab 11.
-        if self.active_tab != ScreenTab::HistoricalTimeline && self.cached_timeline_frames.is_some()
+        if (self.active_area != AppArea::Detective
+            || self.active_tab != ScreenTab::HistoricalTimeline)
+            && self.cached_timeline_frames.is_some()
         {
             self.cached_timeline_frames = None;
         }
 
-        // Main Diagnostic Content Area
+        // Main Content Area (Detective 15 Tabs | Optimizer | Recovery)
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut scroll_area = ScrollArea::vertical().id_salt((
                 "central_panel_scroll",
+                self.active_area,
                 self.active_tab as u8,
+                self.optimizer_ui.sub_view,
                 self.game_detective.active_subpage,
             ));
             if let Ok(raw_y) = std::env::var("PCDX_DEMO_SCROLL_Y") {
@@ -3024,222 +3151,232 @@ impl PcDetectiveApp {
                     }
                 }
             }
-            scroll_area.show(ui, |ui| match self.active_tab {
-                ScreenTab::CommandCenter => self.render_command_center(ui),
-                ScreenTab::LiveHardwareMonitor => self.render_live_monitor(ui),
-                ScreenTab::CpuDetective => self.render_cpu_detective(ui),
-                ScreenTab::GpuDetective => self.render_gpu_detective(ui),
-                ScreenTab::RamDetective => self.render_ram_detective(ui),
-                ScreenTab::SsdStorageHealth => self.render_storage_health(ui),
-                ScreenTab::FreezeCrashDetective => self.render_freeze_detective(ui),
-                ScreenTab::WindowsEventAnalyzer => self.render_event_analyzer(ui),
-                ScreenTab::ProcessExplorer => self.render_process_explorer(ui),
-                ScreenTab::BottleneckAnalyzer => self.render_bottleneck_analyzer(ui),
-                ScreenTab::HistoricalTimeline => self.render_historical_timeline(ui),
-                ScreenTab::AiAssistant => self.render_ai_assistant(ui),
-                ScreenTab::ReportCenter => self.render_report_center(ui),
-                ScreenTab::SettingsAndPerformance => self.render_settings(ui),
-                ScreenTab::GamePerformanceDetective => {
-                    let slice = self.history.make_contiguous();
-                    let mut nav = None;
-                    render_game_detective_screen_with_store(
-                        ui,
-                        &mut self.game_detective,
-                        &mut self.settings,
-                        slice,
-                        &self.events,
-                        self.event_query_meta.as_ref(),
-                        &self.channels.cmd_tx,
-                        &mut nav,
-                        Some(&mut self.session_store),
-                    );
-                    if self.game_detective.export_report_requested {
-                        self.game_detective.export_report_requested = false;
-                        let json_path = report_path("pc_detective_x_game_report.json");
-                        let html_path = report_path("pc_detective_x_game_report.html");
-                        let lang = self.settings.language;
-                        let (
-                            capture_source,
-                            frame_summary,
-                            gameplay_summary,
-                            correlated_spikes,
-                            correlated_episodes,
-                        ) = match &self.game_detective.frame_capture {
-                            FrameCaptureStatus::Available {
-                                source_name,
-                                summary,
-                                ..
-                            } => {
-                                let (active_sum, gp_opt, _) =
-                                    self.game_detective.active_display_summary(summary.as_ref());
-                                let anchor_ms = self.game_detective.resolved_csv_anchor_ms(
-                                    self.game_detective.active_session.as_ref(),
-                                    summary.duration_s,
-                                );
-                                let eff_frames =
-                                    self.game_detective.build_effective_telemetry_view(slice);
-                                let correlated = self
-                                    .game_detective
-                                    .active_session
-                                    .as_ref()
-                                    .map(|sess| {
-                                        correlate_spikes_with_telemetry(
-                                            &active_sum.spikes,
-                                            &eff_frames,
-                                            anchor_ms,
-                                            &sess.identity,
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                let episodes = self
-                                    .game_detective
-                                    .active_session
-                                    .as_ref()
-                                    .map(|sess| {
-                                        correlate_episodes_with_telemetry_and_events(
-                                            &active_sum.stutter_episodes,
-                                            &eff_frames,
-                                            &self.events,
-                                            anchor_ms,
-                                            &sess.identity,
-                                            false,
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                (
-                                    source_name.as_str(),
-                                    Some(summary.as_ref()),
-                                    gp_opt,
-                                    correlated,
-                                    episodes,
-                                )
-                            }
-                            FrameCaptureStatus::Unavailable(_) => {
-                                ("None", None, None, Vec::new(), Vec::new())
-                            }
-                        };
-                        match export_game_performance_report_scoped(
-                            &json_path,
-                            &html_path,
-                            lang,
-                            self.game_detective.live_capture_state,
-                            capture_source,
-                            self.game_detective.active_session.as_ref(),
-                            frame_summary,
-                            frame_summary
-                                .and(self.game_detective.focused_summary_cache.as_ref())
-                                .filter(|f| f.frame_count > 0),
-                            frame_summary.and(gameplay_summary),
-                            &correlated_spikes,
-                            &correlated_episodes,
-                            self.game_detective.last_diagnosis.as_ref(),
-                            self.settings.redact_pii_on_export,
-                        ) {
-                            Ok(()) => {
-                                self.game_detective.export_status_banner = Some((
-                                    format!(
-                                        "{}: {} & {}",
-                                        tr_logical(
-                                            lang,
-                                            "Exported game performance report",
-                                            "تم تصدير تقرير أداء اللعبة"
-                                        ),
-                                        json_path.display(),
-                                        html_path.display()
-                                    ),
-                                    true,
-                                ));
-                            }
-                            Err(e) => {
-                                self.game_detective.export_status_banner = Some((
-                                    format!(
-                                        "{}: {e}",
-                                        tr_logical(
-                                            lang,
-                                            "Game report export failed",
-                                            "فشل تصدير تقرير اللعبة"
-                                        )
-                                    ),
-                                    false,
-                                ));
-                            }
-                        }
-                    }
-                    if let Some(saved_rec) = self.game_detective.export_saved_session_request.take()
-                    {
-                        let lang = self.settings.language;
-                        let safe_id: String = saved_rec
-                            .summary
-                            .session_id
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                    c
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .collect();
-                        let json_path =
-                            report_path(&format!("pc_detective_x_saved_{safe_id}_report.json"));
-                        let html_path =
-                            report_path(&format!("pc_detective_x_saved_{safe_id}_report.html"));
-                        match export_game_performance_report_scoped(
-                            &json_path,
-                            &html_path,
-                            lang,
-                            LiveCaptureState::Stopped,
-                            &saved_rec.summary.capture_source_label,
-                            Some(&saved_rec.session),
-                            saved_rec.full_summary.as_ref(),
-                            saved_rec
-                                .focused_summary
-                                .as_ref()
-                                .filter(|f| f.frame_count > 0),
-                            saved_rec
-                                .gameplay_summary
-                                .as_ref()
-                                .filter(|g| g.frame_count > 0),
-                            &saved_rec.correlated_spikes,
-                            &saved_rec.correlated_episodes,
-                            Some(&saved_rec.diagnosis),
-                            self.settings.redact_pii_on_export,
-                        ) {
-                            Ok(()) => {
-                                self.game_detective.export_status_banner = Some((
-                                    format!(
-                                        "{}: {} & {}",
-                                        tr_logical(
-                                            lang,
-                                            "Exported archived session report",
-                                            "تم تصدير تقرير الجلسة المحفوظة"
-                                        ),
-                                        json_path.display(),
-                                        html_path.display()
-                                    ),
-                                    true,
-                                ));
-                            }
-                            Err(e) => {
-                                self.game_detective.export_status_banner = Some((
-                                    format!(
-                                        "{}: {e}",
-                                        tr_logical(
-                                            lang,
-                                            "Saved session export failed",
-                                            "فشل تصدير تقرير الجلسة المحفوظة"
-                                        )
-                                    ),
-                                    false,
-                                ));
-                            }
-                        }
-                    }
-                    self.sync_game_session_persistence(false);
-                    if let Some(target) = nav {
-                        self.active_tab = target;
-                    }
+            scroll_area.show(ui, |ui| match self.active_area {
+                AppArea::Optimizer => {
+                    render_optimizer_screen(ui, &mut self.optimizer_ui, lang);
                 }
+                AppArea::Recovery => {
+                    render_recovery_screen(ui, &mut self.optimizer_ui, lang);
+                }
+                AppArea::Detective => match self.active_tab {
+                    ScreenTab::CommandCenter => self.render_command_center(ui),
+                    ScreenTab::LiveHardwareMonitor => self.render_live_monitor(ui),
+                    ScreenTab::CpuDetective => self.render_cpu_detective(ui),
+                    ScreenTab::GpuDetective => self.render_gpu_detective(ui),
+                    ScreenTab::RamDetective => self.render_ram_detective(ui),
+                    ScreenTab::SsdStorageHealth => self.render_storage_health(ui),
+                    ScreenTab::FreezeCrashDetective => self.render_freeze_detective(ui),
+                    ScreenTab::WindowsEventAnalyzer => self.render_event_analyzer(ui),
+                    ScreenTab::ProcessExplorer => self.render_process_explorer(ui),
+                    ScreenTab::BottleneckAnalyzer => self.render_bottleneck_analyzer(ui),
+                    ScreenTab::HistoricalTimeline => self.render_historical_timeline(ui),
+                    ScreenTab::AiAssistant => self.render_ai_assistant(ui),
+                    ScreenTab::ReportCenter => self.render_report_center(ui),
+                    ScreenTab::SettingsAndPerformance => self.render_settings(ui),
+                    ScreenTab::GamePerformanceDetective => {
+                        let slice = self.history.make_contiguous();
+                        let mut nav = None;
+                        render_game_detective_screen_with_store(
+                            ui,
+                            &mut self.game_detective,
+                            &mut self.settings,
+                            slice,
+                            &self.events,
+                            self.event_query_meta.as_ref(),
+                            &self.channels.cmd_tx,
+                            &mut nav,
+                            Some(&mut self.session_store),
+                        );
+                        if self.game_detective.export_report_requested {
+                            self.game_detective.export_report_requested = false;
+                            let json_path = report_path("pc_detective_x_game_report.json");
+                            let html_path = report_path("pc_detective_x_game_report.html");
+                            let lang = self.settings.language;
+                            let (
+                                capture_source,
+                                frame_summary,
+                                gameplay_summary,
+                                correlated_spikes,
+                                correlated_episodes,
+                            ) = match &self.game_detective.frame_capture {
+                                FrameCaptureStatus::Available {
+                                    source_name,
+                                    summary,
+                                    ..
+                                } => {
+                                    let (active_sum, gp_opt, _) = self
+                                        .game_detective
+                                        .active_display_summary(summary.as_ref());
+                                    let anchor_ms = self.game_detective.resolved_csv_anchor_ms(
+                                        self.game_detective.active_session.as_ref(),
+                                        summary.duration_s,
+                                    );
+                                    let eff_frames =
+                                        self.game_detective.build_effective_telemetry_view(slice);
+                                    let correlated = self
+                                        .game_detective
+                                        .active_session
+                                        .as_ref()
+                                        .map(|sess| {
+                                            correlate_spikes_with_telemetry(
+                                                &active_sum.spikes,
+                                                &eff_frames,
+                                                anchor_ms,
+                                                &sess.identity,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    let episodes = self
+                                        .game_detective
+                                        .active_session
+                                        .as_ref()
+                                        .map(|sess| {
+                                            correlate_episodes_with_telemetry_and_events(
+                                                &active_sum.stutter_episodes,
+                                                &eff_frames,
+                                                &self.events,
+                                                anchor_ms,
+                                                &sess.identity,
+                                                false,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    (
+                                        source_name.as_str(),
+                                        Some(summary.as_ref()),
+                                        gp_opt,
+                                        correlated,
+                                        episodes,
+                                    )
+                                }
+                                FrameCaptureStatus::Unavailable(_) => {
+                                    ("None", None, None, Vec::new(), Vec::new())
+                                }
+                            };
+                            match export_game_performance_report_scoped(
+                                &json_path,
+                                &html_path,
+                                lang,
+                                self.game_detective.live_capture_state,
+                                capture_source,
+                                self.game_detective.active_session.as_ref(),
+                                frame_summary,
+                                frame_summary
+                                    .and(self.game_detective.focused_summary_cache.as_ref())
+                                    .filter(|f| f.frame_count > 0),
+                                frame_summary.and(gameplay_summary),
+                                &correlated_spikes,
+                                &correlated_episodes,
+                                self.game_detective.last_diagnosis.as_ref(),
+                                self.settings.redact_pii_on_export,
+                            ) {
+                                Ok(()) => {
+                                    self.game_detective.export_status_banner = Some((
+                                        format!(
+                                            "{}: {} & {}",
+                                            tr_logical(
+                                                lang,
+                                                "Exported game performance report",
+                                                "تم تصدير تقرير أداء اللعبة"
+                                            ),
+                                            json_path.display(),
+                                            html_path.display()
+                                        ),
+                                        true,
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.game_detective.export_status_banner = Some((
+                                        format!(
+                                            "{}: {e}",
+                                            tr_logical(
+                                                lang,
+                                                "Game report export failed",
+                                                "فشل تصدير تقرير اللعبة"
+                                            )
+                                        ),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(saved_rec) =
+                            self.game_detective.export_saved_session_request.take()
+                        {
+                            let lang = self.settings.language;
+                            let safe_id: String = saved_rec
+                                .summary
+                                .session_id
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            let json_path =
+                                report_path(&format!("pc_detective_x_saved_{safe_id}_report.json"));
+                            let html_path =
+                                report_path(&format!("pc_detective_x_saved_{safe_id}_report.html"));
+                            match export_game_performance_report_scoped(
+                                &json_path,
+                                &html_path,
+                                lang,
+                                LiveCaptureState::Stopped,
+                                &saved_rec.summary.capture_source_label,
+                                Some(&saved_rec.session),
+                                saved_rec.full_summary.as_ref(),
+                                saved_rec
+                                    .focused_summary
+                                    .as_ref()
+                                    .filter(|f| f.frame_count > 0),
+                                saved_rec
+                                    .gameplay_summary
+                                    .as_ref()
+                                    .filter(|g| g.frame_count > 0),
+                                &saved_rec.correlated_spikes,
+                                &saved_rec.correlated_episodes,
+                                Some(&saved_rec.diagnosis),
+                                self.settings.redact_pii_on_export,
+                            ) {
+                                Ok(()) => {
+                                    self.game_detective.export_status_banner = Some((
+                                        format!(
+                                            "{}: {} & {}",
+                                            tr_logical(
+                                                lang,
+                                                "Exported archived session report",
+                                                "تم تصدير تقرير الجلسة المحفوظة"
+                                            ),
+                                            json_path.display(),
+                                            html_path.display()
+                                        ),
+                                        true,
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.game_detective.export_status_banner = Some((
+                                        format!(
+                                            "{}: {e}",
+                                            tr_logical(
+                                                lang,
+                                                "Saved session export failed",
+                                                "فشل تصدير تقرير الجلسة المحفوظة"
+                                            )
+                                        ),
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
+                        self.sync_game_session_persistence(false);
+                        if let Some(target) = nav {
+                            self.active_tab = target;
+                        }
+                    }
+                },
             });
         });
 

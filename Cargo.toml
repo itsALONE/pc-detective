@@ -32,6 +32,8 @@ quick-xml = "0.37"
 arabic_reshaper = { package = "ar-reshaper", version = "1.5" }
 ureq = { version = "2.10", features = ["json"] }
 url = "2.5"
+pcdx-optimizer = { path = "optimizer" }
+pcdx-recovery = { path = "recovery" }
 
 
 [target.'cfg(target_os = "windows")'.dependencies]

@@ -5,6 +5,7 @@ pub mod locale_catalog;
 pub mod rtl;
 pub mod screens_game;
 pub mod screens_game_history;
+pub mod screens_optimizer;
 pub mod spike_explorer;
 pub mod theme;
 
@@ -22,6 +23,61 @@ use crate::ui::theme::Palette;
 use egui::{
     Color32, Context, FontDefinitions, FontFamily, FontId, Rounding, Stroke, TextStyle, Visuals,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppArea {
+    #[default]
+    Detective,
+    Optimizer,
+    Recovery,
+}
+
+impl AppArea {
+    pub const ALL: [AppArea; 3] = [AppArea::Detective, AppArea::Optimizer, AppArea::Recovery];
+
+    pub const fn label_logical(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (AppArea::Detective, Language::English) => "Detective",
+            (AppArea::Detective, Language::Arabic) => "المحقق",
+            (AppArea::Optimizer, Language::English) => "Optimizer",
+            (AppArea::Optimizer, Language::Arabic) => "المحسّن",
+            (AppArea::Recovery, Language::English) => "Recovery",
+            (AppArea::Recovery, Language::Arabic) => "الاسترداد",
+        }
+    }
+
+    pub const fn tooltip_logical(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (AppArea::Detective, Language::English) => {
+                "Hardware, crash, event, and game performance forensics (15 screens)"
+            }
+            (AppArea::Detective, Language::Arabic) => {
+                "تشخيص العتاد والأعطال وسجل الأحداث وأداء الألعاب (15 شاشة)"
+            }
+            (AppArea::Optimizer, Language::English) => {
+                "Read-only catalog, Smart Hardware Detection, Tweak Detective & Dry Run (simulation only)"
+            }
+            (AppArea::Optimizer, Language::Arabic) => {
+                "فهرس التحسينات وكشف العتاد ومحقق التعديلات والمعاينة الجافة (محاكاة فقط)"
+            }
+            (AppArea::Recovery, Language::English) => {
+                "Recovery availability, simulated transaction rollback, and emergency recovery guide"
+            }
+            (AppArea::Recovery, Language::Arabic) => {
+                "حالة الاسترداد وسجل المعاملات المحاكى ودليل الاسترداد الطارئ"
+            }
+        }
+    }
+
+    pub fn from_arg(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "detective" | "diagnostics" | "diag" => Some(AppArea::Detective),
+            "optimizer" | "opt" | "tweaks" => Some(AppArea::Optimizer),
+            "recovery" | "rec" | "rollback" => Some(AppArea::Recovery),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScreenTab {
