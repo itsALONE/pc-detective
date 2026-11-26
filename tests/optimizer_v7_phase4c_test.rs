@@ -6,7 +6,7 @@ use pc_detective_x::{
         v7_benchmark::{
             compare_benchmark_groups, estimate_aa_noise, BenchmarkConditions,
             BenchmarkNetworkMetrics, BenchmarkRunSnapshot, BenchmarkStore, BenchmarkVerdict,
-            CaptureQualityTier, MetricOutcome,
+            CaptureQualityTier, ConditionVerificationStatus, MetricOutcome, StatisticalConfidence,
         },
         v7_health_check::{
             compare_health_snapshots, evaluate_health_snapshot, HealthCheckStore,
@@ -658,4 +658,114 @@ fn phase4c_bilingual_gui_renders_benchmark_and_health_at_1280x800_and_2560x1440_
     }
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn phase5a_metric_specific_0_1_pct_sufficiency_single_run_unpaired_and_missing_critical_guards() {
+    // 1. Metric-specific sample sufficiency: 1,500 frames / 35s is sufficient for Avg FPS & 1% Low,
+    //    but MUST mark 0.1% Low FPS as InsufficientSamples (< 5,000 frames / < 45s)!
+    let mut a1 = synthetic_run("s-a1", 160.0, 110.0, 88.0, 6.20, 8.40, 9.10, 2.5);
+    let mut a2 = synthetic_run("s-a2", 161.0, 111.0, 89.0, 6.18, 8.35, 9.05, 2.6);
+    let mut b1 = synthetic_run("s-b1", 184.0, 132.0, 108.0, 5.40, 7.10, 7.58, 0.5);
+    let mut b2 = synthetic_run("s-b2", 185.0, 133.5, 109.0, 5.38, 7.05, 7.50, 0.5);
+    for r in [&mut a1, &mut a2, &mut b1, &mut b2] {
+        r.conditions.sample_count = 1_500;
+        r.conditions.capture_duration_s = 35.0;
+    }
+    let rep_short_tail =
+        compare_benchmark_groups(&[a1.clone(), a2.clone()], &[b1.clone(), b2.clone()]);
+    let low_01_row = rep_short_tail
+        .metrics
+        .iter()
+        .find(|m| m.key == "low_0_1_pct_fps")
+        .unwrap();
+    assert_eq!(low_01_row.outcome, MetricOutcome::InsufficientSamples);
+    let low_1_row = rep_short_tail
+        .metrics
+        .iter()
+        .find(|m| m.key == "low_1_pct_fps")
+        .unwrap();
+    assert_eq!(low_1_row.outcome, MetricOutcome::Improved);
+
+    // 2. Single-run comparison (1 vs 1) MUST NEVER declare a statistically verified improvement!
+    let single_a = synthetic_run("single-a", 160.0, 110.0, 88.0, 6.20, 8.40, 9.10, 3.0);
+    let single_b = synthetic_run("single-b", 190.0, 138.0, 112.0, 5.20, 6.90, 7.40, 0.5);
+    let single_rep = compare_benchmark_groups(&[single_a], &[single_b]);
+    assert_eq!(single_rep.verdict, BenchmarkVerdict::InsufficientEvidence);
+    assert_eq!(
+        single_rep.statistical_confidence,
+        StatisticalConfidence::PreliminarySingleRunUnverified
+    );
+    assert!(!single_rep.paired_analysis_used);
+
+    // 3. Unpaired repeated runs (2 Before vs 3 After) MUST NOT declare verified improvement!
+    let u_a = vec![
+        synthetic_run("u-a1", 160.0, 110.0, 88.0, 6.20, 8.40, 9.10, 3.0),
+        synthetic_run("u-a2", 161.0, 111.0, 89.0, 6.18, 8.35, 9.05, 3.1),
+    ];
+    let u_b = vec![
+        synthetic_run("u-b1", 184.0, 132.0, 106.0, 5.40, 7.10, 7.58, 0.5),
+        synthetic_run("u-b2", 185.0, 133.5, 107.0, 5.38, 7.05, 7.50, 0.5),
+        synthetic_run("u-b3", 183.5, 131.5, 105.5, 5.42, 7.12, 7.60, 0.5),
+    ];
+    let unpaired_rep = compare_benchmark_groups(&u_a, &u_b);
+    assert_eq!(unpaired_rep.verdict, BenchmarkVerdict::InsufficientEvidence);
+    assert_eq!(
+        unpaired_rep.statistical_confidence,
+        StatisticalConfidence::UnpairedMultiRunUnverified
+    );
+    assert!(!unpaired_rep.paired_analysis_used);
+
+    // 4. Missing critical metadata (e.g. resolution/preset/driver = None) MUST be distinguished
+    //    from verified matching conditions and MUST prevent verified improvement claims!
+    let mut m_a = vec![
+        synthetic_run("m-a1", 160.0, 110.0, 88.0, 6.20, 8.40, 9.10, 3.0),
+        synthetic_run("m-a2", 161.0, 111.0, 89.0, 6.18, 8.35, 9.05, 3.1),
+    ];
+    let mut m_b = vec![
+        synthetic_run("m-b1", 184.0, 132.0, 106.0, 5.40, 7.10, 7.58, 0.5),
+        synthetic_run("m-b2", 185.0, 133.5, 107.0, 5.38, 7.05, 7.50, 0.5),
+    ];
+    for r in m_a.iter_mut().chain(m_b.iter_mut()) {
+        r.conditions.resolution = None;
+        r.conditions.graphics_settings = None;
+    }
+    let missing_crit_rep = compare_benchmark_groups(&m_a, &m_b);
+    assert_eq!(
+        missing_crit_rep.condition_verification,
+        ConditionVerificationStatus::MissingCriticalMetadata
+    );
+    assert!(missing_crit_rep.missing_critical_metadata_en.len() >= 2);
+    assert_eq!(
+        missing_crit_rep.statistical_confidence,
+        StatisticalConfidence::UnverifiedMissingCriticalConditions
+    );
+    assert_eq!(
+        missing_crit_rep.verdict,
+        BenchmarkVerdict::InsufficientEvidence
+    );
+
+    // 5. Verified matched pairs (n_a == n_b == 2, >= 5000 frames, all critical metadata present)
+    //    achieves VerifiedPairedMultiRun + AllCriticalVerifiedMatching + MeasurableImprovement!
+    let v_a = vec![
+        synthetic_run("v-a1", 160.0, 110.0, 88.0, 6.20, 8.40, 9.10, 3.0),
+        synthetic_run("v-a2", 161.0, 111.0, 89.0, 6.18, 8.35, 9.05, 3.1),
+    ];
+    let v_b = vec![
+        synthetic_run("v-b1", 184.0, 132.0, 106.0, 5.40, 7.10, 7.58, 0.5),
+        synthetic_run("v-b2", 185.0, 133.5, 107.0, 5.38, 7.05, 7.50, 0.5),
+    ];
+    let verified_rep = compare_benchmark_groups(&v_a, &v_b);
+    assert_eq!(
+        verified_rep.condition_verification,
+        ConditionVerificationStatus::AllCriticalVerifiedMatching
+    );
+    assert_eq!(
+        verified_rep.statistical_confidence,
+        StatisticalConfidence::VerifiedPairedMultiRun
+    );
+    assert_eq!(
+        verified_rep.verdict,
+        BenchmarkVerdict::MeasurableImprovement
+    );
 }

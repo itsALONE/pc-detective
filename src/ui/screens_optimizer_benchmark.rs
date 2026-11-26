@@ -8,7 +8,8 @@
 use crate::diagnostics::v7_benchmark::{
     compare_benchmark_groups, BenchmarkComparisonReport, BenchmarkLibraryState,
     BenchmarkNetworkMetrics, BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning,
-    BenchmarkVerdict, MetricOutcome, SavedBenchmarkComparison, SessionConditionAnnotations,
+    BenchmarkVerdict, ConditionVerificationStatus, MetricOutcome, SavedBenchmarkComparison,
+    SessionConditionAnnotations, StatisticalConfidence,
 };
 use crate::diagnostics::v7_health_check::read_current_gpu_driver_version_readonly;
 use crate::settings::Language;
@@ -178,6 +179,12 @@ fn outcome_badge(outcome: MetricOutcome, lang: Language) -> (&'static str, Sever
         (MetricOutcome::Regressed, Language::Arabic) => ("تراجع", SeverityTone::Critical),
         (MetricOutcome::WithinNoise, Language::English) => ("Within Noise", SeverityTone::Neutral),
         (MetricOutcome::WithinNoise, Language::Arabic) => ("ضمن الضجيج", SeverityTone::Neutral),
+        (MetricOutcome::InsufficientSamples, Language::English) => {
+            ("Insufficient Samples", SeverityTone::Warn)
+        }
+        (MetricOutcome::InsufficientSamples, Language::Arabic) => {
+            ("عينات غير كافية", SeverityTone::Warn)
+        }
         (MetricOutcome::Contextual, Language::English) => ("Contextual Only", SeverityTone::Info),
         (MetricOutcome::Contextual, Language::Arabic) => ("سياقي فقط", SeverityTone::Info),
         (MetricOutcome::Unavailable, Language::English) => ("Unavailable", SeverityTone::Neutral),
@@ -661,6 +668,52 @@ fn render_comparison_report_cards(
                     Palette::ACCENT_CYAN,
                 );
                 rtl::pill(ui, lang, v_tone, v_lbl);
+                let (conf_lbl, conf_tone) = match report.statistical_confidence {
+                    StatisticalConfidence::VerifiedPairedMultiRun => (
+                        tr_logical(lang, "Verified Paired A/B", "تحليل A/B مزدوج موثّق"),
+                        SeverityTone::Ok,
+                    ),
+                    StatisticalConfidence::PreliminarySingleRunUnverified => (
+                        tr_logical(lang, "Single-Run (Unverified)", "جلسة واحدة (غير موثّق)"),
+                        SeverityTone::Warn,
+                    ),
+                    StatisticalConfidence::UnpairedMultiRunUnverified => (
+                        tr_logical(lang, "Unpaired Runs", "جلسات غير مزدوجة"),
+                        SeverityTone::Warn,
+                    ),
+                    StatisticalConfidence::UnverifiedMissingCriticalConditions => (
+                        tr_logical(lang, "Missing Critical Conditions", "ظروف حرجة مفقودة"),
+                        SeverityTone::Warn,
+                    ),
+                    StatisticalConfidence::Insufficient => (
+                        tr_logical(lang, "Insufficient Samples", "عينات غير كافية"),
+                        SeverityTone::Warn,
+                    ),
+                    StatisticalConfidence::Invalid => (
+                        tr_logical(lang, "Invalid Conditions", "ظروف غير صالحة"),
+                        SeverityTone::Critical,
+                    ),
+                };
+                rtl::pill(ui, lang, conf_tone, conf_lbl);
+                let (cond_lbl, cond_tone) = match report.condition_verification {
+                    ConditionVerificationStatus::AllCriticalVerifiedMatching => (
+                        tr_logical(lang, "Conditions Verified", "الظروف متطابقة وموثّقة"),
+                        SeverityTone::Ok,
+                    ),
+                    ConditionVerificationStatus::MissingCriticalMetadata => (
+                        tr_logical(
+                            lang,
+                            "Conditions Partially Unverified",
+                            "بعض الظروف غير موثّقة",
+                        ),
+                        SeverityTone::Warn,
+                    ),
+                    ConditionVerificationStatus::CriticalMismatchInvalid => (
+                        tr_logical(lang, "Condition Mismatch", "تعارض في الظروف"),
+                        SeverityTone::Critical,
+                    ),
+                };
+                rtl::pill(ui, lang, cond_tone, cond_lbl);
                 if report.contains_synthetic_fixtures {
                     rtl::pill(
                         ui,

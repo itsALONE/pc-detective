@@ -10,11 +10,17 @@ use pcdx_optimizer::{
     adapters::PHASE3_EXECUTABLE_ALLOWLIST,
     worker::{
         parse_worker_request, InstallInspector, InstallIntegrityPolicy, OsIdentityProvider,
-        WindowsInstallInspector, WindowsOsIdentityProvider, WORKER_PROTOCOL_VERSION,
+        WindowsInstallInspector, WindowsOsIdentityProvider, MAX_REQUEST_BYTES,
+        WORKER_PROTOCOL_VERSION,
     },
 };
 use pcdx_recovery::crypto::crypto_backend_name;
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{
+    fs,
+    io::{self, Read},
+    path::PathBuf,
+    process::ExitCode,
+};
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -23,7 +29,7 @@ fn run() -> Result<(), String> {
         "help" => {
             println!(
                 "pcdx-optimizer-worker (protocol v{WORKER_PROTOCOL_VERSION}) — short-lived privileged worker (no service, no driver)\n\
-                 Usage: self-check | validate-request REQUEST.json\n\
+                 Usage: self-check | validate-request (--stdin | REQUEST.json)\n\
                  عامل تنفيذ مؤقت محمي بدون خدمة دائمة أو تعريف نواة."
             );
             Ok(())
@@ -66,15 +72,40 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "validate-request" => {
-            let path_str = args.next().ok_or("expected path to worker request JSON")?;
+            let source_arg = args
+                .next()
+                .ok_or("expected --stdin or path to worker request JSON")?;
             if args.next().is_some() {
-                return Err("expected a single request JSON file path".into());
+                return Err("expected a single --stdin flag or request JSON file path".into());
             }
-            let raw = fs::read(PathBuf::from(path_str)).map_err(|e| e.to_string())?;
+            let input_mode = if source_arg == "--stdin" {
+                "stdin"
+            } else {
+                "file"
+            };
+            let raw = if source_arg == "--stdin" {
+                let mut buf = Vec::new();
+                io::stdin()
+                    .take((MAX_REQUEST_BYTES as u64) + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                buf
+            } else {
+                let path = PathBuf::from(source_arg);
+                let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+                if meta.file_type().is_symlink() {
+                    return Err("rejected symlink worker request path".into());
+                }
+                if meta.len() > MAX_REQUEST_BYTES as u64 {
+                    return Err("worker request file exceeds maximum allowed size".into());
+                }
+                fs::read(path).map_err(|e| e.to_string())?
+            };
             match parse_worker_request(&raw) {
                 Ok(req) => {
                     let out = serde_json::json!({
                         "valid": true,
+                        "input_mode": input_mode,
                         "request_id": req.request_id,
                         "protocol_version": req.protocol_version,
                         "timeout_ms": req.timeout_ms,

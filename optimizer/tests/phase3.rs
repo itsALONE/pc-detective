@@ -673,6 +673,7 @@ fn worker_hardening_blocks_toctou_path_substitution_acl_inheritance_manifest_tam
             linked_user_sid: Some(OTHER_SID.into()),
             parent_process_sid: Some(OTHER_SID.into()),
             parent_session_id: Some(1),
+            ..split_token_provider().identity
         },
     };
     let err = execute_worker_request(
@@ -1449,4 +1450,123 @@ fn worker_cli_self_check_reports_windows_cng_os_identity_and_handle_canonical_pa
     assert!(bad_err.contains("error_ar"));
 
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn phase5a_parent_process_auth_pid_reuse_guard_and_authenticated_request_envelope() {
+    use pcdx_optimizer::worker::{
+        authorize_os_caller_with_parent_policy, seal_request_envelope, verify_request_envelope,
+        ParentProcessAuthPolicy, UacAuthorizationMode,
+    };
+
+    let mut req = WorkerRequest {
+        protocol_version: WORKER_PROTOCOL_VERSION,
+        request_id: "req_env_5a_01".into(),
+        nonce: sha256_hex(b"phase5a-envelope-nonce"),
+        issued_at_unix: 1_764_160_000,
+        expires_at_unix: 1_764_160_120,
+        timeout_ms: 5_000,
+        target_user_sid: VALID_SID.into(),
+        target_session_id: 1,
+        operation: WorkerOperation::EmergencyRecover,
+    };
+
+    let good_parent_hash = sha256_hex(b"trusted-pc-detective-x.exe");
+    let parent_policy = ParentProcessAuthPolicy {
+        allowed_install_roots: vec![PathBuf::from(r"C:\Program Files\PC Detective X")],
+        expected_parent_sha256: Some(good_parent_hash.clone()),
+        require_parent_created_before_worker: true,
+    };
+
+    let mut os_id =
+        MockOsIdentityProvider::separate_admin_uac(BUILTIN_ADMIN_SID, VALID_SID, 1).identity;
+    os_id.parent_image_path = Some(PathBuf::from(
+        r"C:\Program Files\PC Detective X\pc-detective-x.exe",
+    ));
+    os_id.parent_image_sha256 = Some(good_parent_hash.clone());
+    os_id.parent_created_before_worker = true;
+
+    // 1. Valid parent policy + older creation timestamp succeeds for SeparateAdminOverTheShoulder
+    let auth = authorize_os_caller_with_parent_policy(&os_id, &req, &parent_policy).unwrap();
+    assert_eq!(
+        auth.uac_mode,
+        UacAuthorizationMode::SeparateAdminOverTheShoulder
+    );
+    assert_eq!(auth.acting_admin_sid.as_deref(), Some(BUILTIN_ADMIN_SID));
+    assert!(!auth.target_user_profile_matches);
+
+    // 2. PID reuse attack (parent_created_before_worker == false) MUST fail closed!
+    let mut reused_pid = os_id.clone();
+    reused_pid.parent_created_before_worker = false;
+    assert!(matches!(
+        authorize_os_caller_with_parent_policy(&reused_pid, &req, &parent_policy),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
+
+    // 3. Untrusted parent binary path or tampered parent hash MUST fail closed!
+    let mut rogue_parent = os_id.clone();
+    rogue_parent.parent_image_path = Some(PathBuf::from(r"C:\Users\Public\rogue.exe"));
+    assert!(matches!(
+        authorize_os_caller_with_parent_policy(&rogue_parent, &req, &parent_policy),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
+
+    let mut bad_hash_parent = os_id.clone();
+    bad_hash_parent.parent_image_sha256 = Some(sha256_hex(b"tampered-parent"));
+    assert!(matches!(
+        authorize_os_caller_with_parent_policy(&bad_hash_parent, &req, &parent_policy),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
+
+    // 4. Authenticated HMAC-SHA256 worker request envelope bound to parent PID + creation timestamp
+    let channel_key = SecretKey32::from_bytes([0x5Au8; 32]);
+    let env = seal_request_envelope(
+        req.clone(),
+        os_id.parent_pid.unwrap(),
+        os_id.parent_creation_time_100ns.unwrap(),
+        &channel_key,
+    )
+    .unwrap();
+    let raw_env = serde_json::to_vec(&env).unwrap();
+    let verified = verify_request_envelope(&raw_env, &os_id, &channel_key).unwrap();
+    assert_eq!(verified.request_id, req.request_id);
+
+    // Tampering request body invalidates HMAC tag
+    let mut tampered = env.clone();
+    tampered.request.request_id = "req_tampered".into();
+    let raw_tampered = serde_json::to_vec(&tampered).unwrap();
+    assert!(matches!(
+        verify_request_envelope(&raw_tampered, &os_id, &channel_key),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
+
+    // Replaying envelope from a different parent creation timestamp (PID reuse) fails closed!
+    let mut shifted_parent = os_id.clone();
+    shifted_parent.parent_creation_time_100ns = Some(999_999_999);
+    assert!(matches!(
+        verify_request_envelope(&raw_env, &shifted_parent, &channel_key),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
+
+    // Confirm --stdin mode works with zero temp files written to disk
+    req.request_id = "req_stdin_5a".into();
+    let worker_bin = env!("CARGO_BIN_EXE_pcdx-optimizer-worker");
+    let mut child = Command::new(worker_bin)
+        .args(["validate-request", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(&serde_json::to_vec(&req).unwrap()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["input_mode"], "stdin");
+    assert_eq!(parsed["zero_writes_performed"], true);
 }

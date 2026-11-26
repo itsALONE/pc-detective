@@ -29,10 +29,20 @@ pub const BENCHMARK_STORE_FILE_NAME: &str = "optimizer_benchmarks.v1.json";
 pub const MAX_BENCHMARK_STORE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SAVED_BENCHMARK_HISTORY: usize = 32;
 
-/// Minimum analyzed frames required before declaring a measurable improvement or regression.
+/// Minimum analyzed frames required for baseline average FPS / P50 comparisons.
 pub const MIN_BENCHMARK_FRAMES: usize = 300;
-/// Minimum focused/active capture duration (seconds) required for valid benchmark evidence.
+/// Minimum focused/active capture duration (seconds) required for baseline average FPS.
 pub const MIN_BENCHMARK_DURATION_S: f64 = 15.0;
+/// Minimum analyzed frames required for reliable 1% Low FPS, P95, P99, and stutter-rate comparisons
+/// (>= 10 frames in the slowest 1% tail).
+pub const MIN_LOW_1_PCT_FRAMES: usize = 1_000;
+/// Minimum capture duration (seconds) required for 1% Low / P95 / P99 / stutters-per-minute.
+pub const MIN_LOW_1_PCT_DURATION_S: f64 = 30.0;
+/// Minimum analyzed frames required for reliable 0.1% Low FPS comparisons
+/// (>= 5 frames in the slowest 0.1% tail).
+pub const MIN_LOW_0_1_PCT_FRAMES: usize = 5_000;
+/// Minimum capture duration (seconds) required for reliable 0.1% Low FPS.
+pub const MIN_LOW_0_1_PCT_DURATION_S: f64 = 45.0;
 /// Minimum foreground share (%) before a session is downgraded for background contamination.
 pub const MIN_FOREGROUND_RATIO_PCT: f64 = 70.0;
 
@@ -540,8 +550,38 @@ pub enum MetricOutcome {
     Improved,
     Regressed,
     WithinNoise,
+    InsufficientSamples,
     Contextual,
     Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConditionVerificationStatus {
+    /// All critical benchmark conditions (game, exe, CPU, GPU, driver, resolution, graphics preset, FPS cap)
+    /// were recorded on every run and verified matching.
+    AllCriticalVerifiedMatching,
+    /// No critical conflicts were found, but one or more critical conditions were unrecorded (`None`).
+    /// Never treated as verified matching.
+    #[default]
+    MissingCriticalMetadata,
+    /// One or more critical conditions explicitly disagreed across compared runs.
+    CriticalMismatchInvalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StatisticalConfidence {
+    /// Paired repeated runs (`n_a == n_b >= 2`), all critical conditions verified matching,
+    /// empirical A/A noise calibration applied, and paired t-test consistent.
+    VerifiedPairedMultiRun,
+    /// Single-run comparison (`n_a < 2 || n_b < 2`): cannot establish repeatability or statistical proof.
+    PreliminarySingleRunUnverified,
+    /// Repeated runs had mismatched counts (`n_a != n_b`): valid pairing required for verified claims.
+    UnpairedMultiRunUnverified,
+    /// Repeated runs passed pairing, but missing critical metadata prevents verified condition matching.
+    UnverifiedMissingCriticalConditions,
+    #[default]
+    Insufficient,
+    Invalid,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -652,6 +692,10 @@ pub fn estimate_aa_noise(baseline_runs: &[BenchmarkRunSnapshot]) -> AaNoiseFloor
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkComparisonReport {
     pub verdict: BenchmarkVerdict,
+    #[serde(default)]
+    pub statistical_confidence: StatisticalConfidence,
+    #[serde(default)]
+    pub condition_verification: ConditionVerificationStatus,
     pub paired_analysis_used: bool,
     pub baseline_run_count: usize,
     pub candidate_run_count: usize,
@@ -659,6 +703,10 @@ pub struct BenchmarkComparisonReport {
     pub noise_floor: AaNoiseFloor,
     pub validity_blockers_en: Vec<String>,
     pub validity_blockers_ar: Vec<String>,
+    #[serde(default)]
+    pub missing_critical_metadata_en: Vec<String>,
+    #[serde(default)]
+    pub missing_critical_metadata_ar: Vec<String>,
     pub missing_metadata_notes_en: Vec<String>,
     pub missing_metadata_notes_ar: Vec<String>,
     pub methodology_summary_en: String,
@@ -690,6 +738,8 @@ pub fn compare_benchmark_groups(
 
     let mut blockers_en = Vec::new();
     let mut blockers_ar = Vec::new();
+    let mut missing_critical_en = Vec::new();
+    let mut missing_critical_ar = Vec::new();
     let mut missing_en = Vec::new();
     let mut missing_ar = Vec::new();
 
@@ -700,6 +750,8 @@ pub fn compare_benchmark_groups(
         blockers_ar.push("اختر جلسة أساس (قبل) واحدة وجلسة مقارنة (بعد) واحدة على الأقل.".into());
         return build_invalid_report(
             BenchmarkVerdict::InsufficientEvidence,
+            StatisticalConfidence::Insufficient,
+            ConditionVerificationStatus::MissingCriticalMetadata,
             baseline_runs.len(),
             candidate_runs.len(),
             paired_used,
@@ -707,6 +759,8 @@ pub fn compare_benchmark_groups(
             noise_floor,
             blockers_en,
             blockers_ar,
+            missing_critical_en,
+            missing_critical_ar,
             missing_en,
             missing_ar,
             vec![],
@@ -812,40 +866,40 @@ pub fn compare_benchmark_groups(
         }
     }
 
-    // 3. Record missing metadata honestly (never fabricated)
-    let mut check_missing = |label_en: &str, label_ar: &str, any_missing: bool| {
-        if any_missing {
-            missing_en.push(format!(
-                "{label_en} was not recorded on one or more sessions (unverified)."
-            ));
-            missing_ar.push(format!(
-                "بيانات {label_ar} غير مسجّلة في جلسة أو أكثر (غير موثّقة)."
-            ));
-        }
-    };
+    // 3. Record missing metadata honestly (never fabricated) and separate CRITICAL vs advisory metadata
+    let mut check_missing =
+        |label_en: &str, label_ar: &str, any_missing: bool, is_critical: bool| {
+            if any_missing {
+                let note_en =
+                    format!("{label_en} was not recorded on one or more sessions (unverified).");
+                let note_ar = format!("بيانات {label_ar} غير مسجّلة في جلسة أو أكثر (غير موثّقة).");
+                if is_critical {
+                    missing_critical_en.push(note_en.clone());
+                    missing_critical_ar.push(note_ar.clone());
+                }
+                missing_en.push(note_en);
+                missing_ar.push(note_ar);
+            }
+        };
     let all_runs: Vec<&BenchmarkRunSnapshot> =
         baseline_runs.iter().chain(candidate_runs.iter()).collect();
     check_missing(
-        "Game version",
-        "إصدار اللعبة",
-        all_runs.iter().any(|r| r.conditions.game_version.is_none()),
+        "Executable",
+        "الملف التنفيذي للعبة",
+        all_runs.iter().any(|r| r.conditions.executable.is_none()),
+        true,
     );
     check_missing(
-        "Resolution",
-        "دقة الشاشة",
-        all_runs.iter().any(|r| r.conditions.resolution.is_none()),
+        "CPU model",
+        "طراز المعالج",
+        all_runs.iter().any(|r| r.conditions.cpu_model.is_none()),
+        true,
     );
     check_missing(
-        "Graphics settings",
-        "إعدادات الرسوميات",
-        all_runs
-            .iter()
-            .any(|r| r.conditions.graphics_settings.is_none()),
-    );
-    check_missing(
-        "FPS cap",
-        "حد الإطارات (FPS Cap)",
-        all_runs.iter().any(|r| r.conditions.fps_cap.is_none()),
+        "GPU model",
+        "طراز البطاقة الرسومية",
+        all_runs.iter().any(|r| r.conditions.gpu_model.is_none()),
+        true,
     );
     check_missing(
         "GPU driver version",
@@ -853,6 +907,33 @@ pub fn compare_benchmark_groups(
         all_runs
             .iter()
             .any(|r| r.conditions.gpu_driver_version.is_none()),
+        true,
+    );
+    check_missing(
+        "Resolution",
+        "دقة الشاشة",
+        all_runs.iter().any(|r| r.conditions.resolution.is_none()),
+        true,
+    );
+    check_missing(
+        "Graphics settings",
+        "إعدادات الرسوميات",
+        all_runs
+            .iter()
+            .any(|r| r.conditions.graphics_settings.is_none()),
+        true,
+    );
+    check_missing(
+        "FPS cap",
+        "حد الإطارات (FPS Cap)",
+        all_runs.iter().any(|r| r.conditions.fps_cap.is_none()),
+        true,
+    );
+    check_missing(
+        "Game version",
+        "إصدار اللعبة",
+        all_runs.iter().any(|r| r.conditions.game_version.is_none()),
+        false,
     );
     check_missing(
         "Active power plan",
@@ -860,7 +941,16 @@ pub fn compare_benchmark_groups(
         all_runs
             .iter()
             .any(|r| r.conditions.active_power_plan.is_none()),
+        false,
     );
+
+    let condition_verification = if hard_invalid {
+        ConditionVerificationStatus::CriticalMismatchInvalid
+    } else if !missing_critical_en.is_empty() {
+        ConditionVerificationStatus::MissingCriticalMetadata
+    } else {
+        ConditionVerificationStatus::AllCriticalVerifiedMatching
+    };
 
     // 4. Build all metric deltas (still shown transparently even when invalid or insufficient!)
     let metrics =
@@ -869,6 +959,8 @@ pub fn compare_benchmark_groups(
     if hard_invalid {
         return build_invalid_report(
             BenchmarkVerdict::InvalidComparison,
+            StatisticalConfidence::Invalid,
+            ConditionVerificationStatus::CriticalMismatchInvalid,
             baseline_runs.len(),
             candidate_runs.len(),
             paired_used,
@@ -876,6 +968,8 @@ pub fn compare_benchmark_groups(
             noise_floor,
             blockers_en,
             blockers_ar,
+            missing_critical_en,
+            missing_critical_ar,
             missing_en,
             missing_ar,
             metrics,
@@ -945,18 +1039,26 @@ pub fn compare_benchmark_groups(
     let primary_metrics: Vec<&BenchmarkMetricDelta> = metrics
         .iter()
         .filter(|m| {
-            primary_keys.contains(&m.key.as_str()) && m.outcome != MetricOutcome::Unavailable
+            primary_keys.contains(&m.key.as_str())
+                && m.outcome != MetricOutcome::Unavailable
+                && m.outcome != MetricOutcome::InsufficientSamples
         })
         .collect();
 
     if insufficient || primary_metrics.is_empty() {
         if primary_metrics.is_empty() {
-            blockers_en
-                .push("No comparable primary FPS or frame-time metrics were available.".into());
-            blockers_ar.push("لا توجد مؤشرات إطارات أو توقيت إطارات قابلة للمقارنة.".into());
+            blockers_en.push(
+                "No comparable primary FPS or frame-time metrics met minimum sample thresholds."
+                    .into(),
+            );
+            blockers_ar.push(
+                "لا توجد مؤشرات إطارات أو توقيت إطارات أساسية حققت الحد الأدنى لعدد العينات.".into(),
+            );
         }
         return build_invalid_report(
             BenchmarkVerdict::InsufficientEvidence,
+            StatisticalConfidence::Insufficient,
+            condition_verification,
             baseline_runs.len(),
             candidate_runs.len(),
             paired_used,
@@ -964,11 +1066,23 @@ pub fn compare_benchmark_groups(
             noise_floor,
             blockers_en,
             blockers_ar,
+            missing_critical_en,
+            missing_critical_ar,
             missing_en,
             missing_ar,
             metrics,
         );
     }
+
+    let statistical_confidence = if baseline_runs.len() < 2 || candidate_runs.len() < 2 {
+        StatisticalConfidence::PreliminarySingleRunUnverified
+    } else if !paired_used {
+        StatisticalConfidence::UnpairedMultiRunUnverified
+    } else if condition_verification == ConditionVerificationStatus::MissingCriticalMetadata {
+        StatisticalConfidence::UnverifiedMissingCriticalConditions
+    } else {
+        StatisticalConfidence::VerifiedPairedMultiRun
+    };
 
     // 6. Synthesize overall verdict STRICTLY from primary frame metrics (NEVER process count!)
     let improved_count = primary_metrics
@@ -991,15 +1105,83 @@ pub fn compare_benchmark_groups(
             ),
         )
     } else if improved_count > 0 && regressed_count == 0 {
-        (
-            BenchmarkVerdict::MeasurableImprovement,
-            format!(
-                "Measurable improvement observed across {improved_count} primary frame metric(s) beyond the noise floor with zero primary regressions. Repeat runs across matching scenes strengthen confidence."
+        match statistical_confidence {
+            StatisticalConfidence::VerifiedPairedMultiRun => (
+                BenchmarkVerdict::MeasurableImprovement,
+                format!(
+                    "Statistically verified improvement observed across {improved_count} primary frame metric(s) across {} matched pairs with all critical conditions verified matching and zero primary regressions.",
+                    baseline_runs.len()
+                ),
+                format!(
+                    "تم رصد تحسّن موثّق إحصائياً في {improved_count} من مؤشرات الإطارات الأساسية عبر {} أزواج متطابقة مع التحقق من تطابق جميع الظروف الحرجة ودون أي تراجع في المؤشرات الأساسية.",
+                    baseline_runs.len()
+                ),
             ),
-            format!(
-                "تم رصد تحسّن قابل للقياس في {improved_count} من مؤشرات الإطارات الأساسية يتجاوز عتبة الضجيج دون أي تراجع في المؤشرات الأساسية. تكرار الجلسات على نفس المشهد يعزز الثقة."
+            StatisticalConfidence::PreliminarySingleRunUnverified => {
+                blockers_en.push(
+                    "Single-run comparison cannot establish statistical repeatability. Record at least 2 matched Before and 2 matched After runs to verify an improvement.".into(),
+                );
+                blockers_ar.push(
+                    "مقارنة جلسة واحدة مقابل واحدة لا تثبت التكرارية الإحصائية. سجّل جلستَين متطابقتَين (قبل) وجلستَين (بعد) على الأقل لإثبات التحسّن.".into(),
+                );
+                (
+                    BenchmarkVerdict::InsufficientEvidence,
+                    format!(
+                        "Preliminary single-run delta observed on {improved_count} primary metric(s), NOT a statistically verified improvement. Record >= 2 matched Before/After pairs to verify repeatability."
+                    ),
+                    format!(
+                        "تم رصد فارق إيجابي مبدئي في جلسة واحدة ضمن {improved_count} من المؤشرات الأساسية، ولكنه لا يُعد تحسّناً موثّقاً إحصائياً. سجّل زوجَين متطابقَين (قبل/بعد) على الأقل للتحقق."
+                    ),
+                )
+            }
+            StatisticalConfidence::UnpairedMultiRunUnverified => {
+                blockers_en.push(format!(
+                    "Unpaired repeated-run counts ({} Before vs {} After). Equal matched pair counts (n_a == n_b >= 2) are required before declaring a verified improvement.",
+                    baseline_runs.len(),
+                    candidate_runs.len()
+                ));
+                blockers_ar.push(format!(
+                    "عدد الجلسات غير متكافئ للأزواج ({} قبل مقابل {} بعد). يُشترط تساوي عدد الجلسات المتطابقة (n_a == n_b >= 2) لإعلان تحسّن موثّق.",
+                    baseline_runs.len(),
+                    candidate_runs.len()
+                ));
+                (
+                    BenchmarkVerdict::InsufficientEvidence,
+                    format!(
+                        "Unpaired multi-run delta observed on {improved_count} primary metric(s), NOT a verified paired improvement ({} Before vs {} After). Select equal matched pairs to verify.",
+                        baseline_runs.len(),
+                        candidate_runs.len()
+                    ),
+                    format!(
+                        "تم رصد فارق إيجابي في جلسات غير مزدوجة ({} قبل مقابل {} بعد) ضمن {improved_count} من المؤشرات الأساسية، ولا يُعد تحسّناً موثّقاً حتى تتساوى الأزواج المتطابقة.",
+                        baseline_runs.len(),
+                        candidate_runs.len()
+                    ),
+                )
+            }
+            StatisticalConfidence::UnverifiedMissingCriticalConditions => {
+                blockers_en.push(
+                    "Critical comparison conditions (executable, CPU/GPU, driver, resolution, graphics preset, or FPS cap) are missing on one or more sessions. Missing metadata is NOT treated as verified matching.".into(),
+                );
+                blockers_ar.push(
+                    "توجد ظروف مقارنة حرجة مفقودة (الملف التنفيذي أو العتاد أو التعريف أو الدقة أو إعدادات الرسوميات أو حد الإطارات). البيانات المفقودة لا تُعامل أبداً على أنها متطابقة وموثّقة.".into(),
+                );
+                (
+                    BenchmarkVerdict::InsufficientEvidence,
+                    format!(
+                        "Positive delta observed on {improved_count} primary metric(s), but missing critical condition metadata prevents verified attribution. Annotate all critical conditions before claiming improvement."
+                    ),
+                    format!(
+                        "تم رصد فارق إيجابي في {improved_count} من المؤشرات الأساسية، لكن نقص بيانات الظروف الحرجة يمنع نسب التحسّن بشكل موثّق. وثّق جميع الظروف الحرجة أولاً."
+                    ),
+                )
+            }
+            _ => (
+                BenchmarkVerdict::InsufficientEvidence,
+                "Insufficient statistical confidence to declare a verified improvement.".into(),
+                "الثقة الإحصائية غير كافية لإعلان تحسّن موثّق.".into(),
             ),
-        )
+        }
     } else if improved_count > 0 && regressed_count > 0 {
         (
             BenchmarkVerdict::InsufficientEvidence,
@@ -1014,7 +1196,7 @@ pub fn compare_benchmark_groups(
         (
             BenchmarkVerdict::NoMeaningfulDifference,
             "All primary FPS, frame-time percentile, and stutter metrics fall within the repeatability noise floor (no meaningful gaming performance difference observed).".into(),
-            "تقع جميع مؤشرات الإطارات وتوقيت الإطارات والتقطيع ضمن نطاق ضجيج التكرارية (لا يوجد فرق أداء ذو دلالة)." .into(),
+            "تقع جميع مؤشرات الإطارات وتوقيت الإطارات والتقطيع ضمن نطاق ضجيج التكرارية (لا يوجد فرق أداء ذو دلالة).".into(),
         )
     };
 
@@ -1027,6 +1209,8 @@ pub fn compare_benchmark_groups(
 
     BenchmarkComparisonReport {
         verdict,
+        statistical_confidence,
+        condition_verification,
         paired_analysis_used: paired_used,
         baseline_run_count: baseline_runs.len(),
         candidate_run_count: candidate_runs.len(),
@@ -1034,6 +1218,8 @@ pub fn compare_benchmark_groups(
         noise_floor,
         validity_blockers_en: blockers_en,
         validity_blockers_ar: blockers_ar,
+        missing_critical_metadata_en: missing_critical_en,
+        missing_critical_metadata_ar: missing_critical_ar,
         missing_metadata_notes_en: missing_en,
         missing_metadata_notes_ar: missing_ar,
         methodology_summary_en: meth_en,
@@ -1047,6 +1233,8 @@ pub fn compare_benchmark_groups(
 #[allow(clippy::too_many_arguments)]
 fn build_invalid_report(
     verdict: BenchmarkVerdict,
+    statistical_confidence: StatisticalConfidence,
+    condition_verification: ConditionVerificationStatus,
     baseline_run_count: usize,
     candidate_run_count: usize,
     paired_analysis_used: bool,
@@ -1054,6 +1242,8 @@ fn build_invalid_report(
     noise_floor: AaNoiseFloor,
     validity_blockers_en: Vec<String>,
     validity_blockers_ar: Vec<String>,
+    missing_critical_metadata_en: Vec<String>,
+    missing_critical_metadata_ar: Vec<String>,
     missing_metadata_notes_en: Vec<String>,
     missing_metadata_notes_ar: Vec<String>,
     metrics: Vec<BenchmarkMetricDelta>,
@@ -1076,6 +1266,8 @@ fn build_invalid_report(
     );
     BenchmarkComparisonReport {
         verdict,
+        statistical_confidence,
+        condition_verification,
         paired_analysis_used,
         baseline_run_count,
         candidate_run_count,
@@ -1083,6 +1275,8 @@ fn build_invalid_report(
         noise_floor,
         validity_blockers_en,
         validity_blockers_ar,
+        missing_critical_metadata_en,
+        missing_critical_metadata_ar,
         missing_metadata_notes_en,
         missing_metadata_notes_ar,
         methodology_summary_en: meth_en,
@@ -1127,91 +1321,149 @@ fn compute_all_metric_deltas(
     noise: &AaNoiseFloor,
     paired: bool,
 ) -> Vec<BenchmarkMetricDelta> {
+    let min_frames = a_runs
+        .iter()
+        .chain(b_runs.iter())
+        .map(|r| r.conditions.sample_count)
+        .min()
+        .unwrap_or(0);
+    let min_dur_s = a_runs
+        .iter()
+        .chain(b_runs.iter())
+        .map(|r| r.conditions.capture_duration_s)
+        .fold(f64::INFINITY, f64::min);
+    let min_dur_s = if min_dur_s.is_finite() {
+        min_dur_s
+    } else {
+        0.0
+    };
+
+    let apply_metric_floor = |mut m: BenchmarkMetricDelta, req_frames: usize, req_dur_s: f64| {
+        if m.outcome != MetricOutcome::Unavailable
+            && (min_frames < req_frames || min_dur_s < req_dur_s)
+        {
+            m.outcome = MetricOutcome::InsufficientSamples;
+            m.note_en = Some(format!(
+                "Insufficient samples for {}: requires >= {req_frames} frames and >= {req_dur_s:.0}s per run (observed min {min_frames} frames / {min_dur_s:.1}s).",
+                m.label_en
+            ));
+            m.note_ar = Some(format!(
+                "عينات غير كافية لمؤشر {}: يتطلب {req_frames} إطاراً و{req_dur_s:.0} ثانية على الأقل لكل جلسة (الأدنى المرصود {min_frames} إطاراً / {min_dur_s:.1} ثانية).",
+                m.label_ar
+            ));
+        }
+        m
+    };
+
     let mut out = Vec::with_capacity(16);
 
-    out.push(eval_metric(
-        "avg_fps",
-        "Average FPS",
-        "متوسط الإطارات (Avg FPS)",
-        "FPS",
-        MetricDirection::HigherIsBetter,
-        &extract(a_runs, |r| r.avg_fps),
-        &extract(b_runs, |r| r.avg_fps),
-        Some(noise.avg_fps_noise_pct),
-        None,
-        paired,
-        None,
-        None,
+    out.push(apply_metric_floor(
+        eval_metric(
+            "avg_fps",
+            "Average FPS",
+            "متوسط الإطارات (Avg FPS)",
+            "FPS",
+            MetricDirection::HigherIsBetter,
+            &extract(a_runs, |r| r.avg_fps),
+            &extract(b_runs, |r| r.avg_fps),
+            Some(noise.avg_fps_noise_pct),
+            None,
+            paired,
+            None,
+            None,
+        ),
+        MIN_BENCHMARK_FRAMES,
+        MIN_BENCHMARK_DURATION_S,
     ));
-    out.push(eval_metric(
-        "low_1_pct_fps",
-        "1% Low FPS",
-        "أدنى 1% إطارات (1% Low)",
-        "FPS",
-        MetricDirection::HigherIsBetter,
-        &extract(a_runs, |r| r.low_1_pct_fps),
-        &extract(b_runs, |r| r.low_1_pct_fps),
-        Some(noise.low_1_pct_noise_pct),
-        None,
-        paired,
-        None,
-        None,
+    out.push(apply_metric_floor(
+        eval_metric(
+            "low_1_pct_fps",
+            "1% Low FPS",
+            "أدنى 1% إطارات (1% Low)",
+            "FPS",
+            MetricDirection::HigherIsBetter,
+            &extract(a_runs, |r| r.low_1_pct_fps),
+            &extract(b_runs, |r| r.low_1_pct_fps),
+            Some(noise.low_1_pct_noise_pct),
+            None,
+            paired,
+            None,
+            None,
+        ),
+        MIN_LOW_1_PCT_FRAMES,
+        MIN_LOW_1_PCT_DURATION_S,
     ));
-    out.push(eval_metric(
-        "low_0_1_pct_fps",
-        "0.1% Low FPS",
-        "أدنى 0.1% إطارات (0.1% Low)",
-        "FPS",
-        MetricDirection::HigherIsBetter,
-        &extract(a_runs, |r| r.low_0_1_pct_fps),
-        &extract(b_runs, |r| r.low_0_1_pct_fps),
-        Some(noise.low_0_1_pct_noise_pct),
-        None,
-        paired,
-        None,
-        None,
+    out.push(apply_metric_floor(
+        eval_metric(
+            "low_0_1_pct_fps",
+            "0.1% Low FPS",
+            "أدنى 0.1% إطارات (0.1% Low)",
+            "FPS",
+            MetricDirection::HigherIsBetter,
+            &extract(a_runs, |r| r.low_0_1_pct_fps),
+            &extract(b_runs, |r| r.low_0_1_pct_fps),
+            Some(noise.low_0_1_pct_noise_pct),
+            None,
+            paired,
+            None,
+            None,
+        ),
+        MIN_LOW_0_1_PCT_FRAMES,
+        MIN_LOW_0_1_PCT_DURATION_S,
     ));
-    out.push(eval_metric(
-        "p50_frame_time_ms",
-        "P50 Frame Time (Median)",
-        "الوسيط لزمن الإطار (P50)",
-        "ms",
-        MetricDirection::LowerIsBetter,
-        &extract(a_runs, |r| r.p50_frame_time_ms),
-        &extract(b_runs, |r| r.p50_frame_time_ms),
-        Some(noise.frame_time_noise_pct),
-        None,
-        paired,
-        None,
-        None,
+    out.push(apply_metric_floor(
+        eval_metric(
+            "p50_frame_time_ms",
+            "P50 Frame Time (Median)",
+            "الوسيط لزمن الإطار (P50)",
+            "ms",
+            MetricDirection::LowerIsBetter,
+            &extract(a_runs, |r| r.p50_frame_time_ms),
+            &extract(b_runs, |r| r.p50_frame_time_ms),
+            Some(noise.frame_time_noise_pct),
+            None,
+            paired,
+            None,
+            None,
+        ),
+        MIN_BENCHMARK_FRAMES,
+        MIN_BENCHMARK_DURATION_S,
     ));
-    out.push(eval_metric(
-        "p95_frame_time_ms",
-        "P95 Frame Time",
-        "زمن الإطار P95",
-        "ms",
-        MetricDirection::LowerIsBetter,
-        &extract(a_runs, |r| r.p95_frame_time_ms),
-        &extract(b_runs, |r| r.p95_frame_time_ms),
-        Some(noise.frame_time_noise_pct),
-        None,
-        paired,
-        None,
-        None,
+    out.push(apply_metric_floor(
+        eval_metric(
+            "p95_frame_time_ms",
+            "P95 Frame Time",
+            "زمن الإطار P95",
+            "ms",
+            MetricDirection::LowerIsBetter,
+            &extract(a_runs, |r| r.p95_frame_time_ms),
+            &extract(b_runs, |r| r.p95_frame_time_ms),
+            Some(noise.frame_time_noise_pct),
+            None,
+            paired,
+            None,
+            None,
+        ),
+        MIN_LOW_1_PCT_FRAMES,
+        MIN_LOW_1_PCT_DURATION_S,
     ));
-    out.push(eval_metric(
-        "p99_frame_time_ms",
-        "P99 Frame Time",
-        "زمن الإطار P99",
-        "ms",
-        MetricDirection::LowerIsBetter,
-        &extract(a_runs, |r| r.p99_frame_time_ms),
-        &extract(b_runs, |r| r.p99_frame_time_ms),
-        Some(noise.frame_time_noise_pct),
-        None,
-        paired,
-        None,
-        None,
+    out.push(apply_metric_floor(
+        eval_metric(
+            "p99_frame_time_ms",
+            "P99 Frame Time",
+            "زمن الإطار P99",
+            "ms",
+            MetricDirection::LowerIsBetter,
+            &extract(a_runs, |r| r.p99_frame_time_ms),
+            &extract(b_runs, |r| r.p99_frame_time_ms),
+            Some(noise.frame_time_noise_pct),
+            None,
+            paired,
+            None,
+            None,
+        ),
+        MIN_LOW_1_PCT_FRAMES,
+        MIN_LOW_1_PCT_DURATION_S,
     ));
     out.push(eval_metric(
         "stutter_count",
@@ -1227,19 +1479,23 @@ fn compute_all_metric_deltas(
         Some("Raw stutter counts depend on capture duration; use Stutters/min for normalized comparison.".into()),
         Some("العدد الخام يعتمد على مدة الالتقاط؛ اعتمد التقطيع/دقيقة للمقارنة المعيارية.".into()),
     ));
-    out.push(eval_metric(
-        "stutters_per_min",
-        "Stutters per Minute",
-        "التقطيع في الدقيقة",
-        "/min",
-        MetricDirection::LowerIsBetter,
-        &extract(a_runs, |r| r.stutters_per_min),
-        &extract(b_runs, |r| r.stutters_per_min),
-        Some(15.0),
-        Some(noise.stutter_rate_noise_abs),
-        paired,
-        None,
-        None,
+    out.push(apply_metric_floor(
+        eval_metric(
+            "stutters_per_min",
+            "Stutters per Minute",
+            "التقطيع في الدقيقة",
+            "/min",
+            MetricDirection::LowerIsBetter,
+            &extract(a_runs, |r| r.stutters_per_min),
+            &extract(b_runs, |r| r.stutters_per_min),
+            Some(15.0),
+            Some(noise.stutter_rate_noise_abs),
+            paired,
+            None,
+            None,
+        ),
+        MIN_LOW_1_PCT_FRAMES,
+        MIN_LOW_1_PCT_DURATION_S,
     ));
     out.push(eval_metric(
         "cpu_util_avg_pct",

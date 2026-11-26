@@ -190,7 +190,7 @@ pub enum UacAuthorizationMode {
 }
 
 /// OS-verified caller & worker process token identity.
-/// Populated exclusively from kernel/Win32 token queries — NEVER from untrusted request JSON.
+/// Populated exclusively from kernel/Win32 token & parent-process queries — NEVER from untrusted request JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OsCallerIdentity {
     pub worker_process_sid: String,
@@ -199,8 +199,140 @@ pub struct OsCallerIdentity {
     pub elevation_type: TokenElevationKind,
     pub is_admin_member: bool,
     pub linked_user_sid: Option<String>,
+    pub parent_pid: Option<u32>,
+    pub parent_creation_time_100ns: Option<u64>,
+    pub parent_created_before_worker: bool,
+    pub parent_image_path: Option<PathBuf>,
+    pub parent_image_sha256: Option<String>,
     pub parent_process_sid: Option<String>,
     pub parent_session_id: Option<u32>,
+}
+
+/// Optional policy pinning the OS-verified parent GUI/CLI executable that spawned the worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentProcessAuthPolicy {
+    pub allowed_install_roots: Vec<PathBuf>,
+    pub expected_parent_sha256: Option<String>,
+    pub require_parent_created_before_worker: bool,
+}
+
+/// Authenticated transport envelope binding a `WorkerRequest` to an OS-verified parent process
+/// and ephemeral channel key via Windows CNG HMAC-SHA256 (`#[serde(deny_unknown_fields)]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerRequestEnvelope {
+    pub envelope_version: u16,
+    pub parent_pid: u32,
+    pub parent_creation_time_100ns: u64,
+    pub request: WorkerRequest,
+    pub channel_mac_hex: String,
+}
+
+pub const WORKER_ENVELOPE_VERSION: u16 = 1;
+const WORKER_CHANNEL_SUBKEY_DOMAIN: &[u8] = b"PCDX_WORKER_CHANNEL_ENVELOPE_V1";
+
+fn compute_envelope_mac(
+    channel_key: &SecretKey32,
+    envelope_version: u16,
+    parent_pid: u32,
+    parent_creation_time_100ns: u64,
+    request: &WorkerRequest,
+) -> Result<String, WorkerError> {
+    let subkey = channel_key.derive_subkey(WORKER_CHANNEL_SUBKEY_DOMAIN);
+    let req_bytes = serde_json::to_vec(request).map_err(|e| {
+        WorkerError::MalformedRequest(BilingualError::new(
+            format!("Failed to canonicalize worker request for channel MAC: {e}"),
+            format!("تعذّر توحيد صيغة طلب العامل لحساب توقيع القناة: {e}"),
+        ))
+    })?;
+    let mut preimage = Vec::with_capacity(req_bytes.len() + 64);
+    preimage.extend_from_slice(
+        format!("PCDX_ENV:{envelope_version}|{parent_pid}|{parent_creation_time_100ns}|")
+            .as_bytes(),
+    );
+    preimage.extend_from_slice(&req_bytes);
+    Ok(hmac_sha256_hex(subkey.as_bytes(), &preimage))
+}
+
+/// Seal a `WorkerRequest` into an HMAC-SHA256 authenticated transport envelope bound to the
+/// invoking parent process's PID and creation timestamp.
+pub fn seal_request_envelope(
+    request: WorkerRequest,
+    parent_pid: u32,
+    parent_creation_time_100ns: u64,
+    channel_key: &SecretKey32,
+) -> Result<WorkerRequestEnvelope, WorkerError> {
+    validate_request_structure(&request)?;
+    let mac = compute_envelope_mac(
+        channel_key,
+        WORKER_ENVELOPE_VERSION,
+        parent_pid,
+        parent_creation_time_100ns,
+        &request,
+    )?;
+    Ok(WorkerRequestEnvelope {
+        envelope_version: WORKER_ENVELOPE_VERSION,
+        parent_pid,
+        parent_creation_time_100ns,
+        request,
+        channel_mac_hex: mac,
+    })
+}
+
+/// Parse and verify an authenticated `WorkerRequestEnvelope` against the OS-verified parent
+/// process identity and ephemeral channel key (zero trust in caller-supplied claims).
+pub fn verify_request_envelope(
+    raw: &[u8],
+    os_id: &OsCallerIdentity,
+    channel_key: &SecretKey32,
+) -> Result<WorkerRequest, WorkerError> {
+    if raw.len() > MAX_REQUEST_BYTES {
+        return Err(WorkerError::MalformedRequest(BilingualError::new(
+            "Worker request envelope exceeds maximum allowed size.",
+            "يتجاوز غلاف طلب العامل المصعّد الحجم الأقصى المسموح به.",
+        )));
+    }
+    let env: WorkerRequestEnvelope = serde_json::from_slice(raw).map_err(|e| {
+        WorkerError::MalformedRequest(BilingualError::new(
+            format!("Rejected malformed worker request envelope: {e}"),
+            format!("تم رفض غلاف طلب عامل مصعّد غير صالح: {e}"),
+        ))
+    })?;
+    if env.envelope_version != WORKER_ENVELOPE_VERSION {
+        return Err(WorkerError::MalformedRequest(BilingualError::new(
+            format!(
+                "Unsupported worker envelope version {}.",
+                env.envelope_version
+            ),
+            format!("إصدار غلاف طلب العامل غير مدعوم ({}).", env.envelope_version),
+        )));
+    }
+    validate_request_structure(&env.request)?;
+    if !os_id.parent_created_before_worker
+        || os_id.parent_pid != Some(env.parent_pid)
+        || os_id.parent_creation_time_100ns != Some(env.parent_creation_time_100ns)
+    {
+        return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+            "OS-verified parent process PID or creation timestamp does not match authenticated request envelope.",
+            "معرّف العملية الأب أو وقت إنشائها الموثّق من النظام لا يطابق غلاف الطلب الموقّع.",
+        )));
+    }
+    let expected = compute_envelope_mac(
+        channel_key,
+        env.envelope_version,
+        env.parent_pid,
+        env.parent_creation_time_100ns,
+        &env.request,
+    )?;
+    let got_lower = env.channel_mac_hex.to_ascii_lowercase();
+    let exp_lower = expected.to_ascii_lowercase();
+    if got_lower.len() != 64 || !constant_time_eq(got_lower.as_bytes(), exp_lower.as_bytes()) {
+        return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+            "Worker request envelope HMAC-SHA256 authentication failed (tampered or unauthorized sender).",
+            "فشل التحقق من توقيع HMAC-SHA256 لغلاف طلب العامل (تلاعب أو مرسِل غير مخوّل).",
+        )));
+    }
+    Ok(env.request)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -770,8 +902,10 @@ pub fn authorize_os_caller(
     }
 
     // Case B: Separate Administrator Account UAC ("Over-the-Shoulder" UAC).
-    // Requires OS-verified invoking parent process SID AND session to match the target user!
-    if os_id.parent_process_sid.as_deref() == Some(req.target_user_sid.as_str())
+    // Requires OS-verified invoking parent process SID, session, AND pre-worker creation time
+    // (defending against PID reuse spoofing)!
+    if os_id.parent_created_before_worker
+        && os_id.parent_process_sid.as_deref() == Some(req.target_user_sid.as_str())
         && os_id.parent_session_id == Some(req.target_session_id)
     {
         return Ok(AuthorizationVerdict {
@@ -785,6 +919,56 @@ pub fn authorize_os_caller(
         "OS-verified caller identity is neither the target user nor an authorized separate-admin UAC invocation for the target user's session.",
         "هوية المستدعي الموثّقة من النظام لا تطابق المستخدم المستهدف ولا تثبت تصعيد مسؤول منفصل لجلسته.",
     )))
+}
+
+/// Authorize caller identity AND verify the invoking parent executable against a pinned
+/// `ParentProcessAuthPolicy` (protected install root + SHA-256 pin + creation-time anti-PID-reuse).
+pub fn authorize_os_caller_with_parent_policy(
+    os_id: &OsCallerIdentity,
+    req: &WorkerRequest,
+    parent_policy: &ParentProcessAuthPolicy,
+) -> Result<AuthorizationVerdict, WorkerError> {
+    let verdict = authorize_os_caller(os_id, req)?;
+    if parent_policy.require_parent_created_before_worker && !os_id.parent_created_before_worker {
+        return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+            "OS parent process creation-time check failed (possible exited parent or PID reuse).",
+            "فشل التحقق من وقت إنشاء العملية الأب (احتمال إنهاء العملية أو إعادة استخدام معرّف PID).",
+        )));
+    }
+    let Some(ref parent_path) = os_id.parent_image_path else {
+        return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+            "OS-verified parent executable image path is unavailable.",
+            "مسار الملف التنفيذي للعملية الأب الموثّق من النظام غير متاح.",
+        )));
+    };
+    let parent_norm = normalize_windows_path(parent_path)?;
+    if !parent_policy
+        .allowed_install_roots
+        .iter()
+        .any(|root| is_under_root(&parent_norm, root))
+    {
+        return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+            "Invoking parent executable is outside the protected administrator installation directory.",
+            "الملف التنفيذي للعملية الأب خارج مجلد التثبيت المحمي بصلاحيات المسؤول.",
+        )));
+    }
+    if let Some(ref expected_hash) = parent_policy.expected_parent_sha256 {
+        let Some(ref actual_hash) = os_id.parent_image_sha256 else {
+            return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+                "OS-verified parent executable SHA-256 digest is unavailable.",
+                "بصمة SHA-256 للملف التنفيذي للعملية الأب غير متاحة.",
+            )));
+        };
+        let exp = expected_hash.to_ascii_lowercase();
+        let act = actual_hash.to_ascii_lowercase();
+        if exp.len() != 64 || !constant_time_eq(exp.as_bytes(), act.as_bytes()) {
+            return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+                "Invoking parent executable failed pinned SHA-256 authentication.",
+                "فشل التحقق من بصمة SHA-256 المثبّتة للملف التنفيذي للعملية الأب.",
+            )));
+        }
+    }
+    Ok(verdict)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1245,6 +1429,13 @@ impl MockOsIdentityProvider {
                 elevation_type: TokenElevationKind::Full,
                 is_admin_member: true,
                 linked_user_sid: Some(user_sid.into()),
+                parent_pid: Some(4242),
+                parent_creation_time_100ns: Some(133_700_000_000_000_000),
+                parent_created_before_worker: true,
+                parent_image_path: Some(PathBuf::from(
+                    r"C:\Program Files\PC Detective X\pc-detective-x.exe",
+                )),
+                parent_image_sha256: Some("b".repeat(64)),
                 parent_process_sid: Some(user_sid.into()),
                 parent_session_id: Some(session_id),
             },
@@ -1260,6 +1451,13 @@ impl MockOsIdentityProvider {
                 elevation_type: TokenElevationKind::Default,
                 is_admin_member: true,
                 linked_user_sid: None,
+                parent_pid: Some(4242),
+                parent_creation_time_100ns: Some(133_700_000_000_000_000),
+                parent_created_before_worker: true,
+                parent_image_path: Some(PathBuf::from(
+                    r"C:\Program Files\PC Detective X\pc-detective-x.exe",
+                )),
+                parent_image_sha256: Some("b".repeat(64)),
                 parent_process_sid: Some(target_user_sid.into()),
                 parent_session_id: Some(session_id),
             },
@@ -1365,6 +1563,30 @@ mod win32_security {
     const TOKEN_LINKED_TOKEN_CLASS: u32 = 19;
     const TOKEN_ELEVATION_CLASS: u32 = 20;
     const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn as_u64(&self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+
+    #[repr(C)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
 
     const WRITE_MASK: u32 = 0x0000_0002
         | 0x0000_0004
@@ -1417,7 +1639,32 @@ mod win32_security {
         fn GetCurrentProcess() -> isize;
         fn GetCurrentProcessId() -> u32;
         fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn GetProcessTimes(
+            h_process: isize,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn QueryFullProcessImageNameW(
+            h_process: isize,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
         fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: isize,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -1766,6 +2013,16 @@ mod win32_security {
             ProcessIdToSessionId(GetCurrentProcessId(), &mut worker_session_id);
         }
 
+        let (
+            parent_pid,
+            parent_creation_time_100ns,
+            parent_created_before_worker,
+            parent_image_path,
+            parent_image_sha256,
+            parent_process_sid,
+            parent_session_id,
+        ) = inspect_parent_process_os_verified();
+
         Ok(OsCallerIdentity {
             worker_process_sid,
             worker_session_id,
@@ -1773,9 +2030,137 @@ mod win32_security {
             elevation_type,
             is_admin_member,
             linked_user_sid,
-            parent_process_sid: None,
-            parent_session_id: None,
+            parent_pid,
+            parent_creation_time_100ns,
+            parent_created_before_worker,
+            parent_image_path,
+            parent_image_sha256,
+            parent_process_sid,
+            parent_session_id,
         })
+    }
+
+    /// Query the invoking parent process directly via `NtQueryInformationProcess(ProcessBasicInformation)`
+    /// (zero global process enumeration — anti-cheat friendly), open `PROCESS_QUERY_LIMITED_INFORMATION`,
+    /// pin its creation timestamp against PID reuse, hash its image handle with Windows CNG SHA-256,
+    /// and read its kernel token user SID and session ID.
+    #[allow(clippy::type_complexity)]
+    fn inspect_parent_process_os_verified() -> (
+        Option<u32>,
+        Option<u64>,
+        bool,
+        Option<PathBuf>,
+        Option<String>,
+        Option<String>,
+        Option<u32>,
+    ) {
+        let mut pbi = ProcessBasicInformation {
+            exit_status: 0,
+            peb_base_address: std::ptr::null_mut(),
+            affinity_mask: 0,
+            base_priority: 0,
+            unique_process_id: 0,
+            inherited_from_unique_process_id: 0,
+        };
+        let mut ret_len = 0u32;
+        let status = unsafe {
+            NtQueryInformationProcess(
+                GetCurrentProcess(),
+                PROCESS_BASIC_INFORMATION_CLASS,
+                (&mut pbi as *mut ProcessBasicInformation).cast::<c_void>(),
+                std::mem::size_of::<ProcessBasicInformation>() as u32,
+                &mut ret_len,
+            )
+        };
+        if status != 0 || pbi.inherited_from_unique_process_id == 0 {
+            return (None, None, false, None, None, None, None);
+        }
+        let parent_pid = pbi.inherited_from_unique_process_id as u32;
+
+        let mut self_create = FileTime { low: 0, high: 0 };
+        let mut dummy1 = FileTime { low: 0, high: 0 };
+        let mut dummy2 = FileTime { low: 0, high: 0 };
+        let mut dummy3 = FileTime { low: 0, high: 0 };
+        let self_time_ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut self_create,
+                &mut dummy1,
+                &mut dummy2,
+                &mut dummy3,
+            ) != 0
+        };
+
+        let parent_handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent_pid) };
+        if parent_handle == 0 {
+            return (Some(parent_pid), None, false, None, None, None, None);
+        }
+
+        let mut parent_create = FileTime { low: 0, high: 0 };
+        let parent_time_ok = unsafe {
+            GetProcessTimes(
+                parent_handle,
+                &mut parent_create,
+                &mut dummy1,
+                &mut dummy2,
+                &mut dummy3,
+            ) != 0
+        };
+        let parent_ts = parent_time_ok.then(|| parent_create.as_u64());
+        let created_before_worker =
+            self_time_ok && parent_time_ok && parent_create.as_u64() <= self_create.as_u64();
+
+        let mut path_buf = vec![0u16; 1024];
+        let mut path_len = path_buf.len() as u32;
+        let parent_image_path = if unsafe {
+            QueryFullProcessImageNameW(parent_handle, 0, path_buf.as_mut_ptr(), &mut path_len) != 0
+        } && path_len > 0
+        {
+            Some(PathBuf::from(String::from_utf16_lossy(
+                &path_buf[..path_len as usize],
+            )))
+        } else {
+            None
+        };
+
+        let parent_image_sha256 = parent_image_path.as_ref().and_then(|p| {
+            let f = File::open(p).ok()?;
+            super::hash_reader_sha256(f, "parent_exe").ok()
+        });
+
+        let mut parent_token: isize = 0;
+        let parent_process_sid =
+            if unsafe { OpenProcessToken(parent_handle, TOKEN_QUERY, &mut parent_token) != 0 } {
+                let sid = unsafe { token_user_sid(parent_token) };
+                unsafe {
+                    CloseHandle(parent_token);
+                }
+                sid
+            } else {
+                None
+            };
+
+        let mut p_sess = 0u32;
+        let parent_session_id = if unsafe { ProcessIdToSessionId(parent_pid, &mut p_sess) != 0 } {
+            Some(p_sess)
+        } else {
+            None
+        };
+
+        unsafe {
+            CloseHandle(parent_handle);
+        }
+
+        (
+            Some(parent_pid),
+            parent_ts,
+            created_before_worker,
+            parent_image_path,
+            parent_image_sha256,
+            parent_process_sid,
+            parent_session_id,
+        )
     }
 }
 
