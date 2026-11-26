@@ -190,3 +190,64 @@ fn malformed_snapshot_and_illegal_receipt_rejected() {
     assert!(transition(&mut history, Event::Undone(1, 0)).is_err());
     assert!(transition(&mut history, Event::Commit(1)).is_err());
 }
+
+#[test]
+fn reordered_or_missing_interior_frame_fails_closed() {
+    for reorder in [true, false] {
+        let dir = Temp::new();
+        let mut store = Store::create(&dir.0).unwrap();
+        store.apply(vec![change("a", 1), change("b", 2)]).unwrap();
+        drop(store);
+        let path = dir.0.join(JOURNAL);
+        let raw = fs::read_to_string(&path).unwrap();
+        let mut frames: Vec<_> = raw.split_inclusive('\n').collect();
+        if reorder {
+            frames.swap(1, 2);
+        } else {
+            frames.remove(1);
+        }
+        fs::write(&path, frames.concat()).unwrap();
+        assert!(matches!(
+            Store::open(&dir.0),
+            Err(Error::Integrity(JOURNAL))
+        ));
+    }
+}
+
+#[test]
+fn selective_recovery_preflights_then_reverses_dependency_chain() {
+    let dir = Temp::new();
+    let mut store = Store::create(&dir.0).unwrap();
+    let mut b = change("b", 2);
+    b.requires.push(id("a"));
+    let mut c = change("c", 3);
+    c.requires.push(id("b"));
+    let tx = store
+        .apply(vec![change("a", 1), b, c, change("other", 4)])
+        .unwrap();
+    let selection = [id("b"), id("c")];
+    store
+        .simulate_write(id("b"), Some(Value::Integer(99)))
+        .unwrap();
+    let before = [MOCK, JOURNAL].map(|p| fs::read(dir.0.join(p)).unwrap());
+    assert!(matches!(store.rollback(tx, &selection), Err(Error::Conflict(key)) if key == id("b")));
+    assert_eq!(
+        before,
+        [MOCK, JOURNAL].map(|p| fs::read(dir.0.join(p)).unwrap())
+    );
+    store
+        .simulate_write(id("b"), Some(Value::Integer(2)))
+        .unwrap();
+    store.rollback(tx, &selection).unwrap();
+    drop(store);
+    let store = Store::open(&dir.0).unwrap();
+    assert_eq!(store.value(&id("a")), Some(Value::Integer(1)));
+    assert_eq!(store.value(&id("other")), Some(Value::Integer(4)));
+    let (_, writes) = Log::open::<Write>(&dir.0, MOCK).unwrap();
+    let restored: Vec<_> = writes
+        .into_iter()
+        .filter(|w| w.value.is_none())
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(restored, [id("c"), id("b")]);
+}

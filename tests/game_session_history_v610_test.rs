@@ -1061,9 +1061,32 @@ fn test_v610_headless_ui_history_archive_compare_settings_en_ar_and_safe_mode() 
                 )),
                 ..Default::default()
             };
-            let out = ctx.run(raw_input, |ctx| app.render_ui_frame_for_test(ctx));
+            let settings_page = app.active_tab_for_test() == ScreenTab::SettingsAndPerformance;
+            let mut shapes = ctx
+                .run(raw_input.clone(), |ctx| app.render_ui_frame_for_test(ctx))
+                .shapes;
+            if settings_page {
+                // The storage card may be below the fold when a long path or status wraps.
+                // Exercise scrolling at the original viewport size and inspect the painted frames.
+                for frame in 1..=12 {
+                    let mut input = raw_input.clone();
+                    input.time = Some(frame as f64 / 30.0);
+                    input.events = vec![
+                        egui::Event::PointerMoved(egui::pos2(w * 0.6, h * 0.5)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -90.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ];
+                    shapes.extend(
+                        ctx.run(input, |ctx| app.render_ui_frame_for_test(ctx))
+                            .shapes,
+                    );
+                }
+            }
             let text = strip_isolates(
-                &out.shapes
+                &shapes
                     .iter()
                     .filter_map(|s| match &s.shape {
                         egui::epaint::Shape::Text(t) => Some(t.galley.text()),
@@ -1088,7 +1111,10 @@ fn test_v610_headless_ui_history_archive_compare_settings_en_ar_and_safe_mode() 
             count_before_settings
         );
         if lang == Language::English {
-            assert!(settings_text.contains("Game Session History & Storage"));
+            assert!(
+                settings_text.contains("Game Session History & Storage"),
+                "settings text: {settings_text}"
+            );
         } else {
             let shaped_ar = strip_isolates(&shape_arabic_for_egui("سجل جلسات الألعاب والتخزين"));
             assert!(settings_text.contains(&shaped_ar));
