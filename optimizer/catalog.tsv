@@ -1,0 +1,146 @@
+# id	category	source	target	class	en	ar	impact	capability	requires	conflicts
+svc.ajrouter	Services	Service	AJRouter	I	AllJoyn device routing	توجيه اتصالات أجهزة AllJoyn	A	-	-	-
+svc.appvclient	Services	Service	AppVClient	C	Virtual application streaming	بث التطبيقات الافتراضية	A	-	-	-
+svc.bdesvc	Services	Service	BDESVC	P	BitLocker encryption	تشفير الأقراص	A	-	-	-
+svc.bluetoothuserservice	Services	Service	BluetoothUserService_*	C	Bluetooth user sessions	جلسات بلوتوث للمستخدم	AS	bluetooth	-	-
+svc.btagservice	Services	Service	BTAGService	C	Hands-free audio	صوت سماعات بلوتوث	A	bluetooth	svc.bthserv	-
+svc.bthavctpsvc	Services	Service	BthAvctpSvc	C	Bluetooth media controls	التحكم بوسائط بلوتوث	A	bluetooth	svc.bthserv	-
+svc.bthserv	Services	Service	bthserv	C	Bluetooth pairing	إقران أجهزة بلوتوث	A	bluetooth	-	-
+svc.codexsandboxservice-openai-codex	Services	Service	CodexSandboxService.OpenAI.Codex	P	Codex sandbox isolation	عزل بيئة كودكس	A	-	-	-
+svc.cscservice	Services	Service	CscService	C	Offline network files	ملفات الشبكة دون اتصال	A	-	-	-
+svc.diagtrack	Services	Service	DiagTrack	I	Windows diagnostic telemetry	بيانات تشخيص ويندوز	A	-	-	-
+svc.dialogblockingservice	Services	Service	DialogBlockingService	I	Kiosk dialog blocking	حجب الحوارات في الأكشاك	A	-	-	-
+svc.dmwappushservice	Services	Service	dmwappushservice	I	Device management messages	رسائل إدارة الأجهزة	A	-	-	-
+svc.dps	Services	Service	DPS	P	Diagnostic policy	سياسة تشخيص الأعطال	A	-	-	-
+svc.dusmsvc	Services	Service	DusmSvc	I	Network data usage	إحصاءات استهلاك الشبكة	A	-	-	-
+svc.fax	Services	Service	Fax	C	Fax jobs	مهام الفاكس	A	-	-	-
+svc.intel-r-platform-license-manager-service	Services	Service	Intel(R) Platform License Manager Service	P	Intel platform licensing	تراخيص منصة إنتل	A	-	-	-
+svc.jhi-service	Services	Service	jhi_service	I	Intel trusted applications	تطبيقات إنتل الموثوقة	A	-	-	-
+svc.lanmanserver	Services	Service	LanmanServer	P	File and printer sharing	مشاركة الملفات والطابعات	AN	-	-	-
+svc.mapsbroker	Services	Service	MapsBroker	C	Downloaded maps	الخرائط المنزلة	A	-	-	-
+svc.mskeyboardfilter	Services	Service	MsKeyboardFilter	P	Kiosk keyboard filtering	تصفية لوحة مفاتيح الكشك	A	-	-	-
+svc.netlogon	Services	Service	Netlogon	P	Domain sign-in	تسجيل الدخول إلى النطاق	A	-	-	-
+svc.nettcpportsharing	Services	Service	NetTcpPortSharing	I	Shared .NET TCP ports	مشاركة منافذ تطبيقات دوت نت	A	-	-	-
+svc.nvdisplay-containerlocalsystem	Services	Service	NVDisplay.ContainerLocalSystem	I	NVIDIA display controls	إعدادات عرض إنفيديا	A	-	-	-
+svc.pcasvc	Services	Service	PcaSvc	P	Application compatibility assistance	مساعدة توافق التطبيقات	A	-	-	-
+svc.rasman	Services	Service	RasMan	P	Dial-up and VPN connections	اتصالات الطلب الهاتفي والشبكة الخاصة	AN	-	-	-
+svc.remoteaccess	Services	Service	RemoteAccess	P	Remote routing and access	التوجيه والوصول عن بعد	AN	-	-	-
+svc.remoteregistry	Services	Service	RemoteRegistry	P	Remote registry administration	إدارة السجل عن بعد	A	-	-	-
+svc.retaildemo	Services	Service	RetailDemo	I	Retail demonstrations	العرض في المتاجر	A	-	-	-
+svc.sessionenv	Services	Service	SessionEnv	P	Remote Desktop configuration	تهيئة سطح المكتب البعيد	A	-	-	-
+svc.shpamsvc	Services	Service	shpamsvc	I	Shared computer management	إدارة الحاسوب المشترك	A	-	-	-
+svc.spooler	Services	Service	Spooler	C	Printing	الطباعة	A	printers	-	-
+svc.ssdpsrv	Services	Service	SSDPSRV	C	Network device discovery	اكتشاف أجهزة الشبكة	A	-	-	-
+svc.ssh-agent	Services	Service	ssh-agent	C	SSH authentication	مصادقة المفاتيح الآمنة	A	-	-	-
+svc.sysmain	Services	Service	SysMain	I	Application preloading	التحميل المسبق للتطبيقات	A	-	-	-
+svc.tabletinputservice	Services	Service	TabletInputService	C	Touch keyboard and handwriting	لوحة اللمس والكتابة اليدوية	A	-	-	-
+svc.tapisrv	Services	Service	TapiSrv	I	Telephony	تطبيقات الاتصال الهاتفي	A	-	-	-
+svc.termservice	Services	Service	TermService	P	Remote Desktop sessions	جلسات سطح المكتب البعيد	A	-	-	-
+svc.trkwks	Services	Service	TrkWks	I	Linked file tracking	تتبّع روابط الملفات	A	-	-	-
+svc.tzautoupdate	Services	Service	tzautoupdate	C	Automatic time zone	المنطقة الزمنية التلقائية	A	-	-	-
+svc.uevagentservice	Services	Service	UevAgentService	I	Enterprise settings roaming	مزامنة إعدادات المؤسسة	A	-	-	-
+svc.uhssvc	Services	Service	uhssvc	P	Windows Update health	سلامة تحديثات ويندوز	A	-	-	-
+svc.umrdpservice	Services	Service	UmRdpService	P	Remote device redirection	إعادة توجيه أجهزة الجلسة البعيدة	A	-	-	-
+svc.wdiservicehost	Services	Service	WdiServiceHost	P	Local diagnostic host	مضيف التشخيص المحلي	A	-	-	-
+svc.wdisystemhost	Services	Service	WdiSystemHost	P	System diagnostic host	مضيف تشخيص النظام	A	-	-	-
+svc.wdnissvc	Services	Service	WdNisSvc	P	Defender network inspection	فحص الشبكة في ديفندر	A	-	-	-
+svc.wersvc	Services	Service	WerSvc	P	Windows error reporting	تقارير أخطاء ويندوز	A	-	-	-
+svc.windefend	Services	Service	WinDefend	P	Microsoft Defender Antivirus	مكافحة الفيروسات في ديفندر	A	-	-	-
+svc.wisvc	Services	Service	wisvc	I	Windows Insider enrollment	الاشتراك في برنامج ويندوز التجريبي	A	-	-	-
+svc.wlansvc	Services	Service	WlanSvc	P	Wi-Fi connections	اتصالات واي فاي	AN	-	-	-
+svc.wmiregistrationservice	Services	Service	WMIRegistrationService	I	Vendor hardware management registration	تسجيل إدارة عتاد المورّد	A	-	-	-
+svc.wmpnetworksvc	Services	Service	WMPNetworkSvc	C	Media library sharing	مشاركة مكتبة الوسائط	A	-	-	-
+svc.wpnuserservice	Services	Service	WpnUserService_*	C	User push notifications	إشعارات المستخدم الفورية	AS	-	-	-
+svc.wsearch	Services	Service	WSearch	C	Windows search indexing	فهرسة بحث ويندوز	A	-	-	-
+svc.wwansvc	Services	Service	WwanSvc	P	Cellular broadband	شبكات الاتصال الخلوي	AN	-	-	-
+svc.xblauthmanager	Services	Service	XblAuthManager	C	Xbox sign-in	تسجيل الدخول إلى إكس بوكس	A	xbox	-	-
+svc.xblgamesave	Services	Service	XblGameSave	C	Xbox cloud saves	حفظ ألعاب إكس بوكس السحابي	A	xbox	-	-
+svc.xboxgipsvc	Services	Service	XboxGipSvc	C	Xbox accessory management	إدارة ملحقات إكس بوكس	A	xbox	-	-
+svc.xboxnetapisvc	Services	Service	XboxNetApiSvc	C	Xbox multiplayer networking	شبكة اللعب الجماعي لإكس بوكس	A	xbox	-	-
+task.machinecore	Tasks	Task	\BraveSoftwareUpdateTaskMachineCore	P	Brave core updates	تحديثات بريف الأساسية	A	brave	-	-
+task.machineua	Tasks	Task	\BraveSoftwareUpdateTaskMachineUA	P	Brave scheduled update check	فحص تحديثات بريف المجدول	A	brave	-	-
+task.ad-rms-rights-policy-template-management-automated	Tasks	Task	\Microsoft\Windows\Active Directory Rights Management Services Client\AD RMS Rights Policy Template Management (Automated)	P	Rights policy template refresh	تحديث قوالب حقوق الوصول	A	-	-	-
+task.policyconverter	Tasks	Task	\Microsoft\Windows\AppID\PolicyConverter	P	Application identity policy conversion	تحويل سياسة هوية التطبيقات	A	-	-	-
+task.verifiedpublishercertstorecheck	Tasks	Task	\Microsoft\Windows\AppID\VerifiedPublisherCertStoreCheck	P	Verified publisher certificates	شهادات ناشري البرامج المعتمدين	A	-	-	-
+task.marebackup	Tasks	Task	\Microsoft\Windows\Application Experience\MareBackup	I	Compatibility backup	نسخ بيانات التوافق	A	-	-	-
+task.microsoft-compatibility-appraiser	Tasks	Task	\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser	I	Application compatibility assessment	تقييم توافق التطبيقات	A	-	-	-
+task.programdataupdater	Tasks	Task	\Microsoft\Windows\Application Experience\ProgramDataUpdater	I	Application inventory refresh	تحديث جرد التطبيقات	A	-	-	-
+task.startupapptask	Tasks	Task	\Microsoft\Windows\Application Experience\StartupAppTask	I	Startup application assessment	تقييم تطبيقات بدء التشغيل	A	-	-	-
+task.pre-staged-app-cleanup	Tasks	Task	\Microsoft\Windows\AppxDeploymentClient\Pre-staged app cleanup	I	Staged application cleanup	تنظيف حزم التطبيقات المجهزة	A	-	-	-
+task.proxy	Tasks	Task	\Microsoft\Windows\Autochk\Proxy	P	Disk check reporting	تقارير فحص الأقراص	A	-	-	-
+task.license-validation	Tasks	Task	\Microsoft\Windows\Clip\License Validation	P	Application license validation	التحقق من تراخيص التطبيقات	A	-	-	-
+task.licenseimdsintegration	Tasks	Task	\Microsoft\Windows\Clip\LicenseImdsIntegration	P	License metadata integration	تكامل بيانات التراخيص	A	-	-	-
+task.consolidator	Tasks	Task	\Microsoft\Windows\Customer Experience Improvement Program\Consolidator	I	Usage statistics consolidation	تجميع إحصاءات الاستخدام	A	-	-	-
+task.usbceip	Tasks	Task	\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip	I	USB experience reporting	تقارير استخدام أجهزة USB	A	-	-	-
+task.integritycheck	Tasks	Task	\Microsoft\Windows\DeviceDirectoryClient\IntegrityCheck	P	Device directory integrity	سلامة دليل الأجهزة	A	-	-	-
+task.microsoft-windows-diskdiagnosticdatacollector	Tasks	Task	\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticDataCollector	P	Disk diagnostics collection	جمع بيانات تشخيص القرص	A	-	-	-
+task.microsoft-windows-diskdiagnosticresolver	Tasks	Task	\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticResolver	P	Disk diagnostics resolution	معالجة أعطال القرص	A	-	-	-
+task.dmclient	Tasks	Task	\Microsoft\Windows\Feedback\Siuf\DmClient	C	Feedback prompts	دعوات تقديم الملاحظات	A	-	-	-
+task.dmclientonscenariodownload	Tasks	Task	\Microsoft\Windows\Feedback\Siuf\DmClientOnScenarioDownload	C	Scenario feedback prompts	طلبات الملاحظات المرتبطة بالاستخدام	A	-	-	-
+task.property-definition-sync	Tasks	Task	\Microsoft\Windows\File Classification Infrastructure\Property Definition Sync	I	File classification properties	خصائص تصنيف الملفات	A	-	-	-
+task.wakeupandcontinueupdates	Tasks	Task	\Microsoft\Windows\InstallService\WakeUpAndContinueUpdates	P	Resume Store updates	استئناف تحديثات المتجر	A	-	-	-
+task.wakeupandscanforupdates	Tasks	Task	\Microsoft\Windows\InstallService\WakeUpAndScanForUpdates	P	Check for Store updates	فحص تحديثات المتجر	A	-	-	-
+task.uninstallation	Tasks	Task	\Microsoft\Windows\LanguageComponentsInstaller\Uninstallation	I	Unused language component cleanup	تنظيف مكونات اللغة غير المستخدمة	A	-	-	-
+task.winsat	Tasks	Task	\Microsoft\Windows\Maintenance\WinSAT	I	Windows performance assessment	تقييم أداء ويندوز	A	-	-	-
+task.detecthardwarechange	Tasks	Task	\Microsoft\Windows\Management\Autopilot\DetectHardwareChange	P	Autopilot hardware detection	اكتشاف عتاد أجهزة المؤسسة	A	-	-	-
+task.remediatehardwarechange	Tasks	Task	\Microsoft\Windows\Management\Autopilot\RemediateHardwareChange	P	Autopilot hardware remediation	معالجة تغير عتاد المؤسسة	A	-	-	-
+task.retry	Tasks	Task	\Microsoft\Windows\Management\Provisioning\Retry	P	Retry device provisioning	إعادة محاولة تجهيز الجهاز	A	-	-	-
+task.runonreboot	Tasks	Task	\Microsoft\Windows\Management\Provisioning\RunOnReboot	P	Provision device at reboot	تجهيز الجهاز عند إعادة التشغيل	A	-	-	-
+task.mapstoasttask	Tasks	Task	\Microsoft\Windows\Maps\MapsToastTask	C	Map notifications	إشعارات الخرائط	A	-	-	-
+task.mapsupdatetask	Tasks	Task	\Microsoft\Windows\Maps\MapsUpdateTask	C	Offline map updates	تحديث الخرائط دون اتصال	A	-	-	-
+task.runfullmemorydiagnostic	Tasks	Task	\Microsoft\Windows\MemoryDiagnostic\RunFullMemoryDiagnostic	P	Full memory diagnostic	التشخيص الكامل للذاكرة	A	-	-	-
+task.background-synchronization	Tasks	Task	\Microsoft\Windows\Offline Files\Background Synchronization	C	Background offline file sync	مزامنة الملفات دون اتصال في الخلفية	A	-	-	-
+task.logon-synchronization	Tasks	Task	\Microsoft\Windows\Offline Files\Logon Synchronization	C	Sign-in offline file sync	مزامنة الملفات دون اتصال عند الدخول	A	-	-	-
+task.sqm-tasks	Tasks	Task	\Microsoft\Windows\PI\Sqm-Tasks	I	Performance improvement statistics	إحصاءات تحسين الأداء	A	-	-	-
+task.analyzesystem	Tasks	Task	\Microsoft\Windows\Power Efficiency Diagnostics\AnalyzeSystem	P	Power efficiency diagnostics	تشخيص كفاءة الطاقة	A	-	-	-
+task.account-cleanup	Tasks	Task	\Microsoft\Windows\SharedPC\Account Cleanup	P	Shared computer account cleanup	تنظيف حسابات الحاسوب المشترك	A	-	-	-
+task.familysafetymonitor	Tasks	Task	\Microsoft\Windows\Shell\FamilySafetyMonitor	P	Family Safety monitoring	متابعة حماية العائلة	A	-	-	-
+task.svcrestarttasklogon	Tasks	Task	\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTaskLogon	P	License service restart at sign-in	استئناف خدمة التراخيص عند الدخول	A	-	-	-
+task.svcrestarttasknetwork	Tasks	Task	\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTaskNetwork	P	License service restart on network	استئناف خدمة التراخيص عند الاتصال	A	-	-	-
+task.storage-tiers-optimization	Tasks	Task	\Microsoft\Windows\Storage Tiers Management\Storage Tiers Optimization	P	Tiered storage optimization	تحسين طبقات التخزين	A	-	-	-
+task.licenseacquisition	Tasks	Task	\Microsoft\Windows\Subscription\LicenseAcquisition	P	Subscription license acquisition	الحصول على ترخيص الاشتراك	A	-	-	-
+task.hybriddrivecacheprepopulate	Tasks	Task	\Microsoft\Windows\Sysmain\HybridDriveCachePrepopulate	I	Hybrid drive cache preparation	تهيئة ذاكرة القرص الهجين المؤقتة	A	-	-	-
+task.hybriddrivecacherebalance	Tasks	Task	\Microsoft\Windows\Sysmain\HybridDriveCacheRebalance	I	Hybrid drive cache balancing	موازنة ذاكرة القرص الهجين المؤقتة	A	-	-	-
+task.runupdatenotificationmgr	Tasks	Task	\Microsoft\Windows\UNP\RunUpdateNotificationMgr	P	Update notifications	إشعارات التحديث	A	-	-	-
+task.reboot-ac	Tasks	Task	\Microsoft\Windows\UpdateOrchestrator\Reboot_AC	P	Update restart on AC power	إعادة تشغيل التحديث عند توصيل الكهرباء	A	-	-	-
+task.reboot-battery	Tasks	Task	\Microsoft\Windows\UpdateOrchestrator\Reboot_Battery	P	Update restart on battery	إعادة تشغيل التحديث على البطارية	A	-	-	-
+task.schedule-maintenance-work	Tasks	Task	\Microsoft\Windows\UpdateOrchestrator\Schedule Maintenance Work	P	Update maintenance scheduling	جدولة صيانة التحديثات	A	-	-	-
+task.schedule-wake-to-work	Tasks	Task	\Microsoft\Windows\UpdateOrchestrator\Schedule Wake To Work	P	Wake device for updates	إيقاظ الجهاز للتحديث	A	-	-	-
+task.schedule-work	Tasks	Task	\Microsoft\Windows\UpdateOrchestrator\Schedule Work	P	Schedule update work	جدولة أعمال التحديث	A	-	-	-
+task.hiveuploadtask	Tasks	Task	\Microsoft\Windows\User Profile Service\HiveUploadTask	I	User profile hive upload	تحميل بيانات سجل ملف المستخدم	A	-	-	-
+task.performremediation	Tasks	Task	\Microsoft\Windows\WaaSMedic\PerformRemediation	P	Windows Update repair	إصلاح تحديثات ويندوز	A	-	-	-
+task.queuereporting	Tasks	Task	\Microsoft\Windows\Windows Error Reporting\QueueReporting	P	Queued error reports	إرسال تقارير الأعطال المنتظرة	A	-	-	-
+task.automatic-device-join	Tasks	Task	\Microsoft\Windows\Workplace Join\Automatic-Device-Join	P	Workplace device registration	تسجيل الجهاز في المؤسسة	A	-	-	-
+task.device-sync	Tasks	Task	\Microsoft\Windows\Workplace Join\Device-Sync	P	Workplace device sync	مزامنة جهاز المؤسسة	A	-	-	-
+task.recovery-check	Tasks	Task	\Microsoft\Windows\Workplace Join\Recovery-Check	P	Workplace registration recovery	استرداد تسجيل جهاز المؤسسة	A	-	-	-
+reg.networkthrottlingindex	Network	Registry	HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile|NetworkThrottlingIndex	I	Multimedia network throttling	تنظيم الشبكة للوسائط	AR	-	-	-
+reg.powerthrottlingoff	Power	Registry	HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling|PowerThrottlingOff	I	Global power throttling override	تجاوز خفض الطاقة العام	AR	-	-	-
+reg.win32priorityseparation	CPU	Registry	HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl|Win32PrioritySeparation	I	Foreground scheduling preference	أولوية جدولة التطبيق الأمامي	A	-	-	-
+reg.enableprefetcher	Storage	Registry	HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters|EnablePrefetcher	I	Application prefetch override	تجاوز التحميل المسبق للتطبيقات	AR	-	-	-
+reg.gamedvr-enabled	Gaming	Registry	HKCU:\System\GameConfigStore|GameDVR_Enabled	C	User game recording preference	تفضيل تسجيل الألعاب للمستخدم	-	-	-	-
+reg.appcaptureenabled	Gaming	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled	C	Application capture preference	تفضيل التقاط التطبيقات	-	-	-	-
+reg.allowgamedvr	Gaming	Registry	HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR	P	Organization game recording policy	سياسة المؤسسة لتسجيل الألعاب	A	-	-	-
+reg.allowtelemetry	Privacy	Registry	HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection|AllowTelemetry	P	Diagnostic data policy	سياسة بيانات التشخيص	A	-	-	-
+reg.excludewudriversinqualityupdate	Updates	Registry	HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate|ExcludeWUDriversInQualityUpdate	P	Driver delivery policy	سياسة توزيع تعريفات الأجهزة	A	-	-	-
+nic.energy-efficient-ethernet	Network	Adapter	Energy-Efficient Ethernet	C	Energy-Efficient Ethernet	إيثرنت الموفر للطاقة	AN	ethernet	-	-
+nic.advanced-eee	Network	Adapter	Advanced EEE	C	Advanced EEE	التوفير المتقدم لطاقة إيثرنت	AN	ethernet	-	-
+nic.green-ethernet	Network	Adapter	Green Ethernet	C	Green Ethernet	إيثرنت الأخضر	AN	ethernet	-	-
+nic.interrupt-moderation	Network	Adapter	Interrupt Moderation	C	Interrupt Moderation	تنظيم مقاطعات محوّل الشبكة	AN	ethernet	-	-
+nic.jumbo-packet	Network	Adapter	Jumbo Packet	C	Jumbo Packet	الحزم الشبكية الكبيرة	AN	ethernet	-	-
+nic.power-saving-mode	Network	Adapter	Power Saving Mode	C	Power Saving Mode	وضع توفير طاقة المحوّل	AN	ethernet	-	-
+nic.gigabit-lite	Network	Adapter	Gigabit Lite	C	Gigabit Lite	توفير الطاقة لاتصال جيجابت	AN	ethernet	-	-
+tcp.tcpnodelay	Network	Tcp	TCPNoDelay	I	TCP send buffering override	تجاوز تجميع الإرسال	ARN	-	-	-
+tcp.tcpackfrequency	Network	Tcp	TcpAckFrequency	I	TCP acknowledgement frequency	تكرار تأكيد الاستلام	ARN	-	-	-
+startup.pcdx	Startup	Startup	PCDetectiveX	C	Launch PC Detective at sign-in	فتح التطبيق عند تسجيل الدخول	-	-	-	-
+background.policy	Background	Registry	HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy|LetAppsRunInBackground	P	Background app policy	سياسة عمل التطبيقات في الخلفية	A	-	-	-
+gaming.mode	Gaming	Registry	HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled	I	Game Mode preference	تفضيل وضع الألعاب	-	-	-	-
+cpu.ac-maximum	CPU	Fact	cpu-limit	I	Maximum processor state on AC	حد أداء المعالج عند توصيل الكهرباء	A	-	-	-
+gpu.preference	GPU	Fact	gpu-prefs	I	Per-app graphics preferences	تفضيلات الرسوم لكل تطبيق	-	-	-	-
+memory.pagefile	Memory	Fact	pagefile	I	Automatic page file management	الإدارة التلقائية لملف الترحيل	AR	-	-	-
+network.rss	Network	Fact	rss	I	Receive-side scaling	توزيع استقبال الشبكة على الأنوية	AN	-	-	-
+power.balanced	Power	Fact	balanced	C	Balanced power plan	خطة الطاقة المتوازنة	-	-	-	power.performance
+privacy.advertising	Privacy	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled	C	Advertising ID preference	تفضيل معرّف الإعلانات	-	-	-	-
+features.xps	Features	Fact	xps	C	XPS document writer	طابعة مستندات إكس بي إس	AR	-	-	-
+visual.animation	Visual	Fact	animation	E	Window animation	حركة النوافذ	-	-	-	-
+storage.trim	Storage	Fact	trim	I	Filesystem trim notifications	إشعارات تحرير كتل القرص	A	-	-	-
+power.performance	Power	Fact	performance	C	High performance power plan	خطة الطاقة عالية الأداء	-	-	-	power.balanced

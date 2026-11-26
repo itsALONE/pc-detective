@@ -1,0 +1,123 @@
+# Fixed local queries. The input is the compiled catalog, never a user profile.
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
+if (Test-IsElevated) { throw 'Standard-user inspection required' }
+$queries = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$scan = @{}
+function Row($key, $detail, $enabled = $null) {
+    [ordered]@{key=[string]$key; detail=[string]$detail; enabled=$enabled}
+}
+function Probe($name, [scriptblock]$read) {
+    try {
+        $rows = @(& $read)
+        $scan[$name] = @{status='Known'; rows=$rows}
+    } catch {
+        $status = switch ($_.CategoryInfo.Category.ToString()) {
+            'PermissionDenied' {'AccessDenied'}
+            'SecurityError' {'AccessDenied'}
+            'ObjectNotFound' {'Unavailable'}
+            default {if ($_.Exception.HResult -eq -2147024891 -or $_.Exception.StatusCode -eq 'AccessDenied') {'AccessDenied'} else {'Unknown'}}
+        }
+        $scan[$name] = @{status=$status;rows=@()}
+    }
+}
+function Read-Value($target, $binary) {
+    $path,$name = $target.Split('|',2)
+    $key = Get-Item -LiteralPath $path
+    if ($key.GetValueNames() -contains $name) {
+        $v = $key.GetValue($name)
+        $enabled = $null
+        if ($binary -and $key.GetValueKind($name) -eq 'DWord' -and $v -in 0,1) { $enabled = [bool]$v }
+        Row $target "$($key.GetValueKind($name)) $v" $enabled
+    }
+}
+Probe 'gaming' { Row 'gate' 'Known name and active driver check' (@(Find-ActiveGamesOrAntiCheat).Count -gt 0) }
+Probe 'os' {
+    $os = Get-CimInstance Win32_OperatingSystem
+    Row $os.BuildNumber $os.Caption ($os.ProductType -eq 1)
+}
+Probe 'edition' { Row (Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID) 'Windows client edition' }
+Probe 'cpu' { Get-CimInstance Win32_Processor | ForEach-Object { Row $_.Manufacturer "$($_.Name); cores=$($_.NumberOfCores); logical=$($_.NumberOfLogicalProcessors)" } }
+Probe 'gpu' { Get-CimInstance Win32_VideoController | ForEach-Object { Row $_.AdapterCompatibility $_.Name } }
+Probe 'ram' { Row 'bytes' (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory }
+Probe 'storage' { Get-PhysicalDisk | ForEach-Object { Row $_.MediaType $_.BusType } }
+Probe 'network' { Get-NetAdapter -Physical | ForEach-Object { Row $_.InterfaceGuid "$($_.PhysicalMediaType) / $($_.InterfaceDescription) / $($_.Status)" } }
+Probe 'ethernet' { Get-NetAdapter -Physical | Where-Object InterfaceType -eq 6 | ForEach-Object { Row $_.InterfaceGuid $_.InterfaceDescription } }
+Probe 'wifi' { Get-NetAdapter -Physical | Where-Object InterfaceType -eq 71 | ForEach-Object { Row $_.InterfaceGuid $_.InterfaceDescription } }
+Probe 'bluetooth' { Get-PnpDevice -Class Bluetooth -PresentOnly | ForEach-Object { Row 'Bluetooth' $_.Class ($_.Status -eq 'OK') } }
+Probe 'printers' { Get-CimInstance Win32_Printer | ForEach-Object { Row 'queue' $_.DriverName } }
+Probe 'chassis' { Get-CimInstance Win32_SystemEnclosure | ForEach-Object { Row 'SMBIOS chassis types' ($_.ChassisTypes -join ',') } }
+Probe 'battery' { Get-CimInstance Win32_Battery | ForEach-Object { Row 'battery status' $_.BatteryStatus } }
+Probe 'brave' {
+    foreach ($base in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall') {
+        if (Test-Path -LiteralPath $base) {
+            Get-ChildItem -LiteralPath $base | Where-Object {$_.GetValue('DisplayName') -eq 'Brave'} | ForEach-Object { Row 'Brave' $_.GetValue('DisplayVersion') }
+        }
+    }
+}
+Probe 'xbox' { Get-AppxPackage -Name Microsoft.GamingApp | ForEach-Object { Row 'Xbox app' $_.Version } }
+Probe 'services' { Get-CimInstance Win32_Service | ForEach-Object {
+    $enabled = if ($_.StartMode -in 'Auto','Manual','Disabled','Boot','System') { $_.StartMode -ne 'Disabled' }
+    Row $_.Name "startup=$($_.StartMode); delayed=$($_.DelayedAutoStart); runtime=$($_.State)" $enabled
+} }
+Probe 'tasks' { Get-ScheduledTask | ForEach-Object { Row ($_.TaskPath+$_.TaskName) "enabled=$($_.Settings.Enabled); runtime=$($_.State)" $_.Settings.Enabled } }
+Probe 'adapters' { Get-NetAdapterAdvancedProperty -AllProperties | ForEach-Object {
+    Row $_.DisplayName "$($_.Name) / $($_.RegistryKeyword) / $($_.RegistryValue -join ',') / $($_.DisplayValue)"
+} }
+foreach ($q in $queries) {
+    if ($q.source -eq 'Registry') {
+        $binary = $q.id -in 'reg.gamedvr-enabled','reg.appcaptureenabled','reg.allowgamedvr','gaming.mode','privacy.advertising','reg.excludewudriversinqualityupdate'
+        Probe $q.id { Read-Value $q.target $binary }
+    }
+    if ($q.source -eq 'Tcp') {
+        Probe $q.id { Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' | ForEach-Object {
+            if ($_.GetValueNames() -contains $q.target) { Row $_.PSChildName "$($_.GetValueKind($q.target)) $($_.GetValue($q.target))" }
+        } }
+    }
+}
+Probe 'startup.pcdx' {
+    $run = Get-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    Row 'PCDetectiveX' 'Run registration only; launch approval is separate' ($run.GetValueNames() -contains 'PCDetectiveX')
+}
+Probe 'cpu-limit' {
+    $raw = & "$env:SystemRoot\System32\powercfg.exe" /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX
+    if ($LASTEXITCODE) {throw 'power query failed'}
+    foreach ($line in $raw) { if ($line -match 'Current AC Power Setting Index:\s*(0x[0-9a-f]+)') {Row 'AC percent' ([Convert]::ToInt32($matches[1],16))} }
+}
+Probe 'gpu-prefs' { $key=Get-Item 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'; Row 'configured entries' $key.GetValueNames().Count }
+Probe 'pagefile' { $v=(Get-CimInstance Win32_ComputerSystem).AutomaticManagedPagefile; Row 'automatic' "$v" $v }
+Probe 'rss' { Get-NetAdapterRss | ForEach-Object { Row $_.Name "$($_.Enabled)" $_.Enabled } }
+Probe 'power' {
+    $tool = "$env:SystemRoot\System32\powercfg.exe"
+    $active = & $tool /getactivescheme
+    if ($LASTEXITCODE -ne 0) { throw 'active plan query failed' }
+    $guid = '[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}'
+    $current = [regex]::Match(($active -join ' '), $guid)
+    if (!$current.Success) { throw 'active plan identity unavailable' }
+    $plans = & $tool /list
+    if ($LASTEXITCODE -ne 0) { throw 'plan enumeration failed' }
+    foreach ($line in $plans) {
+        if ($line -match $guid) { Row $matches[0] ($line.Trim()) ($matches[0] -eq $current.Value) }
+    }
+}
+foreach ($plan in @{balanced='381b4222-f694-41f0-9685-ff5bb260df2e';performance='8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'}.GetEnumerator()) {
+    $scan[$plan.Key] = @{status=$scan.power.status;rows=@($scan.power.rows | Where-Object key -eq $plan.Value)}
+}
+Probe 'xps' { Get-CimInstance Win32_OptionalFeature -Filter "Name='Printing-XPSServices-Features'" | ForEach-Object {
+    $enabled=if ($_.InstallState -in 1,2) {$_.InstallState -eq 1}
+    Row $_.Name "InstallState=$($_.InstallState)" $enabled
+} }
+Probe 'animation' { Add-Type -AssemblyName System.Windows.Forms
+    $value=[System.Windows.Forms.SystemInformation]::IsMinimizeRestoreAnimationEnabled
+    if ($null -eq $value) {throw 'animation state unavailable'}
+    Row 'window animation' "$value" $value
+}
+Probe 'trim' {
+    $raw = & "$env:SystemRoot\System32\fsutil.exe" behavior query DisableDeleteNotify
+    if ($LASTEXITCODE) {throw 'filesystem query failed'}
+    foreach ($line in $raw) {if ($line.Trim()) {Row 'filesystem' $line}}
+}
+$scan | ConvertTo-Json -Compress -Depth 6

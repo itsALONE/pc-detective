@@ -1,0 +1,132 @@
+Service	AJRouter
+Service	AppVClient
+Service	BDESVC
+Service	BluetoothUserService_37f77
+Service	BTAGService
+Service	BthAvctpSvc
+Service	bthserv
+Service	CodexSandboxService.OpenAI.Codex
+Service	CscService
+Service	DiagTrack
+Service	DialogBlockingService
+Service	dmwappushservice
+Service	DPS
+Service	DusmSvc
+Service	Fax
+Service	Intel(R) Platform License Manager Service
+Service	jhi_service
+Service	LanmanServer
+Service	MapsBroker
+Service	MsKeyboardFilter
+Service	Netlogon
+Service	NetTcpPortSharing
+Service	NVDisplay.ContainerLocalSystem
+Service	PcaSvc
+Service	RasMan
+Service	RemoteAccess
+Service	RemoteRegistry
+Service	RetailDemo
+Service	SessionEnv
+Service	shpamsvc
+Service	Spooler
+Service	SSDPSRV
+Service	ssh-agent
+Service	SysMain
+Service	TabletInputService
+Service	TapiSrv
+Service	TermService
+Service	TrkWks
+Service	tzautoupdate
+Service	UevAgentService
+Service	uhssvc
+Service	UmRdpService
+Service	WdiServiceHost
+Service	WdiSystemHost
+Service	WdNisSvc
+Service	WerSvc
+Service	WinDefend
+Service	wisvc
+Service	WlanSvc
+Service	WMIRegistrationService
+Service	WMPNetworkSvc
+Service	WpnUserService_37f77
+Service	WSearch
+Service	WwanSvc
+Service	XblAuthManager
+Service	XblGameSave
+Service	XboxGipSvc
+Service	XboxNetApiSvc
+Task	Brave updates	MachineCore
+Task	Brave updates	MachineUA
+Task	Active Directory Rights Management Services Client	AD RMS Rights Policy Template Management (Automated)
+Task	AppID	PolicyConverter
+Task	AppID	VerifiedPublisherCertStoreCheck
+Task	Application Experience	MareBackup
+Task	Application Experience	Microsoft Compatibility Appraiser
+Task	Application Experience	ProgramDataUpdater
+Task	Application Experience	StartupAppTask
+Task	AppxDeploymentClient	Pre-staged app cleanup
+Task	Autochk	Proxy
+Task	Clip	License Validation
+Task	Clip	LicenseImdsIntegration
+Task	Customer Experience Improvement Program	Consolidator
+Task	Customer Experience Improvement Program	UsbCeip
+Task	DeviceDirectoryClient	IntegrityCheck
+Task	DiskDiagnostic	Microsoft-Windows-DiskDiagnosticDataCollector
+Task	DiskDiagnostic	Microsoft-Windows-DiskDiagnosticResolver
+Task	Feedback/Siuf	DmClient
+Task	Feedback/Siuf	DmClientOnScenarioDownload
+Task	File Classification Infrastructure	Property Definition Sync
+Task	InstallService	WakeUpAndContinueUpdates
+Task	InstallService	WakeUpAndScanForUpdates
+Task	LanguageComponentsInstaller	Uninstallation
+Task	Maintenance	WinSAT
+Task	Management/Autopilot	DetectHardwareChange
+Task	Management/Autopilot	RemediateHardwareChange
+Task	Management/Provisioning	Retry
+Task	Management/Provisioning	RunOnReboot
+Task	Maps	MapsToastTask
+Task	Maps	MapsUpdateTask
+Task	MemoryDiagnostic	RunFullMemoryDiagnostic
+Task	Offline Files	Background Synchronization
+Task	Offline Files	Logon Synchronization
+Task	PI	Sqm-Tasks
+Task	Power Efficiency Diagnostics	AnalyzeSystem
+Task	SharedPC	Account Cleanup
+Task	Shell	FamilySafetyMonitor
+Task	SoftwareProtectionPlatform	SvcRestartTaskLogon
+Task	SoftwareProtectionPlatform	SvcRestartTaskNetwork
+Task	Storage Tiers Management	Storage Tiers Optimization
+Task	Subscription	LicenseAcquisition
+Task	Sysmain	HybridDriveCachePrepopulate
+Task	Sysmain	HybridDriveCacheRebalance
+Task	UNP	RunUpdateNotificationMgr
+Task	UpdateOrchestrator	Reboot_AC
+Task	UpdateOrchestrator	Reboot_Battery
+Task	UpdateOrchestrator	Schedule Maintenance Work
+Task	UpdateOrchestrator	Schedule Wake To Work
+Task	UpdateOrchestrator	Schedule Work
+Task	User Profile Service	HiveUploadTask
+Task	WaaSMedic	PerformRemediation
+Task	Windows Error Reporting	QueueReporting
+Task	Workplace Join	Automatic-Device-Join
+Task	Workplace Join	Device-Sync
+Task	Workplace Join	Recovery-Check
+Registry	NetworkThrottlingIndex
+Registry	PowerThrottlingOff
+Registry	Win32PrioritySeparation
+Registry	EnablePrefetcher
+Registry	GameDVR_Enabled
+Registry	AppCaptureEnabled
+Registry	AllowGameDVR
+Registry	AllowTelemetry
+Registry	ExcludeWUDriversInQualityUpdate
+Adapter	Energy-Efficient Ethernet
+Adapter	Advanced EEE
+Adapter	Green Ethernet
+Adapter	Interrupt Moderation
+Adapter	Jumbo Packet
+Adapter	Power Saving Mode
+Adapter	Gigabit Lite
+Tcp	TCPNoDelay
+Tcp	TcpAckFrequency
