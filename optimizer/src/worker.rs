@@ -256,12 +256,21 @@ fn compute_envelope_mac(
 
 /// Seal a `WorkerRequest` into an HMAC-SHA256 authenticated transport envelope bound to the
 /// invoking parent process's PID and creation timestamp.
+///
+/// Trust boundary invariant: `channel_key` MUST be a fresh non-zero ephemeral per-invocation key
+/// distinct from the admin-only DPAPI recovery journal `master_key`.
 pub fn seal_request_envelope(
     request: WorkerRequest,
     parent_pid: u32,
     parent_creation_time_100ns: u64,
     channel_key: &SecretKey32,
 ) -> Result<WorkerRequestEnvelope, WorkerError> {
+    if channel_key.as_bytes().iter().all(|&b| b == 0) {
+        return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+            "Rejected weak all-zero worker channel key.",
+            "تم رفض مفتاح قناة عامل ضعيف (صفري بالكامل).",
+        )));
+    }
     validate_request_structure(&request)?;
     let mac = compute_envelope_mac(
         channel_key,
@@ -286,6 +295,12 @@ pub fn verify_request_envelope(
     os_id: &OsCallerIdentity,
     channel_key: &SecretKey32,
 ) -> Result<WorkerRequest, WorkerError> {
+    if channel_key.as_bytes().iter().all(|&b| b == 0) {
+        return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+            "Rejected weak all-zero worker channel key.",
+            "تم رفض مفتاح قناة عامل ضعيف (صفري بالكامل).",
+        )));
+    }
     if raw.len() > MAX_REQUEST_BYTES {
         return Err(WorkerError::MalformedRequest(BilingualError::new(
             "Worker request envelope exceeds maximum allowed size.",
@@ -333,6 +348,31 @@ pub fn verify_request_envelope(
         )));
     }
     Ok(env.request)
+}
+
+/// Full trust-boundary verification combining:
+/// 1. Strict HMAC key separation (`channel_key != recovery_master_key`, non-zero key): guarantees the
+///    non-admin parent GUI never shares or possesses the admin-only DPAPI recovery journal master key.
+/// 2. Envelope HMAC-SHA256 + OS parent PID + creation-time anti-PID-reuse check.
+/// 3. Independent OS kernel parent executable path + pinned SHA-256 + elevated admin token + session
+///    authorization (`authorize_os_caller_with_parent_policy`), so an unauthorized caller cannot
+///    self-authorize by inventing its own `channel_key`.
+pub fn verify_authenticated_request_envelope(
+    raw: &[u8],
+    os_id: &OsCallerIdentity,
+    channel_key: &SecretKey32,
+    recovery_master_key: &SecretKey32,
+    parent_policy: &ParentProcessAuthPolicy,
+) -> Result<(WorkerRequest, AuthorizationVerdict), WorkerError> {
+    if constant_time_eq(channel_key.as_bytes(), recovery_master_key.as_bytes()) {
+        return Err(WorkerError::UnauthorizedCaller(BilingualError::new(
+            "HMAC trust-boundary violation: transport channel key MUST NOT reuse the recovery journal master key.",
+            "انتهاك حدود الثقة لمفاتيح HMAC: يُمنع إعادة استخدام المفتاح الرئيسي لسجل الاسترداد كمفتاح لقناة النقل.",
+        )));
+    }
+    let req = verify_request_envelope(raw, os_id, channel_key)?;
+    let verdict = authorize_os_caller_with_parent_policy(os_id, &req, parent_policy)?;
+    Ok((req, verdict))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

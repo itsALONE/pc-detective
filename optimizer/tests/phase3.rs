@@ -1455,8 +1455,9 @@ fn worker_cli_self_check_reports_windows_cng_os_identity_and_handle_canonical_pa
 #[test]
 fn phase5a_parent_process_auth_pid_reuse_guard_and_authenticated_request_envelope() {
     use pcdx_optimizer::worker::{
-        authorize_os_caller_with_parent_policy, seal_request_envelope, verify_request_envelope,
-        ParentProcessAuthPolicy, UacAuthorizationMode,
+        authorize_os_caller_with_parent_policy, seal_request_envelope,
+        verify_authenticated_request_envelope, verify_request_envelope, ParentProcessAuthPolicy,
+        UacAuthorizationMode,
     };
 
     let mut req = WorkerRequest {
@@ -1519,7 +1520,19 @@ fn phase5a_parent_process_auth_pid_reuse_guard_and_authenticated_request_envelop
     ));
 
     // 4. Authenticated HMAC-SHA256 worker request envelope bound to parent PID + creation timestamp
+    let zero_key = SecretKey32::from_bytes([0u8; 32]);
+    assert!(matches!(
+        seal_request_envelope(
+            req.clone(),
+            os_id.parent_pid.unwrap(),
+            os_id.parent_creation_time_100ns.unwrap(),
+            &zero_key,
+        ),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
+
     let channel_key = SecretKey32::from_bytes([0x5Au8; 32]);
+    let recovery_master_key = SecretKey32::from_bytes([0xA5u8; 32]);
     let env = seal_request_envelope(
         req.clone(),
         os_id.parent_pid.unwrap(),
@@ -1530,6 +1543,45 @@ fn phase5a_parent_process_auth_pid_reuse_guard_and_authenticated_request_envelop
     let raw_env = serde_json::to_vec(&env).unwrap();
     let verified = verify_request_envelope(&raw_env, &os_id, &channel_key).unwrap();
     assert_eq!(verified.request_id, req.request_id);
+
+    // Full trust-boundary check: distinct keys + OS-verified parent policy PASSES
+    let (auth_req, auth_verdict) = verify_authenticated_request_envelope(
+        &raw_env,
+        &os_id,
+        &channel_key,
+        &recovery_master_key,
+        &parent_policy,
+    )
+    .unwrap();
+    assert_eq!(auth_req.request_id, req.request_id);
+    assert_eq!(
+        auth_verdict.uac_mode,
+        UacAuthorizationMode::SeparateAdminOverTheShoulder
+    );
+
+    // Trust-boundary violation: reusing recovery_master_key as channel_key MUST fail closed!
+    assert!(matches!(
+        verify_authenticated_request_envelope(
+            &raw_env,
+            &os_id,
+            &channel_key,
+            &channel_key,
+            &parent_policy,
+        ),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
+
+    // Rogue parent signing with its own channel key STILL fails OS parent policy check!
+    assert!(matches!(
+        verify_authenticated_request_envelope(
+            &raw_env,
+            &rogue_parent,
+            &channel_key,
+            &recovery_master_key,
+            &parent_policy,
+        ),
+        Err(WorkerError::UnauthorizedCaller(_))
+    ));
 
     // Tampering request body invalidates HMAC tag
     let mut tampered = env.clone();

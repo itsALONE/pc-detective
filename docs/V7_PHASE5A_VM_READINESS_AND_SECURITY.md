@@ -72,14 +72,17 @@ All changes below were written cleanly in Rust **without adding any external cra
    - Implemented kernel-verified `win32_security::inspect_parent_process_os_verified()` using `ntdll!NtQueryInformationProcess(GetCurrentProcess(), ProcessBasicInformation=0)` (inspects **only** our own parent PID — zero system-wide process enumeration, anti-cheat friendly!), `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`, `GetProcessTimes` (rejects PID-reuse attacks where parent creation timestamp >= worker creation timestamp), `QueryFullProcessImageNameW`, Windows CNG SHA-256 of the parent binary, `OpenProcessToken(TokenUser)`, and `ProcessIdToSessionId`.
    - Added `ParentProcessAuthPolicy` and `authorize_os_caller_with_parent_policy(...)` to enforce trusted parent install root, pinned parent SHA-256, and strict `parent_created_before_worker` check.
    - Enforced `parent_created_before_worker` inside `authorize_os_caller(...)` for `SeparateAdminOverTheShoulder` UAC elevation while keeping fail-closed `Scope::User` rejection (`WorkerError::UserScopeProfileMismatch`) whenever `effective_target_user_sid != worker_process_sid`.
-2. **Authenticated Worker Request Envelope & Zero-Temp-File `--stdin` Channel (`optimizer/src/worker.rs`, `optimizer/src/bin/pcdx_worker.rs`):**
-   - Added `WorkerRequestEnvelope` (`#[serde(deny_unknown_fields)]`), `seal_request_envelope(...)`, and `verify_request_envelope(...)` using Windows CNG HMAC-SHA256 bound to `(envelope_version, parent_pid, parent_creation_time_100ns, canonical_request)` with constant-time verification.
+2. **Authenticated Worker Request Envelope, HMAC Key Trust Boundary & Zero-Temp-File `--stdin` Channel (`optimizer/src/worker.rs`, `optimizer/src/bin/pcdx_worker.rs`):**
+   - Added `WorkerRequestEnvelope` (`#[serde(deny_unknown_fields)]`), `seal_request_envelope(...)`, `verify_request_envelope(...)`, and `verify_authenticated_request_envelope(...)` using Windows CNG HMAC-SHA256 bound to `(envelope_version, parent_pid, parent_creation_time_100ns, canonical_request)` with constant-time verification.
+   - **Enforced HMAC Key Trust Boundary:** Rejects weak all-zero channel keys, rejects any reuse of the admin-only DPAPI recovery journal `master_key` as `channel_key` (`channel_key != recovery_master_key`), and binds envelope verification atomically to `authorize_os_caller_with_parent_policy(...)` so an unauthorized caller can never self-authorize by fabricating its own channel key.
    - Upgraded `pcdx-optimizer-worker.exe validate-request` to support `--stdin` (zero temporary request file written to disk) and added anti-symlink + `MAX_REQUEST_BYTES` (`128 KiB`) validation when a file path is provided.
-3. **Standalone Emergency Recovery CLI Hardening (`recovery/src/main.rs`):**
+3. **Standalone Emergency Recovery CLI & Non-Bypassable OS Hardware VM Gate (`recovery/src/keystore.rs`, `recovery/src/main.rs`):**
    - Preserved Phase 1 `status <DIR>` and `rollback <DIR> <TX>` commands.
-   - Added `inspect-v2 <DIR>` (100% read-only ACL, reparse-point, key/journal/seal inspection) and `verify-v2-dpapi <DIR> --confirm-vm-dpapi` (strictly locked behind `--confirm-vm-dpapi` + `PCDX_DISPOSABLE_VM_APPROVED=YES_DISPOSABLE_VM_ONLY`; verifies Windows DPAPI unsealing, authenticated HMAC journal chain, and `healed_lagging_seal` without exposing any plaintext key or silently regenerating missing keys).
-4. **Regression Tests Added (DEFERRED — NOT YET EXECUTED UNDER GAMING SAFETY MODE):**
+   - Added read-only kernel SMBIOS hardware VM verification (`detect_disposable_vm_hardware_readonly()` reading `HKLM\HARDWARE\DESCRIPTION\System\BIOS` `SystemManufacturer` / `SystemProductName` / `BIOSVendor` via Win32 `advapi32!RegOpenKeyExW`/`RegQueryValueExW`) and `WindowsDpapiProvider::for_verified_disposable_vm()`.
+   - Added `inspect-v2 <DIR>` (100% read-only ACL, reparse-point, SMBIOS hardware VM evidence, and key/journal/seal inspection) and `verify-v2-dpapi <DIR> --confirm-vm-dpapi` (requires CLI flag, `PCDX_DISPOSABLE_VM_APPROVED=YES_DISPOSABLE_VM_ONLY`, **AND** OS SMBIOS hardware VM verification — caller-controlled arguments and environment variables alone can **NEVER** unlock DPAPI on a bare-metal host!).
+4. **Regression Tests Added (`optimizer/tests/phase3.rs`, `recovery/src/keystore.rs`, `tests/optimizer_v7_phase4c_test.rs`):**
    - `optimizer/tests/phase3.rs::phase5a_parent_process_auth_pid_reuse_guard_and_authenticated_request_envelope`
+   - `recovery/src/keystore.rs::vm_hardware_gate_tests::{hypervisor_signature_classifier_distinguishes_vms_from_bare_metal, bare_metal_host_cannot_unlock_disposable_vm_dpapi}`
    - `tests/optimizer_v7_phase4c_test.rs::phase5a_metric_specific_0_1_pct_sufficiency_single_run_unpaired_and_missing_critical_guards`
 
 ---
@@ -129,15 +132,21 @@ All changes below were written cleanly in Rust **without adding any external cra
 
 ---
 
-## 7. Honest Verification Status (Gaming Safety Mode)
+## 7. Honest Post-Gaming Validation Status & Host OS Blocker
 
-- **Executed in Phase 5A (Lightweight Only):**
-  - Read-only host VM readiness inspection (`CIM`/`WMI`/filesystem).
-  - PowerShell AST syntax & triple-lock verification (`optimizer/tests/vm_scripts_guard.ps1` and `optimizer/tests/read_only.ps1`).
-  - Lightweight non-compiling Rust formatting/syntax parse check (`cargo fmt -- --check`) and `git diff --check`.
-- **STRICTLY DEFERRED UNTIL USER CONFIRMS GAMING ENDED (NOT EXECUTED YET):**
-  - `cargo check` / `cargo build --release` (main crate, `optimizer`, `recovery`).
-  - `cargo clippy --all-targets -- -D warnings` (all 3 crates).
-  - `cargo test` (including new Phase 5A tests in `optimizer/tests/phase3.rs` and `tests/optimizer_v7_phase4c_test.rs`).
-  - Refreshing `dist/V7_VM_ACCEPTANCE_PACKAGE/bin/` with rebuilt Phase 5A release binaries.
-  - Real Windows 10 & Windows 11 disposable VM acceptance suite (`VM-01..VM-14`).
+- **Post-Gaming Safety Gate:** **PASS** (`POST_GAMING_GATE_CLEAR: Standard user verified and zero active games/anti-cheat detected.`).
+- **Passed Checks (Confirmed):**
+  - `cargo clippy --manifest-path recovery/Cargo.toml --offline --locked --all-targets -- -D warnings`: **PASS (0 warnings, 0 errors)** (including Win32 SMBIOS VM hardware gate & `recovery/src/main.rs` CLI).
+  - `cargo clippy --manifest-path optimizer/Cargo.toml --offline --locked --all-targets -- -D warnings`: **PASS (0 warnings, 0 errors)** (including parent-process auth, HMAC trust boundary & `phase3.rs` tests).
+  - `optimizer/tests/vm_scripts_guard.ps1` & `optimizer/tests/read_only.ps1`: **PASS**.
+  - `git diff --check`, `git fsck --full --strict`, `Cargo.lock` diff = `0`, zero host mutations.
+- **BLOCKED BY WINDOWS HOST SECURITY POLICY — Windows Smart App Control (`VerifiedAndReputablePolicyState = 1`, `os error 4551`, CodeIntegrity Event IDs `3118` / `3077` / `3033`):**
+  - Between the clean Windows 11 reset (`Evaluation Mode = 2`) and post-gaming validation, Windows automatically transitioned **Smart App Control** to **Enforced Mode (`VerifiedAndReputablePolicyState = 1`)**.
+  - Under Smart App Control Enforced Mode, Windows blocks execution/loading of unsigned local developer binaries and Rust proc-macro DLLs:
+    - `cargo-fmt` blocked (`os error 4551`).
+    - Proc-macro DLLs (`serde_derive-*.dll`, `zerofrom_derive-*.dll`, `displaydoc-*.dll`) blocked when `rustc.exe` attempts `LoadLibraryExW` (`os error 4551`), blocking root `pc-detective-x` Clippy/compilation/tests and `recovery` release test builds.
+    - Freshly linked unsigned test binaries (`optimizer\target\release\deps\pcdx_optimizer_worker-*.exe`) blocked (`os error 4551`).
+  - **Strict Compliance:** Per security policy and user instruction, Windows Smart App Control / Windows security settings were **NOT** modified or bypassed.
+  - **Consequence:** Executing Release tests, rebuilding all 4 Release executables (`pc-detective-x.exe`, `pcdx-optimizer.exe`, `pcdx-optimizer-worker.exe`, `pcdx-emergency-recovery.exe`), and refreshing `dist/V7_VM_ACCEPTANCE_PACKAGE/bin/` remain **BLOCKED** until the user decides whether to:
+    1. Turn off Smart App Control manually in Windows Security (`App & browser control -> Smart App Control`) *(note: Microsoft Windows 11 cannot re-enable Smart App Control without resetting Windows)*, **OR**
+    2. Keep Smart App Control ON on the host and perform Rust compilation/testing inside a dedicated build VM / WSL2 Linux+cross or Windows Dev VM.

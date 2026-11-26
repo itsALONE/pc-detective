@@ -424,6 +424,159 @@ impl KeyStore {
     }
 }
 
+/// OS-verified SMBIOS/firmware hardware evidence read from `HKLM\HARDWARE\DESCRIPTION\System\BIOS`.
+/// Used to ensure VM-only authorization can NEVER rely solely on caller-controlled CLI flags or env vars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HardwareVmEvidence {
+    pub system_manufacturer: String,
+    pub system_product_name: String,
+    pub bios_vendor: String,
+    pub is_verified_hypervisor_vm: bool,
+}
+
+/// Pure classifier for SMBIOS hardware strings to distinguish known hypervisor VMs from bare-metal hosts.
+pub fn is_known_hypervisor_signature(
+    manufacturer: &str,
+    product: &str,
+    bios_vendor: &str,
+) -> bool {
+    let combined = format!("{manufacturer} {product} {bios_vendor}").to_ascii_lowercase();
+    let hypervisor_tokens = [
+        "vmware",
+        "virtualbox",
+        "innotek",
+        "qemu",
+        "kvm",
+        "bochs",
+        "parallels",
+        "xen",
+        "hyper-v",
+    ];
+    if hypervisor_tokens.iter().any(|t| combined.contains(t)) {
+        return true;
+    }
+    manufacturer.to_ascii_lowercase().contains("microsoft")
+        && product.to_ascii_lowercase().contains("virtual machine")
+}
+
+/// Read-only OS hardware VM detection from kernel-populated `HKLM\HARDWARE\DESCRIPTION\System\BIOS`.
+/// Fails closed (`is_verified_hypervisor_vm = false`) if unavailable or on bare-metal physical hardware.
+#[cfg(windows)]
+pub fn detect_disposable_vm_hardware_readonly() -> HardwareVmEvidence {
+    let manufacturer =
+        win32_smbios::read_bios_reg_sz("SystemManufacturer").unwrap_or_default();
+    let product = win32_smbios::read_bios_reg_sz("SystemProductName").unwrap_or_default();
+    let bios_vendor = win32_smbios::read_bios_reg_sz("BIOSVendor").unwrap_or_default();
+    let is_vm = is_known_hypervisor_signature(&manufacturer, &product, &bios_vendor);
+    HardwareVmEvidence {
+        system_manufacturer: manufacturer,
+        system_product_name: product,
+        bios_vendor,
+        is_verified_hypervisor_vm: is_vm,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_disposable_vm_hardware_readonly() -> HardwareVmEvidence {
+    HardwareVmEvidence {
+        system_manufacturer: String::new(),
+        system_product_name: String::new(),
+        bios_vendor: String::new(),
+        is_verified_hypervisor_vm: false,
+    }
+}
+
+#[cfg(windows)]
+mod win32_smbios {
+    use std::ffi::c_void;
+
+    const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
+    const KEY_READ: u32 = 0x20019;
+    const REG_SZ: u32 = 1;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut c_void,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    pub fn read_bios_reg_sz(value_name: &str) -> Option<String> {
+        let subkey: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\BIOS"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let val_w: Vec<u16> = value_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey: isize = 0;
+        let open_rc = unsafe {
+            RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
+        };
+        if open_rc != 0 || hkey == 0 {
+            return None;
+        }
+        let mut reg_type: u32 = 0;
+        let mut cb_data: u32 = 0;
+        let size_rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut cb_data,
+            )
+        };
+        if size_rc != 0 || reg_type != REG_SZ || cb_data == 0 || cb_data > 4096 {
+            unsafe {
+                RegCloseKey(hkey);
+            }
+            return None;
+        }
+        let mut buf = vec![0u16; (cb_data as usize).div_ceil(2)];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let read_rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut actual_bytes,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if read_rc != 0 || reg_type != REG_SZ {
+            return None;
+        }
+        let units = (actual_bytes as usize) / 2;
+        let slice = &buf[..units.min(buf.len())];
+        let trimmed = slice
+            .iter()
+            .copied()
+            .take_while(|&c| c != 0)
+            .collect::<Vec<u16>>();
+        Some(String::from_utf16_lossy(&trimmed).trim().to_string())
+    }
+}
+
 /// Real Windows DPAPI `CRYPTPROTECT_LOCAL_MACHINE` provider (`crypt32.dll`).
 /// Never invoked by host unit tests; intended for approved disposable VM and production execution.
 pub struct WindowsDpapiProvider {
@@ -443,6 +596,26 @@ impl WindowsDpapiProvider {
         Self {
             allow_live_dpapi: true,
         }
+    }
+
+    /// Disposable-VM-only DPAPI opt-in that independently verifies OS SMBIOS hardware identity
+    /// (`HKLM\HARDWARE\DESCRIPTION\System\BIOS`) so caller-controlled CLI flags or env vars alone
+    /// can NEVER unlock live DPAPI operations on a bare-metal physical host.
+    pub fn for_verified_disposable_vm() -> Result<(Self, HardwareVmEvidence), KeyStoreError> {
+        let hw = detect_disposable_vm_hardware_readonly();
+        if !hw.is_verified_hypervisor_vm {
+            return Err(KeyStoreError::DpapiUnprotectFailed(BilingualError::new(
+                format!(
+                    "BLOCKED: OS hardware SMBIOS check detected bare-metal/non-VM host (manufacturer='{}', product='{}', bios='{}'). Caller flags/env vars cannot override physical-host protection.",
+                    hw.system_manufacturer, hw.system_product_name, hw.bios_vendor
+                ),
+                format!(
+                    "ممنوع: أثبت فحص عتاد النظام (SMBIOS) أن الجهاز مضيف حقيقي وليس آلة افتراضية (الشركة='{}'، الطراز='{}'). لا يمكن للرايات أو متغيرات البيئة تجاوز حماية المضيف.",
+                    hw.system_manufacturer, hw.system_product_name
+                ),
+            )));
+        }
+        Ok((Self { allow_live_dpapi: true }, hw))
     }
 }
 
@@ -997,5 +1170,51 @@ impl StorageAclChecker for MockStorageAclChecker {
             dacl_protected_from_inheritance: self.dacl_protected_from_inheritance,
             has_reparse_point_in_path: self.has_reparse_point_in_path,
         })
+    }
+}
+
+#[cfg(test)]
+mod vm_hardware_gate_tests {
+    use super::*;
+
+    #[test]
+    fn hypervisor_signature_classifier_distinguishes_vms_from_bare_metal() {
+        assert!(is_known_hypervisor_signature(
+            "VMware, Inc.",
+            "VMware20,1",
+            "VMware, Inc."
+        ));
+        assert!(is_known_hypervisor_signature(
+            "Microsoft Corporation",
+            "Virtual Machine",
+            "Microsoft Corporation"
+        ));
+        assert!(is_known_hypervisor_signature(
+            "innotek GmbH",
+            "VirtualBox",
+            "innotek GmbH"
+        ));
+        assert!(is_known_hypervisor_signature("QEMU", "Standard PC", "SeaBIOS"));
+        assert!(!is_known_hypervisor_signature(
+            "ASUS",
+            "System Product Name",
+            "American Megatrends Inc."
+        ));
+        assert!(!is_known_hypervisor_signature(
+            "Microsoft Corporation",
+            "Surface Laptop 6",
+            "Microsoft Corporation"
+        ));
+    }
+
+    #[test]
+    fn bare_metal_host_cannot_unlock_disposable_vm_dpapi() {
+        let hw = detect_disposable_vm_hardware_readonly();
+        if !hw.is_verified_hypervisor_vm {
+            assert!(matches!(
+                WindowsDpapiProvider::for_verified_disposable_vm(),
+                Err(KeyStoreError::DpapiUnprotectFailed(_))
+            ));
+        }
     }
 }
