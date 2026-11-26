@@ -183,7 +183,7 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
 }
 
 #[cfg(windows)]
-pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
@@ -222,7 +222,7 @@ pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()>
 }
 
 #[cfg(not(windows))]
-pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 

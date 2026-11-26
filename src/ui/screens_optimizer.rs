@@ -12,6 +12,7 @@
 use crate::settings::Language;
 use crate::ui::i18n::tr_logical;
 use crate::ui::rtl;
+use crate::ui::screens_optimizer_profiles::{render_profiles_subview, OptimizerProfilesUiState};
 use crate::ui::theme::{
     card_frame, responsive_cols, subcard_frame, ButtonVariant, Palette, SeverityTone,
 };
@@ -47,14 +48,16 @@ static SIM_SERIAL: AtomicU64 = AtomicU64::new(0);
 pub enum OptimizerSubView {
     #[default]
     Tweaks,
+    Profiles,
     Hardware,
     Detective,
     Review,
 }
 
 impl OptimizerSubView {
-    pub const ALL: [OptimizerSubView; 4] = [
+    pub const ALL: [OptimizerSubView; 5] = [
         OptimizerSubView::Tweaks,
+        OptimizerSubView::Profiles,
         OptimizerSubView::Hardware,
         OptimizerSubView::Detective,
         OptimizerSubView::Review,
@@ -64,6 +67,8 @@ impl OptimizerSubView {
         match (self, lang) {
             (Self::Tweaks, Language::English) => "Tweaks (145)",
             (Self::Tweaks, Language::Arabic) => "التحسينات (145)",
+            (Self::Profiles, Language::English) => "Gaming Profiles",
+            (Self::Profiles, Language::Arabic) => "ملفات الألعاب",
             (Self::Hardware, Language::English) => "Smart Hardware",
             (Self::Hardware, Language::Arabic) => "كشف العتاد الذكي",
             (Self::Detective, Language::English) => "Tweak Detective",
@@ -76,6 +81,7 @@ impl OptimizerSubView {
     pub fn from_arg(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "tweaks" | "catalog" | "all" => Some(Self::Tweaks),
+            "profiles" | "profile" | "gaming-profiles" | "export-import" => Some(Self::Profiles),
             "hardware" | "hw" => Some(Self::Hardware),
             "detective" | "tweak-detective" => Some(Self::Detective),
             "review" | "dryrun" | "dry-run" | "preview" => Some(Self::Review),
@@ -520,6 +526,8 @@ pub struct OptimizerUiState {
 
     pub sim_sandbox: Option<SimulatedRecoverySandbox>,
     pub sim_error: Option<String>,
+    /// Integrated Gaming Profiles & Safe Export/Import UI state (versioned atomic store).
+    pub profiles: OptimizerProfilesUiState,
     /// Prevents auto-spawning host PowerShell scans inside deterministic headless unit tests.
     pub disable_auto_scan_for_test: bool,
 }
@@ -532,7 +540,12 @@ impl Default for OptimizerUiState {
 
 impl OptimizerUiState {
     pub fn new() -> Self {
+        Self::new_with_data_dir(crate::settings::app_data_directory())
+    }
+
+    pub fn new_with_data_dir(data_dir: PathBuf) -> Self {
         let cat = catalog().expect("compiled optimizer catalog must be valid");
+        let profiles = OptimizerProfilesUiState::load_from_dir(data_dir, &cat);
         Self {
             catalog: cat,
             sub_view: OptimizerSubView::Tweaks,
@@ -555,6 +568,7 @@ impl OptimizerUiState {
             recovery_probe_requested_once: false,
             sim_sandbox: None,
             sim_error: None,
+            profiles,
             disable_auto_scan_for_test: false,
         }
     }
@@ -710,6 +724,7 @@ pub fn render_optimizer_sidebar(
         let label = if compact {
             match view {
                 OptimizerSubView::Tweaks => "TW",
+                OptimizerSubView::Profiles => "PR",
                 OptimizerSubView::Hardware => "HW",
                 OptimizerSubView::Detective => "TD",
                 OptimizerSubView::Review => "DR",
@@ -1026,6 +1041,7 @@ pub fn render_optimizer_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: 
 
     match state.sub_view {
         OptimizerSubView::Tweaks => render_tweaks_subview(ui, state, lang),
+        OptimizerSubView::Profiles => render_profiles_subview(ui, state, lang),
         OptimizerSubView::Hardware => render_hardware_subview(ui, state, lang),
         OptimizerSubView::Detective => render_detective_subview(ui, state, lang),
         OptimizerSubView::Review => render_review_subview(ui, state, lang),

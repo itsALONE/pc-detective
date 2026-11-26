@@ -6,6 +6,7 @@ pub mod rtl;
 pub mod screens_game;
 pub mod screens_game_history;
 pub mod screens_optimizer;
+pub mod screens_optimizer_profiles;
 pub mod spike_explorer;
 pub mod theme;
 

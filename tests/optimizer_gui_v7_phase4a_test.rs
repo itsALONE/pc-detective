@@ -347,7 +347,8 @@ fn phase4a_headless_render_matrix_1280x800_and_2560x1440_en_and_ar() {
     let ctx = Context::default();
     configure_workstation_theme_and_fonts(&ctx);
 
-    let mut state = OptimizerUiState::new();
+    let (dir, _store) = temp_store("render_matrix");
+    let mut state = OptimizerUiState::new_with_data_dir(dir.join("profiles"));
     state.disable_auto_scan_for_test = true;
     state.apply_scan_result(sample_scan(), "2026-11-26T12:50:00Z".into());
     state.host_recovery_status = Some(sample_host_recovery());
@@ -411,4 +412,5 @@ fn phase4a_headless_render_matrix_1280x800_and_2560x1440_en_and_ar() {
             );
         }
     }
+    let _ = std::fs::remove_dir_all(dir);
 }

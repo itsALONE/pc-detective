@@ -1542,7 +1542,14 @@ impl PcDetectiveApp {
         let session_store = GameSessionStore::open(test_sessions_dir, init_policy, now_init_ms)
             .expect("open isolated headless test session store");
 
-        let mut optimizer_ui = OptimizerUiState::new();
+        let test_profiles_dir = store
+            .path()
+            .parent()
+            .map(|p| p.join("optimizer_profiles_test"))
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!("pcdx_test_profiles_{}", std::process::id()))
+            });
+        let mut optimizer_ui = OptimizerUiState::new_with_data_dir(test_profiles_dir);
         optimizer_ui.disable_auto_scan_for_test = true;
 
         let app = Self {
