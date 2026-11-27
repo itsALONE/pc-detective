@@ -44,6 +44,8 @@ param(
 
     [switch]$Resume,
 
+    [switch]$AutoResetGuestUserPassword,
+
     [string]$ReportPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_phase5a_guest_report.json',
 
     [string]$FailureDiagPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_phase5a_failure_diag.json',
@@ -180,8 +182,10 @@ function New-SanitizedSourceZipFromHead {
     }
     $cleanFiles = @(
         $tracked | Where-Object {
-            $_ -notmatch '(?i)(^|/)(artifacts|PC_DETECTIVE_X_FULL_AUDIT|dist|target|audit_logs|user_settings_and_data)/' -and
-            $_ -notmatch '(?i)\.(png|jpg|jpeg|bmp|log|zip|exe|dll|bin|redb|ring|pcdxs)$'
+            ($_ -eq 'tools/PresentMon/PresentMon-2.6.0-x64.exe') -or (
+                $_ -notmatch '(?i)(^|/)(artifacts|PC_DETECTIVE_X_FULL_AUDIT|dist|target|audit_logs|user_settings_and_data)/' -and
+                $_ -notmatch '(?i)\.(png|jpg|jpeg|bmp|log|zip|exe|dll|bin|redb|ring|pcdxs)$'
+            )
         }
     )
     $stage = Join-Path $env:TEMP ('pcdx_sanitized_stage_' + [guid]::NewGuid().ToString('N'))
@@ -415,7 +419,8 @@ try {
         throw 'BLOCKED: OneDrive synchronization overlaps C:\Dev or C:\PCDX_TRANSFER!'
     }
 
-    # 7. Idempotent account verification — REUSE existing pcdx_admin & pcdx_user WITHOUT recreating or resetting passwords!
+    # 7. Guest account verification — preserve working pcdx_admin; optionally rotate pcdx_user inside verified guest
+    #    with a fresh CSPRNG 28-char in-memory password (explicitly authorized by user; zero prompts / zero 1326!)
     $createPcdxAdminPw = $null
     if (-not $isolation.has_pcdx_admin) {
         $createPcdxAdminPw = Read-Host -Prompt 'Guest pcdx_admin not found. Enter new local password for pcdx_admin' -AsSecureString
@@ -424,16 +429,49 @@ try {
     }
 
     $pcdxUserPw = $null
-    if (-not $isolation.has_pcdx_user) {
-        $pcdxUserPw = Read-Host -Prompt 'Guest pcdx_user not found. Enter new local password for pcdx_user' -AsSecureString
+    $resetUserPw = [bool]$AutoResetGuestUserPassword
+    if ($resetUserPw -or (-not $isolation.has_pcdx_user)) {
+        # Generate a cryptographically strong 28-character unique password strictly in RAM (never logged or printed!)
+        $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+        $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+        $lower = 'abcdefghijkmnopqrstuvwxyz'
+        $digits = '23456789'
+        $syms = '!@#%^&*()-_=+'
+        $all = $upper + $lower + $digits + $syms
+        $chars = New-Object System.Collections.Generic.List[char]
+        foreach ($pool in @($upper, $lower, $digits, $syms)) {
+            $b = New-Object byte[] 4
+            $rng.GetBytes($b)
+            $idx = [BitConverter]::ToUInt32($b, 0) % $pool.Length
+            $chars.Add($pool[$idx])
+        }
+        for ($i = 0; $i -lt 24; $i++) {
+            $b = New-Object byte[] 4
+            $rng.GetBytes($b)
+            $idx = [BitConverter]::ToUInt32($b, 0) % $all.Length
+            $chars.Add($all[$idx])
+        }
+        # Fisher-Yates shuffle with CSPRNG
+        for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+            $b = New-Object byte[] 4
+            $rng.GetBytes($b)
+            $j = [int]([BitConverter]::ToUInt32($b, 0) % ($i + 1))
+            $tmp = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $tmp
+        }
+        $rng.Dispose()
+        $pcdxUserPw = New-Object System.Security.SecureString
+        foreach ($ch in $chars) { $pcdxUserPw.AppendChar($ch) }
+        $pcdxUserPw.MakeReadOnly()
+        $chars.Clear()
+        Write-Host 'AUTHORIZED GUEST ROTATION: Generated fresh 28-char CSPRNG in-memory password for guest pcdx_user (never logged).' -ForegroundColor Cyan
     } else {
         Write-Host 'REUSING EXISTING GUEST ACCOUNT: pcdx_user (password NOT modified).' -ForegroundColor Green
         $usrCredPrompt = Get-Credential -UserName '.\pcdx_user' -Message "Enter EXISTING password for standard guest user '.\pcdx_user' (used ONLY in-memory for Limited batch logon; password will NOT be reset)"
         $pcdxUserPw = $usrCredPrompt.Password
     }
 
-    $acctRes = Invoke-Command -Session $adminSession -ArgumentList $isolation.has_pcdx_admin, $createPcdxAdminPw, $isolation.has_pcdx_user, $pcdxUserPw -ScriptBlock {
-        param([bool]$AdminExists, [SecureString]$NewAdmPw, [bool]$UserExists, [SecureString]$UsrPw)
+    $acctRes = Invoke-Command -Session $adminSession -ArgumentList $isolation.has_pcdx_admin, $createPcdxAdminPw, $isolation.has_pcdx_user, $pcdxUserPw, $resetUserPw -ScriptBlock {
+        param([bool]$AdminExists, [SecureString]$NewAdmPw, [bool]$UserExists, [SecureString]$UsrPw, [bool]$ShouldResetUserPw)
         $ErrorActionPreference = 'Stop'
 
         function Invoke-NativeChecked {
@@ -459,6 +497,10 @@ try {
         if (-not $UserExists) {
             New-LocalUser -Name 'pcdx_user' -Password $UsrPw -FullName 'PCDX Guest Standard User' -PasswordNeverExpires:$false | Out-Null
             Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'pcdx_user' -ErrorAction SilentlyContinue
+        } elseif ($ShouldResetUserPw) {
+            Set-LocalUser -Name 'pcdx_user' -Password $UsrPw
+            Enable-LocalUser -Name 'pcdx_user'
+            [void](Invoke-NativeChecked -FilePath 'net.exe' -Arguments 'user pcdx_user /logonpasswordchg:no')
         }
 
         $adminSids = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value })
@@ -726,6 +768,33 @@ public static class PcdxGuestBatchLogon {
         Write-Host "PASS: Sanitized archive transferred, verified & extracted ($($unpackRes.extracted_file_count) files)." -ForegroundColor Green
     }
 
+    # Ensure MIT-licensed bundled PresentMon-2.6.0-x64.exe (required by game_perf_v6_test) is present & SHA-256 verified!
+    $hostPm = Join-Path $RepoRoot 'tools\PresentMon\PresentMon-2.6.0-x64.exe'
+    $expectedPmSha = 'B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF'
+    if (Test-Path $hostPm) {
+        $guestPmOk = Invoke-Command -Session $adminSession -ArgumentList $expectedPmSha -ScriptBlock {
+            param([string]$ExpSha)
+            $gp = 'C:\Dev\pc-detective-x\tools\PresentMon\PresentMon-2.6.0-x64.exe'
+            (Test-Path $gp) -and ((Get-FileHash -Path $gp -Algorithm SHA256).Hash -eq $ExpSha)
+        }
+        if (-not $guestPmOk) {
+            Invoke-Command -Session $adminSession -ScriptBlock { New-Item -ItemType Directory -Path 'C:\Dev\pc-detective-x\tools\PresentMon' -Force | Out-Null }
+            Copy-Item -Path $hostPm -Destination 'C:\Dev\pc-detective-x\tools\PresentMon\PresentMon-2.6.0-x64.exe' -ToSession $adminSession -Force
+            $pmCheck = Invoke-Command -Session $adminSession -ArgumentList $expectedPmSha -ScriptBlock {
+                param([string]$ExpSha)
+                $gp = 'C:\Dev\pc-detective-x\tools\PresentMon\PresentMon-2.6.0-x64.exe'
+                $h = (Get-FileHash -Path $gp -Algorithm SHA256).Hash
+                if ($h -ne $ExpSha) { throw "Guest PresentMon SHA-256 mismatch: $h" }
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = 'icacls.exe'; $psi.Arguments = '"C:\Dev\pc-detective-x\tools" /grant pcdx_user:(OI)(CI)RX'
+                $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+                $p = [System.Diagnostics.Process]::Start($psi); $p.WaitForExit()
+                $true
+            }
+            Write-Host 'PASS: Verified MIT PresentMon-2.6.0-x64.exe synced to guest C:\Dev\pc-detective-x\tools\PresentMon\.' -ForegroundColor Green
+        }
+    }
+
     # 10. Helper scriptblock executed on guest to orchestrate a standard-user (`pcdx_user`, `-RunLevel Limited`)
     #     Scheduled Task with: unique RunId, started.json ack, separate Startup/Execution timeouts,
     #     NEVER treating Ready or 267011 (SCHED_S_TASK_HAS_NOT_RUN) as completed, and preserving full diagnostics on failure!
@@ -969,16 +1038,17 @@ try {
     Remove-Item -Path $probeFile -Force
 
     # Verify rustc 1.94.1, cargo, rustfmt, clippy execute cleanly as pcdx_user!
-    function Run-Ver([string]$exe, [string]$args) {
+    # NOTE: Never name a PowerShell parameter $args (reserved automatic variable)!
+    function Run-Ver([string]$exePath, [string]$argLine) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $exe; $psi.Arguments = $args
+        $psi.FileName = $exePath; $psi.Arguments = $argLine
         $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
         $psi.EnvironmentVariables['RUSTUP_HOME'] = 'C:\Rust\rustup'
         $psi.EnvironmentVariables['CARGO_HOME'] = 'C:\Rust\cargo'
         $psi.EnvironmentVariables['PATH'] = "C:\Rust\cargo\bin;C:\Program Files\Git\cmd;$env:Path"
         $pr = New-Object System.Diagnostics.Process; $pr.StartInfo = $psi; [void]$pr.Start()
         $o = $pr.StandardOutput.ReadToEndAsync(); $e = $pr.StandardError.ReadToEndAsync(); $pr.WaitForExit()
-        if ($pr.ExitCode -ne 0) { throw "$exe $args failed ($($pr.ExitCode)): $($e.GetAwaiter().GetResult())" }
+        if ($pr.ExitCode -ne 0) { throw "$exePath $argLine failed ($($pr.ExitCode)): $($e.GetAwaiter().GetResult())" }
         return $o.GetAwaiter().GetResult().Trim()
     }
 
