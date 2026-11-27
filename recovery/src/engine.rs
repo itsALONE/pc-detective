@@ -838,6 +838,16 @@ impl RecoveryEngine {
         self.record(EngineEvent::Prepare { meta, snapshots })?;
 
         for (i, c) in changes.into_iter().enumerate() {
+            // Another application can change this step while earlier steps are applied.
+            // Leave an untouched step Ready so emergency rollback cannot claim that change.
+            let original = &self.history[&tx_id].snapshots[i].original;
+            match adapter.read(&c.id) {
+                AdapterRead::Observed {
+                    value,
+                    policy_controlled: false,
+                } if &value == original => {}
+                _ => return Err(Error::Conflict(c.id)),
+            }
             self.record(EngineEvent::Intent(tx_id, i))?;
             #[cfg(test)]
             self.inject(EngineFault::BeforeApplyWrite)?;
@@ -1096,12 +1106,57 @@ mod phase3_tests {
         }
     }
 
+    #[test]
+    fn external_change_after_snapshot_is_preserved_across_reopen_and_rollback() {
+        struct ChangedAfterSnapshot(std::cell::Cell<bool>);
+        impl ResourceAdapter for ChangedAfterSnapshot {
+            fn read(&self, _: &ResourceId) -> AdapterRead {
+                // First read sees an absent value. Another app then creates exactly the planned value.
+                AdapterRead::Observed {
+                    value: self.0.replace(true).then_some(Value::Bool(true)),
+                    policy_controlled: false,
+                }
+            }
+            fn apply(
+                &mut self,
+                _: &ResourceId,
+                _: &Option<Value>,
+            ) -> std::result::Result<(), String> {
+                panic!("PCDX must not write or roll back the other application's value")
+            }
+        }
+        let dir = TempDir::new("external-before-intent");
+        let key = SecretKey32::from_bytes([0x55; 32]);
+        let mut engine = RecoveryEngine::create(&dir.0, &key).unwrap();
+        let id = ResourceId::new("visual.animation").unwrap();
+        let mut adapter = ChangedAfterSnapshot(std::cell::Cell::new(false));
+        let result = engine.apply_transaction(
+            digest_hex(),
+            "S-1-5-21-100-200-300-1001".into(),
+            None,
+            valid_rp(2),
+            vec![Change {
+                id: id.clone(),
+                desired: Some(Value::Bool(true)),
+                requires: vec![],
+            }],
+            &mut adapter,
+        );
+        assert!(matches!(result,Err(Error::Conflict(resource)) if resource == id));
+        drop(engine);
+        let mut engine = RecoveryEngine::open(&dir.0, &key).unwrap();
+        engine.rollback_transaction(1, &[], &mut adapter).unwrap();
+        assert_eq!(engine.state(1).unwrap(), TransactionState::RolledBack);
+        engine.rollback_transaction(1, &[], &mut adapter).unwrap();
+    }
+
     struct MockRestoreBackend {
         info: SystemProtectionInfo,
         records: RefCell<Vec<RestorePointRecord>>,
         next_seq: RefCell<u32>,
         simulate_stale: bool,
         simulate_wrong_marker: bool,
+        duplicate_marker: bool,
         simulate_throttled: bool,
     }
 
@@ -1129,7 +1184,7 @@ mod phase3_tests {
             let mut seq = self.next_seq.borrow_mut();
             *seq += 1;
             let desc = if self.simulate_wrong_marker {
-                "Windows Update Automatic Checkpoint".to_string()
+                format!("Unrelated backup: {description}-copy")
             } else {
                 description.to_string()
             };
@@ -1140,6 +1195,12 @@ mod phase3_tests {
                 restore_point_type: 12,
                 event_type: 100,
             });
+            if self.duplicate_marker {
+                let mut duplicate = self.records.borrow().last().unwrap().clone();
+                *seq += 1;
+                duplicate.sequence_number = *seq;
+                self.records.borrow_mut().push(duplicate);
+            }
             Ok(())
         }
     }
@@ -1215,6 +1276,7 @@ mod phase3_tests {
             }]),
             next_seq: RefCell::new(10),
             simulate_stale: false,
+            duplicate_marker: false,
             simulate_wrong_marker: false,
             simulate_throttled: false,
         };
@@ -1247,10 +1309,19 @@ mod phase3_tests {
             Err(RestorePointError::MarkerNotFound { .. })
         ));
 
+        let ambiguous = MockRestoreBackend {
+            duplicate_marker: true,
+            simulate_wrong_marker: false,
+            ..wrong_marker
+        };
+        assert!(matches!(
+            create_verified_restore_point(&ambiguous, "TX03D", "2026-11-26T09:02:01Z"),
+            Err(RestorePointError::BackendFailure(_))
+        ));
         let throttled = MockRestoreBackend {
             simulate_wrong_marker: false,
             simulate_throttled: true,
-            ..wrong_marker
+            ..ambiguous
         };
         assert!(matches!(
             create_verified_restore_point(&throttled, "TX04", "2026-11-26T09:03:00Z"),

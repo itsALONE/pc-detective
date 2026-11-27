@@ -43,10 +43,15 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+struct OperationReport {
+    detail: String,
+    canary_preflight: Option<bool>,
+}
+
 #[derive(Default)]
 pub(super) struct Controls {
     confirm: Option<&'static str>,
-    job: Option<Receiver<Result<String, String>>>,
+    job: Option<Receiver<Result<OperationReport, String>>>,
     report: Option<String>,
     canary_store: bool,
     tx: u64,
@@ -58,16 +63,15 @@ impl Controls {
         if let Some(rx) = &self.job {
             match rx.try_recv() {
                 Ok(result) => {
-                    if let Ok(detail) = &result {
-                        if let Ok(pre) = serde_json::from_str::<serde_json::Value>(detail) {
-                            self.preflight_seen = pre["gaming_safety_gate"]["clear"] == true
-                                && pre["visual_animation_observed"].is_boolean()
-                                && pre["visual_animation_policy_controlled"] == false;
+                    self.report = Some(match result {
+                        Ok(report) => {
+                            if let Some(ready) = report.canary_preflight {
+                                self.preflight_seen = ready;
+                            }
+                            report.detail
                         }
-                    }
-                    self.report = Some(result.unwrap_or_else(|e| {
-                        format!("{}: {e}", tr_logical(lang, "Stopped", "توقفت العملية"))
-                    }));
+                        Err(e) => format!("{}: {e}", tr_logical(lang, "Stopped", "توقفت العملية")),
+                    });
                     self.job = None;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => ui
@@ -80,15 +84,45 @@ impl Controls {
             }
         }
         let busy = self.job.is_some();
+        if busy {
+            rtl::small(
+                ui,
+                lang,
+                tr_logical(lang, "Operation in progress", "العملية قيد التنفيذ"),
+                Palette::TEXT_MUTED,
+            );
+        }
         ui.add_enabled_ui(!busy && self.confirm.is_none(), |ui| {
             rtl::row_wrapped(ui, lang, |ui| {
-                ui.selectable_value(&mut self.canary_store, false, "PCDX Recovery");
-                ui.selectable_value(&mut self.canary_store, true, "visual.animation (Canary)");
-                ui.label(tr_logical(
+                if rtl::selectable(
+                    ui,
                     lang,
-                    "Selected resource: visual.animation · Transaction #",
-                    "التعديل المحدد: حركة النوافذ · رقم المعاملة",
-                ));
+                    !self.canary_store,
+                    tr_logical(lang, "PCDX recovery journal", "سجل استرداد PCDX"),
+                )
+                .clicked()
+                {
+                    self.canary_store = false;
+                }
+                if rtl::selectable(
+                    ui,
+                    lang,
+                    self.canary_store,
+                    tr_logical(lang, "Animation test journal", "سجل اختبار حركة النوافذ"),
+                )
+                .clicked()
+                {
+                    self.canary_store = true;
+                }
+                rtl::label(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Selected resource: visual.animation · Transaction #",
+                        "التعديل المحدد: حركة النوافذ · رقم المعاملة",
+                    ),
+                );
                 ui.add(egui::DragValue::new(&mut self.tx).range(1..=u64::MAX));
             });
             rtl::row_wrapped(ui, lang, |ui| {
@@ -134,15 +168,45 @@ impl Controls {
                 ),
                 Palette::ACCENT_AMBER,
             );
+            if matches!(op, "last" | "all" | "selected" | "history") {
+                let journal = if self.canary_store {
+                    tr_logical(lang, "Animation test journal", "سجل اختبار حركة النوافذ")
+                } else {
+                    tr_logical(lang, "PCDX recovery journal", "سجل استرداد PCDX")
+                };
+                rtl::label(ui, lang, journal);
+                if op == "selected" {
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{} #{} · visual.animation",
+                            tr_logical(lang, "Transaction", "المعاملة"),
+                            self.tx
+                        ),
+                    );
+                }
+                if op == "all" {
+                    rtl::label(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Roll back active transactions in this journal, newest first.",
+                            "سيبدأ التراجع من أحدث معاملة نشطة في هذا السجل.",
+                        ),
+                    );
+                }
+            }
             if op == "canary" {
                 rtl::small(ui,lang,tr_logical(lang,"Creates a restore point, changes window animation and tests undo, conflict and independent recovery.","ينشئ نقطة استعادة ويغيّر حركة النوافذ ويختبر التراجع والتعارض والاسترداد المستقل."),Palette::ACCENT_AMBER);
             }
             rtl::row_wrapped(ui, lang, |ui| {
-                if ui.button(tr_logical(lang, "Confirm", "تأكيد")).clicked() {
+                if rtl::button(ui, lang, tr_logical(lang, "Confirm", "تأكيد")).clicked() {
                     self.confirm = None;
                     self.start(op);
                 }
-                if ui.button(tr_logical(lang, "Cancel", "إلغاء")).clicked() {
+                if rtl::button(ui, lang, tr_logical(lang, "Cancel", "إلغاء")).clicked() {
                     self.confirm = None;
                 }
             });
@@ -171,7 +235,7 @@ impl Controls {
         match std::thread::Builder::new()
             .name("pcdx-recovery-action".into())
             .spawn(move || {
-                let _ = sender.send(run_action(op, store, tx));
+                let _ = sender.send(operation_report(op, store, tx));
             }) {
             Ok(_) => {
                 self.job = Some(rx);
@@ -182,12 +246,25 @@ impl Controls {
     }
 }
 
-fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
+fn operation_report(op: &str, store: &str, tx: u64) -> Result<OperationReport, String> {
     if op == "preflight" {
         let dir = PathBuf::from(r"C:\ProgramData\PCDetectiveX\HostCanary_VisualAnimation");
-        return serde_json::to_string_pretty(&preflight_host_canary_read_only(&dir)?)
-            .map_err(|e| e.to_string());
+        let pre = preflight_host_canary_read_only(&dir)?;
+        let ready = pre.gaming_safety_gate.clear
+            && pre.visual_animation_observed.is_some()
+            && !pre.visual_animation_policy_controlled;
+        return Ok(OperationReport {
+            detail: serde_json::to_string_pretty(&pre).map_err(|e| e.to_string())?,
+            canary_preflight: Some(ready),
+        });
     }
+    Ok(OperationReport {
+        detail: run_action(op, store, tx)?,
+        canary_preflight: None,
+    })
+}
+
+fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
     if op == "windows" {
         pcdx_recovery::gaming::require_clear()?;
         use windows::{

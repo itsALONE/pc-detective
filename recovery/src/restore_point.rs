@@ -222,13 +222,12 @@ pub fn create_verified_restore_point(
         });
     }
 
-    let matched = after
+    let mut matched = after
         .iter()
         .filter(|r| r.sequence_number > previous_max_sequence)
-        .filter(|r| r.description.contains(&marker))
-        .max_by_key(|r| r.sequence_number);
+        .filter(|r| r.description == description);
 
-    let Some(created) = matched else {
+    let Some(created) = matched.next() else {
         return Err(RestorePointError::MarkerNotFound {
             expected_marker: marker.clone(),
             message: BilingualError::new(
@@ -242,6 +241,12 @@ pub fn create_verified_restore_point(
         });
     };
 
+    if matched.next().is_some() {
+        return Err(RestorePointError::BackendFailure(BilingualError::new(
+            "More than one new restore point matches this request. Verification is ambiguous.",
+            "تطابقت عدة نقاط استعادة جديدة مع الطلب. تعذّر تحديد النقطة التي أنشأها التطبيق.",
+        )));
+    }
     Ok(RestorePointVerification {
         verified: true,
         sequence_number: created.sequence_number,
