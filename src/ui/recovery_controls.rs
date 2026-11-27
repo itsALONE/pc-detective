@@ -84,6 +84,10 @@ fn check_worker_install_boundary() -> Result<(), String> {
 }
 
 impl Controls {
+    pub(super) fn invalidate_boundary_cache(&mut self) {
+        self.worker_boundary = None;
+    }
+
     pub(super) fn render(&mut self, ui: &mut Ui, lang: Language) {
         let boundary = self
             .worker_boundary
@@ -275,6 +279,18 @@ impl Controls {
             }
             if op == "canary" {
                 rtl::small(ui,lang,tr_logical(lang,"Creates a restore point, changes window animation and tests undo, conflict and independent recovery.","ينشئ نقطة استعادة ويغيّر حركة النوافذ ويختبر التراجع والتعارض والاسترداد المستقل."),Palette::ACCENT_AMBER);
+            }
+            if matches!(self.worker_boundary, Some(Err(_))) {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Note: Running from a portable/dev folder. Privileged UAC commands fail closed until installed in protected C:\\Program Files\\PC Detective X.",
+                        "ملاحظة: يتم التشغيل من مجلد محمول/تطويري. تُحجب أوامر UAC المصعّدة تلقائياً حتى التثبيت داخل C:\\Program Files\\PC Detective X المحمي.",
+                    ),
+                    Palette::ACCENT_ROSE,
+                );
             }
             rtl::row_wrapped(ui, lang, |ui| {
                 if rtl::button(ui, lang, tr_logical(lang, "Confirm", "تأكيد")).clicked() {

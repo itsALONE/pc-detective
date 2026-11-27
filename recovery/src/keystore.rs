@@ -858,6 +858,8 @@ mod win32_storage_acl {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
     const SE_DACL_PROTECTED: u16 = 0x1000;
 
     const WRITE_MASK: u32 = 0x0000_0002
@@ -963,7 +965,7 @@ mod win32_storage_acl {
         while let Some(p) = cur {
             let w = wide_z(p);
             let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
-            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 return true;
             }
             cur = p.parent();
@@ -1040,6 +1042,12 @@ mod win32_storage_acl {
                                 break;
                             }
                         }
+                    } else if hdr.ace_type != ACCESS_DENIED_ACE_TYPE
+                        && hdr.ace_type != ACCESS_DENIED_CALLBACK_ACE_TYPE
+                    {
+                        // Fail closed on unexpected/callback/object allow ACE types.
+                        non_admin_write = true;
+                        break;
                     }
                 }
             }

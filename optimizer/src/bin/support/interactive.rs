@@ -58,9 +58,10 @@ foreach($name in 'PCDetectiveX','HostCanary_VisualAnimation'){
     if(!$d.Exists){$d.Create($acl)}
     if(($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Redirected storage path'}
     $a=$d.GetAccessControl()
+    if(-not $a.AreAccessRulesProtected){throw 'Unprotected inherited storage ACL'}
     if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-32-544','S-1-5-18'){throw 'Untrusted storage owner'}
     foreach($rule in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
-        if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin 'S-1-5-32-544','S-1-5-18' -and ([int64]$rule.FileSystemRights -band 0xD0156)){throw 'Writable storage path'}
+        if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin 'S-1-5-32-544','S-1-5-18' -and (([int]$rule.FileSystemRights) -band 0x500D0156)){throw 'Writable storage path'}
     }
 }
 "#;
@@ -79,14 +80,18 @@ fn execute(args: &[String]) -> Result<String, String> {
     let [op, sid, store, tx] = args else {
         return Err("Invalid recovery request".into());
     };
+    let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    pcdx_optimizer::worker::verify_self_install_boundary(&self_exe)
+        .map_err(|e| format!("{} / {}", e.bilingual().en, e.bilingual().ar))?;
     let os = WindowsOsIdentityProvider.inspect_current_caller()?;
     if !os.is_elevated
+        || !os.is_admin_member
         || os.worker_session_id == 0
         || sid != &os.worker_process_sid
         || !pcdx_optimizer::worker::is_valid_interactive_user_sid(sid)
     {
         return Err(
-            "Use the same interactive Windows account for UAC / يتطلب التفويض حساب ويندوز نفسه"
+            "Use the same interactive Windows administrator account for UAC / يتطلب التفويض حساب مسؤول ويندوز التفاعلي نفسه"
                 .into(),
         );
     }

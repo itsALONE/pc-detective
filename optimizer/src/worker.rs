@@ -737,6 +737,63 @@ pub fn verify_recovery_binary(path: &Path, pin: &str) -> Result<(), String> {
         .map_err(|e| format!("{} / {}", e.bilingual().en, e.bilingual().ar))
 }
 
+/// Defense-in-depth self-boundary check for the worker executable itself when invoked directly:
+/// verifies protected Program Files root, kernel-resolved canonical path, zero reparse points,
+/// administrator-only write ACLs, `SE_DACL_PROTECTED`, and hardened parent directory ACLs.
+pub fn verify_self_install_boundary(exe_path: &Path) -> Result<InstallInspection, WorkerError> {
+    let req_norm = normalize_windows_path(exe_path)?;
+    let roots = InstallIntegrityPolicy::default_protected_roots();
+    if !roots.iter().any(|root| is_under_root(&req_norm, root)) {
+        return Err(WorkerError::InstallIntegrityFailed(BilingualError::new(
+            "Privileged worker must reside inside a protected administrator installation directory.",
+            "يجب أن يوجد العامل المصعّد داخل مجلد تثبيت محمي بصلاحيات المسؤول فقط.",
+        )));
+    }
+    let inspection = WindowsInstallInspector
+        .inspect(exe_path, &[], None)
+        .map_err(|e| {
+            WorkerError::InstallIntegrityFailed(BilingualError::new(
+                format!("Failed to inspect worker installation integrity: {e}"),
+                format!("تعذّر فحص سلامة تثبيت العامل المصعّد: {e}"),
+            ))
+        })?;
+    let canon_norm = normalize_windows_path(&inspection.canonical_executable_path)?;
+    if !roots.iter().any(|root| is_under_root(&canon_norm, root)) {
+        return Err(WorkerError::InstallIntegrityFailed(BilingualError::new(
+            "Kernel-resolved worker path escaped protected installation directory (path substitution detected).",
+            "المسار الحقيقي للعامل المصعّد يخرج عن مجلد التثبيت المحمي (تم رصد استبدال مسار).",
+        )));
+    }
+    if inspection.has_reparse_point_in_path {
+        return Err(WorkerError::InstallIntegrityFailed(BilingualError::new(
+            "Symlink or directory junction detected in privileged worker path.",
+            "تم اكتشاف رابط رمزي أو نقطة إعادة تحليل في مسار العامل المصعّد.",
+        )));
+    }
+    if !inspection.owner_is_privileged || inspection.non_admin_write_acl_present {
+        return Err(WorkerError::InstallIntegrityFailed(BilingualError::new(
+            "Privileged worker executable does not enforce administrator-only write ACLs.",
+            "الملف التنفيذي للعامل المصعّد لا يفرض صلاحيات ACL محصورة بالمسؤولين فقط.",
+        )));
+    }
+    if !inspection.dacl_protected_from_inheritance {
+        return Err(WorkerError::InstallIntegrityFailed(BilingualError::new(
+            "Privileged worker executable DACL allows unprotected permission inheritance.",
+            "قائمة صلاحيات العامل المصعّد (DACL) غير محمية من التوريث.",
+        )));
+    }
+    if !inspection.parent_owner_is_privileged
+        || inspection.parent_non_admin_write_acl_present
+        || !inspection.parent_dacl_protected
+    {
+        return Err(WorkerError::InstallIntegrityFailed(BilingualError::new(
+            "Privileged worker parent install directory is not hardened against non-admin writes or ACL inheritance.",
+            "مجلد التثبيت الأب للعامل المصعّد غير محصّن ضد كتابة غير المسؤولين أو توريث الصلاحيات.",
+        )));
+    }
+    Ok(inspection)
+}
+
 pub fn validate_install_integrity(
     exe_path: &Path,
     policy: &InstallIntegrityPolicy,
@@ -1613,6 +1670,8 @@ mod win32_security {
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+    const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
     const SE_DACL_PROTECTED: u16 = 0x1000;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
@@ -1822,7 +1881,7 @@ mod win32_security {
         while let Some(p) = cur {
             let w = wide_z(p);
             let attrs = unsafe { GetFileAttributesW(w.as_ptr()) };
-            if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 return true;
             }
             cur = p.parent();
@@ -1892,6 +1951,12 @@ mod win32_security {
                                 break;
                             }
                         }
+                    } else if hdr.ace_type != ACCESS_DENIED_ACE_TYPE
+                        && hdr.ace_type != ACCESS_DENIED_CALLBACK_ACE_TYPE
+                    {
+                        // Fail closed on unexpected/callback/object allow ACE types.
+                        non_admin_write = true;
+                        break;
                     }
                 }
             }

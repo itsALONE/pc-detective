@@ -1181,6 +1181,7 @@ impl OptimizerUiState {
 
     /// Trigger a single-shot read-only host recovery status probe (never creates restore points).
     pub fn trigger_async_recovery_probe(&mut self) {
+        self.live_recovery.invalidate_boundary_cache();
         if self.pending_recovery_rx.is_some() {
             return;
         }
