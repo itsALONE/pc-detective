@@ -53,11 +53,10 @@ function Run-Child([string]$file,[string[]]$argv) {
         $ErrorActionPreference = 'Continue'
         $global:LASTEXITCODE=$null
         & $file @argv *> $log
-        $ok = $?
         $call.exit_code = $LASTEXITCODE
     } finally { $ErrorActionPreference=$previous; $call.ended=NowUtc }
     if (Test-Path -LiteralPath $log -PathType Leaf) { $call.log_sha256=(Get-FileHash -LiteralPath $log).Hash }
-    if (!$ok -or $call.exit_code -isnot [int] -or $call.exit_code -ne 0 -or !$call.log_sha256) { throw "Command failed ($($call.exit_code)); see $log" }
+    if ($call.exit_code -isnot [int] -or $call.exit_code -ne 0 -or !$call.log_sha256) { throw "Command failed ($($call.exit_code)); see $log" }
     return $log
 }
 function Script-Step([string]$relative,[string[]]$options=@()) {

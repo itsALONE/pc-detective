@@ -16,13 +16,13 @@ function Invoke-CargoStep([string[]]$Arguments, [string]$Name) {
     $previous = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
+        $global:LASTEXITCODE = $null
         & cargo +1.94.1 @Arguments *> $log
-        $ok = $?
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previous }
     [ordered]@{file='cargo';arguments=(@('+1.94.1') + $Arguments);started=$started;ended=[DateTime]::UtcNow.ToString('o');exit_code=$code;log=$log} |
         ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$log.json" -Encoding UTF8
-    if (!$ok -or $code -ne 0) { throw "$Name failed ($LASTEXITCODE). See $log and compiler diagnostics." }
+    if ($code -isnot [int] -or $code -ne 0) { throw "$Name failed ($code). See $log and compiler diagnostics." }
     Write-Host "PASS $Name"
     return $log
 }
