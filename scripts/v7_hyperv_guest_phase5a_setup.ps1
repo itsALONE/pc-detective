@@ -1,31 +1,23 @@
 ﻿<#
 .SYNOPSIS
-    PC DETECTIVE X V7.0 — Autonomous Hyper-V PowerShell Direct Setup & Phase 5A Validation Orchestrator (`PCDX-WIN11-TEST`).
+    PC DETECTIVE X V7.0 — Resumable, Idempotent Hyper-V PowerShell Direct Setup & Phase 5A Validation (`PCDX-WIN11-TEST`).
 
 .DESCRIPTION
-    Takes full end-to-end ownership of guest setup after `01_CLEAN_WIN11` with ZERO manual PowerShell commands:
-    1. Verifies gaming safety gate (aborts if any game or anti-cheat is running on host).
-    2. Verifies Administrator / Hyper-V privilege on host.
-    3. Verifies VM state, Heartbeat, Hyper-V KVP guest identity (actual guest hostname & OS without login),
-       and existing checkpoint `01_CLEAN_WIN11` (`43257d72-b5cd-472f-95d8-a45fdced7e45`) without recreating it.
-    4. Attempts PowerShell Direct via local Windows CredUI (`Get-Credential`, auto-normalizing `ALONE\...` -> `.\...`).
-       If authentication fails (e.g. `pcdx_admin` was only created on host `ALONE` and does not yet exist in guest),
-       automatically uses Hyper-V `Guest Service Interface` + `Copy-VMFile` to place a 1-click helper
-       (`Create_Guest_pcdx_admin.cmd`) on the guest desktop so the user never types a single PowerShell command,
-       then retries PowerShell Direct cleanly and removes the temporary desktop helper in `finally`.
-    5. Verifies guest identity (`PCDX-WIN11-TEST`), inspects actual guest computer name, accounts, services, and
-       MSA/OneDrive exposure (warns clearly on pre-existing OOBE MSA accounts without modifying them; blocks if
-       OneDrive overlaps `C:\Dev`).
-    6. Ensures dedicated pure-Local `pcdx_admin` (Admin) and `pcdx_user` (Standard User) inside the guest and
-       enables System Protection on `C:` (without altering `SystemRestorePointCreationFrequency`).
-    7. Installs Git, Visual Studio 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1 inside the guest ONLY.
-    8. Transfers the verified sanitized source archive over PowerShell Direct & verifies SHA-256 inside the guest.
-    9. Runs pending Phase 5A `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
-       full `cargo test --release --locked` across all 3 crates, rebuilds all 4 Release executables, and refreshes
-       `V7_VM_ACCEPTANCE_PACKAGE` STRICTLY as non-elevated Standard User `pcdx_user` (`-RunLevel Limited`).
-   10. Copies refreshed `V7_VM_ACCEPTANCE_PACKAGE` (`bin/`, `scripts/`, `SHA256SUMS.txt`, `PACKAGE_MANIFEST.json`)
-       back to host `C:\PCDX\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\` and verifies all SHA-256 digests.
-   11. Creates Hyper-V checkpoint `02_DEV_READY_PHASE5A` ONLY after 100% successful validation (never starts VM-01..VM-14).
+    Resumes or completes Hyper-V guest setup cleanly after `01_CLEAN_WIN11` with ZERO manual PowerShell commands:
+    - Uses `System.Diagnostics.Process` (`Invoke-NativeChecked` with async stdout/stderr) for ALL native CLI tools
+      (`rustup-init`, `rustup`, `cargo`, `git`, `vswhere`, `icacls`, `vssadmin`) so Windows PowerShell 5.1 remoting
+      NEVER treats informational stderr (`info: profile set to default`, `Compiling ...`) as a `NativeCommandError`,
+      while strictly preserving non-zero exit-code error detection.
+    - 100% resumable & idempotent:
+        * Reuses existing guest local accounts (`pcdx_admin`, `pcdx_user`) WITHOUT recreating or resetting passwords.
+        * Reuses already-installed Git, Visual Studio 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1.
+        * Attempts PowerShell Direct immediately via local Windows CredUI (`Get-Credential`) and only stages the
+          1-click guest desktop helper if authentication actually fails.
+    - Runs all Phase 5A `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, full
+      `cargo test --release --locked` across all 3 crates, and rebuilds all 4 Release executables + refreshes
+      `V7_VM_ACCEPTANCE_PACKAGE` (both inside guest and back on host with SHA-256 verification) STRICTLY as
+      non-elevated Standard User `pcdx_user` (`-RunLevel Limited`).
+    - Creates Hyper-V checkpoint `02_DEV_READY_PHASE5A` ONLY after 100% successful validation (never starts VM-01..VM-14).
 #>
 [CmdletBinding()]
 param(
@@ -45,6 +37,8 @@ param(
     [string]$ExpectedArchiveSha256 = '',
 
     [switch]$BuildSanitizedArchiveFromHead,
+
+    [switch]$Resume,
 
     [string]$ReportPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_phase5a_guest_report.json',
 
@@ -121,13 +115,10 @@ $ErrorActionPreference = 'Stop'
 $cs = Get-CimInstance Win32_ComputerSystem
 $vmParam = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -Name VirtualMachineName -ErrorAction SilentlyContinue
 if ($cs.Manufacturer -ne 'Microsoft Corporation' -or $cs.Model -ne 'Virtual Machine' -or $vmParam -ne 'PCDX-WIN11-TEST') {
-    Write-Host "BLOCKED: This helper runs ONLY inside VM PCDX-WIN11-TEST (detected: $env:COMPUTERNAME / $($cs.Manufacturer))." -ForegroundColor Red
+    Write-Host "BLOCKED: This helper runs ONLY inside VM PCDX-WIN11-TEST." -ForegroundColor Red
     Pause
     exit 1
 }
-Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  PC DETECTIVE X — Create Local Guest Admin inside $env:COMPUTERNAME" -ForegroundColor Cyan
-Write-Host "============================================================" -ForegroundColor Cyan
 do {
     $pw1 = Read-Host 'Enter a strong non-empty local password for .\pcdx_admin' -AsSecureString
     $pw2 = Read-Host 'Confirm password for .\pcdx_admin' -AsSecureString
@@ -153,11 +144,7 @@ if (-not (Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)) {
 Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_admin' -ErrorAction SilentlyContinue
 $svc = Get-Service -Name 'vmicvmsession' -ErrorAction SilentlyContinue
 if ($svc -and $svc.Status -ne 'Running') { Start-Service -Name 'vmicvmsession' -ErrorAction SilentlyContinue }
-
-Write-Host ''
 Write-Host "SUCCESS: Local admin '.\pcdx_admin' is ready inside guest '$env:COMPUTERNAME'!" -ForegroundColor Green
-Write-Host 'Return to the host setup window and press Enter to continue automatically.' -ForegroundColor Green
-Write-Host ''
 Pause
 '@
         $cmdBody = @'
@@ -230,15 +217,16 @@ function New-SanitizedSourceZipFromHead {
 if ($Mode -eq 'PlanOnly') {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
-    $hostPcdxAdmin = [bool](Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)
     $defaultZip = 'C:\PCDX\VMs\Transfer_Sanitized\pcdx_v7_phase5a_sanitized.zip'
     $plan = [ordered]@{
-        schema_version = 3
+        schema_version = 4
         mode = 'PlanOnly'
+        resume_mode = [bool]$Resume
         zero_writes_performed = $true
         vm_name = $VmName
-        host_computer_name = $env:COMPUTERNAME
-        host_accidental_pcdx_admin_detected = $hostPcdxAdmin
+        native_stderr_safe = 'System.Diagnostics.Process with async stdout/stderr + explicit exit-code validation (immune to PS 5.1 NativeCommandError)'
+        idempotent_account_reuse = 'Existing pcdx_admin & pcdx_user preserved without recreating or resetting passwords'
+        idempotent_toolchain_reuse = 'Skips already-installed Git, VS 2022 MSVC+SDK, and Rust 1.94.1'
         existing_sanitized_zip_present = (Test-Path $defaultZip)
         expected_clean_checkpoint = [ordered]@{
             name = $ExpectedCleanCheckpointName
@@ -246,7 +234,6 @@ if ($Mode -eq 'PlanOnly') {
             recreate_if_present = $false
         }
         target_dev_checkpoint = $DevReadyCheckpointName
-        one_click_guest_helper_supported = $true
         real_write_vm_acceptance_started = $false
         host_is_admin = [bool]$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         report_path = $ReportPath
@@ -297,10 +284,10 @@ $hostDiag = [ordered]@{
     kvp_guest_os = $kvpInfo['OSName']
     kvp_guest_os_version = $kvpInfo['OSVersion']
     integration_services = $intSvcs
-    host_accidental_pcdx_admin_exists = [bool](Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)
+    resume_requested = [bool]$Resume
 }
 $hostDiag | ConvertTo-Json -Depth 6 | Set-Content -Path $DiagPath -Encoding UTF8
-Write-Host "VERIFIED VM: $($vm.Name) | GuestHostName=$($kvpInfo['FullyQualifiedDomainName']) | OS=$($kvpInfo['OSName']) | Checkpoint=$($cleanSnap.Name)" -ForegroundColor Cyan
+Write-Host "VERIFIED VM: $($vm.Name) | Guest=$($kvpInfo['FullyQualifiedDomainName']) | OS=$($kvpInfo['OSVersion']) | Checkpoint=$($cleanSnap.Name)" -ForegroundColor Cyan
 
 # 4. Resolve & verify sanitized archive
 $archiveMeta = $null
@@ -326,34 +313,16 @@ if ($Mode -eq 'ExecuteGuestSetup') {
     Write-Host "VERIFIED ARCHIVE: $($archiveMeta.path) | SHA256=$($archiveMeta.sha256)" -ForegroundColor Cyan
 }
 
-# 5. Establish PowerShell Direct cleanly — if guest `.\pcdx_admin` doesn't exist yet, drop 1-click desktop helper!
+# 5. Establish PowerShell Direct IMMEDIATELY via secure local Windows CredUI (no unnecessary desktop helper popup!)
 $adminSession = $null
 $gsiWasOriginallyEnabled = $null
 $stagedDesktopHelper = $false
 try {
     $guestHostLabel = if ($kvpInfo['FullyQualifiedDomainName']) { $kvpInfo['FullyQualifiedDomainName'] } else { 'guest VM' }
 
-    # Pre-stage the 1-click desktop helper ONLY if initial auth fails (or right away if host has accidental pcdx_admin!)
-    if ($hostDiag.host_accidental_pcdx_admin_exists) {
-        Write-Host ''
-        Write-Host "DETECTED: 'pcdx_admin' was previously created on HOST ($env:COMPUTERNAME), not inside guest ($guestHostLabel)." -ForegroundColor Yellow
-        Write-Host 'Placing a 1-click helper (Create_Guest_pcdx_admin.cmd) on the VM desktop so you do not have to type any commands...' -ForegroundColor Yellow
-        $gsiWasOriginallyEnabled = Stage-OneClickGuestAdminHelper -TargetVmName $VmName
-        $stagedDesktopHelper = $true
-        Write-Host ''
-        Write-Host '================================================================================' -ForegroundColor Green
-        Write-Host '  ONE-TIME GUEST ACTION (NO COMMAND TYPING NEEDED):' -ForegroundColor Green
-        Write-Host "  1. Inside the Hyper-V VM window ($guestHostLabel), double-click:" -ForegroundColor Green
-        Write-Host '       Create_Guest_pcdx_admin.cmd   (on the VM Desktop)' -ForegroundColor Green
-        Write-Host '  2. Click YES on the guest UAC prompt and set a password for .\pcdx_admin.' -ForegroundColor Green
-        Write-Host '  3. Press ENTER here once it says SUCCESS.' -ForegroundColor Green
-        Write-Host '================================================================================' -ForegroundColor Green
-        Read-Host -Prompt 'Press ENTER after Create_Guest_pcdx_admin.cmd finishes inside the VM (or if .\pcdx_admin already exists inside the VM)' | Out-Null
-    }
-
     $connected = $false
     for ($attempt = 1; $attempt -le 2; $attempt++) {
-        $rawCred = Get-Credential -UserName '.\pcdx_admin' -Message "Enter LOCAL Guest Administrator credentials INSIDE $VmName ($guestHostLabel) — e.g. .\pcdx_admin"
+        $rawCred = Get-Credential -UserName '.\pcdx_admin' -Message "Enter guest Local Administrator credentials INSIDE $VmName ($guestHostLabel) — e.g. .\pcdx_admin"
         $guestAdminCred = Normalize-GuestCredential -Cred $rawCred
         try {
             $adminSession = New-PSSession -VMName $VmName -Credential $guestAdminCred -ErrorAction Stop
@@ -374,7 +343,7 @@ try {
     if (-not $connected) { throw 'Unable to establish PowerShell Direct session.' }
     Write-Host "PASS: PowerShell Direct admin session established as '$($guestAdminCred.UserName)'." -ForegroundColor Green
 
-    # 6. Inspect guest computer name, accounts, services, and MSA/OneDrive isolation
+    # 6. Inspect guest computer name, accounts, System Protection, and MSA/OneDrive isolation
     $isolation = Invoke-Command -Session $adminSession -ScriptBlock {
         $cs = Get-CimInstance Win32_ComputerSystem
         $os = Get-CimInstance Win32_OperatingSystem
@@ -382,10 +351,9 @@ try {
         $users = @(Get-LocalUser | Select-Object Name, Enabled, PrincipalSource, PasswordRequired, Description)
         $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Select-Object Name, PrincipalSource)
         $msAccountUsers = @($users | Where-Object { $_.PrincipalSource -eq 'MicrosoftAccount' } | Select-Object -ExpandProperty Name)
-        $dsreg = (& dsregcmd.exe /status 2>&1) | Out-String
-        $aadJoined = ($dsreg -match 'AzureAdJoined\s*:\s*YES')
         $oneDriveSync = @(Get-ChildItem -Path 'C:\Users\*\OneDrive*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
         $ci = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue
+        $srReg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
         $svcStates = @{}
         foreach ($sn in @('vmicvmsession', 'VSS', 'WinRM', 'Schedule')) {
             $s = Get-CimInstance Win32_Service -Filter "Name='$sn'" -ErrorAction SilentlyContinue
@@ -402,9 +370,11 @@ try {
             local_users = $users
             local_administrators = $admins
             existing_microsoft_accounts = $msAccountUsers
-            azure_ad_joined = $aadJoined
             onedrive_sync_dirs = $oneDriveSync
             guest_smart_app_control_state = if ($ci) { $ci.VerifiedAndReputablePolicyState } else { $null }
+            system_restore_rpsession = if ($srReg -and $srReg.PSObject.Properties['RPSessionInterval']) { [int]$srReg.RPSessionInterval } else { 0 }
+            has_pcdx_admin = [bool]($users | Where-Object { $_.Name -eq 'pcdx_admin' -and $_.Enabled -and $_.PrincipalSource -eq 'Local' })
+            has_pcdx_user = [bool]($users | Where-Object { $_.Name -eq 'pcdx_user' -and $_.Enabled -and $_.PrincipalSource -eq 'Local' })
             services = $svcStates
         }
     }
@@ -426,39 +396,68 @@ try {
     }
 
     if ($isolation.existing_microsoft_accounts.Count -gt 0) {
-        Write-Warning "ISOLATION NOTICE: Pre-existing MSA account(s) detected inside guest: $($isolation.existing_microsoft_accounts -join ', '). Proceeding strictly with isolated pure-Local pcdx_admin & pcdx_user in C:\Dev."
+        Write-Warning "ISOLATION NOTICE: Pre-existing MSA account(s) in guest: $($isolation.existing_microsoft_accounts -join ', '). Proceeding strictly with pure-Local pcdx_admin & pcdx_user in C:\Dev."
     }
     if (@($isolation.onedrive_sync_dirs | Where-Object { $_ -like 'C:\Dev*' -or $_ -like 'C:\PCDX_TRANSFER*' }).Count -gt 0) {
         throw 'BLOCKED: OneDrive synchronization overlaps C:\Dev or C:\PCDX_TRANSFER!'
     }
 
-    # 7. Ensure dedicated pure-Local `pcdx_admin` (preserve existing password if already authenticated as pcdx_admin) & `pcdx_user`
-    $alreadyPcdxAdmin = ($isolation.authenticated_user -match '(?i)\\pcdx_admin$')
-    $pcdxAdminPw = $null
-    if (-not $alreadyPcdxAdmin) {
-        $pcdxAdminPw = Read-Host -Prompt 'Enter secure non-empty password for isolated guest Local Admin (pcdx_admin)' -AsSecureString
+    # 7. Idempotent account verification — REUSE existing pcdx_admin & pcdx_user WITHOUT recreating or resetting passwords!
+    $createPcdxAdminPw = $null
+    if (-not $isolation.has_pcdx_admin) {
+        $createPcdxAdminPw = Read-Host -Prompt 'Guest pcdx_admin not found. Enter new local password for pcdx_admin' -AsSecureString
+    } else {
+        Write-Host 'REUSING EXISTING GUEST ACCOUNT: pcdx_admin (password NOT modified).' -ForegroundColor Green
     }
-    $pcdxUserPw = Read-Host -Prompt 'Enter secure non-empty password for isolated guest Standard User (pcdx_user)' -AsSecureString
 
-    $acctRes = Invoke-Command -Session $adminSession -ArgumentList $alreadyPcdxAdmin, $pcdxAdminPw, $pcdxUserPw -ScriptBlock {
-        param([bool]$KeepPcdxAdminPw, [SecureString]$AdmPw, [SecureString]$UsrPw)
+    $pcdxUserPw = $null
+    if (-not $isolation.has_pcdx_user) {
+        $pcdxUserPw = Read-Host -Prompt 'Guest pcdx_user not found. Enter new local password for pcdx_user' -AsSecureString
+    } else {
+        Write-Host 'REUSING EXISTING GUEST ACCOUNT: pcdx_user (password NOT modified).' -ForegroundColor Green
+        $usrCredPrompt = Get-Credential -UserName '.\pcdx_user' -Message "Enter EXISTING password for standard guest user '.\pcdx_user' (used ONLY in-memory to run Phase 5A tests non-elevated; password will NOT be reset)"
+        $pcdxUserPw = $usrCredPrompt.Password
+    }
+
+    $acctRes = Invoke-Command -Session $adminSession -ArgumentList $isolation.has_pcdx_admin, $createPcdxAdminPw, $isolation.has_pcdx_user, $pcdxUserPw -ScriptBlock {
+        param([bool]$AdminExists, [SecureString]$NewAdmPw, [bool]$UserExists, [SecureString]$UsrPw)
         $ErrorActionPreference = 'Stop'
-        if (-not $KeepPcdxAdminPw) {
-            if (-not (Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)) {
-                New-LocalUser -Name 'pcdx_admin' -Password $AdmPw -FullName 'PCDX Guest Admin' -PasswordNeverExpires:$false | Out-Null
-            } else {
-                Set-LocalUser -Name 'pcdx_admin' -Password $AdmPw
-            }
-        }
-        Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_admin' -ErrorAction SilentlyContinue
 
-        if (-not (Get-LocalUser -Name 'pcdx_user' -ErrorAction SilentlyContinue)) {
-            New-LocalUser -Name 'pcdx_user' -Password $UsrPw -FullName 'PCDX Guest Standard User' -PasswordNeverExpires:$false | Out-Null
-        } else {
-            Set-LocalUser -Name 'pcdx_user' -Password $UsrPw
+        function Invoke-NativeChecked {
+            param(
+                [string]$FilePath,
+                [string]$Arguments = '',
+                [int[]]$AllowedExitCodes = @(0)
+            )
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $FilePath
+            $psi.Arguments = $Arguments
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo = $psi
+            [void]$proc.Start()
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $proc.WaitForExit()
+            $stdout = $outTask.GetAwaiter().GetResult()
+            $stderr = $errTask.GetAwaiter().GetResult()
+            if ($AllowedExitCodes -notcontains $proc.ExitCode) {
+                throw "Native command '$FilePath $Arguments' failed with ExitCode=$($proc.ExitCode).`nSTDOUT: $stdout`nSTDERR: $stderr"
+            }
+            return [ordered]@{ ExitCode = $proc.ExitCode; StdOut = $stdout; StdErr = $stderr }
         }
-        Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'pcdx_user' -ErrorAction SilentlyContinue
-        Remove-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_user' -ErrorAction SilentlyContinue
+
+        if (-not $AdminExists) {
+            New-LocalUser -Name 'pcdx_admin' -Password $NewAdmPw -FullName 'PCDX Guest Admin' -PasswordNeverExpires:$false | Out-Null
+            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_admin' -ErrorAction SilentlyContinue
+        }
+        if (-not $UserExists) {
+            New-LocalUser -Name 'pcdx_user' -Password $UsrPw -FullName 'PCDX Guest Standard User' -PasswordNeverExpires:$false | Out-Null
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'pcdx_user' -ErrorAction SilentlyContinue
+        }
 
         $adminSids = @(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { $_.SID.Value })
         $admUser = Get-LocalUser -Name 'pcdx_admin'
@@ -470,73 +469,158 @@ try {
             throw 'Guest role verification failed for pcdx_admin / pcdx_user.'
         }
 
-        # Enable System Protection on C: (NEVER alters SystemRestorePointCreationFrequency!)
-        Enable-ComputerRestore -Drive 'C:\'
-        & vssadmin.exe Resize ShadowStorage /For=C: /On=C: /MaxSize=10% | Out-Null
+        # Idempotent System Protection check (NEVER alters SystemRestorePointCreationFrequency!)
+        $srReg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
+        $srAlreadyOn = ($srReg -and $srReg.PSObject.Properties['RPSessionInterval'] -and ([int]$srReg.RPSessionInterval -ge 1))
+        if (-not $srAlreadyOn) {
+            Enable-ComputerRestore -Drive 'C:\'
+            [void](Invoke-NativeChecked -FilePath 'vssadmin.exe' -Arguments 'Resize ShadowStorage /For=C: /On=C: /MaxSize=10%')
+        }
 
         New-Item -ItemType Directory -Path 'C:\Dev', 'C:\PCDX_TRANSFER' -Force | Out-Null
-        & icacls.exe 'C:\Dev' /grant 'pcdx_user:(OI)(CI)F' 'pcdx_admin:(OI)(CI)F' | Out-Null
+        [void](Invoke-NativeChecked -FilePath 'icacls.exe' -Arguments '"C:\Dev" /grant pcdx_user:(OI)(CI)F pcdx_admin:(OI)(CI)F')
 
         [ordered]@{
+            pcdx_admin_reused = $AdminExists
+            pcdx_user_reused = $UserExists
             pcdx_admin_sid = $admUser.SID.Value
             pcdx_user_sid = $stdUser.SID.Value
+            system_protection_already_enabled = $srAlreadyOn
             system_protection_enabled = $true
         }
     }
-    Write-Host 'PASS: Isolated local accounts (pcdx_admin, pcdx_user) & System Protection ready inside guest.' -ForegroundColor Green
+    Write-Host 'PASS: Guest accounts & System Protection verified (existing passwords preserved).' -ForegroundColor Green
 
-    # 8. Install Git, VS 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1 inside guest ONLY
-    Write-Host 'Installing Git, VS 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1 inside guest (may take several minutes)...' -ForegroundColor Cyan
+    # 8. Idempotent Toolchain Verification & Completion (100% PS 5.1 NativeCommandError-safe via System.Diagnostics.Process!)
+    Write-Host 'Verifying / completing Guest toolchain (Git, VS 2022 MSVC+Win11 SDK, Rust 1.94.1)...' -ForegroundColor Cyan
     $toolchainRes = Invoke-Command -Session $adminSession -ScriptBlock {
         $ErrorActionPreference = 'Stop'
         $ProgressPreference = 'SilentlyContinue'
-        $hasWinget = [bool](Get-Command winget.exe -ErrorAction SilentlyContinue)
 
+        function Invoke-NativeChecked {
+            param(
+                [string]$FilePath,
+                [string]$Arguments = '',
+                [string]$WorkingDirectory = '',
+                [hashtable]$EnvVars = @{},
+                [int[]]$AllowedExitCodes = @(0)
+            )
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $FilePath
+            $psi.Arguments = $Arguments
+            if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            foreach ($k in $EnvVars.Keys) {
+                $psi.EnvironmentVariables[$k] = [string]$EnvVars[$k]
+            }
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo = $psi
+            [void]$proc.Start()
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $proc.WaitForExit()
+            $stdout = $outTask.GetAwaiter().GetResult()
+            $stderr = $errTask.GetAwaiter().GetResult()
+            if ($AllowedExitCodes -notcontains $proc.ExitCode) {
+                $errTail = (($stderr -split "`r?`n") | Select-Object -Last 30) -join "`n"
+                $outTail = (($stdout -split "`r?`n") | Select-Object -Last 20) -join "`n"
+                throw "Native command '$FilePath $Arguments' failed (ExitCode=$($proc.ExitCode)).`nSTDERR tail:`n$errTail`nSTDOUT tail:`n$outTail"
+            }
+            return [ordered]@{ ExitCode = $proc.ExitCode; StdOut = $stdout.Trim(); StdErr = $stderr.Trim() }
+        }
+
+        # 8a. Git for Windows (reuse if already installed!)
         $gitExe = 'C:\Program Files\Git\cmd\git.exe'
-        if (-not (Test-Path $gitExe)) {
-            if ($hasWinget) {
-                & winget.exe install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity
+        $gitReused = $false
+        if (Test-Path $gitExe) {
+            $gitCheck = Invoke-NativeChecked -FilePath $gitExe -Arguments '--version'
+            $gitReused = ($gitCheck.ExitCode -eq 0)
+        }
+        if (-not $gitReused) {
+            $wingetCmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+            if ($wingetCmd) {
+                [void](Invoke-NativeChecked -FilePath $wingetCmd.Source -Arguments 'install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity' -AllowedExitCodes @(0, -1978335189))
             }
             if (-not (Test-Path $gitExe)) {
                 $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -Headers @{ 'User-Agent' = 'PCDX-VM-Setup' }
                 $asset = $rel.assets | Where-Object { $_.name -match '^Git-.*-64-bit\.exe$' } | Select-Object -First 1
                 if (-not $asset) { throw 'Could not resolve official Git for Windows 64-bit installer.' }
                 $gitInst = 'C:\PCDX_TRANSFER\Git-Setup-64bit.exe'
-                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $gitInst -UseBasicParsing
-                $p = Start-Process -FilePath $gitInst -ArgumentList '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-' -Wait -PassThru
-                if ($p.ExitCode -ne 0) { throw "Git installer failed ($($p.ExitCode))" }
+                if (-not (Test-Path $gitInst)) {
+                    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $gitInst -UseBasicParsing
+                }
+                [void](Invoke-NativeChecked -FilePath $gitInst -Arguments '/VERYSILENT /NORESTART /NOCANCEL /SP-')
             }
         }
+        $gitVer = (Invoke-NativeChecked -FilePath $gitExe -Arguments '--version').StdOut
 
+        # 8b. Visual Studio 2022 C++ Build Tools + Windows 11 SDK (reuse if already installed!)
         $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        $hasMsvc = $false
+        $vcPath = ''
         if (Test-Path $vsWhere) {
-            $vcPath = (& $vsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath) -join ''
-            $hasMsvc = -not [string]::IsNullOrWhiteSpace($vcPath)
+            $vcPath = (Invoke-NativeChecked -FilePath $vsWhere -Arguments '-latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath').StdOut
         }
-        if (-not $hasMsvc) {
+        $winSdkLib = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.*\um\x64\kernel32.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+        $msvcReused = (-not [string]::IsNullOrWhiteSpace($vcPath)) -and ($null -ne $winSdkLib)
+        if (-not $msvcReused) {
             $vsInst = 'C:\PCDX_TRANSFER\vs_buildtools.exe'
-            Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vs_buildtools.exe' -OutFile $vsInst -UseBasicParsing
-            $p = Start-Process -FilePath $vsInst -ArgumentList '--quiet', '--wait', '--norestart', '--nocache', '--add', 'Microsoft.VisualStudio.Workload.VCTools', '--includeRecommended' -Wait -PassThru
-            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
-                throw "Visual Studio 2022 Build Tools installer failed (ExitCode=$($p.ExitCode))"
+            if (-not (Test-Path $vsInst)) {
+                Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vs_buildtools.exe' -OutFile $vsInst -UseBasicParsing
+            }
+            [void](Invoke-NativeChecked -FilePath $vsInst -Arguments '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' -AllowedExitCodes @(0, 3010))
+            $vcPath = (Invoke-NativeChecked -FilePath $vsWhere -Arguments '-latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath').StdOut
+            $winSdkLib = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.*\um\x64\kernel32.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ([string]::IsNullOrWhiteSpace($vcPath) -or ($null -eq $winSdkLib)) {
+                throw 'MSVC Build Tools or Windows 10/11 SDK kernel32.lib still missing after installer finished.'
             }
         }
 
+        # 8c. Rust 1.94.1 + rustfmt + clippy (shared under C:\Rust; 100% immune to rustup informational stderr!)
         New-Item -ItemType Directory -Path 'C:\Rust\rustup', 'C:\Rust\cargo' -Force | Out-Null
-        $env:RUSTUP_HOME = 'C:\Rust\rustup'
-        $env:CARGO_HOME = 'C:\Rust\cargo'
         [Environment]::SetEnvironmentVariable('RUSTUP_HOME', 'C:\Rust\rustup', 'Machine')
         [Environment]::SetEnvironmentVariable('CARGO_HOME', 'C:\Rust\cargo', 'Machine')
+        $rustEnv = @{
+            RUSTUP_HOME = 'C:\Rust\rustup'
+            CARGO_HOME = 'C:\Rust\cargo'
+            PATH = "C:\Rust\cargo\bin;C:\Program Files\Git\cmd;$env:Path"
+        }
 
-        if (-not (Test-Path 'C:\Rust\cargo\bin\rustup.exe')) {
-            $rustupInit = 'C:\PCDX_TRANSFER\rustup-init.exe'
-            Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $rustupInit -UseBasicParsing
-            & $rustupInit -y --default-toolchain 1.94.1-x86_64-pc-windows-msvc --component rustfmt --component clippy --no-modify-path
-            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
-        } else {
-            & 'C:\Rust\cargo\bin\rustup.exe' toolchain install 1.94.1-x86_64-pc-windows-msvc --component rustfmt --component clippy
-            & 'C:\Rust\cargo\bin\rustup.exe' default 1.94.1-x86_64-pc-windows-msvc
+        $rustupExe = 'C:\Rust\cargo\bin\rustup.exe'
+        $rustcExe = 'C:\Rust\cargo\bin\rustc.exe'
+        $cargoExe = 'C:\Rust\cargo\bin\cargo.exe'
+        $rustReused = $false
+        if ((Test-Path $rustupExe) -and (Test-Path $rustcExe) -and (Test-Path $cargoExe)) {
+            $rTry = Invoke-NativeChecked -FilePath $rustcExe -Arguments '--version' -EnvVars $rustEnv -AllowedExitCodes @(0, 1)
+            $fTry = Invoke-NativeChecked -FilePath $cargoExe -Arguments 'fmt --version' -EnvVars $rustEnv -AllowedExitCodes @(0, 1, 101)
+            $cTry = Invoke-NativeChecked -FilePath $cargoExe -Arguments 'clippy --version' -EnvVars $rustEnv -AllowedExitCodes @(0, 1, 101)
+            if ($rTry.ExitCode -eq 0 -and $rTry.StdOut -match 'rustc 1\.94\.1' -and $fTry.ExitCode -eq 0 -and $cTry.ExitCode -eq 0) {
+                $rustReused = $true
+            }
+        }
+
+        if (-not $rustReused) {
+            if (-not (Test-Path $rustupExe)) {
+                $rustupInit = 'C:\PCDX_TRANSFER\rustup-init.exe'
+                if (-not (Test-Path $rustupInit)) {
+                    Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $rustupInit -UseBasicParsing
+                }
+                [void](Invoke-NativeChecked -FilePath $rustupInit -Arguments '-y --default-toolchain 1.94.1-x86_64-pc-windows-msvc --component rustfmt --component clippy --no-modify-path' -EnvVars $rustEnv)
+            } else {
+                [void](Invoke-NativeChecked -FilePath $rustupExe -Arguments 'toolchain install 1.94.1-x86_64-pc-windows-msvc --component rustfmt --component clippy' -EnvVars $rustEnv)
+                [void](Invoke-NativeChecked -FilePath $rustupExe -Arguments 'default 1.94.1-x86_64-pc-windows-msvc' -EnvVars $rustEnv)
+            }
+        }
+
+        # Verify actual exit codes and versions of ALL Rust tools!
+        $rustcVer = (Invoke-NativeChecked -FilePath $rustcExe -Arguments '--version' -EnvVars $rustEnv).StdOut
+        $cargoVer = (Invoke-NativeChecked -FilePath $cargoExe -Arguments '--version' -EnvVars $rustEnv).StdOut
+        $rustfmtVer = (Invoke-NativeChecked -FilePath $cargoExe -Arguments 'fmt --version' -EnvVars $rustEnv).StdOut
+        $clippyVer = (Invoke-NativeChecked -FilePath $cargoExe -Arguments 'clippy --version' -EnvVars $rustEnv).StdOut
+        if ($rustcVer -notmatch 'rustc 1\.94\.1') {
+            throw "Expected Rust 1.94.1 inside guest, found: $rustcVer"
         }
 
         $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
@@ -546,18 +630,22 @@ try {
             }
         }
         [Environment]::SetEnvironmentVariable('Path', $machinePath, 'Machine')
-        & icacls.exe 'C:\Rust' /grant '*S-1-5-32-545:(OI)(CI)RX' 'pcdx_user:(OI)(CI)F' | Out-Null
+        [void](Invoke-NativeChecked -FilePath 'icacls.exe' -Arguments '"C:\Rust" /grant *S-1-5-32-545:(OI)(CI)RX pcdx_user:(OI)(CI)F')
 
-        $env:Path = "C:\Rust\cargo\bin;C:\Program Files\Git\cmd;$env:Path"
         [ordered]@{
-            git = (& git --version) -join ''
-            rustc = (& rustc --version) -join ''
-            cargo = (& cargo --version) -join ''
-            clippy = (& cargo clippy --version) -join ''
-            vs_buildtools_installed = $true
+            git = $gitVer
+            git_reused = $gitReused
+            vs_install_path = $vcPath
+            windows_sdk_lib = $winSdkLib.FullName
+            msvc_and_sdk_reused = $msvcReused
+            rustc = $rustcVer
+            cargo = $cargoVer
+            rustfmt = $rustfmtVer
+            clippy = $clippyVer
+            rust_1_94_1_reused = $rustReused
         }
     }
-    Write-Host "PASS: Guest toolchain ready ($($toolchainRes.rustc) | $($toolchainRes.git))." -ForegroundColor Green
+    Write-Host "PASS: Toolchain verified ($($toolchainRes.rustc) | $($toolchainRes.clippy) | Git reused=$($toolchainRes.git_reused) | MSVC/SDK reused=$($toolchainRes.msvc_and_sdk_reused))." -ForegroundColor Green
 
     # 9. Transfer verified sanitized source archive over PowerShell Direct & verify SHA-256 inside guest!
     $guestZip = 'C:\PCDX_TRANSFER\pcdx_sanitized_source.zip'
@@ -572,9 +660,18 @@ try {
         }
         $dst = 'C:\Dev\pc-detective-x'
         if (Test-Path $dst) { Remove-Item -Path $dst -Recurse -Force }
-        New-Item -ItemType Directory -Path $dst -Force | Out-Null
+        New-Item -ItemType Directory -Path $dst, 'C:\Dev\_tmp_pcdx_user' -Force | Out-Null
         Expand-Archive -Path $ZipPath -DestinationPath $dst -Force
-        & icacls.exe $dst /grant 'pcdx_user:(OI)(CI)F' | Out-Null
+
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = 'icacls.exe'
+        $psi.Arguments = '"C:\Dev" /grant pcdx_user:(OI)(CI)F pcdx_admin:(OI)(CI)F'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $p.WaitForExit()
+        if ($p.ExitCode -ne 0) { throw "icacls C:\Dev failed ($($p.ExitCode))" }
+
         $count = @(Get-ChildItem -Path $dst -Recurse -File).Count
         [ordered]@{
             guest_sha256_verified = $true
@@ -585,7 +682,7 @@ try {
     Write-Host "PASS: Sanitized archive verified & extracted ($($unpackRes.extracted_file_count) files)." -ForegroundColor Green
 
     # 10. Execute full Phase 5A fmt, Clippy, Release tests & 4-EXE rebuild STRICTLY as Standard User `pcdx_user`!
-    Write-Host 'Running Phase 5A fmt, Clippy, Release tests & 4-EXE rebuild as standard guest user pcdx_user...' -ForegroundColor Cyan
+    Write-Host 'Running Phase 5A fmt, Clippy, ALL Release tests & 4-EXE rebuild as standard guest user pcdx_user (may take 3-8 min)...' -ForegroundColor Cyan
     $valRes = Invoke-Command -Session $adminSession -ArgumentList $pcdxUserPw -ScriptBlock {
         param([SecureString]$UsrPw)
         $ErrorActionPreference = 'Stop'
@@ -599,48 +696,89 @@ try {
 $ErrorActionPreference = 'Stop'
 $logPath = 'C:\Dev\_phase5a_pcdx_user.log'
 $resPath = 'C:\Dev\_phase5a_pcdx_user_result.json'
-Start-Transcript -Path $logPath -Force | Out-Null
+
+function Write-StepLog {
+    param([string]$Msg)
+    $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Msg"
+    Add-Content -Path $logPath -Value $line -Encoding UTF8
+}
+
+function Invoke-NativeChecked {
+    param(
+        [string]$FilePath,
+        [string]$Arguments = '',
+        [string]$WorkingDirectory = 'C:\Dev\pc-detective-x',
+        [int[]]$AllowedExitCodes = @(0)
+    )
+    Write-StepLog "RUN: $FilePath $Arguments"
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    $psi.WorkingDirectory = $WorkingDirectory
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.EnvironmentVariables['RUSTUP_HOME'] = 'C:\Rust\rustup'
+    $psi.EnvironmentVariables['CARGO_HOME'] = 'C:\Rust\cargo'
+    $psi.EnvironmentVariables['CARGO_INCREMENTAL'] = '0'
+    $psi.EnvironmentVariables['TEMP'] = 'C:\Dev\_tmp_pcdx_user'
+    $psi.EnvironmentVariables['TMP'] = 'C:\Dev\_tmp_pcdx_user'
+    $psi.EnvironmentVariables['PATH'] = "C:\Rust\cargo\bin;C:\Program Files\Git\cmd;$env:Path"
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $proc.WaitForExit()
+    $stdout = $outTask.GetAwaiter().GetResult()
+    $stderr = $errTask.GetAwaiter().GetResult()
+    Write-StepLog "EXIT=$($proc.ExitCode)"
+    if ($AllowedExitCodes -notcontains $proc.ExitCode) {
+        $errTail = (($stderr -split "`r?`n") | Select-Object -Last 40) -join "`n"
+        $outTail = (($stdout -split "`r?`n") | Select-Object -Last 30) -join "`n"
+        Write-StepLog "FAIL STDERR:`n$errTail"
+        Write-StepLog "FAIL STDOUT:`n$outTail"
+        throw "Command '$FilePath $Arguments' failed (ExitCode=$($proc.ExitCode)).`nSTDERR:`n$errTail`nSTDOUT:`n$outTail"
+    }
+    return [ordered]@{ ExitCode = $proc.ExitCode; StdOut = $stdout; StdErr = $stderr }
+}
+
 try {
+    New-Item -ItemType Directory -Path 'C:\Dev\_tmp_pcdx_user' -Force | Out-Null
     Set-Location 'C:\Dev\pc-detective-x'
-    $env:RUSTUP_HOME = 'C:\Rust\rustup'
-    $env:CARGO_HOME = 'C:\Rust\cargo'
-    $env:Path = "C:\Rust\cargo\bin;C:\Program Files\Git\cmd;$env:Path"
-    $env:CARGO_INCREMENTAL = '0'
 
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
     if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'SAFETY VIOLATION: Phase 5A build/test session MUST run as standard user pcdx_user, not Administrator!'
     }
+    Write-StepLog "Verified non-elevated standard user: $env:USERNAME"
 
-    & cargo fmt --manifest-path recovery/Cargo.toml -- --check
-    if ($LASTEXITCODE -ne 0) { throw 'recovery fmt failed' }
-    & cargo fmt --manifest-path optimizer/Cargo.toml -- --check
-    if ($LASTEXITCODE -ne 0) { throw 'optimizer fmt failed' }
-    & cargo fmt -- --check
-    if ($LASTEXITCODE -ne 0) { throw 'root fmt failed' }
+    $cargo = 'C:\Rust\cargo\bin\cargo.exe'
 
-    & cargo clippy --manifest-path recovery/Cargo.toml --locked --all-targets -- -D warnings
-    if ($LASTEXITCODE -ne 0) { throw 'recovery clippy failed' }
-    & cargo clippy --manifest-path optimizer/Cargo.toml --locked --all-targets -- -D warnings
-    if ($LASTEXITCODE -ne 0) { throw 'optimizer clippy failed' }
-    & cargo clippy --locked --all-targets -- -D warnings
-    if ($LASTEXITCODE -ne 0) { throw 'root clippy failed' }
+    # 1. rustfmt --check (all 3 manifests)
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'fmt --manifest-path recovery/Cargo.toml -- --check')
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'fmt --manifest-path optimizer/Cargo.toml -- --check')
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'fmt -- --check')
 
-    $recOut = (& cargo test --manifest-path recovery/Cargo.toml --release --locked 2>&1) | Out-String
-    if ($LASTEXITCODE -ne 0) { Write-Output $recOut; throw 'recovery tests failed' }
-    $optOut = (& cargo test --manifest-path optimizer/Cargo.toml --release --locked 2>&1) | Out-String
-    if ($LASTEXITCODE -ne 0) { Write-Output $optOut; throw 'optimizer tests failed' }
-    $rootOut = (& cargo test --release --locked 2>&1) | Out-String
-    if ($LASTEXITCODE -ne 0) { Write-Output $rootOut; throw 'root release tests failed' }
+    # 2. Clippy -D warnings (all 3 manifests)
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'clippy --manifest-path recovery/Cargo.toml --locked --all-targets -- -D warnings')
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'clippy --manifest-path optimizer/Cargo.toml --locked --all-targets -- -D warnings')
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'clippy --locked --all-targets -- -D warnings')
 
-    & cargo build --manifest-path recovery/Cargo.toml --release --bins --locked
-    if ($LASTEXITCODE -ne 0) { throw 'recovery release build failed' }
-    & cargo build --manifest-path optimizer/Cargo.toml --release --bins --locked
-    if ($LASTEXITCODE -ne 0) { throw 'optimizer release build failed' }
-    & cargo build --release --bin pc-detective-x --locked
-    if ($LASTEXITCODE -ne 0) { throw 'root release build failed' }
+    # 3. Release tests (all 3 manifests)
+    $recTest = Invoke-NativeChecked -FilePath $cargo -Arguments 'test --manifest-path recovery/Cargo.toml --release --locked'
+    $optTest = Invoke-NativeChecked -FilePath $cargo -Arguments 'test --manifest-path optimizer/Cargo.toml --release --locked'
+    $rootTest = Invoke-NativeChecked -FilePath $cargo -Arguments 'test --release --locked'
 
+    # 4. Rebuild all 4 Release executables
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'build --manifest-path recovery/Cargo.toml --release --bins --locked')
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'build --manifest-path optimizer/Cargo.toml --release --bins --locked')
+    [void](Invoke-NativeChecked -FilePath $cargo -Arguments 'build --release --bin pc-detective-x --locked')
+
+    # 5. Refresh V7_VM_ACCEPTANCE_PACKAGE inside guest
     $pkg = 'C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE'
     $binDir = Join-Path $pkg 'bin'
     $scrDir = Join-Path $pkg 'scripts'
@@ -689,13 +827,14 @@ try {
         is_admin = $false
         fmt_all_3 = 'PASS'
         clippy_all_3 = 'PASS'
-        recovery_test_summaries = (& $sumLines $recOut)
-        optimizer_test_summaries = (& $sumLines $optOut)
-        root_test_summaries = (& $sumLines $rootOut)
+        recovery_test_summaries = (& $sumLines $recTest.StdOut)
+        optimizer_test_summaries = (& $sumLines $optTest.StdOut)
+        root_test_summaries = (& $sumLines $rootTest.StdOut)
         release_binaries = $binMeta
         package_dir = $pkg
     }
     $out | ConvertTo-Json -Depth 8 | Set-Content -Path $resPath -Encoding UTF8
+    Write-StepLog 'ALL PHASE 5A VALIDATION & PACKAGING PASSED.'
 } catch {
     $errOut = [ordered]@{
         status = 'FAIL'
@@ -703,9 +842,8 @@ try {
         error = $_.Exception.Message
     }
     $errOut | ConvertTo-Json -Depth 5 | Set-Content -Path $resPath -Encoding UTF8
-    throw
-} finally {
-    Stop-Transcript | Out-Null
+    Write-StepLog "FATAL: $($_.Exception.Message)"
+    exit 1
 }
 '@
         $runnerBody | Set-Content -Path $runnerPath -Encoding UTF8
@@ -733,7 +871,7 @@ try {
             }
             $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
             if (-not (Test-Path $resPath)) {
-                $tail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 50) -join "`n" } else { '(no log generated)' }
+                $tail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 50) -join "`n" } else { '(no log generated — check if pcdx_user password was correct)' }
                 throw "Standard-user validation task exited (LastTaskResult=$($taskInfo.LastTaskResult)) without result JSON. Log tail:`n$tail"
             }
             $parsed = Get-Content -Path $resPath -Raw | ConvertFrom-Json
@@ -765,9 +903,9 @@ try {
     }
     Copy-Item -Path 'C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\SHA256SUMS.txt' -Destination (Join-Path $hostPkg 'SHA256SUMS.txt') -FromSession $adminSession -Force
     Copy-Item -Path 'C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\PACKAGE_MANIFEST.json' -Destination (Join-Path $hostPkg 'PACKAGE_MANIFEST.json') -FromSession $adminSession -Force
-    Write-Host "PASS: Refreshed host V7_VM_ACCEPTANCE_PACKAGE with all 4 guest-verified Release binaries & SHA256SUMS.txt." -ForegroundColor Green
+    Write-Host 'PASS: Refreshed host V7_VM_ACCEPTANCE_PACKAGE with all 4 guest-verified Release binaries & SHA256SUMS.txt.' -ForegroundColor Green
 
-    # Clean up temporary desktop helper before taking the dev-ready checkpoint!
+    # Clean up temporary desktop helper before taking the dev-ready checkpoint
     Invoke-Command -Session $adminSession -ScriptBlock {
         Remove-Item -Path 'C:\Users\Public\Desktop\Create_Guest_pcdx_admin.cmd', 'C:\PCDX_TRANSFER\create_guest_pcdx_admin.ps1' -Force -ErrorAction SilentlyContinue
     }
