@@ -479,3 +479,31 @@ On feat/v7-detective-optimizer the existing empty-selection rollback guard is pr
   - `scripts/v7_phase5c_functional_acceptance.ps1 -PlanOnly`: **PASS** (`gaming_gate_clear=False`, `zero_builds=True`, `zero_gui=True`, `zero_uac=True`)
   - `git diff --check` & `git fsck --full --strict`: **PASS**
 - **Strictly Deferred Until User Explicitly Confirms Gaming Has Ended (Do NOT Auto-Start):** Execute `docs/V7_POST_GAMING_VALIDATION_QUEUE.md` (`fmt`, `clippy`, full Release test suite including new Phase 5C & Stage 4 tests, 4-EXE rebuild + SHA-256 package, live DX12 GUI & 1366/1920/2560 screenshots, calm idle CPU/RAM check, read-only UAC restore-point enumeration, and strictly gated `visual.animation` host canary).
+
+### 2026-11-27 (+03:00) — Post-Gaming Full Phase 5C & Stage 4 Validation Complete (`4f58386` — `351/351` Release Tests PASS, 0 Clippy Warnings, Verified 4-EXE Packages, Live DX12 Visual Audit & Idle Perf)
+
+- **Safety & Security Verified:** Confirmed `GAMING_GATE_CLEAR=True` (`0` active games/anti-cheat), Windows Defender (`AV/RT/BM/Tamper = True`), Firewall (`Domain/Private/Public = True`), `USER=ALONE\iitsa` (`SID=S-1-5-21-1047891111-323519963-375480350-1001`, `Session=1`), VM `PCDX-WIN11-TEST` (`01_CLEAN_WIN11`) untouched, repository strictly local (`git remote -v` empty).
+- **Real Defects Caught & Fixed During Post-Gaming Validation:**
+  1. `136afe6`: Fixed `clippy::map_entry` in `src/ui/screens_optimizer.rs` and `clippy::doc_overindented_list_items` in `tests/v7_stage4_simulation_batches_test.rs`.
+  2. `4f58386`: Fixed a genuine **topological dependency-ordering bug** caught by `stage4_batch_b_services_delayed_auto_capability_gates_and_dependency_rollback` in `optimizer/src/adapters/service_simulation.rs` (`plan_service_rehearsal` now topologically orders parent services like `svc.bthserv` strictly before dependents like `svc.btagservice`/`svc.bthavctpsvc` as required by `RecoveryEngine::apply_transaction`), plus synced `tests/optimizer_gui_v7_phase4a_test.rs` (`svc.sysmain` as Read-Only `Neutral`, `svc.spooler` as Simulation `Info`) and `tests/phase5c_functional_acceptance_test.rs` (real 64-hex SHA-256 `plan_digest`).
+- **Full Verified Test & Lint Results (Rust `1.94.1`, `CARGO_INCREMENTAL=0`, `--locked --offline`, `base_commit = 4f58386dfe5c32643ca60a0c724483e45f9da2ea`):**
+  - `5/5` lightweight PowerShell probes (`capture_preference_probe.ps1` `8/8`, `user_preferences_probe.ps1` `8/8`, `feedback_task_probe.ps1` `4/4`, `read_only.ps1`, `vm_scripts_guard.ps1`): **PASS**
+  - `cargo +1.94.1 fmt --check` (all 3 manifests): **PASS**
+  - `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (all 3 manifests): **PASS (0 warnings)**
+  - `recovery` Release tests: **22 passed, 0 failed, 0 ignored**
+  - `optimizer` Release tests: **47 passed, 0 failed, 0 ignored** (incl. new `user_preferences`, `service_simulation`, `nic_simulation` unit suites)
+  - `root` (`pc-detective-x`) Release tests: **282 passed, 0 failed, 2 historical ignored** (incl. 4/4 `phase5c_functional_acceptance_test` + 3/3 `v7_stage4_simulation_batches_test` + 9/9 `optimizer_gui_v7_phase4a_test`)
+  - **Total verified Release tests:** **351 passed, 0 failed, 2 historical ignored**
+- **Verified Packages (`dist/V7_RECOVERY_20261127T161331134Z` & synced `dist/V7_VM_ACCEPTANCE_PACKAGE`, 7/7 `SHA256SUMS.txt` MATCH):**
+  - `bin/pcdx-emergency-recovery.exe`: `10C0A32C3B13AFA89261D0A632AD2DF3B516EEDE73E28F797C9EB57648BBAAAA`
+  - `bin/pcdx-optimizer.exe`: `54A7EDF822491003819673D920F5BC73EF7FDB0C86D6D576B191ABCBA2DCE22D`
+  - `bin/pcdx-optimizer-worker.exe`: `67CEA72512DB3B900D4C7CCBE0E483469CB5D6C5894B9288FF00BA21717D19B3`
+  - `bin/pc-detective-x.exe`: `353F81DCC605B8370C003FEB54C50410E8B19E0141DB99EC652945304552ACA2`
+- **Live Non-Destructive CLI, DX12 Visual Audit & Calm Idle Performance:**
+  - CLI self-checks PASS (`probe-system-protection`, `pcdx-optimizer-worker.exe self-check`, `host-canary-visual-animation --dry-run` confirming `visual_animation_observed = true`, `gaming_safety_gate.clear = true`, `zero_writes_performed = true`, and `pcdx-optimizer.exe preview visual.animation=on`).
+  - Live DX12 visual audit (`C:\PCDX\visual_evidence\v7_phase5b_ui\`, `exe_sha256 = 353F81DC...`, 10 real PNGs at `1366x768`, `1920x1080`, `2560x1440` EN+AR): visually inspected — clean `Actual: OFF → ON` / `الفعلي: معطّل ← مفعّل` (zero raw `Bool(true)`), clear Live Windows vs Simulation Sandbox boundary subtitle, crisp Arabic RTL, zero clipping or overlaps.
+  - Calm idle DX12 performance (isolated `PCDX_DATA_DIR`, 10s warmup + `3×5s` samples on 32 logical cores): Avg Normalized CPU **`0.120%`** (`0.029%` / `0.107%` / `0.224%`), Working Set **`159.50–159.76 MB`**, Private Bytes **`190.90–191.76 MB`**, `59` threads, `983` handles.
+- **Stage 5 Real Host Recovery Canary (`visual.animation` ONLY) — Honestly SKIPPED on Unavoidable Interactive UAC Boundary:**
+  - Non-elevated agent shell cannot self-approve Windows UAC (`SPP=ACCESS_DENIED_ADMIN_REQUIRED`; `ready_for_explicit_approval = false`). Zero safety gates bypassed, zero restore points created, zero host writes executed.
+  - User can optionally execute the read-only UAC restore-point check (`pc-detective-x.exe --area recovery` -> **"List points as administrator"**) or the authorized `visual.animation` canary via interactive UAC when desired.
+- **Structured Report Saved Outside Git:** `C:\PCDX\phase5c_evidence\PHASE5C_STAGE4_ACCEPTANCE_REPORT.json`.
