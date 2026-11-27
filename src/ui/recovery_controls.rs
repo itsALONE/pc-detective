@@ -74,6 +74,17 @@ impl Default for Controls {
     }
 }
 
+pub fn format_uac_launch_error(hresult_or_code: i32, raw_detail: &str) -> String {
+    const HRESULT_ERROR_CANCELLED: i32 = -2_147_023_673; // 0x800704C7
+    const WIN32_ERROR_CANCELLED: i32 = 1223;
+    if hresult_or_code == HRESULT_ERROR_CANCELLED || hresult_or_code == WIN32_ERROR_CANCELLED {
+        "Administrator approval (UAC) was cancelled — zero system changes were made. / تم إلغاء تفويض المسؤول (UAC) — لم يتم إجراء أي تغيير على النظام."
+            .to_string()
+    } else {
+        format!("UAC launch failed: {raw_detail} / فشل طلب تفويض المسؤول (UAC): {raw_detail}")
+    }
+}
+
 fn check_worker_install_boundary() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| e.to_string())?
@@ -485,7 +496,14 @@ fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
         ..Default::default()
     };
     unsafe {
-        ShellExecuteExW(&mut info).map_err(|e| format!("UAC: {e}"))?;
+        ShellExecuteExW(&mut info)
+            .map_err(|e| format_uac_launch_error(e.code().0, &e.to_string()))?;
+        if info.hProcess.is_invalid() {
+            return Err(
+                "Elevated recovery process handle unavailable — zero verified output received. / تعذّر الحصول على مقبض عملية الاسترداد المصعّدة."
+                    .into(),
+            );
+        }
         let waited = WaitForSingleObject(info.hProcess, INFINITE);
         let mut code = 1;
         let status = GetExitCodeProcess(info.hProcess, &mut code);

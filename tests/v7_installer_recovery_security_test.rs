@@ -5,11 +5,13 @@
 //! `scripts/v7_harden_install_acl.ps1`, `optimizer/src/worker.rs`,
 //! `optimizer/src/recovery_report.rs`, and `recovery/src/keystore.rs`.
 
+use pc_detective_x::ui::screens_optimizer::format_uac_launch_error;
 use pcdx_optimizer::worker::{
     authorize_os_caller, seal_request_envelope, validate_install_integrity,
-    verify_authenticated_request_envelope, verify_self_install_boundary, InstallIntegrityPolicy,
-    MockInstallInspector, MockOsIdentityProvider, ParentProcessAuthPolicy, UacAuthorizationMode,
-    WorkerError, WorkerOperation, WorkerRequest, WORKER_PROTOCOL_VERSION,
+    verify_authenticated_request_envelope, verify_self_install_boundary, InstallInspector,
+    InstallIntegrityPolicy, MockInstallInspector, MockOsIdentityProvider, ParentProcessAuthPolicy,
+    UacAuthorizationMode, WindowsInstallInspector, WorkerError, WorkerOperation, WorkerRequest,
+    WORKER_PROTOCOL_VERSION,
 };
 use pcdx_recovery::{
     crypto::SecretKey32,
@@ -274,4 +276,39 @@ fn recovery_report_buffer_handles_normal_and_oversized_bilingual_payloads_safely
     let truncated = reader.read().expect("read truncated bilingual payload");
     assert!(truncated.ends_with("...[truncated / تم اختصار التقرير]"));
     assert!(truncated.len() <= 262_140);
+}
+
+#[test]
+fn uac_cancellation_reports_clear_bilingual_zero_changes_message() {
+    let hresult_cancel = format_uac_launch_error(-2_147_023_673, "The operation was canceled");
+    assert!(hresult_cancel.contains("UAC) was cancelled"));
+    assert!(hresult_cancel.contains("zero system changes"));
+    assert!(hresult_cancel.contains("لم يتم إجراء أي تغيير"));
+
+    let win32_cancel = format_uac_launch_error(1223, "ERROR_CANCELLED");
+    assert_eq!(hresult_cancel, win32_cancel);
+
+    let other_err = format_uac_launch_error(5, "Access is denied");
+    assert!(other_err.contains("Access is denied"));
+    assert!(other_err.contains("فشل طلب تفويض المسؤول"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_install_inspector_rejects_ntfs_hardlinked_worker_binary() {
+    let dir = isolated_temp_dir("hardlink-worker");
+    let worker_bin = dir.join("pcdx-optimizer-worker.exe");
+    let alias_bin = dir.join("evil-hardlink-alias.exe");
+    std::fs::write(&worker_bin, b"dummy-worker-bytes").unwrap();
+    std::fs::hard_link(&worker_bin, &alias_bin).unwrap();
+
+    let err = WindowsInstallInspector
+        .inspect(&worker_bin, &[], None)
+        .expect_err("NTFS hardlinked binary MUST be rejected by WindowsInstallInspector");
+    assert!(
+        err.to_ascii_lowercase().contains("hardlink"),
+        "expected hardlink rejection error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

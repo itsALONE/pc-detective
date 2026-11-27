@@ -1688,6 +1688,20 @@ mod win32_security {
         high: u32,
     }
 
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
     impl FileTime {
         fn as_u64(&self) -> u64 {
             ((self.high as u64) << 32) | (self.low as u64)
@@ -1745,6 +1759,10 @@ mod win32_security {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+        fn GetFileInformationByHandle(
+            h_file: *mut c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
         fn GetFinalPathNameByHandleW(
             h_file: *mut c_void,
             lpsz_file_path: *mut u16,
@@ -1887,6 +1905,26 @@ mod win32_security {
             cur = p.parent();
         }
         false
+    }
+
+    pub fn file_hardlink_count(file: &File) -> Result<u32, String> {
+        let mut info = ByHandleFileInformation {
+            file_attributes: 0,
+            creation_time: FileTime { low: 0, high: 0 },
+            last_access_time: FileTime { low: 0, high: 0 },
+            last_write_time: FileTime { low: 0, high: 0 },
+            volume_serial_number: 0,
+            file_size_high: 0,
+            file_size_low: 0,
+            number_of_links: 0,
+            file_index_high: 0,
+            file_index_low: 0,
+        };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return Err("GetFileInformationByHandle failed".into());
+        }
+        Ok(info.number_of_links)
     }
 
     pub fn final_path_for_handle(file: &File) -> Result<PathBuf, String> {
@@ -2323,6 +2361,12 @@ impl InstallInspector for WindowsInstallInspector {
             canonical_executable_path,
             (owner_is_privileged, non_admin_write_acl_present, dacl_protected_from_inheritance),
         ) = {
+            let link_count = win32_security::file_hardlink_count(&exe_file)?;
+            if link_count > 1 {
+                return Err(format!(
+                    "hardlink detected on privileged worker binary (nNumberOfLinks={link_count})"
+                ));
+            }
             let final_path = win32_security::final_path_for_handle(&exe_file)?;
             let acl = win32_security::inspect_handle_acl(&exe_file)?;
             (final_path, acl)
@@ -2387,6 +2431,15 @@ impl InstallInspector for WindowsInstallInspector {
             if dep_path.exists() {
                 let f = fs::File::open(&dep_path)
                     .map_err(|e| format!("open {}: {e}", dep_path.display()))?;
+                #[cfg(windows)]
+                {
+                    let dep_links = win32_security::file_hardlink_count(&f)?;
+                    if dep_links > 1 {
+                        return Err(format!(
+                            "hardlink detected on worker dependency '{name}' (nNumberOfLinks={dep_links})"
+                        ));
+                    }
+                }
                 dependency_hashes.insert(
                     name,
                     hash_reader_sha256(f, &dep_path.display().to_string())?,

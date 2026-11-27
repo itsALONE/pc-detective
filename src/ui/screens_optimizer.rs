@@ -60,6 +60,7 @@ use std::{
 
 #[path = "recovery_controls.rs"]
 mod recovery_controls;
+pub use recovery_controls::format_uac_launch_error;
 
 /// Read-only live diagnostic references passed from `PcDetectiveApp` to Optimizer sub-views
 /// (zero per-frame cloning, zero writes).
