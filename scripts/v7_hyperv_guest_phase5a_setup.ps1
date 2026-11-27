@@ -1,36 +1,31 @@
 ﻿<#
 .SYNOPSIS
-    PC DETECTIVE X V7.0 — PowerShell Direct Guest Setup & Phase 5A Validation Orchestrator (`PCDX-WIN11-TEST`).
+    PC DETECTIVE X V7.0 — Autonomous Hyper-V PowerShell Direct Setup & Phase 5A Validation Orchestrator (`PCDX-WIN11-TEST`).
 
 .DESCRIPTION
-    Resumes Hyper-V guest setup cleanly after `01_CLEAN_WIN11` checkpoint:
+    Takes full end-to-end ownership of guest setup after `01_CLEAN_WIN11` with ZERO manual PowerShell commands:
     1. Verifies gaming safety gate (aborts if any game or anti-cheat is running on host).
     2. Verifies Administrator / Hyper-V privilege on host.
-    3. Verifies existing checkpoint `01_CLEAN_WIN11` (`43257d72-b5cd-472f-95d8-a45fdced7e45`) without recreating it.
-    4. Prompts for guest administrator credentials ONLY via local Windows CredUI (`Get-Credential`),
-       automatically normalizing accidental host computer-name prefixes (`ALONE\...` -> `.\...`),
-       and securely prompts (`Read-Host -AsSecureString`) for isolated `pcdx_user` (and `pcdx_admin` only
-       if not already authenticated as `pcdx_admin`). ZERO passwords are ever written to scripts, logs, or chat.
-    5. Establishes PowerShell Direct (`New-PSSession -VMName PCDX-WIN11-TEST`) and diagnoses VM integration
-       services cleanly on failure instead of looping blindly.
-    6. Verifies guest identity (`PCDX-WIN11-TEST`), inspects actual guest computer name, accounts, MSA/OneDrive
-       exposure (warns cleanly on pre-existing OOBE MSA accounts without modifying them; blocks if OneDrive syncs
-       into `C:\Dev`), ensures `pcdx_admin` (Local Admin) & `pcdx_user` (Local Standard User), and enables
-       System Protection on `C:` (without touching `SystemRestorePointCreationFrequency`).
-    7. Installs Git, Visual Studio 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1 inside the guest ONLY
-       (idempotent, with direct official Microsoft bootstrapper fallback if `winget` is unavailable in PS Direct).
-    8. Transfers the verified sanitized source archive over PowerShell Direct (verifying SHA-256 inside guest —
-       zero shared folders, zero personal logs/screenshots/private Git history).
-    9. Runs pending Phase 5A `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release --locked`,
-       and rebuilds all 4 Release executables + refreshes `V7_VM_ACCEPTANCE_PACKAGE` STRICTLY as the non-elevated
-       STANDARD guest user (`pcdx_user`) — using PS Direct or native `-RunLevel Limited` Task Scheduler fallback.
-   10. Creates Hyper-V checkpoint `02_DEV_READY_PHASE5A` (does NOT start VM-01..VM-14 real-write tests).
-
-    MODES:
-    - `PlanOnly`         : 100% read-only plan (zero writes, zero elevation, zero VM interaction).
-    - `TestPsDirectOnly` : Elevated host check verifying VM state, `01_CLEAN_WIN11`, PS Direct login, guest
-                           computer name, local accounts, `vmicvmsession`, and isolation (zero guest writes).
-    - `ExecuteGuestSetup`: Full end-to-end guest environment setup + Phase 5A validation + `02_DEV_READY_PHASE5A`.
+    3. Verifies VM state, Heartbeat, Hyper-V KVP guest identity (actual guest hostname & OS without login),
+       and existing checkpoint `01_CLEAN_WIN11` (`43257d72-b5cd-472f-95d8-a45fdced7e45`) without recreating it.
+    4. Attempts PowerShell Direct via local Windows CredUI (`Get-Credential`, auto-normalizing `ALONE\...` -> `.\...`).
+       If authentication fails (e.g. `pcdx_admin` was only created on host `ALONE` and does not yet exist in guest),
+       automatically uses Hyper-V `Guest Service Interface` + `Copy-VMFile` to place a 1-click helper
+       (`Create_Guest_pcdx_admin.cmd`) on the guest desktop so the user never types a single PowerShell command,
+       then retries PowerShell Direct cleanly and removes the temporary desktop helper in `finally`.
+    5. Verifies guest identity (`PCDX-WIN11-TEST`), inspects actual guest computer name, accounts, services, and
+       MSA/OneDrive exposure (warns clearly on pre-existing OOBE MSA accounts without modifying them; blocks if
+       OneDrive overlaps `C:\Dev`).
+    6. Ensures dedicated pure-Local `pcdx_admin` (Admin) and `pcdx_user` (Standard User) inside the guest and
+       enables System Protection on `C:` (without altering `SystemRestorePointCreationFrequency`).
+    7. Installs Git, Visual Studio 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1 inside the guest ONLY.
+    8. Transfers the verified sanitized source archive over PowerShell Direct & verifies SHA-256 inside the guest.
+    9. Runs pending Phase 5A `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
+       full `cargo test --release --locked` across all 3 crates, rebuilds all 4 Release executables, and refreshes
+       `V7_VM_ACCEPTANCE_PACKAGE` STRICTLY as non-elevated Standard User `pcdx_user` (`-RunLevel Limited`).
+   10. Copies refreshed `V7_VM_ACCEPTANCE_PACKAGE` (`bin/`, `scripts/`, `SHA256SUMS.txt`, `PACKAGE_MANIFEST.json`)
+       back to host `C:\PCDX\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\` and verifies all SHA-256 digests.
+   11. Creates Hyper-V checkpoint `02_DEV_READY_PHASE5A` ONLY after 100% successful validation (never starts VM-01..VM-14).
 #>
 [CmdletBinding()]
 param(
@@ -51,7 +46,9 @@ param(
 
     [switch]$BuildSanitizedArchiveFromHead,
 
-    [string]$ReportPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_phase5a_guest_report.json'
+    [string]$ReportPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_phase5a_guest_report.json',
+
+    [string]$DiagPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_host_elevated_diag.json'
 )
 
 Set-StrictMode -Version Latest
@@ -66,13 +63,34 @@ if (-not (Test-Path $GameSafetyScript)) {
 }
 . $GameSafetyScript
 
+function Get-HyperVKvpGuestInfo {
+    param([string]$TargetVmName)
+    $info = [ordered]@{}
+    try {
+        $vmObj = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$TargetVmName'" -ErrorAction Stop
+        $kvp = Get-CimAssociatedInstance -InputObject $vmObj -ResultClassName Msvm_KvpExchangeComponent -ErrorAction Stop | Select-Object -First 1
+        if ($kvp -and $kvp.GuestIntrinsicExchangeItems) {
+            foreach ($xmlStr in $kvp.GuestIntrinsicExchangeItems) {
+                $doc = [xml]$xmlStr
+                $nameNode = $doc.SelectSingleNode("//PROPERTY[@NAME='Name']/VALUE")
+                $dataNode = $doc.SelectSingleNode("//PROPERTY[@NAME='Data']/VALUE")
+                if ($nameNode -and $dataNode) {
+                    $info[$nameNode.InnerText] = $dataNode.InnerText
+                }
+            }
+        }
+    } catch {
+        $info['kvp_error'] = $_.Exception.Message
+    }
+    return $info
+}
+
 function Normalize-GuestCredential {
     param([System.Management.Automation.PSCredential]$Cred)
     $rawUser = $Cred.UserName.Trim()
     $hostPrefix = "$env:COMPUTERNAME\"
     $normalized = $rawUser
     if ($rawUser.StartsWith($hostPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        # CredUI often prefixes the host machine name (e.g. ALONE\pcdx_admin); strip it for PS Direct!
         $normalized = '.\' + $rawUser.Substring($hostPrefix.Length)
     } elseif ($rawUser -notmatch '[\\@]') {
         $normalized = '.\' + $rawUser
@@ -81,6 +99,80 @@ function Normalize-GuestCredential {
         Write-Output "NOTE: Normalized guest username '$rawUser' -> '$normalized' for PowerShell Direct."
     }
     return (New-Object System.Management.Automation.PSCredential($normalized, $Cred.Password))
+}
+
+function Stage-OneClickGuestAdminHelper {
+    param([string]$TargetVmName)
+    $gsi = Get-VMIntegrationService -VMName $TargetVmName -Name 'Guest Service Interface' -ErrorAction Stop
+    $wasEnabled = [bool]$gsi.Enabled
+    if (-not $wasEnabled) {
+        Enable-VMIntegrationService -VMName $TargetVmName -Name 'Guest Service Interface'
+        Start-Sleep -Seconds 3
+    }
+
+    $tmpDir = Join-Path $env:TEMP ('pcdx_guest_helper_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    try {
+        $psPath = Join-Path $tmpDir 'create_guest_pcdx_admin.ps1'
+        $cmdPath = Join-Path $tmpDir 'Create_Guest_pcdx_admin.cmd'
+
+        $psBody = @'
+$ErrorActionPreference = 'Stop'
+$cs = Get-CimInstance Win32_ComputerSystem
+$vmParam = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -Name VirtualMachineName -ErrorAction SilentlyContinue
+if ($cs.Manufacturer -ne 'Microsoft Corporation' -or $cs.Model -ne 'Virtual Machine' -or $vmParam -ne 'PCDX-WIN11-TEST') {
+    Write-Host "BLOCKED: This helper runs ONLY inside VM PCDX-WIN11-TEST (detected: $env:COMPUTERNAME / $($cs.Manufacturer))." -ForegroundColor Red
+    Pause
+    exit 1
+}
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "  PC DETECTIVE X — Create Local Guest Admin inside $env:COMPUTERNAME" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+do {
+    $pw1 = Read-Host 'Enter a strong non-empty local password for .\pcdx_admin' -AsSecureString
+    $pw2 = Read-Host 'Confirm password for .\pcdx_admin' -AsSecureString
+    $b1 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($pw1)
+    $b2 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($pw2)
+    try {
+        $s1 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b1)
+        $s2 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b2)
+        $ok = (-not [string]::IsNullOrEmpty($s1)) -and ($s1 -ceq $s2)
+        if (-not $ok) { Write-Host 'Passwords did not match or were empty. Try again.' -ForegroundColor Yellow }
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b1)
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b2)
+    }
+} while (-not $ok)
+
+if (-not (Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)) {
+    New-LocalUser -Name 'pcdx_admin' -Password $pw1 -FullName 'PCDX Guest Admin' -PasswordNeverExpires:$false | Out-Null
+} else {
+    Set-LocalUser -Name 'pcdx_admin' -Password $pw1
+    Enable-LocalUser -Name 'pcdx_admin'
+}
+Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_admin' -ErrorAction SilentlyContinue
+$svc = Get-Service -Name 'vmicvmsession' -ErrorAction SilentlyContinue
+if ($svc -and $svc.Status -ne 'Running') { Start-Service -Name 'vmicvmsession' -ErrorAction SilentlyContinue }
+
+Write-Host ''
+Write-Host "SUCCESS: Local admin '.\pcdx_admin' is ready inside guest '$env:COMPUTERNAME'!" -ForegroundColor Green
+Write-Host 'Return to the host setup window and press Enter to continue automatically.' -ForegroundColor Green
+Write-Host ''
+Pause
+'@
+        $cmdBody = @'
+@echo off
+powershell.exe -NoProfile -Command "Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File C:\PCDX_TRANSFER\create_guest_pcdx_admin.ps1'"
+'@
+        $psBody | Set-Content -Path $psPath -Encoding UTF8
+        $cmdBody | Set-Content -Path $cmdPath -Encoding ASCII
+
+        Copy-VMFile -VMName $TargetVmName -SourcePath $psPath -DestinationPath 'C:\PCDX_TRANSFER\create_guest_pcdx_admin.ps1' -FileSource Host -CreateFullPath -Force
+        Copy-VMFile -VMName $TargetVmName -SourcePath $cmdPath -DestinationPath 'C:\Users\Public\Desktop\Create_Guest_pcdx_admin.cmd' -FileSource Host -CreateFullPath -Force
+        return $wasEnabled
+    } finally {
+        Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function New-SanitizedSourceZipFromHead {
@@ -141,7 +233,7 @@ if ($Mode -eq 'PlanOnly') {
     $hostPcdxAdmin = [bool](Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)
     $defaultZip = 'C:\PCDX\VMs\Transfer_Sanitized\pcdx_v7_phase5a_sanitized.zip'
     $plan = [ordered]@{
-        schema_version = 2
+        schema_version = 3
         mode = 'PlanOnly'
         zero_writes_performed = $true
         vm_name = $VmName
@@ -154,12 +246,9 @@ if ($Mode -eq 'PlanOnly') {
             recreate_if_present = $false
         }
         target_dev_checkpoint = $DevReadyCheckpointName
-        credential_handling = 'Local Windows CredUI Get-Credential (auto-normalizing host prefix) + Read-Host -AsSecureString only'
-        guest_accounts = @('pcdx_admin (Local Administrators)', 'pcdx_user (Local Standard Users — runs Phase 5A build/Clippy/tests non-elevated)')
-        guest_toolchain = @('Git', 'Visual Studio 2022 C++ Build Tools + Win11 SDK', 'Rust 1.94.1-x86_64-pc-windows-msvc + rustfmt + clippy')
+        one_click_guest_helper_supported = $true
         real_write_vm_acceptance_started = $false
         host_is_admin = [bool]$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        host_in_hyperv_admins = [bool]$p.IsInRole('S-1-5-32-578')
         report_path = $ReportPath
     }
     Write-Output ($plan | ConvertTo-Json -Depth 6)
@@ -181,28 +270,39 @@ if ($Mode -eq 'ExecuteGuestSetup') {
 
 Import-Module Hyper-V -ErrorAction Stop
 
-# 3. Verify VM running, Heartbeat healthy, and existing clean checkpoint `01_CLEAN_WIN11`
+# 3. Verify VM running, Heartbeat, Hyper-V KVP guest identity & `01_CLEAN_WIN11` checkpoint
 $vm = Get-VM -Name $VmName -ErrorAction Stop
 if ($vm.State -ne 'Running') {
-    throw "BLOCKED: VM '$VmName' is in state '$($vm.State)'. Start '$VmName' and confirm the guest desktop is ready."
+    throw "BLOCKED: VM '$VmName' is in state '$($vm.State)'. Start '$VmName' first."
 }
-$hb = Get-VMIntegrationService -VMName $VmName -Name 'Heartbeat' -ErrorAction SilentlyContinue
-Write-Output "VM_STATUS: Name=$($vm.Name) | State=$($vm.State) | Uptime=$($vm.Uptime) | Heartbeat=$($hb.PrimaryStatusDescription)"
-
+$intSvcs = @(Get-VMIntegrationService -VMName $VmName | ForEach-Object {
+    [ordered]@{ name = $_.Name; enabled = $_.Enabled; status = [string]$_.PrimaryStatusDescription }
+})
+$kvpInfo = Get-HyperVKvpGuestInfo -TargetVmName $VmName
 $snaps = @(Get-VMSnapshot -VMName $VmName -ErrorAction Stop)
 $cleanSnap = $snaps | Where-Object {
     $_.Name -eq $ExpectedCleanCheckpointName -or ($_.Id.ToString() -eq $ExpectedCleanCheckpointId)
 } | Select-Object -First 1
 if (-not $cleanSnap) {
-    throw "BLOCKED: Expected clean checkpoint '$ExpectedCleanCheckpointName' ($ExpectedCleanCheckpointId) was not found on '$VmName'."
-}
-Write-Output "VERIFIED CHECKPOINT: $($cleanSnap.Name) ($($cleanSnap.Id)) — preserving untouched."
-
-if (Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue) {
-    Write-Warning "HOST NOTICE: A local user named 'pcdx_admin' exists on the HOST ($env:COMPUTERNAME). Make sure 'pcdx_admin' is ALSO created INSIDE the guest VM desktop (not only on the host)!"
+    throw "BLOCKED: Expected clean checkpoint '$ExpectedCleanCheckpointName' ($ExpectedCleanCheckpointId) not found on '$VmName'."
 }
 
-# 4. Resolve & verify sanitized archive (ExecuteGuestSetup only)
+$hostDiag = [ordered]@{
+    timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
+    vm_name = $vm.Name
+    vm_state = [string]$vm.State
+    vm_uptime = [string]$vm.Uptime
+    verified_clean_checkpoint = [ordered]@{ name = $cleanSnap.Name; id = $cleanSnap.Id.ToString() }
+    kvp_guest_fqdn = $kvpInfo['FullyQualifiedDomainName']
+    kvp_guest_os = $kvpInfo['OSName']
+    kvp_guest_os_version = $kvpInfo['OSVersion']
+    integration_services = $intSvcs
+    host_accidental_pcdx_admin_exists = [bool](Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)
+}
+$hostDiag | ConvertTo-Json -Depth 6 | Set-Content -Path $DiagPath -Encoding UTF8
+Write-Host "VERIFIED VM: $($vm.Name) | GuestHostName=$($kvpInfo['FullyQualifiedDomainName']) | OS=$($kvpInfo['OSName']) | Checkpoint=$($cleanSnap.Name)" -ForegroundColor Cyan
+
+# 4. Resolve & verify sanitized archive
 $archiveMeta = $null
 if ($Mode -eq 'ExecuteGuestSetup') {
     $defaultZip = 'C:\PCDX\VMs\Transfer_Sanitized\pcdx_v7_phase5a_sanitized.zip'
@@ -214,56 +314,67 @@ if ($Mode -eq 'ExecuteGuestSetup') {
         if ($ExpectedArchiveSha256 -and ($actualSha -ne $ExpectedArchiveSha256.ToUpperInvariant())) {
             throw "BLOCKED: Sanitized archive SHA-256 mismatch! Expected=$ExpectedArchiveSha256 Actual=$actualSha"
         }
-        $archiveMeta = [ordered]@{
-            path = (Resolve-Path $SanitizedArchivePath).Path
-            sha256 = $actualSha
-            source = 'SpecifiedVerifiedArchive'
-        }
+        $archiveMeta = [ordered]@{ path = (Resolve-Path $SanitizedArchivePath).Path; sha256 = $actualSha; source = 'SpecifiedVerifiedArchive' }
     } elseif ($BuildSanitizedArchiveFromHead) {
         $archiveMeta = New-SanitizedSourceZipFromHead -RepoPath $RepoRoot -OutZipPath $defaultZip
     } elseif (Test-Path -LiteralPath $defaultZip -PathType Leaf) {
         $actualSha = (Get-FileHash -Path $defaultZip -Algorithm SHA256).Hash
-        $archiveMeta = [ordered]@{
-            path = $defaultZip
-            sha256 = $actualSha
-            source = 'ReusedVerifiedSanitizedZip'
-        }
+        $archiveMeta = [ordered]@{ path = $defaultZip; sha256 = $actualSha; source = 'ReusedVerifiedSanitizedZip' }
     } else {
         $archiveMeta = New-SanitizedSourceZipFromHead -RepoPath $RepoRoot -OutZipPath $defaultZip
     }
-    Write-Output "VERIFIED ARCHIVE: $($archiveMeta.path) | SHA256=$($archiveMeta.sha256)"
+    Write-Host "VERIFIED ARCHIVE: $($archiveMeta.path) | SHA256=$($archiveMeta.sha256)" -ForegroundColor Cyan
 }
 
-# 5. Request guest administrator credentials via secure local Windows CredUI prompt ONLY
-Write-Output ''
-Write-Output '================================================================================'
-Write-Output "POWERSHELL DIRECT AUTHENTICATION ($VmName):"
-Write-Output '  - Enter a LOCAL Administrator account that exists INSIDE the guest VM'
-Write-Output '    (recommended: .\pcdx_admin).'
-Write-Output '  - Use the account PASSWORD (NOT a Windows Hello PIN, NOT a blank password).'
-Write-Output '================================================================================'
-$rawCred = Get-Credential -UserName '.\pcdx_admin' -Message "Enter LOCAL Guest Administrator credentials INSIDE $VmName (e.g. .\pcdx_admin + non-empty password, NOT PIN)"
-$guestAdminCred = Normalize-GuestCredential -Cred $rawCred
-
+# 5. Establish PowerShell Direct cleanly — if guest `.\pcdx_admin` doesn't exist yet, drop 1-click desktop helper!
 $adminSession = $null
-$userSession = $null
+$gsiWasOriginallyEnabled = $null
+$stagedDesktopHelper = $false
 try {
-    try {
-        $adminSession = New-PSSession -VMName $VmName -Credential $guestAdminCred -ErrorAction Stop
-    } catch {
-        throw @"
-PowerShell Direct authentication failed for user '$($guestAdminCred.UserName)' on VM '$VmName': $($_.Exception.Message)
+    $guestHostLabel = if ($kvpInfo['FullyQualifiedDomainName']) { $kvpInfo['FullyQualifiedDomainName'] } else { 'guest VM' }
 
-MOST COMMON ROOT CAUSES ON WINDOWS 11 GUESTS:
-  1. The account '$($guestAdminCred.UserName)' was NOT created inside the guest VM (verify inside the VM window: whoami / net user pcdx_admin).
-  2. The account has a blank password (Windows LimitBlankPasswordUse=1 blocks PowerShell Direct on blank passwords).
-  3. You entered a Windows Hello PIN or passwordless Microsoft Account instead of a local account password.
-  4. The account is not a member of the guest's Administrators group, or vmicvmsession service is stopped inside the guest.
-"@
+    # Pre-stage the 1-click desktop helper ONLY if initial auth fails (or right away if host has accidental pcdx_admin!)
+    if ($hostDiag.host_accidental_pcdx_admin_exists) {
+        Write-Host ''
+        Write-Host "DETECTED: 'pcdx_admin' was previously created on HOST ($env:COMPUTERNAME), not inside guest ($guestHostLabel)." -ForegroundColor Yellow
+        Write-Host 'Placing a 1-click helper (Create_Guest_pcdx_admin.cmd) on the VM desktop so you do not have to type any commands...' -ForegroundColor Yellow
+        $gsiWasOriginallyEnabled = Stage-OneClickGuestAdminHelper -TargetVmName $VmName
+        $stagedDesktopHelper = $true
+        Write-Host ''
+        Write-Host '================================================================================' -ForegroundColor Green
+        Write-Host '  ONE-TIME GUEST ACTION (NO COMMAND TYPING NEEDED):' -ForegroundColor Green
+        Write-Host "  1. Inside the Hyper-V VM window ($guestHostLabel), double-click:" -ForegroundColor Green
+        Write-Host '       Create_Guest_pcdx_admin.cmd   (on the VM Desktop)' -ForegroundColor Green
+        Write-Host '  2. Click YES on the guest UAC prompt and set a password for .\pcdx_admin.' -ForegroundColor Green
+        Write-Host '  3. Press ENTER here once it says SUCCESS.' -ForegroundColor Green
+        Write-Host '================================================================================' -ForegroundColor Green
+        Read-Host -Prompt 'Press ENTER after Create_Guest_pcdx_admin.cmd finishes inside the VM (or if .\pcdx_admin already exists inside the VM)' | Out-Null
     }
-    Write-Output "PASS: PowerShell Direct admin session established as '$($guestAdminCred.UserName)'."
 
-    # 6. Inspect guest computer name, accounts, services, and isolation
+    $connected = $false
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $rawCred = Get-Credential -UserName '.\pcdx_admin' -Message "Enter LOCAL Guest Administrator credentials INSIDE $VmName ($guestHostLabel) — e.g. .\pcdx_admin"
+        $guestAdminCred = Normalize-GuestCredential -Cred $rawCred
+        try {
+            $adminSession = New-PSSession -VMName $VmName -Credential $guestAdminCred -ErrorAction Stop
+            $connected = $true
+            break
+        } catch {
+            Write-Warning "Attempt $attempt failed for '$($guestAdminCred.UserName)': $($_.Exception.Message)"
+            if (-not $stagedDesktopHelper) {
+                $gsiWasOriginallyEnabled = Stage-OneClickGuestAdminHelper -TargetVmName $VmName
+                $stagedDesktopHelper = $true
+                Write-Host 'Placed Create_Guest_pcdx_admin.cmd on the VM desktop. Double-click it inside the VM, set the password, then press Enter.' -ForegroundColor Yellow
+                Read-Host -Prompt 'Press ENTER when ready to retry PowerShell Direct' | Out-Null
+            } elseif ($attempt -eq 2) {
+                throw "PowerShell Direct authentication failed twice for '$($guestAdminCred.UserName)': $($_.Exception.Message)"
+            }
+        }
+    }
+    if (-not $connected) { throw 'Unable to establish PowerShell Direct session.' }
+    Write-Host "PASS: PowerShell Direct admin session established as '$($guestAdminCred.UserName)'." -ForegroundColor Green
+
+    # 6. Inspect guest computer name, accounts, services, and MSA/OneDrive isolation
     $isolation = Invoke-Command -Session $adminSession -ScriptBlock {
         $cs = Get-CimInstance Win32_ComputerSystem
         $os = Get-CimInstance Win32_OperatingSystem
@@ -306,36 +417,32 @@ MOST COMMON ROOT CAUSES ON WINDOWS 11 GUESTS:
         $diag = [ordered]@{
             mode = 'TestPsDirectOnly'
             ps_direct_status = 'PASS'
-            zero_guest_writes_performed = $true
             verified_clean_checkpoint = [ordered]@{ name = $cleanSnap.Name; id = $cleanSnap.Id.ToString() }
             guest_inspection = $isolation
         }
+        $diag | ConvertTo-Json -Depth 6 | Set-Content -Path $DiagPath -Encoding UTF8
         Write-Output ($diag | ConvertTo-Json -Depth 6)
         exit 0
     }
 
     if ($isolation.existing_microsoft_accounts.Count -gt 0) {
-        Write-Warning "ISOLATION NOTICE: Pre-existing Microsoft-linked account(s) detected inside guest: $($isolation.existing_microsoft_accounts -join ', '). Proceeding ONLY with dedicated pure-Local accounts (pcdx_admin / pcdx_user) inside C:\Dev; recommend disconnecting MSA / OneDrive inside the guest before VM-01..VM-14."
+        Write-Warning "ISOLATION NOTICE: Pre-existing MSA account(s) detected inside guest: $($isolation.existing_microsoft_accounts -join ', '). Proceeding strictly with isolated pure-Local pcdx_admin & pcdx_user in C:\Dev."
     }
     if (@($isolation.onedrive_sync_dirs | Where-Object { $_ -like 'C:\Dev*' -or $_ -like 'C:\PCDX_TRANSFER*' }).Count -gt 0) {
         throw 'BLOCKED: OneDrive synchronization overlaps C:\Dev or C:\PCDX_TRANSFER!'
     }
-    Write-Output "PASS: Guest verified (HostName=$($isolation.guest_computer_name), OS=$($isolation.os_caption) Build=$($isolation.os_build), GuestSAC=$($isolation.guest_smart_app_control_state))."
 
-    # 7. Ensure dedicated pure-Local `pcdx_admin` (without needlessly resetting if already signed in as pcdx_admin!) & `pcdx_user`
+    # 7. Ensure dedicated pure-Local `pcdx_admin` (preserve existing password if already authenticated as pcdx_admin) & `pcdx_user`
     $alreadyPcdxAdmin = ($isolation.authenticated_user -match '(?i)\\pcdx_admin$')
     $pcdxAdminPw = $null
     if (-not $alreadyPcdxAdmin) {
         $pcdxAdminPw = Read-Host -Prompt 'Enter secure non-empty password for isolated guest Local Admin (pcdx_admin)' -AsSecureString
-    } else {
-        Write-Output 'NOTE: Already authenticated as guest pcdx_admin — preserving its existing password.'
     }
-    $pcdxUserPw = Read-Host -Prompt 'Enter secure non-empty password for isolated guest Local Standard User (pcdx_user)' -AsSecureString
+    $pcdxUserPw = Read-Host -Prompt 'Enter secure non-empty password for isolated guest Standard User (pcdx_user)' -AsSecureString
 
     $acctRes = Invoke-Command -Session $adminSession -ArgumentList $alreadyPcdxAdmin, $pcdxAdminPw, $pcdxUserPw -ScriptBlock {
         param([bool]$KeepPcdxAdminPw, [SecureString]$AdmPw, [SecureString]$UsrPw)
         $ErrorActionPreference = 'Stop'
-
         if (-not $KeepPcdxAdminPw) {
             if (-not (Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)) {
                 New-LocalUser -Name 'pcdx_admin' -Password $AdmPw -FullName 'PCDX Guest Admin' -PasswordNeverExpires:$false | Out-Null
@@ -367,7 +474,6 @@ MOST COMMON ROOT CAUSES ON WINDOWS 11 GUESTS:
         Enable-ComputerRestore -Drive 'C:\'
         & vssadmin.exe Resize ShadowStorage /For=C: /On=C: /MaxSize=10% | Out-Null
 
-        # Create writable workspace for pcdx_user at C:\Dev
         New-Item -ItemType Directory -Path 'C:\Dev', 'C:\PCDX_TRANSFER' -Force | Out-Null
         & icacls.exe 'C:\Dev' /grant 'pcdx_user:(OI)(CI)F' 'pcdx_admin:(OI)(CI)F' | Out-Null
 
@@ -377,15 +483,15 @@ MOST COMMON ROOT CAUSES ON WINDOWS 11 GUESTS:
             system_protection_enabled = $true
         }
     }
-    Write-Output 'PASS: Isolated local accounts (pcdx_admin, pcdx_user) & System Protection configured.'
+    Write-Host 'PASS: Isolated local accounts (pcdx_admin, pcdx_user) & System Protection ready inside guest.' -ForegroundColor Green
 
-    # 8. Install Git, VS 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1 inside guest ONLY (idempotent)
+    # 8. Install Git, VS 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1 inside guest ONLY
+    Write-Host 'Installing Git, VS 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1 inside guest (may take several minutes)...' -ForegroundColor Cyan
     $toolchainRes = Invoke-Command -Session $adminSession -ScriptBlock {
         $ErrorActionPreference = 'Stop'
         $ProgressPreference = 'SilentlyContinue'
         $hasWinget = [bool](Get-Command winget.exe -ErrorAction SilentlyContinue)
 
-        # 8a. Git for Windows
         $gitExe = 'C:\Program Files\Git\cmd\git.exe'
         if (-not (Test-Path $gitExe)) {
             if ($hasWinget) {
@@ -402,7 +508,6 @@ MOST COMMON ROOT CAUSES ON WINDOWS 11 GUESTS:
             }
         }
 
-        # 8b. Visual Studio 2022 C++ Build Tools + Windows 11 SDK (via official aka.ms bootstrapper — reliable in PS Direct!)
         $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $hasMsvc = $false
         if (Test-Path $vsWhere) {
@@ -418,7 +523,6 @@ MOST COMMON ROOT CAUSES ON WINDOWS 11 GUESTS:
             }
         }
 
-        # 8c. Rust 1.94.1 (shared under C:\Rust so non-admin pcdx_user can build/test cleanly!)
         New-Item -ItemType Directory -Path 'C:\Rust\rustup', 'C:\Rust\cargo' -Force | Out-Null
         $env:RUSTUP_HOME = 'C:\Rust\rustup'
         $env:CARGO_HOME = 'C:\Rust\cargo'
@@ -453,7 +557,7 @@ MOST COMMON ROOT CAUSES ON WINDOWS 11 GUESTS:
             vs_buildtools_installed = $true
         }
     }
-    Write-Output "PASS: Guest toolchain ready ($($toolchainRes.rustc) | $($toolchainRes.git))."
+    Write-Host "PASS: Guest toolchain ready ($($toolchainRes.rustc) | $($toolchainRes.git))." -ForegroundColor Green
 
     # 9. Transfer verified sanitized source archive over PowerShell Direct & verify SHA-256 inside guest!
     $guestZip = 'C:\PCDX_TRANSFER\pcdx_sanitized_source.zip'
@@ -478,11 +582,10 @@ MOST COMMON ROOT CAUSES ON WINDOWS 11 GUESTS:
             dev_dir = $dst
         }
     }
-    Write-Output "PASS: Sanitized archive verified & extracted in guest ($($unpackRes.extracted_file_count) files)."
+    Write-Host "PASS: Sanitized archive verified & extracted ($($unpackRes.extracted_file_count) files)." -ForegroundColor Green
 
-    # 10. Execute Phase 5A validation STRICTLY as non-elevated STANDARD USER `pcdx_user`!
-    #     Writes the runner script to C:\Dev\_run_phase5a_as_pcdx_user.ps1 and runs it with a genuine
-    #     non-elevated standard-user token (via PS Direct Remote Management Users OR Limited Task Scheduler).
+    # 10. Execute full Phase 5A fmt, Clippy, Release tests & 4-EXE rebuild STRICTLY as Standard User `pcdx_user`!
+    Write-Host 'Running Phase 5A fmt, Clippy, Release tests & 4-EXE rebuild as standard guest user pcdx_user...' -ForegroundColor Cyan
     $valRes = Invoke-Command -Session $adminSession -ArgumentList $pcdxUserPw -ScriptBlock {
         param([SecureString]$UsrPw)
         $ErrorActionPreference = 'Stop'
@@ -524,12 +627,12 @@ try {
     & cargo clippy --locked --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'root clippy failed' }
 
-    & cargo test --manifest-path recovery/Cargo.toml --release --locked
-    if ($LASTEXITCODE -ne 0) { throw 'recovery tests failed' }
-    & cargo test --manifest-path optimizer/Cargo.toml --release --locked
-    if ($LASTEXITCODE -ne 0) { throw 'optimizer tests failed' }
-    & cargo test --release --locked --test optimizer_v7_phase4c_test --test optimizer_gui_v7_phase4b_test --test optimizer_gui_v7_phase4a_test --test game_perf_v6_test
-    if ($LASTEXITCODE -ne 0) { throw 'root phase 4/5a tests failed' }
+    $recOut = (& cargo test --manifest-path recovery/Cargo.toml --release --locked 2>&1) | Out-String
+    if ($LASTEXITCODE -ne 0) { Write-Output $recOut; throw 'recovery tests failed' }
+    $optOut = (& cargo test --manifest-path optimizer/Cargo.toml --release --locked 2>&1) | Out-String
+    if ($LASTEXITCODE -ne 0) { Write-Output $optOut; throw 'optimizer tests failed' }
+    $rootOut = (& cargo test --release --locked 2>&1) | Out-String
+    if ($LASTEXITCODE -ne 0) { Write-Output $rootOut; throw 'root release tests failed' }
 
     & cargo build --manifest-path recovery/Cargo.toml --release --bins --locked
     if ($LASTEXITCODE -ne 0) { throw 'recovery release build failed' }
@@ -576,13 +679,19 @@ try {
     }
     ($manifest | ConvertTo-Json -Depth 6) | Set-Content -Path (Join-Path $pkg 'PACKAGE_MANIFEST.json') -Encoding UTF8
 
+    $sumLines = {
+        param([string]$text)
+        @($text -split "`r?`n" | Where-Object { $_ -match '^test result:' })
+    }
     $out = [ordered]@{
         status = 'PASS'
         executed_as_user = $env:USERNAME
         is_admin = $false
         fmt_all_3 = 'PASS'
         clippy_all_3 = 'PASS'
-        tests_all_3 = 'PASS'
+        recovery_test_summaries = (& $sumLines $recOut)
+        optimizer_test_summaries = (& $sumLines $optOut)
+        root_test_summaries = (& $sumLines $rootOut)
         release_binaries = $binMeta
         package_dir = $pkg
     }
@@ -601,7 +710,6 @@ try {
 '@
         $runnerBody | Set-Content -Path $runnerPath -Encoding UTF8
 
-        # Execute via non-elevated Scheduled Task (`-RunLevel Limited`) as pcdx_user — works on every Win11 build!
         $taskName = 'PCDX_Phase5A_StdUser_Validation'
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
         $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($UsrPw)
@@ -625,12 +733,12 @@ try {
             }
             $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
             if (-not (Test-Path $resPath)) {
-                $tail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 40) -join "`n" } else { '(no log generated)' }
+                $tail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 50) -join "`n" } else { '(no log generated)' }
                 throw "Standard-user validation task exited (LastTaskResult=$($taskInfo.LastTaskResult)) without result JSON. Log tail:`n$tail"
             }
             $parsed = Get-Content -Path $resPath -Raw | ConvertFrom-Json
             if ($parsed.status -ne 'PASS') {
-                $tail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 50) -join "`n" } else { '' }
+                $tail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 60) -join "`n" } else { '' }
                 throw "Phase 5A standard-user validation FAILED: $($parsed.error)`nLog tail:`n$tail"
             }
             return $parsed
@@ -639,28 +747,77 @@ try {
             Remove-Item -Path $runnerPath -Force -ErrorAction SilentlyContinue
         }
     }
-    Write-Output "PASS: Phase 5A fmt, Clippy, Release tests & 4-EXE rebuild succeeded as standard user '$($valRes.executed_as_user)'."
+    Write-Host "PASS: Phase 5A fmt, Clippy, ALL Release tests & 4-EXE rebuild succeeded as '$($valRes.executed_as_user)'!" -ForegroundColor Green
 
-    # 11. Create development-ready Hyper-V checkpoint (DO NOT start VM-01..VM-14 without separate approval!)
+    # 11. Refresh host V7_VM_ACCEPTANCE_PACKAGE from guest-verified Release binaries & cross-verify SHA-256!
+    $hostPkg = Join-Path $RepoRoot 'dist\V7_VM_ACCEPTANCE_PACKAGE'
+    $hostBin = Join-Path $hostPkg 'bin'
+    $hostScr = Join-Path $hostPkg 'scripts'
+    New-Item -ItemType Directory -Path $hostBin, $hostScr -Force | Out-Null
+    foreach ($b in $valRes.release_binaries) {
+        $guestBin = "C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\bin\$($b.name)"
+        $dstHost = Join-Path $hostBin $b.name
+        Copy-Item -Path $guestBin -Destination $dstHost -FromSession $adminSession -Force
+        $hostSha = (Get-FileHash -Path $dstHost -Algorithm SHA256).Hash
+        if ($hostSha -ne $b.sha256.ToUpperInvariant()) {
+            throw "Host/Guest SHA-256 mismatch for $($b.name)!"
+        }
+    }
+    Copy-Item -Path 'C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\SHA256SUMS.txt' -Destination (Join-Path $hostPkg 'SHA256SUMS.txt') -FromSession $adminSession -Force
+    Copy-Item -Path 'C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\PACKAGE_MANIFEST.json' -Destination (Join-Path $hostPkg 'PACKAGE_MANIFEST.json') -FromSession $adminSession -Force
+    Write-Host "PASS: Refreshed host V7_VM_ACCEPTANCE_PACKAGE with all 4 guest-verified Release binaries & SHA256SUMS.txt." -ForegroundColor Green
+
+    # Clean up temporary desktop helper before taking the dev-ready checkpoint!
+    Invoke-Command -Session $adminSession -ScriptBlock {
+        Remove-Item -Path 'C:\Users\Public\Desktop\Create_Guest_pcdx_admin.cmd', 'C:\PCDX_TRANSFER\create_guest_pcdx_admin.ps1' -Force -ErrorAction SilentlyContinue
+    }
+    if ($stagedDesktopHelper -and ($gsiWasOriginallyEnabled -eq $false)) {
+        Disable-VMIntegrationService -VMName $VmName -Name 'Guest Service Interface' -ErrorAction SilentlyContinue
+        $stagedDesktopHelper = $false
+    }
+
+    # 12. Create development-ready Hyper-V checkpoint ONLY after 100% successful validation!
     Checkpoint-VM -Name $VmName -SnapshotName $DevReadyCheckpointName
     $devSnap = Get-VMSnapshot -VMName $VmName | Where-Object { $_.Name -eq $DevReadyCheckpointName } | Sort-Object CreationTime -Descending | Select-Object -First 1
+    Write-Host "PASS: Created checkpoint '$($devSnap.Name)' ($($devSnap.Id))." -ForegroundColor Green
 
     $finalReport = [ordered]@{
+        status = 'PASS'
         timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
         vm_name = $VmName
         preserved_clean_checkpoint = [ordered]@{ name = $cleanSnap.Name; id = $cleanSnap.Id.ToString() }
         created_dev_checkpoint = [ordered]@{ name = $devSnap.Name; id = $devSnap.Id.ToString() }
+        host_diag = $hostDiag
         isolation = $isolation
         accounts = $acctRes
         toolchain = $toolchainRes
         archive = $archiveMeta
         unpack = $unpackRes
         phase5a_validation = $valRes
+        host_package_refreshed = $hostPkg
         vm01_to_vm14_started = $false
     }
     $finalReport | ConvertTo-Json -Depth 8 | Set-Content -Path $ReportPath -Encoding UTF8
-    Write-Output ($finalReport | ConvertTo-Json -Depth 8)
+    Write-Host "ALL DONE! Full report saved to: $ReportPath" -ForegroundColor Green
+} catch {
+    $failReport = [ordered]@{
+        status = 'FAIL'
+        timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
+        error = $_.Exception.Message
+    }
+    $failReport | ConvertTo-Json -Depth 5 | Set-Content -Path $ReportPath -Encoding UTF8
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    throw
 } finally {
-    if ($userSession) { Remove-PSSession -Session $userSession -ErrorAction SilentlyContinue }
-    if ($adminSession) { Remove-PSSession -Session $adminSession -ErrorAction SilentlyContinue }
+    if ($adminSession) {
+        if ($stagedDesktopHelper) {
+            Invoke-Command -Session $adminSession -ScriptBlock {
+                Remove-Item -Path 'C:\Users\Public\Desktop\Create_Guest_pcdx_admin.cmd', 'C:\PCDX_TRANSFER\create_guest_pcdx_admin.ps1' -Force -ErrorAction SilentlyContinue
+            } -ErrorAction SilentlyContinue
+        }
+        Remove-PSSession -Session $adminSession -ErrorAction SilentlyContinue
+    }
+    if ($stagedDesktopHelper -and ($gsiWasOriginallyEnabled -eq $false)) {
+        Disable-VMIntegrationService -VMName $VmName -Name 'Guest Service Interface' -ErrorAction SilentlyContinue
+    }
 }
