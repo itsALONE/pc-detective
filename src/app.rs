@@ -2827,6 +2827,8 @@ impl PcDetectiveApp {
         // Top Bar: Sidebar Toggle, Brand, View Mode, Safe Mode, Language, & Advanced Controls
         egui::TopBottomPanel::top("top_header_bar").show(ctx, |ui| {
             ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
             ui.horizontal_wrapped(|ui| {
                 let sidebar_tip = tr_logical(
                     lang,
@@ -2842,7 +2844,7 @@ impl PcDetectiveApp {
                     true,
                     Some(sidebar_tip),
                     None,
-                    Some(30.0),
+                    Some(28.0),
                 )
                 .clicked()
                 {
@@ -2851,7 +2853,7 @@ impl PcDetectiveApp {
 
                 ui.label(
                     RichText::new("PC DETECTIVE X")
-                        .size(16.0)
+                        .size(15.0)
                         .color(Palette::ACCENT_CYAN)
                         .strong(),
                 );
@@ -2859,7 +2861,7 @@ impl PcDetectiveApp {
                 ui.separator();
                 for area in AppArea::ALL {
                     let selected = self.active_area == area;
-                    if rtl::button_styled(
+                    if rtl::button_styled_with_min_width(
                         ui,
                         lang,
                         ButtonVariant::Tab,
@@ -2868,6 +2870,7 @@ impl PcDetectiveApp {
                         true,
                         Some(area.tooltip_logical(lang)),
                         None,
+                        Some(58.0),
                     )
                     .clicked()
                     {
@@ -2909,7 +2912,7 @@ impl PcDetectiveApp {
                             )
                         } else {
                             format!(
-                                "Self Overhead: CPU {:.2}% | RAM {:.1} MB | redb {} KB ({} tx) | {} μs",
+                                "Overhead: {:.2}% | {:.1} MB | {} KB ({} tx) | {} μs",
                                 oh.app_cpu_pct,
                                 oh.app_working_set_mb,
                                 oh.db_size_kb,
@@ -2964,7 +2967,7 @@ impl PcDetectiveApp {
                         (PerformanceMode::DeepDiagnostic, TextKey::ModeDeepShort),
                     ] {
                         let selected = self.settings.mode == mode;
-                        if rtl::button_styled(
+                        if rtl::button_styled_with_min_width(
                             ui,
                             lang,
                             ButtonVariant::Tab,
@@ -2973,6 +2976,7 @@ impl PcDetectiveApp {
                             true,
                             None,
                             None,
+                            Some(48.0),
                         )
                         .clicked()
                         {
@@ -2995,7 +2999,7 @@ impl PcDetectiveApp {
                             "العرض المتقدم مع القياسات الفنية والمعرّفات وإعدادات المسح",
                         ),
                     };
-                    if rtl::button_styled(
+                    if rtl::button_styled_with_min_width(
                         ui,
                         lang,
                         ButtonVariant::Tab,
@@ -3004,6 +3008,7 @@ impl PcDetectiveApp {
                         true,
                         Some(vm_tip),
                         None,
+                        Some(54.0),
                     )
                     .clicked()
                     {
@@ -3030,7 +3035,7 @@ impl PcDetectiveApp {
                     true,
                     None,
                     None,
-                    Some(74.0),
+                    Some(64.0),
                 )
                 .on_hover_text(rtl::rich(lang, switch_tip));
                 if lang_resp.clicked() {
