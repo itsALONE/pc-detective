@@ -21,8 +21,8 @@ function Get-Item([string]$LiteralPath,[string]$ErrorAction) {
 $fake = [pscustomobject]@{}
 $fake | Add-Member ScriptMethod GetValueNames {if ($scenario -ne 'absent-value') {return $target.Split('|')[1]}}
 $fake | Add-Member ScriptMethod GetValueKind {param($name) if ($scenario -eq 'wrong-kind') {'String'} else {'DWord'}}
-$fake | Add-Member ScriptMethod GetValue {param($name) if ($scenario -eq 'custom') {-1} else {1}}
-foreach ($scenario in 'missing-user-key','missing-policy-key','access-denied','absent-value','custom','binary','wrong-kind') {
+$fake | Add-Member ScriptMethod GetValue {param($name) if ($scenario -eq 'custom') {-1} elseif ($scenario -eq 'zero'){0} else {1}}
+foreach ($scenario in 'missing-user-key','missing-policy-key','access-denied','absent-value','custom','binary','zero','wrong-kind') {
     $target = if ($scenario -eq 'missing-policy-key') {$policyTarget} else {$userTarget}
     $scan=@{}
     Probe 'test' { Read-Value $target $true }
@@ -30,7 +30,8 @@ foreach ($scenario in 'missing-user-key','missing-policy-key','access-denied','a
     $valid=switch ($scenario) {
         'missing-user-key' {$o.status -ne 'Known' -and $o.rows.Count -eq 0}
         'access-denied' {$o.status -ne 'Known' -and $o.rows.Count -eq 0}
-        {$_ -in 'missing-policy-key','absent-value'} {$o.status -eq 'Known' -and $o.rows.Count -eq 0}
+        {$_ -in 'missing-policy-key','absent-value'} {$o.status -eq 'Known' -and $o.rows.Count -eq 1 -and $o.rows[0].detail -ceq 'Absent' -and $o.rows[0].key -ceq $target -and $null -eq $o.rows[0].enabled}
+        'zero' {$o.status -eq 'Known' -and $o.rows[0].detail -ceq 'DWord 0' -and $o.rows[0].enabled -eq $false}
         'custom' {$o.status -eq 'Known' -and $o.rows.Count -eq 1 -and $o.rows[0].detail -ceq 'DWord -1' -and $null -eq $o.rows[0].enabled}
         'binary' {$o.status -eq 'Known' -and $o.rows.Count -eq 1 -and $o.rows[0].enabled -eq $true}
         'wrong-kind' {$o.status -eq 'Known' -and $o.rows.Count -eq 1 -and $null -eq $o.rows[0].enabled}

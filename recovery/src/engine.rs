@@ -638,6 +638,13 @@ pub struct EmergencyRecoveryOutcome {
 
 /// Authenticated Phase 3/3B recovery engine backed by Windows CNG HMAC-SHA256 chained logs,
 /// `store_id`-bound atomic `head.seal`, and DPAPI `KeyStore` integration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreAllScope {
+    store_id: String,
+    journal_head: String,
+    pub transactions: Vec<u64>,
+}
+
 pub struct RecoveryEngine {
     _lock: File,
     journal: AuthenticatedLog,
@@ -832,6 +839,39 @@ impl RecoveryEngine {
             .ok_or(Error::Invalid("unknown transaction"))
     }
 
+    /// Interactive bulk actions require a nonempty, exact set reviewed for this revision.
+    pub fn restore_all_scope(&self) -> Option<RestoreAllScope> {
+        let transactions: Vec<_> = self
+            .history
+            .iter()
+            .rev()
+            .filter(|(_, tx)| tx.state != TransactionState::RolledBack)
+            .map(|(id, _)| *id)
+            .collect();
+        if transactions.is_empty() {
+            None
+        } else {
+            Some(RestoreAllScope {
+                store_id: self.journal.store_id.clone(),
+                journal_head: self.journal.previous_mac.clone(),
+                transactions,
+            })
+        }
+    }
+
+    pub fn restore_reviewed_scope(
+        &mut self,
+        scope: &RestoreAllScope,
+        adapter: &mut dyn ResourceAdapter,
+    ) -> Result<Vec<EmergencyRecoveryOutcome>> {
+        if self.restore_all_scope().as_ref() != Some(scope) {
+            return Err(Error::Invalid(
+                "empty or changed restore scope; review active transactions again",
+            ));
+        }
+        self.emergency_recover_all(adapter)
+    }
+
     pub fn transactions(&self) -> Vec<(u64, TransactionState)> {
         self.history.iter().map(|(&id, t)| (id, t.state)).collect()
     }
@@ -1005,6 +1045,15 @@ impl RecoveryEngine {
                             return Err(Error::Conflict(s.change.id.clone()));
                         }
                     }
+                    AdapterRead::Error(detail)
+                    | AdapterRead::AccessDenied(detail)
+                    | AdapterRead::Unsupported(detail) => {
+                        return Err(Error::Adapter {
+                            resource: s.change.id.clone(),
+                            operation: "read / قراءة",
+                            detail,
+                        })
+                    }
                     _ => return Err(Error::Conflict(s.change.id.clone())),
                 }
             }
@@ -1035,10 +1084,18 @@ impl RecoveryEngine {
             if needs_restore {
                 adapter
                     .apply(&s.change.id, &s.original)
-                    .map_err(|_| Error::Invalid("adapter restore failed"))?;
+                    .map_err(|detail| Error::Adapter {
+                        resource: s.change.id.clone(),
+                        operation: "restore / استعادة",
+                        detail,
+                    })?;
                 let ok = adapter
                     .verify(&s.change.id, &s.original)
-                    .map_err(|_| Error::Invalid("adapter restore verification failed"))?;
+                    .map_err(|detail| Error::Adapter {
+                        resource: s.change.id.clone(),
+                        operation: "verify / تحقق",
+                        detail,
+                    })?;
                 if !ok {
                     return Err(Error::Invalid("adapter state mismatch after restore"));
                 }

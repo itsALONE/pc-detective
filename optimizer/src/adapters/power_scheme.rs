@@ -23,7 +23,8 @@ pub fn power_selection(selected: &Selection) -> bool {
 }
 
 fn valid_guid(id: &str) -> bool {
-    id.len() == 36
+    id != "00000000-0000-0000-0000-000000000000"
+        && id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_hexdigit(),
@@ -139,8 +140,11 @@ impl ResourceAdapter for PowerSchemes {
         let Some(Value::Text(guid)) = desired else {
             return Err("Expected an installed scheme GUID".into());
         };
-        if !self.inventory_verified || id.as_str() != RESOURCE || !self.installed.contains(guid) {
-            return Err("Unknown resource or missing scheme".into());
+        if !self.inventory_verified || id.as_str() != RESOURCE {
+            return Err("Power inventory unavailable or resource mismatch".into());
+        }
+        if !self.installed.contains(guid) {
+            return Err(format!("Scheme {guid} is missing; restore can be retried if it returns / خطة الطاقة الأصلية غير متوفرة"));
         }
         self.active.clone_from(guid);
         Ok(())
@@ -160,6 +164,7 @@ mod tests {
             vec![(BALANCED, Some(true)), (PERFORMANCE, Some(true))],
             vec![(BALANCED, Some(true)), (BALANCED, Some(false))],
             vec![("custom label", Some(true))],
+            vec![("00000000-0000-0000-0000-000000000000", Some(true))],
         ] {
             let report = Observation {
                 status: Status::Known,

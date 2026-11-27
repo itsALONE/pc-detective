@@ -400,6 +400,8 @@ pub struct SimulatedRecoverySandbox {
     // Rust drops fields in declaration order; release the engine file lock before cleanup.
     _directory: SimulationDirectory,
     last_integrity_check: Option<Result<(), String>>,
+    pending_all: Option<pcdx_recovery::engine::RestoreAllScope>,
+    recovery_errors: BTreeMap<u64, String>,
     adapter: InMemorySimAdapter,
     next_rp_seq: u32,
     pub history: Vec<SimulatedTxSummary>,
@@ -429,6 +431,8 @@ impl SimulatedRecoverySandbox {
         Ok(Self {
             _directory: SimulationDirectory(dir),
             last_integrity_check: None,
+            pending_all: None,
+            recovery_errors: BTreeMap::new(),
             engine,
             adapter: InMemorySimAdapter::default(),
             next_rp_seq: 100,
@@ -442,6 +446,9 @@ impl SimulatedRecoverySandbox {
         for tx in &mut self.history {
             if let Ok(st) = self.engine.state(tx.tx_id) {
                 tx.state = st;
+                if st == TransactionState::RolledBack {
+                    self.recovery_errors.remove(&tx.tx_id);
+                }
             }
         }
     }
@@ -467,8 +474,15 @@ impl SimulatedRecoverySandbox {
         digest: String,
     ) -> Result<u64, String> {
         self.last_integrity_check = None;
+        let mut capture_owner = None;
         let mut summary_rows = Vec::with_capacity(changes.len());
         for change in &changes {
+            if let Some(model) = self.adapter.capture.get(&change.id) {
+                if capture_owner.is_some_and(|owner| owner != model.owner()) {
+                    return Err("Mixed HKCU owners".into());
+                }
+                capture_owner = Some(model.owner());
+            }
             let AdapterRead::Observed {
                 value,
                 policy_controlled: false,
@@ -495,7 +509,7 @@ impl SimulatedRecoverySandbox {
             .engine
             .apply_transaction(
                 digest.clone(),
-                "S-1-5-21-0-0-0-1000".into(),
+                capture_owner.unwrap_or("S-1-5-21-0-0-0-1000").into(),
                 None,
                 rp,
                 changes,
@@ -521,7 +535,16 @@ impl SimulatedRecoverySandbox {
 
     pub fn undo_last(&mut self) -> Result<u64, String> {
         self.last_integrity_check = None;
+        let latest = self
+            .history
+            .iter()
+            .rev()
+            .find(|t| t.state != TransactionState::RolledBack)
+            .map(|t| t.tx_id);
         let result = self.engine.undo_last_optimization(&mut self.adapter);
+        if let (Some(tx), Err(e)) = (latest, &result) {
+            self.recovery_errors.insert(tx, e.to_string());
+        }
         self.sync_states();
         let tx_id = result.map_err(|e| e.to_string())?;
         self.last_message = Some((
@@ -550,7 +573,11 @@ impl SimulatedRecoverySandbox {
             .engine
             .rollback_transaction(tx_id, &rids, &mut self.adapter);
         self.sync_states();
-        result.map_err(|e| e.to_string())?;
+        result.map_err(|e| {
+            let reason = e.to_string();
+            self.recovery_errors.insert(tx_id, reason.clone());
+            reason
+        })?;
         self.selected_restore_resources.remove(&tx_id);
         self.last_message = Some((
             SeverityTone::Ok,
@@ -560,11 +587,47 @@ impl SimulatedRecoverySandbox {
         Ok(())
     }
 
+    pub fn review_all(&mut self) -> Result<(), String> {
+        self.pending_all = None;
+        if self
+            .selected_restore_resources
+            .values()
+            .any(|s| !s.is_empty())
+        {
+            return Err("Clear selected resources before restoring the whole journal / ألغِ تحديد الموارد قبل استعادة السجل بالكامل".into());
+        }
+        self.pending_all = Some(
+            self.engine
+                .restore_all_scope()
+                .ok_or("No active transactions / لا توجد معاملات نشطة")?,
+        );
+        Ok(())
+    }
+
     pub fn restore_all_emergency(&mut self) -> Result<usize, String> {
         self.last_integrity_check = None;
-        let result = self.engine.emergency_recover_all(&mut self.adapter);
+        let scope = self
+            .pending_all
+            .take()
+            .ok_or("Review the nonempty restore scope first / راجع نطاق الاستعادة أولاً")?;
+        if self
+            .selected_restore_resources
+            .values()
+            .any(|s| !s.is_empty())
+        {
+            return Err("Resource selections changed / تغيّر تحديد الموارد".into());
+        }
+        let result = self
+            .engine
+            .restore_reviewed_scope(&scope, &mut self.adapter);
         self.sync_states();
         let outcomes = result.map_err(|e| e.to_string())?;
+        for o in &outcomes {
+            if let Some(id) = &o.conflict_resource {
+                self.recovery_errors
+                    .insert(o.tx_id, format!("Conflict / تعارض: {}", id.as_str()));
+            }
+        }
         if let Some(conflict) = outcomes.iter().find(|o| o.conflict_resource.is_some()) {
             return Err(format!(
                 "Transaction #{}: recovery conflict / تعارض في الاسترداد: {:?}",
@@ -832,6 +895,7 @@ impl OptimizerUiState {
                 .and_then(|s| s.adapter.capture.get(&resource))
                 .cloned()
                 .unwrap_or(raw);
+            model.check_scope()?;
             if model.current() != Some(u32::from(*desired)) {
                 steps.push((resource, model, *desired));
             }
@@ -3010,13 +3074,19 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                 )
                 .clicked()
                 {
-                    do_restore_all = true;
+                    if let Some(s)=state.sim_sandbox.as_mut(){state.sim_error=s.review_all().err();}
                 }
             });
 
             ui.add_space(6.0);
 
+            if let Some(err)=&state.sim_error{rtl::label_colored(ui,lang,err,Palette::ACCENT_ROSE);}
             if let Some(ref mut sandbox) = state.sim_sandbox {
+                if let Some(scope)=&sandbox.pending_all {
+                    rtl::label(ui,lang,&format!("{} {:?}",tr_logical(lang,"Simulation · restore these transactions, newest first?","محاكاة · هل تريد استعادة هذه المعاملات بدءاً من الأحدث؟"),scope.transactions));
+                    if rtl::button(ui,lang,tr_logical(lang,"Confirm full journal restore","تأكيد استعادة السجل بالكامل")).clicked(){do_restore_all=true;}
+                    if rtl::button(ui,lang,tr_logical(lang,"Cancel restore","إلغاء الاستعادة")).clicked(){sandbox.pending_all=None;}
+                }
                 if let Some((tone, ref en, ref ar)) = sandbox.last_message {
                     rtl::small(ui, lang, tr_logical(lang, en, ar), tone.color());
                     ui.add_space(4.0);
@@ -3073,6 +3143,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                     rtl::small(ui, lang, &tx.created_at_utc, Palette::TEXT_MUTED);
                                 });
 
+                                if let Some(reason)=sandbox.recovery_errors.get(&tx.tx_id){rtl::label_colored(ui,lang,reason,Palette::ACCENT_ROSE);}
                                 let sel_set = sandbox
                                     .selected_restore_resources
                                     .entry(tx.tx_id)
@@ -3142,23 +3213,17 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
 
             if do_undo_last {
                 if let Some(ref mut s) = state.sim_sandbox {
-                    if let Err(e) = s.undo_last() {
-                        state.sim_error = Some(e);
-                    }
+                    state.sim_error=s.undo_last().err();
                 }
             }
             if do_restore_all {
                 if let Some(ref mut s) = state.sim_sandbox {
-                    if let Err(e) = s.restore_all_emergency() {
-                        state.sim_error = Some(e);
-                    }
+                    state.sim_error=s.restore_all_emergency().err();
                 }
             }
             if let Some(tx_id) = do_restore_selected {
                 if let Some(ref mut s) = state.sim_sandbox {
-                    if let Err(e) = s.restore_selected(tx_id) {
-                        state.sim_error = Some(e);
-                    }
+                    state.sim_error=s.restore_selected(tx_id).err();
                 }
             }
         });

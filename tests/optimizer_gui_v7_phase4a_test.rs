@@ -223,7 +223,8 @@ fn power_rollback_respects_fresh_inventory_and_can_retry_after_original_returns(
     ui.apply_scan_result(scan, "original-returned".into());
     let sb = ui.sim_sandbox.as_mut().unwrap();
     assert_eq!(sb.undo_last().unwrap(), tx);
-    assert_eq!(sb.restore_all_emergency().unwrap(), 0);
+    assert!(sb.review_all().is_err());
+    assert!(sb.restore_all_emergency().is_err());
     sb.verify_journal().unwrap();
     drop(ui);
     drop(store);
@@ -310,17 +311,31 @@ fn capture_rehearsal_preserves_absence_custom_dword_and_external_changes() {
     let a = "reg.appcaptureenabled";
     let b = "reg.gamedvr-enabled";
     let target = ui.catalog[b].target.clone();
-    scan.insert(a.into(), known(vec![])); // Parent key was read, value is absent.
+    let sid = "S-1-5-21-101-202-303-1001";
+    scan.insert("capture-user".into(), known(vec![r("HKCU", sid, None)]));
+    scan.insert(
+        a.into(),
+        known(vec![r(&ui.catalog[a].target, "Absent", None)]),
+    );
     scan.insert(b.into(), known(vec![r(&target, "DWord -1", None)]));
     ui.selections.insert(a.into(), true);
     ui.selections.insert(b.into(), false);
     ui.apply_scan_result(scan.clone(), "policy".into());
     assert!(ui.run_isolated_simulation().is_err());
     assert!(ui.sim_sandbox.is_none());
-    scan.insert("reg.allowgamedvr".into(), known(vec![]));
+    scan.insert(
+        "reg.allowgamedvr".into(),
+        known(vec![r(
+            pcdx_optimizer::adapters::capture_preferences::POLICY,
+            "Absent",
+            None,
+        )]),
+    );
     for bad in [
         Observation::empty(Status::Unavailable),
         Observation::empty(Status::AccessDenied),
+        known(vec![]),
+        known(vec![r("HKLM", "Absent", None)]),
         known(vec![r(&target, "String 1", None)]),
         known(vec![r(&target, "DWord 1", Some(false))]),
     ] {
@@ -349,6 +364,25 @@ fn capture_rehearsal_preserves_absence_custom_dword_and_external_changes() {
         .or_default()
         .insert(a.into());
     sb.restore_selected(tx).unwrap();
+    let mut other = scan.clone();
+    other.insert(
+        "capture-user".into(),
+        known(vec![r("HKCU", "S-1-5-21-101-202-303-1002", None)]),
+    );
+    ui.apply_scan_result(other, "different user".into());
+    assert!(ui.run_isolated_simulation().is_err());
+    assert!(ui.sim_sandbox.as_mut().unwrap().undo_last().is_err());
+    let mut managed = scan.clone();
+    managed.insert(
+        "reg.allowgamedvr".into(),
+        known(vec![r(
+            pcdx_optimizer::adapters::capture_preferences::POLICY,
+            "DWord 0",
+            Some(false),
+        )]),
+    );
+    ui.apply_scan_result(managed, "new policy".into());
+    assert!(ui.sim_sandbox.as_mut().unwrap().undo_last().is_err());
     scan.insert(b.into(), known(vec![r(&target, "DWord 17", None)]));
     ui.apply_scan_result(scan.clone(), "external".into());
     assert!(ui.sim_sandbox.as_mut().unwrap().undo_last().is_err());
@@ -359,7 +393,8 @@ fn capture_rehearsal_preserves_absence_custom_dword_and_external_changes() {
     let sb = ui.sim_sandbox.as_mut().unwrap();
     assert_eq!(sb.history[1].changes, expected);
     assert_eq!(sb.undo_last().unwrap(), next);
-    assert_eq!(sb.restore_all_emergency().unwrap(), 0);
+    assert!(sb.review_all().is_err());
+    assert!(sb.restore_all_emergency().is_err());
     drop(ui);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
@@ -564,6 +599,14 @@ fn phase4a_search_filters_selection_persistence_protected_blocking_and_simulatio
     let tx3 = opt.run_isolated_simulation().unwrap();
     assert_eq!(tx3, 3);
     let sb = opt.sim_sandbox.as_mut().unwrap();
+    assert!(sb.restore_all_emergency().is_err());
+    sb.selected_restore_resources
+        .entry(tx3)
+        .or_default()
+        .insert("visual.animation".into());
+    assert!(sb.review_all().is_err());
+    sb.selected_restore_resources.clear();
+    sb.review_all().unwrap();
     assert_eq!(sb.restore_all_emergency().unwrap(), 1);
     assert_eq!(sb.history[2].state, TransactionState::RolledBack);
 

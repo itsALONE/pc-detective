@@ -37,7 +37,7 @@ function Read-Value($target, $binary) {
     } catch [System.Management.Automation.ItemNotFoundException] {
         # An absent policy key proves no value at this path. A missing user key is not
         # a writable value snapshot: do not imply that recovery may recreate its parent.
-        if ($target -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR') { return }
+        if ($target -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR') { Row $target 'Absent' $null; return }
         throw
     }
     if ($key.GetValueNames() -contains $name) {
@@ -45,8 +45,11 @@ function Read-Value($target, $binary) {
         $enabled = $null
         if ($binary -and $key.GetValueKind($name) -eq 'DWord' -and $v -in 0,1) { $enabled = [bool]$v }
         Row $target "$($key.GetValueKind($name)) $v" $enabled
+    } elseif ($target -in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR') {
+        Row $target 'Absent' $null
     }
 }
+Probe 'capture-user' { Row 'HKCU' ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) }
 Probe 'gaming' { Row 'gate' 'Known name and active driver check' (@(Find-ActiveGamesOrAntiCheat).Count -gt 0) }
 Probe 'os' {
     $os = Get-CimInstance Win32_OperatingSystem

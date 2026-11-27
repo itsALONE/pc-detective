@@ -25,13 +25,28 @@ pub enum Error {
     Unsupported(u8),
     Invalid(&'static str),
     Conflict(ResourceId),
+    Adapter {
+        resource: ResourceId,
+        operation: &'static str,
+        detail: String,
+    },
     Busy,
     Limit,
     Reopen,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::Adapter {
+                resource,
+                operation,
+                detail,
+            } => write!(f, "{operation} [{}]: {detail}", resource.as_str()),
+            Self::Conflict(id) => {
+                write!(f, "Recovery conflict / تعارض في الاسترداد [{}]", id.as_str())
+            }
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for Error {}

@@ -24,22 +24,20 @@ pub(super) fn dispatch(args: Vec<String>) -> Result<(), String> {
     result.map(|_| ())
 }
 
-fn confirm_canary(report: &str) -> bool {
+fn confirm_recovery(message: &str) -> bool {
     #[cfg(windows)]
     {
         #[link(name = "user32")]
         extern "system" {
             fn MessageBoxW(hwnd: isize, text: *const u16, title: *const u16, kind: u32) -> i32;
         }
-        let msg:Vec<_>=format!("{report}\nCreate one restore point and run the live animation test?\nهل توافق على إنشاء نقطة استعادة وتنفيذ اختبار الحركة الآن؟\0").encode_utf16().collect();
-        let title: Vec<_> = "visual.animation — PC DETECTIVE X\0"
-            .encode_utf16()
-            .collect();
+        let msg: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
+        let title: Vec<_> = "Recovery — PC DETECTIVE X\0".encode_utf16().collect();
         unsafe { MessageBoxW(0, msg.as_ptr(), title.as_ptr(), 0x124) == 6 }
     }
     #[cfg(not(windows))]
     {
-        let _ = report;
+        let _ = message;
         false
     }
 }
@@ -132,7 +130,7 @@ fn execute(args: &[String]) -> Result<String, String> {
             return Err(serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?);
         }
         let detail = serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?;
-        if !confirm_canary(&detail) {
+        if !confirm_recovery(&format!("{detail}\nCreate a restore point and run the live animation test? / هل توافق على إنشاء نقطة استعادة وتنفيذ اختبار الحركة؟")) {
             return Err("Cancelled / أُلغي الاختبار".into());
         }
         require_clear()?;
@@ -226,8 +224,13 @@ fn execute(args: &[String]) -> Result<String, String> {
             ))
         }
         "all" => {
+            let scope = engine.restore_all_scope().ok_or(
+                "No active transactions in this journal / لا توجد معاملات نشطة في هذا السجل",
+            )?;
+            if !confirm_recovery(&format!("{}\nRestore all listed transactions? / هل تريد استعادة جميع المعاملات التالية؟\n{:?}",dir.display(),scope.transactions)){return Err("Cancelled / أُلغيت الاستعادة".into());}
+            require_clear()?;
             let rows = engine
-                .emergency_recover_all(&mut adapter)
+                .restore_reviewed_scope(&scope, &mut adapter)
                 .map_err(|e| e.to_string())?;
             let report = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
             if rows.iter().any(|r| r.conflict_resource.is_some()) {
