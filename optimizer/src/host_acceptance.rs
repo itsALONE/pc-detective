@@ -464,3 +464,156 @@ impl<B: VisualAnimationBackend> VisualAnimationBackend for BackendBorrow<'_, B> 
         self.0.write_animation(enabled)
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ProtectedJournalStatus {
+    MissingStore,
+    MissingJournalOrKey,
+    IncompleteStore,
+    Verified,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProtectedJournalTxEntry {
+    pub tx_id: u64,
+    pub state: String,
+    pub target_user_sid: String,
+    pub acting_admin_sid: Option<String>,
+    pub restore_point_sequence: u32,
+    pub restore_point_marker: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProtectedJournalInspectionReport {
+    pub status: ProtectedJournalStatus,
+    pub store_dir: String,
+    pub store_exists: bool,
+    pub acl_restrictive_admin_only: bool,
+    pub key_file_exists: bool,
+    pub journal_file_exists: bool,
+    pub seal_file_exists: bool,
+    pub integrity_verified: bool,
+    pub transaction_count: usize,
+    pub transactions: Vec<ProtectedJournalTxEntry>,
+    pub message_en: String,
+    pub message_ar: String,
+}
+
+/// Strictly read-only inspection of a protected recovery store: checks existence, ACL permissions,
+/// missing/incomplete artifacts, and full HMAC journal/seal integrity without ever creating files
+/// or regenerating keys.
+pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
+    store_dir: &Path,
+    dpapi: &D,
+    acl: &A,
+) -> Result<ProtectedJournalInspectionReport, String> {
+    let dir_str = store_dir.display().to_string();
+    if !store_dir.exists() {
+        return Ok(ProtectedJournalInspectionReport {
+            status: ProtectedJournalStatus::MissingStore,
+            store_dir: dir_str,
+            store_exists: false,
+            acl_restrictive_admin_only: false,
+            key_file_exists: false,
+            journal_file_exists: false,
+            seal_file_exists: false,
+            integrity_verified: false,
+            transaction_count: 0,
+            transactions: Vec::new(),
+            message_en: "No protected recovery journal exists yet at this location.".into(),
+            message_ar: "لا يوجد سجل استرداد محمي بعد في هذا المسار.".into(),
+        });
+    }
+
+    let acl_report = acl.inspect_storage_acl(store_dir).map_err(|e| {
+        format!(
+            "Failed inspecting protected store permissions ({e:?}) / تعذر فحص صلاحيات مجلد الاسترداد المحمي"
+        )
+    })?;
+    if !acl_report.is_restrictive_admin_only() {
+        return Err(
+            "Protected recovery directory permissions are not admin-only restrictive / صلاحيات مجلد الاسترداد المحمي ليست مقيدة بالمسؤولين فقط"
+                .into(),
+        );
+    }
+
+    let key_file_exists = store_dir.join("recovery-key.v1.dpapi").exists();
+    let journal_file_exists = store_dir.join("recovery-journal.v2").exists();
+    let seal_file_exists = store_dir.join("recovery-head.v2.seal").exists();
+
+    if !key_file_exists && !journal_file_exists && !seal_file_exists {
+        return Ok(ProtectedJournalInspectionReport {
+            status: ProtectedJournalStatus::MissingJournalOrKey,
+            store_dir: dir_str,
+            store_exists: true,
+            acl_restrictive_admin_only: true,
+            key_file_exists: false,
+            journal_file_exists: false,
+            seal_file_exists: false,
+            integrity_verified: false,
+            transaction_count: 0,
+            transactions: Vec::new(),
+            message_en: "Protected store directory exists with valid admin-only ACLs, but no recovery journal has been initialized yet.".into(),
+            message_ar: "مجلد الاسترداد المحمي موجود بصلاحيات مسؤول صحيحة، ولم يُنشأ سجل استرداد بعد.".into(),
+        });
+    }
+
+    if !(key_file_exists && journal_file_exists && seal_file_exists) {
+        return Ok(ProtectedJournalInspectionReport {
+            status: ProtectedJournalStatus::IncompleteStore,
+            store_dir: dir_str,
+            store_exists: true,
+            acl_restrictive_admin_only: true,
+            key_file_exists,
+            journal_file_exists,
+            seal_file_exists,
+            integrity_verified: false,
+            transaction_count: 0,
+            transactions: Vec::new(),
+            message_en: "Protected recovery store is incomplete (one or more required key/journal/seal files are missing); existing files were preserved untouched.".into(),
+            message_ar: "مخزن الاسترداد المحمي غير مكتمل (أحد ملفات المفتاح أو السجل أو الختم مفقود)؛ تم الحفاظ على الملفات الموجودة دون تعديل.".into(),
+        });
+    }
+
+    let engine = RecoveryEngine::open_with_keystore(store_dir, dpapi, acl).map_err(|e| {
+        format!("Protected journal open failed ({e:?}) / تعذر فتح سجل الاسترداد المحمي")
+    })?;
+    engine.verify_journal().map_err(|e| {
+        format!(
+            "Protected journal integrity check failed ({e:?}) / فشل التحقق من سلامة سجل الاسترداد المحمي"
+        )
+    })?;
+
+    let mut transactions = Vec::new();
+    for (tx_id, state) in engine.transactions() {
+        let meta = engine.metadata(tx_id).map_err(|e| e.to_string())?;
+        transactions.push(ProtectedJournalTxEntry {
+            tx_id,
+            state: format!("{state:?}"),
+            target_user_sid: meta.target_user_sid.clone(),
+            acting_admin_sid: meta.acting_admin_sid.clone(),
+            restore_point_sequence: meta.restore_point.sequence_number,
+            restore_point_marker: meta.restore_point.unique_marker.clone(),
+        });
+    }
+    let transaction_count = transactions.len();
+
+    Ok(ProtectedJournalInspectionReport {
+        status: ProtectedJournalStatus::Verified,
+        store_dir: dir_str,
+        store_exists: true,
+        acl_restrictive_admin_only: true,
+        key_file_exists: true,
+        journal_file_exists: true,
+        seal_file_exists: true,
+        integrity_verified: true,
+        transaction_count,
+        transactions,
+        message_en: format!(
+            "Protected recovery journal and head seal verified ({transaction_count} transaction(s))."
+        ),
+        message_ar: format!(
+            "تم التحقق من سلامة سجل الاسترداد المحمي وختم الرأس ({transaction_count} معاملة)."
+        ),
+    })
+}

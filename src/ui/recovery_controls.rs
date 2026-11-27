@@ -232,10 +232,11 @@ impl Controls {
             });
         }
         if let Some(report) = &self.report {
+            let formatted = localized_multiline_bilingual_text(report, lang);
             ui.collapsing(
                 tr_logical(lang, "Operation report", "تقرير العملية"),
                 |ui| {
-                    ui.label(report);
+                    rtl::label(ui, lang, &formatted);
                 },
             );
         }

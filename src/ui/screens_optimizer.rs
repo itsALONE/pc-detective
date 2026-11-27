@@ -318,6 +318,74 @@ pub fn localized_bilingual_text(raw: &str, lang: Language) -> &str {
     raw
 }
 
+/// Applies `localized_bilingual_text` line-by-line for multi-line worker/recovery reports.
+pub fn localized_multiline_bilingual_text(raw: &str, lang: Language) -> String {
+    raw.lines()
+        .map(|line| localized_bilingual_text(line, lang))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Determines whether a Tweaks card can currently be toggled by the user in the GUI,
+/// keeping Tweaks controls 100% consistent with simulation rehearsal eligibility.
+pub fn tweak_card_can_toggle(def: &Definition, observed: &Observation, scan: &Scan) -> bool {
+    if matches!(def.class, Class::Protected | Class::Informational) {
+        return false;
+    }
+    if capture_preferences::candidate(&def.id) {
+        return CaptureValue::from_scan(def, scan).is_ok();
+    }
+    if matches!(def.id.as_str(), "power.balanced" | "power.performance") {
+        let target_guid = if def.id == "power.balanced" {
+            power_scheme::BALANCED
+        } else {
+            power_scheme::PERFORMANCE
+        };
+        return PowerSchemes::from_scan(scan).is_ok_and(|p| p.contains_scheme(target_guid));
+    }
+    observed.status == Status::Known && observed.toggle().is_some()
+}
+
+/// Renders an accurate bilingual observed-state summary for Tweaks cards, including
+/// multi-row power schemes and Absent vs DWORD 0 capture preferences.
+pub fn tweak_card_observed_label(
+    def: &Definition,
+    observed: &Observation,
+    scan: &Scan,
+    lang: Language,
+) -> String {
+    if matches!(def.id.as_str(), "power.balanced" | "power.performance") {
+        if let Ok(schemes) = PowerSchemes::from_scan(scan) {
+            let target_guid = if def.id == "power.balanced" {
+                power_scheme::BALANCED
+            } else {
+                power_scheme::PERFORMANCE
+            };
+            if schemes.active().eq_ignore_ascii_case(target_guid) {
+                return tr_logical(lang, "Actual: Active Plan", "الفعلي: الخطة النشطة").to_owned();
+            }
+            if schemes.contains_scheme(target_guid) {
+                return tr_logical(
+                    lang,
+                    "Actual: Installed (Inactive)",
+                    "الفعلي: مثبتة (غير نشطة)",
+                )
+                .to_owned();
+            }
+            return tr_logical(lang, "Actual: Not Installed", "الفعلي: غير مثبتة").to_owned();
+        }
+    }
+    if capture_preferences::candidate(&def.id) {
+        if let Ok(cap) = CaptureValue::from_scan(def, scan) {
+            return match cap.current() {
+                None => tr_logical(lang, "Actual: Absent", "الفعلي: غير موجود").to_owned(),
+                Some(v) => format!("{}: DWORD {v}", tr_logical(lang, "Actual", "الفعلي")),
+            };
+        }
+    }
+    observed_summary_label(observed, lang)
+}
+
 /// Human-readable bilingual formatting for Recovery journal values (clearly distinguishes Absent vs DWORD 0).
 pub fn format_recovery_value(val: &Option<Value>, lang: Language) -> String {
     match val {
@@ -441,6 +509,8 @@ impl HostRecoveryReadOnlyStatus {
 #[derive(Default)]
 struct InMemorySimAdapter {
     values: BTreeMap<ResourceId, Option<Value>>,
+    baseline_values: BTreeMap<ResourceId, Option<Value>>,
+    policy_controlled_values: BTreeSet<ResourceId>,
     power: Option<PowerSchemes>,
     capture: BTreeMap<ResourceId, CaptureValue>,
 }
@@ -461,9 +531,12 @@ impl ResourceAdapter for InMemorySimAdapter {
                 .map(CaptureValue::read)
                 .unwrap_or_else(|| AdapterRead::Unsupported(id.as_str().into()));
         }
-        AdapterRead::Observed {
-            value: self.values.get(id).cloned().flatten(),
-            policy_controlled: false,
+        match self.values.get(id) {
+            Some(value) => AdapterRead::Observed {
+                value: value.clone(),
+                policy_controlled: self.policy_controlled_values.contains(id),
+            },
+            None => AdapterRead::Unsupported(id.as_str().into()),
         }
     }
 
@@ -481,6 +554,17 @@ impl ResourceAdapter for InMemorySimAdapter {
                 .get_mut(id)
                 .ok_or("Missing simulated capture preference")?
                 .apply(desired);
+        }
+        if self.policy_controlled_values.contains(id) {
+            return Err(
+                "Resource is controlled by Windows policy / المورد خاضع لسياسة ويندوز".into(),
+            );
+        }
+        if !self.values.contains_key(id) {
+            return Err(format!(
+                "Simulated resource '{}' is unavailable / المورد المحاكى غير متاح",
+                id.as_str()
+            ));
         }
         self.values.insert(id.clone(), desired.clone());
         Ok(())
@@ -562,10 +646,27 @@ impl SimulatedRecoverySandbox {
     ) -> Result<u64, String> {
         let changes = preview_plan.to_recovery_changes(catalog)?;
         for item in &preview_plan.items {
+            let observed_val = item.observed.toggle().map(Value::Bool);
+            self.adapter
+                .baseline_values
+                .entry(item.resource.clone())
+                .or_insert_with(|| observed_val.clone());
             self.adapter
                 .values
                 .entry(item.resource.clone())
-                .or_insert_with(|| item.observed.toggle().map(Value::Bool));
+                .or_insert(observed_val);
+        }
+        let has_effective_change = changes.iter().any(|change| {
+            self.adapter
+                .values
+                .get(&change.id)
+                .is_none_or(|cur| cur != &change.desired)
+        });
+        if !has_effective_change {
+            return Err(
+                "No state change in simulation (already at desired simulated state) / لا يوجد تغيير في حالة المحاكاة (القيمة المحاكاة مطابقة للمطلوب بالفعل)"
+                    .into(),
+            );
         }
         self.record_simulation(changes, preview_plan.plan_digest.clone())
     }
@@ -966,6 +1067,47 @@ impl OptimizerUiState {
                     .and_then(|def| CaptureValue::from_scan(def, &scan));
                 value.refresh(fresh);
             }
+            let tracked_ids: Vec<ResourceId> =
+                sandbox.adapter.baseline_values.keys().cloned().collect();
+            for id in tracked_ids {
+                let Some(def) = self.catalog.get(id.as_str()) else {
+                    sandbox.adapter.values.remove(&id);
+                    continue;
+                };
+                let obs = pcdx_optimizer::scan::observe(def, &scan);
+                match obs.status {
+                    Status::Known => {
+                        sandbox.adapter.policy_controlled_values.remove(&id);
+                        if let Some(fresh_bool) = obs.toggle() {
+                            let fresh_val = Some(Value::Bool(fresh_bool));
+                            let prev_baseline = sandbox.adapter.baseline_values.get(&id).cloned();
+                            if prev_baseline.as_ref() != Some(&fresh_val) {
+                                // External change observed on Windows: reflect it so rollback detects conflict.
+                                sandbox
+                                    .adapter
+                                    .baseline_values
+                                    .insert(id.clone(), fresh_val.clone());
+                                sandbox.adapter.values.insert(id, fresh_val);
+                            } else if !sandbox.adapter.values.contains_key(&id) {
+                                // Resource returned after being unavailable.
+                                sandbox.adapter.values.insert(id, fresh_val);
+                            }
+                        } else {
+                            sandbox.adapter.values.remove(&id);
+                        }
+                    }
+                    Status::PolicyControlled => {
+                        sandbox.adapter.policy_controlled_values.insert(id);
+                    }
+                    Status::Unavailable
+                    | Status::AccessDenied
+                    | Status::Unsupported
+                    | Status::Unknown => {
+                        sandbox.adapter.policy_controlled_values.remove(&id);
+                        sandbox.adapter.values.remove(&id);
+                    }
+                }
+            }
         }
         self.hardware = Some(detect(&scan));
         self.detective = Some(investigate(&self.catalog, &scan));
@@ -1096,6 +1238,11 @@ impl OptimizerUiState {
                 .ok_or("Missing simulation store")?;
             let mut changes = Vec::with_capacity(toggles.len());
             for task in toggles {
+                sandbox
+                    .adapter
+                    .baseline_values
+                    .entry(task.id.clone())
+                    .or_insert(Some(Value::Bool(task.observed)));
                 sandbox
                     .adapter
                     .values
@@ -1742,7 +1889,7 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                     };
                     rtl::pill(ui, lang, SeverityTone::Neutral, scope_lbl);
 
-                    let obs_label = observed_summary_label(&card.observed, lang);
+                    let obs_label = tweak_card_observed_label(def, &card.observed, scan_ref, lang);
                     rtl::pill(ui, lang, status_tone(card.observed.status), &obs_label);
                 });
 
@@ -1800,11 +1947,31 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                             );
                         }
                         Class::Eligible | Class::Conditional => {
-                            let can_toggle = if capture_preferences::candidate(&def.id){
-                                CaptureValue::from_scan(def,scan_ref).is_ok()
-                            }else{card.observed.status == Status::Known && card.observed.toggle().is_some()};
+                            let can_toggle = tweak_card_can_toggle(def, &card.observed, scan_ref);
                             if !can_toggle {
-                                let why = unavailable_reason_text(&card.observed, lang);
+                                let why = if capture_preferences::candidate(&def.id) {
+                                    CaptureValue::from_scan(def, scan_ref)
+                                        .err()
+                                        .map(|e| localized_bilingual_text(&e, lang).to_owned())
+                                        .unwrap_or_else(|| {
+                                            unavailable_reason_text(&card.observed, lang)
+                                        })
+                                } else if matches!(
+                                    def.id.as_str(),
+                                    "power.balanced" | "power.performance"
+                                ) {
+                                    match PowerSchemes::from_scan(scan_ref) {
+                                        Ok(_) => tr_logical(
+                                            lang,
+                                            "Disabled — Power scheme is not installed on this PC",
+                                            "معطّل — خطة الطاقة غير مثبتة على هذا الجهاز",
+                                        )
+                                        .to_owned(),
+                                        Err(e) => localized_bilingual_text(&e, lang).to_owned(),
+                                    }
+                                } else {
+                                    unavailable_reason_text(&card.observed, lang)
+                                };
                                 rtl::pill(ui, lang, SeverityTone::Warn, &why);
                             } else {
                                 let desired_lbl = match (card.desired, lang) {
@@ -2581,7 +2748,7 @@ fn rehearsal_status(ui: &mut Ui, state: &OptimizerUiState, plan: &Preview, lang:
                 true
             }
             Err(reason) => {
-                rtl::label(ui, lang, &reason);
+                rtl::label(ui, lang, localized_bilingual_text(&reason, lang));
                 false
             }
         }
@@ -2607,7 +2774,7 @@ fn rehearsal_status(ui: &mut Ui, state: &OptimizerUiState, plan: &Preview, lang:
                 true
             }
             Err(reason) => {
-                rtl::label(ui, lang, &reason);
+                rtl::label(ui, lang, localized_bilingual_text(&reason, lang));
                 false
             }
         }
@@ -2637,7 +2804,7 @@ fn rehearsal_status(ui: &mut Ui, state: &OptimizerUiState, plan: &Preview, lang:
                 true
             }
             Err(reason) => {
-                rtl::label(ui, lang, &reason);
+                rtl::label(ui, lang, localized_bilingual_text(&reason, lang));
                 false
             }
         }
@@ -2763,9 +2930,9 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                                     lang,
                                     SeverityTone::Info,
                                     &format!(
-                                        "{} -> {:?}",
+                                        "{} → {}",
                                         observed_summary_label(&item.observed, lang),
-                                        item.desired
+                                        format_recovery_value(&Some(item.desired.clone()), lang)
                                     ),
                                 );
                                 let (support_lbl, support_tone) = execution_support_badge(
@@ -2985,7 +3152,12 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
 
             if let Some(ref err) = state.sim_error {
                 ui.add_space(4.0);
-                rtl::small(ui, lang, err, Palette::ACCENT_ROSE);
+                rtl::small(
+                    ui,
+                    lang,
+                    localized_bilingual_text(err, lang),
+                    Palette::ACCENT_ROSE,
+                );
             }
             if let Some(ref sandbox) = state.sim_sandbox {
                 if let Some((tone, ref en, ref ar)) = sandbox.last_message {

@@ -174,6 +174,22 @@ fn execute(args: &[String]) -> Result<String, String> {
         return Err("Unsupported recovery command".into());
     }
     let acl = WindowsStorageAclChecker;
+    let dpapi = WindowsDpapiProvider::for_explicitly_approved_host_canary(
+        HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
+        APPROVAL,
+        TOKEN,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    if op == "history" {
+        let report =
+            pcdx_optimizer::host_acceptance::inspect_protected_journal(&dir, &dpapi, &acl)?;
+        return serde_json::to_string_pretty(&report).map_err(|e| e.to_string());
+    }
+    if !dir.exists() {
+        return Err(
+            "No protected recovery journal exists yet / لا يوجد سجل استرداد محمي بعد".into(),
+        );
+    }
     if !acl
         .inspect_storage_acl(&dir)
         .map_err(|e| format!("{e:?}"))?
@@ -181,18 +197,9 @@ fn execute(args: &[String]) -> Result<String, String> {
     {
         return Err("Protected recovery journal unavailable / تعذر فتح سجل الاسترداد المحمي".into());
     }
-    let dpapi = WindowsDpapiProvider::for_explicitly_approved_host_canary(
-        HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
-        APPROVAL,
-        TOKEN,
-    )
-    .map_err(|e| format!("{e:?}"))?;
     let mut engine =
         RecoveryEngine::open_with_keystore(&dir, &dpapi, &acl).map_err(|e| format!("{e:?}"))?;
     let history = engine.transactions();
-    if op == "history" {
-        return Ok(format!("{history:#?}"));
-    }
     for (id, state) in &history {
         if *state != TransactionState::RolledBack
             && engine
