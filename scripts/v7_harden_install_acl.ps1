@@ -363,18 +363,22 @@ function Invoke-UninstallSafetyCheck {
     $hasJournal = Test-Path -LiteralPath (Join-Path $recDir 'recovery-journal.v2') -PathType Leaf
     $hasKey = Test-Path -LiteralPath (Join-Path $recDir 'recovery-key.v1.dpapi') -PathType Leaf
     $hasSeal = Test-Path -LiteralPath (Join-Path $recDir 'recovery-head.v2.seal') -PathType Leaf
+    $hasStoreMeta = Test-Path -LiteralPath (Join-Path $recDir 'recovery-store.v2.meta') -PathType Leaf
     $hasCanaryJournal = Test-Path -LiteralPath (Join-Path $canaryDir 'recovery-journal.v2') -PathType Leaf
     $hasCanaryKey = Test-Path -LiteralPath (Join-Path $canaryDir 'recovery-key.v1.dpapi') -PathType Leaf
+    $hasCanarySeal = Test-Path -LiteralPath (Join-Path $canaryDir 'recovery-head.v2.seal') -PathType Leaf
 
-    $warningRequired = $hasJournal -or $hasKey -or $hasSeal -or $hasCanaryJournal -or $hasCanaryKey
+    $warningRequired = $hasJournal -or $hasKey -or $hasSeal -or $hasStoreMeta -or $hasCanaryJournal -or $hasCanaryKey -or $hasCanarySeal
     return [ordered]@{
         mode                    = 'CheckUninstallSafety'
         recovery_root           = $NormRecoveryRoot
         has_recovery_journal    = $hasJournal
         has_recovery_key        = $hasKey
         has_head_seal           = $hasSeal
+        has_store_meta          = $hasStoreMeta
         has_canary_journal      = $hasCanaryJournal
         has_canary_key          = $hasCanaryKey
+        has_canary_seal         = $hasCanarySeal
         warning_required        = $warningRequired
         preserve_recovery_store = $true
         zero_writes_performed   = $true

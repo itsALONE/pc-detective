@@ -559,6 +559,53 @@ try {
             throw "CleanupUpgradeBackup failed to clean both backup and .staging dirs: $($cleanRes.Output)"
         }
     }
+
+    Invoke-Scenario 'S31' 'Invoke-UninstallSafetyCheck matches PCDetectiveX_V7.iss parity for recovery-store.v2.meta and canary seal' {
+        $metaRoot = Join-Path $tmpRoot 'meta_only_rec'
+        $metaSub = Join-Path $metaRoot 'Recovery'
+        New-Item -ItemType Directory -Path $metaSub -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $metaSub 'recovery-store.v2.meta'), '{"v":2}')
+        $mRes = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'CheckUninstallSafety', '-RecoveryRoot', $metaRoot)
+        if ($mRes.ExitCode -ne 0) { throw "CheckUninstallSafety failed on store.meta: $($mRes.Output)" }
+        $mJson = $mRes.Output | ConvertFrom-Json
+        if (-not $mJson.has_store_meta -or (-not $mJson.warning_required)) {
+            throw "CheckUninstallSafety missed recovery-store.v2.meta: $($mRes.Output)"
+        }
+
+        $canarySealRoot = Join-Path $tmpRoot 'canary_seal_only'
+        $canarySub = Join-Path $canarySealRoot 'HostCanary_VisualAnimation'
+        New-Item -ItemType Directory -Path $canarySub -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $canarySub 'recovery-head.v2.seal'), 'seal-bytes')
+        $cRes = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'CheckUninstallSafety', '-RecoveryRoot', $canarySealRoot)
+        if ($cRes.ExitCode -ne 0) { throw "CheckUninstallSafety failed on canary seal: $($cRes.Output)" }
+        $cJson = $cRes.Output | ConvertFrom-Json
+        if (-not $cJson.has_canary_seal -or (-not $cJson.warning_required)) {
+            throw "CheckUninstallSafety missed HostCanary_VisualAnimation\recovery-head.v2.seal: $($cRes.Output)"
+        }
+    }
+
+    Invoke-Scenario 'S32' 'v7_run_hyperv_vm_acceptance.ps1 parses cleanly, runs PlanOnly read-only, and fails closed when non-elevated' {
+        $hvScript = Join-Path $RepoRoot 'scripts\v7_run_hyperv_vm_acceptance.ps1'
+        if (-not (Test-Path -LiteralPath $hvScript -PathType Leaf)) { throw "Missing $hvScript" }
+        $t = $null; $e = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($hvScript, [ref]$t, [ref]$e)
+        if (@($e).Count -gt 0) { throw "AST error in v7_run_hyperv_vm_acceptance.ps1: $($e | ForEach-Object { $_.Message })" }
+
+        $pRes = Invoke-ChildPs @('-File', $hvScript, '-Mode', 'PlanOnly')
+        if ($pRes.ExitCode -ne 0) { throw "PlanOnly failed: $($pRes.Output)" }
+        $pJson = $pRes.Output | ConvertFrom-Json
+        if (-not $pJson.zero_writes_performed -or $pJson.protected_clean_checkpoint.id -ne '43257d72-b5cd-472f-95d8-a45fdced7e45') {
+            throw "Unexpected PlanOnly output: $($pRes.Output)"
+        }
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $pr = New-Object Security.Principal.WindowsPrincipal($id)
+        if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $xRes = Invoke-ChildPs @('-File', $hvScript, '-Mode', 'ExecuteVmAcceptance')
+            if ($xRes.ExitCode -eq 0 -or $xRes.Output -notmatch 'BLOCKED:') {
+                throw "ExecuteVmAcceptance did not fail closed for non-elevated caller: $($xRes.Output)"
+            }
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
         # Remove junction safely before recursive cleanup

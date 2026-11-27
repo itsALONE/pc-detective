@@ -393,15 +393,22 @@ switch ($Mode) {
             $emergCliExit = $LASTEXITCODE
             $ErrorActionPreference = $prev
         }
-        $hasRecFiles = (Get-DirectoryFileHashes -RootPath $recDir).Count -gt 0
-        $emergReady = (-not $hasRecFiles) -or ((Test-Path -LiteralPath $emergExe -PathType Leaf) -and (Test-Path -LiteralPath $emergReadme -PathType Leaf) -and ($emergCliExit -eq 0))
+        $canaryDir = Join-Path $RecoveryRoot 'HostCanary_VisualAnimation'
+        $hasRecFiles = ((Get-DirectoryFileHashes -RootPath $recDir).Count -gt 0) -or ((Get-DirectoryFileHashes -RootPath $canaryDir).Count -gt 0)
+        $emergExePresent = [bool](Test-Path -LiteralPath $emergExe -PathType Leaf)
+        $emergReadmePresent = [bool](Test-Path -LiteralPath $emergReadme -PathType Leaf)
+        $emergReady = if ($hasRecFiles) {
+            $emergExePresent -and $emergReadmePresent -and ($emergCliExit -eq 0)
+        } else {
+            (-not $emergExePresent)
+        }
         $report.results = @([ordered]@{
             id                       = 'INST-14'
             status                   = if ($remainingExes.Count -eq 0 -and $recMismatches.Count -eq 0 -and $userMismatches.Count -eq 0 -and $emergReady) { 'PASS' } else { 'FAIL' }
             remaining_install_exes   = $remainingExes
             recovery_files_present   = $hasRecFiles
-            emergency_cli_preserved  = [bool](Test-Path -LiteralPath $emergExe -PathType Leaf)
-            emergency_readme_present = [bool](Test-Path -LiteralPath $emergReadme -PathType Leaf)
+            emergency_cli_preserved  = $emergExePresent
+            emergency_readme_present = $emergReadmePresent
             emergency_inspect_exit   = $emergCliExit
             recovery_file_mismatches = $recMismatches
             user_data_mismatches     = $userMismatches
