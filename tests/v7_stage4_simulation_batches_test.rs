@@ -2,16 +2,16 @@
 //!
 //! Covers all newly developed low-risk, individually reversible simulation batches (zero Windows writes):
 //! - Batch A: `privacy.advertising` (Absent vs DWORD 0/custom, GP `DisabledByGroupPolicy`, HKCU SID)
-//!            and `startup.pcdx` (Absent vs exact custom `REG_SZ` path, unsafe-command rejection)
+//!   and `startup.pcdx` (Absent vs exact custom `REG_SZ` path, unsafe-command rejection)
 //! - Batch B: 10 safe Wave 2 non-core Windows services (`svc.wsearch` DelayedAuto+Running,
-//!            `svc.spooler` printer gate, `svc.bthserv`+`svc.btagservice` Bluetooth gate & dependency,
-//!            `svc.windefend` permanent block, external-change conflict & missing-service retry)
+//!   `svc.spooler` printer gate, `svc.bthserv`+`svc.btagservice` Bluetooth gate & dependency,
+//!   `svc.windefend` permanent block, external-change conflict & missing-service retry)
 //! - Batch C: 4 additional Group F scheduled tasks (`task.mapstoasttask`, `task.mapsupdatetask`,
-//!            `task.background-synchronization`, `task.logon-synchronization`) and 6 Wave 2 physical
-//!            Ethernet NIC properties (`nic.energy-efficient-ethernet`, `nic.interrupt-moderation`,
-//!            single-NIC GUID binding, Wi-Fi/multi-NIC rejection, external conflict & retry)
+//!   `task.background-synchronization`, `task.logon-synchronization`) and 6 Wave 2 physical
+//!   Ethernet NIC properties (`nic.energy-efficient-ethernet`, `nic.interrupt-moderation`,
+//!   single-NIC GUID binding, Wi-Fi/multi-NIC rejection, external conflict & retry)
 //! - GUI: `retry_pending_tx`, support badges, `tweak_card_can_toggle`, `tweak_card_observed_label`,
-//!        and headless render coverage across 1366x768, 1920x1080, 2560x1440 in EN & AR.
+//!   and headless render coverage across 1366x768, 1920x1080, 2560x1440 in EN & AR.
 
 use egui::{Context, RawInput, Rect, Vec2};
 use pc_detective_x::{

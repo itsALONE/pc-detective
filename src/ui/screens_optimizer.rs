@@ -1248,9 +1248,9 @@ impl OptimizerUiState {
                                     .baseline_values
                                     .insert(id.clone(), fresh_val.clone());
                                 sandbox.adapter.values.insert(id, fresh_val);
-                            } else if !sandbox.adapter.values.contains_key(&id) {
+                            } else {
                                 // Resource returned after being unavailable.
-                                sandbox.adapter.values.insert(id, fresh_val);
+                                sandbox.adapter.values.entry(id).or_insert(fresh_val);
                             }
                         } else {
                             sandbox.adapter.values.remove(&id);
