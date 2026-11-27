@@ -167,6 +167,15 @@ $dir=@(Get-ChildItem "$fixture/target/release-qa" -Directory | Where-Object Name
 $html=Get-Content "$($dir.FullName)/report.html" -Raw
 if ($html -match '<script>|fixture-secret' -or $html -notmatch '&lt;script&gt;' -or $j.preflight.reason -notmatch '\[REDACTED\]') { throw 'HTML escaping or redaction failed' }
 $n++
+# A skipped runner call must not mark its stage PASS, even if the stage body returns normally.
+$baseline=[IO.File]::ReadAllText($runner)
+Set-Content "$fixture/scripts/measure_exe.ps1" '# fixture'
+[IO.File]::WriteAllText($runner,$baseline.Replace('$null=Script-Step "optimizer/tests/$name.ps1"','$null=$null'))
+$j=Invoke-Case 1 @('-Mode','Safe')
+Assert-Status $j offline_probes FAIL
+if ($j.offline_probes.commands.Count -or $j.offline_probes.reason -ne 'Required child command did not run') { throw 'Silent no-op incorrectly credited' }
+[IO.File]::WriteAllText($runner,$baseline)
+$n++
 # Unconditionally exit the isolated runner immediately before dispatch of its first child.
 Set-Content "$fixture/scripts/measure_exe.ps1" '# fixture'
 $source=[IO.File]::ReadAllText($runner).Replace('        & $file @argv *> $log','        [Environment]::Exit(45)')
