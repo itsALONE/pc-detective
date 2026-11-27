@@ -27,6 +27,10 @@ use std::{
 };
 
 pub const KEY_FILE_NAME: &str = "recovery-key.v1.dpapi";
+pub const HOST_CANARY_VISUAL_ANIMATION_RESOURCE: &str = "visual.animation";
+pub const HOST_CANARY_APPROVAL_PHRASE: &str = "APPROVE-HOST-VISUAL-ANIMATION-ONLY";
+pub const HOST_CANARY_ENV_VAR: &str = "PCDX_HOST_CANARY_VISUAL_ANIMATION";
+pub const HOST_CANARY_ENV_VALUE: &str = "YES_SINGLE_LOW_RISK_TEST";
 const KEY_RECORD_VERSION: u8 = 1;
 const DPAPI_SCOPE_LOCAL_MACHINE: &str = "LocalMachine";
 const DPAPI_ENTROPY: &[u8] = b"PCDX-V7-RECOVERY-KEY-ENTROPY-V1";
@@ -615,6 +619,37 @@ impl WindowsDpapiProvider {
             },
             hw,
         ))
+    }
+
+    /// Narrowly scoped DPAPI opt-in strictly for the explicitly approved low-risk host canary
+    /// (`visual.animation` ONLY). Leaves `for_verified_disposable_vm()` and all VM-only guards
+    /// completely intact and untouched.
+    pub fn for_explicitly_approved_host_canary(
+        resource_id: &str,
+        approval_phrase: &str,
+        env_token: &str,
+    ) -> Result<Self, KeyStoreError> {
+        if resource_id != HOST_CANARY_VISUAL_ANIMATION_RESOURCE {
+            return Err(KeyStoreError::DpapiProtectFailed(BilingualError::new(
+                format!(
+                    "BLOCKED: Host canary DPAPI scope permits ONLY '{}', refused '{resource_id}'.",
+                    HOST_CANARY_VISUAL_ANIMATION_RESOURCE
+                ),
+                format!(
+                    "ممنوع: نطاق DPAPI لاختبار المضيف المحدود يسمح بـ '{}' فقط، وتم رفض '{resource_id}'.",
+                    HOST_CANARY_VISUAL_ANIMATION_RESOURCE
+                ),
+            )));
+        }
+        if approval_phrase != HOST_CANARY_APPROVAL_PHRASE || env_token != HOST_CANARY_ENV_VALUE {
+            return Err(KeyStoreError::DpapiProtectFailed(BilingualError::new(
+                "BLOCKED: Host canary DPAPI operation requires exact explicit approval phrase and environment token.",
+                "ممنوع: تتطلب عملية DPAPI لاختبار المضيف المحدود عبارة الموافقة ورمز التفويض الدقيقين.",
+            )));
+        }
+        Ok(Self {
+            allow_live_dpapi: true,
+        })
     }
 }
 

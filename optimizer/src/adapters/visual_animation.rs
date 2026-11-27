@@ -256,6 +256,25 @@ impl Win32VisualAnimationBackend {
         }
     }
 
+    /// Narrowly scoped opt-in strictly for the explicitly approved low-risk `visual.animation`
+    /// host canary test. Leaves `read_only()` as default and `with_explicit_vm_live_writes()` intact.
+    pub fn with_explicit_host_canary_write(
+        approval_phrase: &str,
+        env_token: &str,
+    ) -> Result<Self, String> {
+        if approval_phrase != pcdx_recovery::keystore::HOST_CANARY_APPROVAL_PHRASE
+            || env_token != pcdx_recovery::keystore::HOST_CANARY_ENV_VALUE
+        {
+            return Err(
+                "BLOCKED: Host canary visual.animation write requires exact explicit approval phrase and environment token."
+                    .into(),
+            );
+        }
+        Ok(Self {
+            allow_live_writes: true,
+        })
+    }
+
     pub fn allows_live_writes(&self) -> bool {
         self.allow_live_writes
     }

@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod detective;
 pub mod diagnostics;
 pub mod hardware;
+pub mod host_acceptance;
 pub mod profiles;
 pub mod scan;
 pub mod worker;

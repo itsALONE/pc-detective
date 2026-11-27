@@ -1,0 +1,457 @@
+//! Phase 5B: Narrowly Scoped Controlled Host Acceptance Workflow for `visual.animation` ONLY.
+//!
+//! Architectural & safety invariants:
+//! - Strictly scoped to the single low-risk allowlisted resource `visual.animation`
+//!   (`SystemParametersInfoW` `SPI_GETANIMATION` / `SPI_SETANIMATION`).
+//! - NEVER bypasses or weakens any VM-only guard (`for_verified_disposable_vm()`,
+//!   `verify-v2-dpapi`, or `PHASE3_EXECUTABLE_ALLOWLIST`).
+//! - Keeps all other 144 catalog resources disabled for real writes.
+//! - Default mode (`preflight_host_canary_read_only`) performs ZERO writes.
+//! - Live execution requires ALL FIVE independent gates simultaneously:
+//!   1. Explicit CLI flag (`--execute-approved-host-canary`)
+//!   2. Exact approval phrase (`APPROVE-HOST-VISUAL-ANIMATION-ONLY`)
+//!   3. Exact environment token (`PCDX_HOST_CANARY_VISUAL_ANIMATION=YES_SINGLE_LOW_RISK_TEST`)
+//!   4. Elevated Administrator session + matching interactive user SID (`Scope::User` guard)
+//!   5. Gaming Safety Gate clear + verified Windows System Protection & unique restore point
+//! - Always verifies exact original-state restoration across:
+//!   - Undo Last Optimization (without creating another restore point)
+//!   - External modification conflict detection (refuses silent overwrite)
+//!   - Independent Emergency Recovery without the GUI.
+
+use crate::adapters::{
+    VisualAnimationAdapter, VisualAnimationBackend, VisualAnimationReading,
+    Win32VisualAnimationBackend, VISUAL_ANIMATION_ID,
+};
+use pcdx_recovery::{
+    crypto::sha256_hex,
+    engine::RecoveryEngine,
+    keystore::{
+        DpapiProvider, StorageAclChecker, WindowsStorageAclChecker, HOST_CANARY_APPROVAL_PHRASE,
+        HOST_CANARY_ENV_VALUE, HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
+    },
+    restore_point::{
+        create_verified_restore_point, RestorePointBackend, RestorePointVerification,
+        SystemProtectionInfo, WindowsRestorePointBackend,
+    },
+    Change, Error, ResourceId, TransactionState, Value,
+};
+use serde::Serialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostCanaryPreflightReport {
+    pub mode: &'static str,
+    pub resource_id: &'static str,
+    pub zero_writes_performed: bool,
+    pub visual_animation_observed: Option<bool>,
+    pub visual_animation_policy_controlled: bool,
+    pub visual_animation_read_detail: String,
+    pub proposed_test_toggle_value: Option<bool>,
+    pub system_protection: SystemProtectionInfo,
+    pub restore_point_count: Option<usize>,
+    pub restore_point_enumeration_note: String,
+    pub store_dir: String,
+    pub store_acl_restrictive_admin_only: bool,
+    pub ready_for_explicit_approval: bool,
+    pub preflight_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostCanaryExecutionReport {
+    pub status: &'static str,
+    pub resource_id: &'static str,
+    pub original_value: bool,
+    pub toggled_value: bool,
+    pub restore_point: RestorePointVerification,
+    pub tx1_apply_and_undo_id: u64,
+    pub tx1_verified_toggled: bool,
+    pub tx1_verified_restored: bool,
+    pub tx2_conflict_tx_id: u64,
+    pub tx2_external_conflict_detected: bool,
+    pub tx2_conflict_resource: Option<String>,
+    pub tx3_emergency_tx_id: u64,
+    pub tx3_emergency_recovery_ok: bool,
+    pub final_observed_value: bool,
+    pub exact_original_state_restored: bool,
+    pub new_restore_point_required_for_undo_or_emergency: bool,
+}
+
+/// 100% read-only pre-flight check for the `visual.animation` host canary test.
+/// Performs ZERO writes to Windows settings, registry, System Restore, or recovery files.
+pub fn preflight_host_canary_read_only(
+    store_dir: &Path,
+) -> Result<HostCanaryPreflightReport, String> {
+    let anim = Win32VisualAnimationBackend::read_only().read_animation();
+    let (observed, policy_ctrl, anim_detail) = match anim {
+        VisualAnimationReading::Observed {
+            enabled,
+            policy_controlled,
+        } => (
+            Some(enabled),
+            policy_controlled,
+            format!("Observed(enabled={enabled}, policy_controlled={policy_controlled})"),
+        ),
+        VisualAnimationReading::Unsupported(m) => (None, false, format!("Unsupported({m})")),
+        VisualAnimationReading::AccessDenied(m) => (None, false, format!("AccessDenied({m})")),
+        VisualAnimationReading::Error(m) => (None, false, format!("Error({m})")),
+    };
+
+    let rp_backend = WindowsRestorePointBackend::read_only();
+    let sys_prot = rp_backend
+        .probe_protection()
+        .map_err(|e| e.bilingual().en.clone())?;
+    let (rp_count, rp_note) = match rp_backend.list_restore_points() {
+        Ok(list) => (Some(list.len()), "enumerated".to_string()),
+        Err(e) => (None, e.bilingual().en.clone()),
+    };
+
+    let acl_ok = if store_dir.exists() {
+        WindowsStorageAclChecker
+            .inspect_storage_acl(store_dir)
+            .map(|r| r.is_restrictive_admin_only())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let mut notes = Vec::new();
+    if observed.is_none() {
+        notes.push("Could not observe visual.animation via SystemParametersInfoW.".into());
+    }
+    if policy_ctrl {
+        notes.push("Blocked: visual.animation is controlled by Windows Group Policy (TurnOffSPIAnimations).".into());
+    }
+    if sys_prot.protection_enabled != Some(true) {
+        notes.push(format!(
+            "System Protection not verified enabled ({:?}): {}. Elevate as Administrator to inspect SPP\\Clients / enable System Protection on C: before live canary.",
+            sys_prot.availability, sys_prot.detail
+        ));
+    }
+    if !acl_ok {
+        notes.push("Isolated canary recovery directory not yet initialized with admin-only protected ACLs (expected prior to approval).".into());
+    }
+
+    let ready = observed.is_some() && !policy_ctrl;
+    Ok(HostCanaryPreflightReport {
+        mode: "host-canary-visual-animation-preflight",
+        resource_id: VISUAL_ANIMATION_ID,
+        zero_writes_performed: true,
+        visual_animation_observed: observed,
+        visual_animation_policy_controlled: policy_ctrl,
+        visual_animation_read_detail: anim_detail,
+        proposed_test_toggle_value: observed.map(|v| !v),
+        system_protection: sys_prot,
+        restore_point_count: rp_count,
+        restore_point_enumeration_note: rp_note,
+        store_dir: store_dir.display().to_string(),
+        store_acl_restrictive_admin_only: acl_ok,
+        ready_for_explicit_approval: ready,
+        preflight_notes: notes,
+    })
+}
+
+/// Validates the narrow host-canary authorization envelope.
+/// Strictly refuses any resource other than `visual.animation` or missing approval tokens.
+pub fn validate_host_canary_gate(
+    resource_id: &str,
+    approval_phrase: &str,
+    env_token: &str,
+    gaming_gate_clear: bool,
+    target_user_sid: &str,
+    acting_user_sid: &str,
+) -> Result<(), String> {
+    if resource_id != HOST_CANARY_VISUAL_ANIMATION_RESOURCE {
+        return Err(format!(
+            "BLOCKED: Host canary mechanism permits ONLY '{}', refused '{resource_id}'.",
+            HOST_CANARY_VISUAL_ANIMATION_RESOURCE
+        ));
+    }
+    if approval_phrase != HOST_CANARY_APPROVAL_PHRASE {
+        return Err("BLOCKED: Missing or invalid host canary approval phrase.".into());
+    }
+    if env_token != HOST_CANARY_ENV_VALUE {
+        return Err("BLOCKED: Missing or invalid host canary environment token.".into());
+    }
+    if !gaming_gate_clear {
+        return Err("BLOCKED: Active game or anti-cheat detected; host canary refused.".into());
+    }
+    if target_user_sid.is_empty()
+        || acting_user_sid.is_empty()
+        || target_user_sid != acting_user_sid
+    {
+        return Err(
+            "BLOCKED (UserScopeProfileMismatch): Scope::User visual.animation canary must execute under the same interactive user SID."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Complete 10-step controlled acceptance workflow for `visual.animation` ONLY:
+/// 1. Original state detection (`SPI_GETANIMATION` + GP check)
+/// 2. Verified recovery prerequisites (System Protection + unique marked restore point + ACL/DPAPI KeyStore)
+/// 3. Protected original-state snapshot (HMAC-chained `recovery-journal.v2` + atomic `head.seal`)
+/// 4. Explicit authorization gate (strict allowlist + approval phrase + env token + non-gaming + SID match)
+/// 5. Apply toggled state (`!orig`)
+/// 6. Independent verification (`observed == !orig`)
+/// 7. Undo Last Optimization (NO new restore point)
+/// 8. Exact original-state restoration verification (`observed == orig`)
+/// 9. External modification conflict detection (apply tx2 -> external mutation -> verify `Error::Conflict` without silent overwrite -> restore `orig`)
+/// 10. Independent Emergency Recovery without GUI (apply tx3 -> run `emergency_rollback_fn` -> verify `observed == orig` and `TransactionState::RolledBack`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_visual_animation_acceptance_workflow<B, F>(
+    store_dir: &Path,
+    approval_phrase: &str,
+    env_token: &str,
+    gaming_gate_clear: bool,
+    target_user_sid: &str,
+    acting_user_sid: &str,
+    tx_tag: &str,
+    created_at_utc: &str,
+    backend: &mut B,
+    rp_backend: &dyn RestorePointBackend,
+    dpapi: &dyn DpapiProvider,
+    acl: &dyn StorageAclChecker,
+    mut simulate_external_mutation: impl FnMut(&mut B, bool) -> Result<(), String>,
+    mut independent_emergency_rollback: F,
+) -> Result<HostCanaryExecutionReport, String>
+where
+    B: VisualAnimationBackend,
+    F: FnMut(&Path, u64, &mut B) -> Result<TransactionState, String>,
+{
+    // Step 4 (pre-gate): Fail closed before ANY write or restore-point creation.
+    validate_host_canary_gate(
+        VISUAL_ANIMATION_ID,
+        approval_phrase,
+        env_token,
+        gaming_gate_clear,
+        target_user_sid,
+        acting_user_sid,
+    )?;
+
+    // Step 1: Original state detection.
+    let orig =
+        match backend.read_animation() {
+            VisualAnimationReading::Observed {
+                enabled,
+                policy_controlled: false,
+            } => enabled,
+            VisualAnimationReading::Observed {
+                policy_controlled: true,
+                ..
+            } => return Err(
+                "BLOCKED: visual.animation is controlled by Windows Group Policy; refusing canary."
+                    .into(),
+            ),
+            other => {
+                return Err(format!(
+                    "BLOCKED: Unable to detect original visual.animation state: {other:?}"
+                ))
+            }
+        };
+    let toggled = !orig;
+
+    // Step 2: Verified recovery prerequisites (System Protection + unique marked restore point + DPAPI/ACL store).
+    let rp_verif = create_verified_restore_point(rp_backend, tx_tag, created_at_utc)
+        .map_err(|e| e.bilingual().en.clone())?;
+    let mut engine = RecoveryEngine::create_with_keystore(store_dir, dpapi, acl)
+        .map_err(|e| format!("KeyStore/RecoveryEngine init failed: {e:?}"))?;
+
+    let rid = ResourceId::new(VISUAL_ANIMATION_ID).map_err(|e| e.to_string())?;
+    let make_change = |val: bool| Change {
+        id: rid.clone(),
+        desired: Some(Value::Bool(val)),
+        requires: vec![],
+    };
+    let plan_digest = sha256_hex(
+        format!("host-canary:{VISUAL_ANIMATION_ID}:{orig}->{toggled}:{tx_tag}").as_bytes(),
+    );
+
+    // Steps 3, 5, 6: Protected original snapshot + Apply toggled state + Independent verification.
+    let tx1_id = {
+        let mut adapter = VisualAnimationAdapter::new(BackendBorrow(backend));
+        engine
+            .apply_transaction(
+                plan_digest.clone(),
+                target_user_sid.to_string(),
+                Some(acting_user_sid.to_string()),
+                rp_verif.clone(),
+                vec![make_change(toggled)],
+                &mut adapter,
+            )
+            .map_err(|e| format!("Step 5 (TX1 apply) failed: {e}"))?
+    };
+    let tx1_verified_toggled = matches!(
+        backend.read_animation(),
+        VisualAnimationReading::Observed {
+            enabled,
+            policy_controlled: false
+        } if enabled == toggled
+    );
+    if !tx1_verified_toggled {
+        let _ = backend.write_animation(orig);
+        return Err(
+            "Step 6 failed: independent read did not observe toggled visual.animation state."
+                .into(),
+        );
+    }
+
+    // Steps 7 & 8: Undo Last Optimization (NO new restore point) + Exact restoration check.
+    {
+        let mut adapter = VisualAnimationAdapter::new(BackendBorrow(backend));
+        let undone_tx = engine.undo_last_optimization(&mut adapter).map_err(|e| {
+            let _ = adapter.backend_mut().0.write_animation(orig);
+            format!("Step 7 (Undo Last Optimization) failed: {e}")
+        })?;
+        if undone_tx != tx1_id {
+            let _ = backend.write_animation(orig);
+            return Err(format!(
+                "Step 7 mismatch: expected undo of TX{tx1_id}, got TX{undone_tx}"
+            ));
+        }
+    }
+    let tx1_verified_restored = matches!(
+        backend.read_animation(),
+        VisualAnimationReading::Observed {
+            enabled,
+            policy_controlled: false
+        } if enabled == orig
+    );
+    if !tx1_verified_restored {
+        let _ = backend.write_animation(orig);
+        return Err(
+            "Step 8 failed: Undo Last Optimization did not restore exact original state.".into(),
+        );
+    }
+
+    // Step 9: External modification conflict handling (TX2: orig -> toggled, then external change -> orig).
+    let tx2_id = {
+        let mut adapter = VisualAnimationAdapter::new(BackendBorrow(backend));
+        engine
+            .apply_transaction(
+                sha256_hex(format!("{plan_digest}:tx2").as_bytes()),
+                target_user_sid.to_string(),
+                Some(acting_user_sid.to_string()),
+                rp_verif.clone(),
+                vec![make_change(toggled)],
+                &mut adapter,
+            )
+            .map_err(|e| {
+                let _ = adapter.backend_mut().0.write_animation(orig);
+                format!("Step 9 (TX2 apply) failed: {e}")
+            })?
+    };
+
+    // Simulate/apply external change outside RecoveryEngine back to `orig` so engine observes conflict!
+    simulate_external_mutation(backend, orig)?;
+
+    let (tx2_conflict_detected, tx2_conflict_res) = {
+        let mut adapter = VisualAnimationAdapter::new(BackendBorrow(backend));
+        match engine.rollback_transaction(tx2_id, &[], &mut adapter) {
+            Err(Error::Conflict(conf_rid)) => (true, Some(conf_rid.as_str().to_string())),
+            Ok(()) => {
+                let _ = adapter.backend_mut().0.write_animation(orig);
+                return Err(
+                    "Step 9 FAILED: RecoveryEngine silently overwrote externally modified state instead of flagging Conflict!"
+                        .into(),
+                );
+            }
+            Err(other) => {
+                let _ = adapter.backend_mut().0.write_animation(orig);
+                return Err(format!("Step 9 unexpected rollback error: {other}"));
+            }
+        }
+    };
+
+    // Confirm original state is intact after conflict check before Step 10.
+    if !matches!(
+        backend.read_animation(),
+        VisualAnimationReading::Observed {
+            enabled,
+            policy_controlled: false
+        } if enabled == orig
+    ) {
+        backend.write_animation(orig)?;
+    }
+
+    // Step 10: Independent Emergency Recovery WITHOUT GUI (TX3: orig -> toggled, then separate CLI/engine rollback).
+    let tx3_id = {
+        let mut adapter = VisualAnimationAdapter::new(BackendBorrow(backend));
+        engine
+            .apply_transaction(
+                sha256_hex(format!("{plan_digest}:tx3").as_bytes()),
+                target_user_sid.to_string(),
+                Some(acting_user_sid.to_string()),
+                rp_verif.clone(),
+                vec![make_change(toggled)],
+                &mut adapter,
+            )
+            .map_err(|e| {
+                let _ = adapter.backend_mut().0.write_animation(orig);
+                format!("Step 10 (TX3 apply) failed: {e}")
+            })?
+    };
+    // Release lock handle on `engine` before independent Emergency Recovery opens the same store!
+    drop(engine);
+
+    let emergency_state =
+        independent_emergency_rollback(store_dir, tx3_id, backend).map_err(|e| {
+            let _ = backend.write_animation(orig);
+            format!("Step 10 (Independent Emergency Recovery) failed: {e}")
+        })?;
+    if emergency_state != TransactionState::RolledBack {
+        let _ = backend.write_animation(orig);
+        return Err(format!(
+            "Step 10 failed: expected TX{tx3_id} state RolledBack, got {emergency_state:?}"
+        ));
+    }
+
+    // Final independent verification that exact original state is restored!
+    let final_observed = match backend.read_animation() {
+        VisualAnimationReading::Observed {
+            enabled,
+            policy_controlled: false,
+        } => enabled,
+        other => {
+            let _ = backend.write_animation(orig);
+            return Err(format!("Final verification read failed: {other:?}"));
+        }
+    };
+    if final_observed != orig {
+        let _ = backend.write_animation(orig);
+        return Err(format!(
+            "Final verification mismatch: expected original={orig}, observed={final_observed}"
+        ));
+    }
+
+    Ok(HostCanaryExecutionReport {
+        status: "PASS",
+        resource_id: VISUAL_ANIMATION_ID,
+        original_value: orig,
+        toggled_value: toggled,
+        restore_point: rp_verif,
+        tx1_apply_and_undo_id: tx1_id,
+        tx1_verified_toggled,
+        tx1_verified_restored,
+        tx2_conflict_tx_id: tx2_id,
+        tx2_external_conflict_detected: tx2_conflict_detected,
+        tx2_conflict_resource: tx2_conflict_res,
+        tx3_emergency_tx_id: tx3_id,
+        tx3_emergency_recovery_ok: true,
+        final_observed_value: final_observed,
+        exact_original_state_restored: final_observed == orig,
+        new_restore_point_required_for_undo_or_emergency: false,
+    })
+}
+
+struct BackendBorrow<'a, B>(&'a mut B);
+
+impl<B: VisualAnimationBackend> VisualAnimationBackend for BackendBorrow<'_, B> {
+    fn read_animation(&self) -> VisualAnimationReading {
+        self.0.read_animation()
+    }
+
+    fn write_animation(&mut self, enabled: bool) -> Result<(), String> {
+        self.0.write_animation(enabled)
+    }
+}

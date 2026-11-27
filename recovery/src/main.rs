@@ -13,14 +13,206 @@
 //!   without printing key bytes or regenerating a missing/corrupted key)
 
 use pcdx_recovery::{
-    engine::RecoveryEngine,
+    engine::{AdapterRead, RecoveryEngine, ResourceAdapter},
     keystore::{
         detect_disposable_vm_hardware_readonly, KeyStore, StorageAclChecker, WindowsDpapiProvider,
-        WindowsStorageAclChecker, KEY_FILE_NAME,
+        WindowsStorageAclChecker, HOST_CANARY_APPROVAL_PHRASE, HOST_CANARY_ENV_VAR,
+        HOST_CANARY_VISUAL_ANIMATION_RESOURCE, KEY_FILE_NAME,
     },
-    Error, ResourceId, Result, Store,
+    restore_point::{RestorePointBackend, WindowsRestorePointBackend},
+    Error, ResourceId, Result, Store, Value,
 };
 use std::path::{Path, PathBuf};
+
+/// Minimal standalone Win32 `SystemParametersInfoW` adapter strictly for `visual.animation`
+/// emergency rollback via `pcdx-emergency-recovery.exe` without requiring the GUI or `optimizer`.
+struct StandaloneVisualAnimationRollbackAdapter {
+    allow_write: bool,
+}
+
+#[cfg(windows)]
+mod win32_anim {
+    use std::ffi::c_void;
+
+    const SPI_GETANIMATION: u32 = 0x0048;
+    const SPI_SETANIMATION: u32 = 0x0049;
+    const SPIF_UPDATEINIFILE: u32 = 0x0001;
+    const SPIF_SENDCHANGE: u32 = 0x0002;
+
+    #[repr(C)]
+    struct AnimationInfo {
+        cb_size: u32,
+        i_min_animate: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut c_void,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+
+    pub fn get() -> std::result::Result<bool, String> {
+        let mut info = AnimationInfo {
+            cb_size: std::mem::size_of::<AnimationInfo>() as u32,
+            i_min_animate: 0,
+        };
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETANIMATION,
+                info.cb_size,
+                (&mut info as *mut AnimationInfo).cast::<c_void>(),
+                0,
+            )
+        };
+        if ok == 0 {
+            return Err("SystemParametersInfoW(SPI_GETANIMATION) failed".into());
+        }
+        Ok(info.i_min_animate != 0)
+    }
+
+    pub fn set(enabled: bool) -> std::result::Result<(), String> {
+        let mut info = AnimationInfo {
+            cb_size: std::mem::size_of::<AnimationInfo>() as u32,
+            i_min_animate: i32::from(enabled),
+        };
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_SETANIMATION,
+                info.cb_size,
+                (&mut info as *mut AnimationInfo).cast::<c_void>(),
+                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+            )
+        };
+        if ok == 0 {
+            return Err("SystemParametersInfoW(SPI_SETANIMATION) failed".into());
+        }
+        Ok(())
+    }
+}
+
+impl ResourceAdapter for StandaloneVisualAnimationRollbackAdapter {
+    fn read(&self, id: &ResourceId) -> AdapterRead {
+        if id.as_str() != HOST_CANARY_VISUAL_ANIMATION_RESOURCE {
+            return AdapterRead::Unsupported(format!(
+                "standalone emergency rollback permits only '{}', got '{}'",
+                HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
+                id.as_str()
+            ));
+        }
+        #[cfg(windows)]
+        {
+            match win32_anim::get() {
+                Ok(v) => AdapterRead::Observed {
+                    value: Some(Value::Bool(v)),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            AdapterRead::Unsupported("Windows only".into())
+        }
+    }
+
+    fn apply(
+        &mut self,
+        id: &ResourceId,
+        desired: &Option<Value>,
+    ) -> std::result::Result<(), String> {
+        if !self.allow_write {
+            return Err("standalone emergency rollback write not authorized".into());
+        }
+        if id.as_str() != HOST_CANARY_VISUAL_ANIMATION_RESOURCE {
+            return Err(format!(
+                "refusing emergency rollback of non-canary resource '{}'",
+                id.as_str()
+            ));
+        }
+        let Some(Value::Bool(target)) = desired else {
+            return Err("visual.animation rollback requires boolean original value".into());
+        };
+        #[cfg(windows)]
+        {
+            win32_anim::set(*target)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = target;
+            Err("Windows only".into())
+        }
+    }
+}
+
+fn probe_system_protection_read_only() -> std::result::Result<(), String> {
+    let backend = WindowsRestorePointBackend::read_only();
+    let info = backend
+        .probe_protection()
+        .map_err(|e| e.bilingual().en.clone())?;
+    let (rp_count, rp_note) = match backend.list_restore_points() {
+        Ok(list) => (Some(list.len()), "enumerated".to_string()),
+        Err(e) => (None, e.bilingual().en.clone()),
+    };
+    let out = serde_json::json!({
+        "mode": "probe-system-protection",
+        "read_only": true,
+        "zero_writes_performed": true,
+        "protection": info,
+        "restore_point_count": rp_count,
+        "restore_point_enumeration_note": rp_note,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn host_canary_rollback_visual_animation(
+    dir: &Path,
+    tx_id: u64,
+    confirm_flag: bool,
+) -> std::result::Result<(), String> {
+    if !confirm_flag {
+        return Err(
+            "BLOCKED: host-canary-rollback requires --confirm-host-canary-visual-animation.".into(),
+        );
+    }
+    let env_token = std::env::var(HOST_CANARY_ENV_VAR).unwrap_or_default();
+    let dpapi = WindowsDpapiProvider::for_explicitly_approved_host_canary(
+        HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
+        HOST_CANARY_APPROVAL_PHRASE,
+        &env_token,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let acl = WindowsStorageAclChecker;
+    let mut engine =
+        RecoveryEngine::open_with_keystore(dir, &dpapi, &acl).map_err(|e| format!("{e:?}"))?;
+    let mut adapter = StandaloneVisualAnimationRollbackAdapter { allow_write: true };
+    engine
+        .rollback_transaction(tx_id, &[], &mut adapter)
+        .map_err(|e| e.to_string())?;
+    let post_read = adapter
+        .read(&ResourceId::new(HOST_CANARY_VISUAL_ANIMATION_RESOURCE).map_err(|e| e.to_string())?);
+    let out = serde_json::json!({
+        "mode": "host-canary-rollback",
+        "resource": HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
+        "tx_id": tx_id,
+        "final_state": format!("{:?}", engine.state(tx_id).map_err(|e| e.to_string())?),
+        "post_rollback_observation": format!("{post_read:?}"),
+        "gui_required": false,
+        "new_restore_point_required": false,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
 
 fn inspect_v2_read_only(dir: &Path) -> std::result::Result<(), String> {
     let acl_report = WindowsStorageAclChecker
@@ -101,6 +293,11 @@ fn run() -> std::result::Result<(), String> {
     let command = args
         .next()
         .ok_or_else(|| Error::Invalid("missing command").to_string())?;
+
+    if command == "probe-system-protection" && args.len() == 0 {
+        return probe_system_protection_read_only();
+    }
+
     let dir = PathBuf::from(
         args.next()
             .ok_or_else(|| Error::Invalid("missing directory").to_string())?,
@@ -112,6 +309,17 @@ fn run() -> std::result::Result<(), String> {
     if command == "verify-v2-dpapi" {
         let confirm = args.next().is_some_and(|a| a == "--confirm-vm-dpapi") && args.len() == 0;
         return verify_v2_dpapi_vm_only(&dir, confirm);
+    }
+    if command == "host-canary-rollback" {
+        let tx_id = args
+            .next()
+            .and_then(|s| s.to_str()?.parse::<u64>().ok())
+            .ok_or_else(|| Error::Invalid("expected transaction number").to_string())?;
+        let confirm = args
+            .next()
+            .is_some_and(|a| a == "--confirm-host-canary-visual-animation")
+            && args.len() == 0;
+        return host_canary_rollback_visual_animation(&dir, tx_id, confirm);
     }
 
     // Backwards-compatible Phase 1 simulator commands
@@ -144,7 +352,7 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(
-                "Simulation error / خطأ في المحاكاة — {e}\nstatus DIR | rollback DIR TX [RESOURCE ...] | inspect-v2 DIR | verify-v2-dpapi DIR --confirm-vm-dpapi"
+                "Simulation error / خطأ في المحاكاة — {e}\nstatus DIR | rollback DIR TX [RESOURCE ...] | inspect-v2 DIR | probe-system-protection | verify-v2-dpapi DIR --confirm-vm-dpapi | host-canary-rollback DIR TX --confirm-host-canary-visual-animation"
             );
             std::process::ExitCode::FAILURE
         }

@@ -274,6 +274,25 @@ impl WindowsRestorePointBackend {
         }
     }
 
+    /// Narrowly scoped opt-in for the explicitly approved low-risk host canary (`visual.animation` only).
+    /// Still NEVER modifies `SystemRestorePointCreationFrequency` and still enforces unique marker verification.
+    pub fn with_explicit_host_canary_creation(
+        approval_phrase: &str,
+        env_token: &str,
+    ) -> Result<Self, RestorePointError> {
+        if approval_phrase != crate::keystore::HOST_CANARY_APPROVAL_PHRASE
+            || env_token != crate::keystore::HOST_CANARY_ENV_VALUE
+        {
+            return Err(RestorePointError::AccessDenied(BilingualError::new(
+                "BLOCKED: Host canary restore-point creation requires explicit approval phrase and environment token.",
+                "ممنوع: يتطلب إنشاء نقطة استعادة لاختبار المضيف المحدود عبارة الموافقة ورمز التفويض الصريحين.",
+            )));
+        }
+        Ok(Self {
+            allow_live_creation: true,
+        })
+    }
+
     fn powershell_path() -> Result<std::path::PathBuf, RestorePointError> {
         let root = std::env::var_os("SystemRoot").ok_or_else(|| {
             RestorePointError::ServiceUnavailable(BilingualError::new(
@@ -291,24 +310,93 @@ impl WindowsRestorePointBackend {
 impl RestorePointBackend for WindowsRestorePointBackend {
     fn probe_protection(&self) -> Result<SystemProtectionInfo, RestorePointError> {
         let ps = Self::powershell_path()?;
+        // Authoritative Windows 10/11 System Protection probe:
+        // - NEVER infers System Protection is disabled solely from legacy `RPSessionInterval=0`.
+        // - Checks Group Policy `DisableSR`, local `DisableSR`, `VSS` + `swprv` services,
+        //   and authoritative `HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SPP\Clients`
+        //   matched against the real `Win32_Volume` GUID for the system drive.
+        // - Returns `AccessDenied` honestly when a non-admin caller cannot read `SPP\Clients`.
         let script = r#"
 $ErrorActionPreference = 'Stop'
 $sysDrive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
 $reg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
+$pol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore' -ErrorAction SilentlyContinue
+$cfg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore\cfg' -ErrorAction SilentlyContinue
 $disableSr = if ($reg -and $null -ne $reg.DisableSR) { [int]$reg.DisableSR } else { 0 }
+$polDisableSr = if ($pol -and $null -ne $pol.DisableSR) { [int]$pol.DisableSR } else { 0 }
 $rps = if ($reg -and $null -ne $reg.RPSessionInterval) { [int]$reg.RPSessionInterval } else { 0 }
+$lastIdx = if ($reg -and $null -ne $reg.LastIndex) { [int]$reg.LastIndex } else { 0 }
+$diskPct = if ($cfg -and $null -ne $cfg.DiskPercent) { [int]$cfg.DiskPercent } else { $null }
 $freq = if ($reg -and $null -ne $reg.SystemRestorePointCreationFrequency) { [int]$reg.SystemRestorePointCreationFrequency } else { $null }
 $vss = Get-Service VSS -ErrorAction SilentlyContinue
 $vssCim = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction SilentlyContinue
-$vssDisabled = ($null -ne $vssCim -and $vssCim.StartMode -eq 'Disabled')
-$protEnabled = ($disableSr -eq 0 -and $rps -ge 1)
-$avail = if ($null -eq $vss -or $vssDisabled) { 'ServiceUnavailable' } elseif ($disableSr -ne 0 -or -not $protEnabled) { 'SystemProtectionDisabled' } else { 'Available' }
+$swprvCim = Get-CimInstance Win32_Service -Filter "Name='swprv'" -ErrorAction SilentlyContinue
+$vssDisabled = ($null -ne $vssCim -and $vssCim.StartMode -eq 'Disabled') -or ($null -ne $swprvCim -and $swprvCim.StartMode -eq 'Disabled')
+$vol = Get-CimInstance Win32_Volume -Filter "DriveLetter='$sysDrive'" -ErrorAction SilentlyContinue
+$volGuid = if ($vol) { [string]$vol.DeviceID } else { '' }
+
+$sppState = 'UNKNOWN'
+$protEnabled = $null
+try {
+    $sppKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\Microsoft\Windows NT\CurrentVersion\SPP\Clients')
+    if ($null -eq $sppKey) {
+        $sppState = 'KEY_ABSENT'
+        $protEnabled = $false
+    } else {
+        try {
+            $vals = @()
+            foreach ($vn in $sppKey.GetValueNames()) {
+                $v = $sppKey.GetValue($vn)
+                if ($v -is [System.Array]) { $vals += $v } elseif ($null -ne $v) { $vals += "$v" }
+            }
+            $driveEsc = [Uri]::EscapeDataString($sysDrive)
+            $matched = $false
+            foreach ($entry in $vals) {
+                $s = "$entry"
+                if (($volGuid -and $s.IndexOf($volGuid, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                    ($s.IndexOf($driveEsc, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                    $matched = $true
+                    break
+                }
+            }
+            $protEnabled = $matched
+            $sppState = if ($matched) { 'PROTECTED_IN_SPP_CLIENTS' } else { 'NOT_LISTED_IN_SPP_CLIENTS' }
+        } finally {
+            $sppKey.Close()
+        }
+    }
+} catch [System.Security.SecurityException] {
+    $sppState = 'ACCESS_DENIED_ADMIN_REQUIRED'
+    $protEnabled = $null
+} catch [System.UnauthorizedAccessException] {
+    $sppState = 'ACCESS_DENIED_ADMIN_REQUIRED'
+    $protEnabled = $null
+} catch {
+    $sppState = "PROBE_ERROR:$($_.Exception.Message)"
+    $protEnabled = $null
+}
+
+$avail = if ($null -eq $vss -or $vssDisabled) {
+    'ServiceUnavailable'
+} elseif ($polDisableSr -ne 0 -or $disableSr -ne 0) {
+    $protEnabled = $false
+    'SystemProtectionDisabled'
+} elseif ($sppState -eq 'ACCESS_DENIED_ADMIN_REQUIRED') {
+    'AccessDenied'
+} elseif ($protEnabled -eq $true) {
+    'Available'
+} elseif ($protEnabled -eq $false) {
+    'SystemProtectionDisabled'
+} else {
+    'Unknown'
+}
+
 [ordered]@{
     availability = $avail
     system_drive = $sysDrive
     protection_enabled = $protEnabled
     frequency_limit_minutes = $freq
-    detail = "DisableSR=$disableSr; RPSessionInterval=$rps; VSS=$($vss.Status); VssStartMode=$($vssCim.StartMode)"
+    detail = "SPP=$sppState; PolicyDisableSR=$polDisableSr; DisableSR=$disableSr; DiskPercent=$diskPct; LastIndex=$lastIdx; LegacyRPSessionInterval=$rps; VSS=$($vssCim.StartMode)/$($vssCim.State); swprv=$($swprvCim.StartMode)/$($swprvCim.State)"
 } | ConvertTo-Json -Compress
 "#;
         let out = std::process::Command::new(ps)
@@ -357,7 +445,7 @@ try {
     })
     ConvertTo-Json -InputObject $pts -Compress
 } catch {
-    if ($_.Exception.Message -match '(?i)Access is denied|0x80041003|PermissionDenied') {
+    if ($_.Exception.Message -match '(?i)Access (is )?denied|0x80041003|PermissionDenied') {
         Write-Error 'ACCESS_DENIED'
         exit 5
     }
@@ -431,7 +519,7 @@ try {
             "$ErrorActionPreference='Stop'; \
              try {{ Checkpoint-Computer -Description '{description}' -RestorePointType 'MODIFY_SETTINGS' -WarningVariable w -ErrorAction Stop; \
              if ($w -and (($w -join ' ') -match '(?i)frequency|24 hours|1440|skipped')) {{ exit 1440 }} }} \
-             catch {{ if ($_.Exception.Message -match '(?i)Access is denied|Administrator') {{ exit 5 }} \
+             catch {{ if ($_.Exception.Message -match '(?i)Access (is )?denied|Administrator') {{ exit 5 }} \
              if ($_.Exception.Message -match '(?i)frequency|24 hours|1440') {{ exit 1440 }} \
              Write-Error $_.Exception.Message; exit 1 }}"
         );

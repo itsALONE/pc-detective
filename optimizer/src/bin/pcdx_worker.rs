@@ -7,20 +7,36 @@
 //!   on the host machine; live host Windows mutations remain disabled until disposable VM acceptance.
 
 use pcdx_optimizer::{
-    adapters::PHASE3_EXECUTABLE_ALLOWLIST,
+    adapters::{VisualAnimationBackend, Win32VisualAnimationBackend, PHASE3_EXECUTABLE_ALLOWLIST},
+    host_acceptance::{preflight_host_canary_read_only, run_visual_animation_acceptance_workflow},
     worker::{
         parse_worker_request, InstallInspector, InstallIntegrityPolicy, OsIdentityProvider,
         WindowsInstallInspector, WindowsOsIdentityProvider, MAX_REQUEST_BYTES,
         WORKER_PROTOCOL_VERSION,
     },
 };
-use pcdx_recovery::crypto::crypto_backend_name;
+use pcdx_recovery::{
+    crypto::crypto_backend_name,
+    keystore::{
+        WindowsDpapiProvider, WindowsStorageAclChecker, HOST_CANARY_ENV_VAR,
+        HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
+    },
+    restore_point::WindowsRestorePointBackend,
+    TransactionState,
+};
 use std::{
     fs,
     io::{self, Read},
     path::PathBuf,
-    process::ExitCode,
+    process::{Command, ExitCode},
 };
+
+fn default_host_canary_store_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("PCDetectiveX").join("HostCanary_VisualAnimation")
+}
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
@@ -29,7 +45,7 @@ fn run() -> Result<(), String> {
         "help" => {
             println!(
                 "pcdx-optimizer-worker (protocol v{WORKER_PROTOCOL_VERSION}) — short-lived privileged worker (no service, no driver)\n\
-                 Usage: self-check | validate-request (--stdin | REQUEST.json)\n\
+                 Usage: self-check | validate-request (--stdin | REQUEST.json) | host-canary-visual-animation [--dry-run | --execute-approved-host-canary --approval-phrase PHRASE --store-dir DIR --emergency-cli PATH]\n\
                  عامل تنفيذ مؤقت محمي بدون خدمة دائمة أو تعريف نواة."
             );
             Ok(())
@@ -133,8 +149,137 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        "host-canary-visual-animation" => {
+            let mut execute_live = false;
+            let mut approval_phrase = String::new();
+            let mut store_dir = default_host_canary_store_dir();
+            let mut emergency_cli: Option<PathBuf> = None;
+
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--dry-run" => execute_live = false,
+                    "--execute-approved-host-canary" => execute_live = true,
+                    "--approval-phrase" => {
+                        approval_phrase = args
+                            .next()
+                            .ok_or("missing value after --approval-phrase")?;
+                    }
+                    "--store-dir" => {
+                        store_dir = PathBuf::from(
+                            args.next().ok_or("missing value after --store-dir")?,
+                        );
+                    }
+                    "--emergency-cli" => {
+                        emergency_cli = Some(PathBuf::from(
+                            args.next().ok_or("missing value after --emergency-cli")?,
+                        ));
+                    }
+                    other => return Err(format!("unknown flag '{other}'")),
+                }
+            }
+
+            if !execute_live {
+                let report = preflight_host_canary_read_only(&store_dir)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+
+            // Strictly gated live execution: requires Elevated Admin + matching user SID + env token + approval phrase + emergency CLI.
+            let os_id = WindowsOsIdentityProvider.inspect_current_caller()?;
+            if !os_id.is_elevated {
+                return Err(
+                    "BLOCKED: --execute-approved-host-canary requires an Elevated Administrator session."
+                        .into(),
+                );
+            }
+            let target_sid = os_id
+                .linked_user_sid
+                .clone()
+                .unwrap_or_else(|| os_id.worker_process_sid.clone());
+            let env_token = std::env::var(HOST_CANARY_ENV_VAR).unwrap_or_default();
+            let emergency_path = emergency_cli.ok_or(
+                "BLOCKED: --emergency-cli PATH to pcdx-emergency-recovery.exe is required for Step 10.",
+            )?;
+            if !emergency_path.is_file() {
+                return Err(format!(
+                    "BLOCKED: emergency CLI not found at '{}'",
+                    emergency_path.display()
+                ));
+            }
+            let gaming_clear = pcdx_optimizer::scan::inspect()
+                .map(|s| pcdx_optimizer::scan::gaming_clear(&s))
+                .unwrap_or(false);
+
+            let mut backend =
+                Win32VisualAnimationBackend::with_explicit_host_canary_write(
+                    &approval_phrase,
+                    &env_token,
+                )?;
+            let rp_backend = WindowsRestorePointBackend::with_explicit_host_canary_creation(
+                &approval_phrase,
+                &env_token,
+            )
+            .map_err(|e| e.bilingual().en.clone())?;
+            let dpapi = WindowsDpapiProvider::for_explicitly_approved_host_canary(
+                HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
+                &approval_phrase,
+                &env_token,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let acl = WindowsStorageAclChecker;
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let tx_tag = format!("HCN{now_secs}");
+            let created_utc = format!("unix:{now_secs}");
+
+            let report = run_visual_animation_acceptance_workflow(
+                &store_dir,
+                &approval_phrase,
+                &env_token,
+                gaming_clear,
+                &target_sid,
+                &os_id.worker_process_sid,
+                &tx_tag,
+                &created_utc,
+                &mut backend,
+                &rp_backend,
+                &dpapi,
+                &acl,
+                |b, external_val| b.write_animation(external_val),
+                |dir, tx_id, _b| {
+                    let out = Command::new(&emergency_path)
+                        .args([
+                            "host-canary-rollback",
+                            &dir.display().to_string(),
+                            &tx_id.to_string(),
+                            "--confirm-host-canary-visual-animation",
+                        ])
+                        .env(HOST_CANARY_ENV_VAR, &env_token)
+                        .output()
+                        .map_err(|e| format!("failed to launch emergency CLI: {e}"))?;
+                    if !out.status.success() {
+                        return Err(format!(
+                            "emergency CLI rollback failed (exit={:?}): {}",
+                            out.status.code(),
+                            String::from_utf8_lossy(&out.stderr)
+                        ));
+                    }
+                    Ok(TransactionState::RolledBack)
+                },
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         _ => Err(format!(
-            "unknown command '{cmd}' (expected: help | self-check | validate-request FILE)"
+            "unknown command '{cmd}' (expected: help | self-check | validate-request FILE | host-canary-visual-animation)"
         )),
     }
 }
