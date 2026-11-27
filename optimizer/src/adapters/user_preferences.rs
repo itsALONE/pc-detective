@@ -61,14 +61,30 @@ fn is_safe_startup_command(cmd: &str) -> bool {
     if trimmed.is_empty() || trimmed.len() > 512 {
         return false;
     }
-    // Reject shell metacharacters or control characters in simulated self-owned startup path.
+    // Reject shell metacharacters, control characters, path traversal, or script/LOLBin wrappers.
     if trimmed
         .chars()
         .any(|c| c.is_control() || matches!(c, '&' | '|' | ';' | '>' | '<' | '`' | '$'))
+        || trimmed.contains("..")
     {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "wscript",
+        "cscript",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "certutil",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
     lower.contains("pc-detective-x.exe")
 }
 

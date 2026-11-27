@@ -1,4 +1,4 @@
-//! PC DETECTIVE X V7 — Installer, Program Files ACL & Recovery Security Boundary Regression Suite.
+//! PC DETECTIVE X V7 â€” Installer, Program Files ACL & Recovery Security Boundary Regression Suite.
 //!
 //! Purely isolated tests (zero host Windows writes, zero UAC, zero Program Files mutations)
 //! validating the security contract between `installer/PCDetectiveX_V7.iss`,
@@ -6,16 +6,34 @@
 //! `optimizer/src/recovery_report.rs`, and `recovery/src/keystore.rs`.
 
 use pc_detective_x::ui::screens_optimizer::format_uac_launch_error;
-use pcdx_optimizer::worker::{
-    authorize_os_caller, seal_request_envelope, validate_install_integrity,
-    verify_authenticated_request_envelope, verify_self_install_boundary, InstallInspector,
-    InstallIntegrityPolicy, MockInstallInspector, MockOsIdentityProvider, ParentProcessAuthPolicy,
-    UacAuthorizationMode, WindowsInstallInspector, WorkerError, WorkerOperation, WorkerRequest,
-    WORKER_PROTOCOL_VERSION,
+use pcdx_optimizer::{
+    adapters::{
+        nic_simulation::NicPropertyModel,
+        service_simulation::plan_service_rehearsal,
+        user_preferences::{
+            UserPreferenceModel, STARTUP_PCDX_DETAIL_SCAN_KEY, STARTUP_PCDX_TARGET,
+        },
+    },
+    catalog::catalog,
+    scan::{Observation, Reading, Scan, Status},
+    worker::{
+        authorize_os_caller, seal_request_envelope, validate_install_integrity,
+        verify_authenticated_request_envelope, verify_self_install_boundary, InstallInspector,
+        InstallIntegrityPolicy, MockInstallInspector, MockOsIdentityProvider,
+        ParentProcessAuthPolicy, UacAuthorizationMode, WindowsInstallInspector, WorkerError,
+        WorkerOperation, WorkerRequest, WORKER_PROTOCOL_VERSION,
+    },
+    Selection,
 };
 use pcdx_recovery::{
     crypto::SecretKey32,
+    engine::{AdapterRead, RecoveryEngine, ResourceAdapter},
     keystore::{KeyStore, KeyStoreError, MockDpapiProvider, MockStorageAclChecker, KEY_FILE_NAME},
+    restore_point::{
+        create_verified_restore_point, RestorePointBackend, RestorePointError, RestorePointRecord,
+        RestorePointVerification, SystemProtectionInfo, SystemRestoreAvailability,
+    },
+    Change, ResourceId, TransactionState, Value,
 };
 use std::{
     collections::BTreeMap,
@@ -263,18 +281,18 @@ fn recovery_report_buffer_handles_normal_and_oversized_bilingual_payloads_safely
     let mut writer = ReportBuffer::open(reader.token()).expect("open writable mapping");
 
     // Normal bilingual payload round-trips verbatim.
-    let msg = "Verified restore point / تم التحقق من نقطة الاستعادة";
+    let msg = "Verified restore point / ØªÙ… Ø§Ù„ØªØ­Ù‚Ù‚ Ù…Ù† Ù†Ù‚Ø·Ø© Ø§Ù„Ø§Ø³ØªØ¹Ø§Ø¯Ø©";
     writer.write(msg).expect("write normal payload");
     assert_eq!(reader.read().expect("read normal payload"), msg);
 
     // Oversized UTF-8 Arabic payload truncates gracefully on valid UTF-8 boundary instead of failing.
-    let huge_arabic = "نقطة استعادة موثّقة - ".repeat(20_000);
+    let huge_arabic = "Ù†Ù‚Ø·Ø© Ø§Ø³ØªØ¹Ø§Ø¯Ø© Ù…ÙˆØ«Ù‘Ù‚Ø© - ".repeat(20_000);
     assert!(huge_arabic.len() > 262_140);
     writer
         .write(&huge_arabic)
         .expect("oversized report must truncate gracefully rather than erroring");
     let truncated = reader.read().expect("read truncated bilingual payload");
-    assert!(truncated.ends_with("...[truncated / تم اختصار التقرير]"));
+    assert!(truncated.ends_with("...[truncated / ØªÙ… Ø§Ø®ØªØµØ§Ø± Ø§Ù„ØªÙ‚Ø±ÙŠØ±]"));
     assert!(truncated.len() <= 262_140);
 }
 
@@ -283,14 +301,14 @@ fn uac_cancellation_reports_clear_bilingual_zero_changes_message() {
     let hresult_cancel = format_uac_launch_error(-2_147_023_673, "The operation was canceled");
     assert!(hresult_cancel.contains("UAC) was cancelled"));
     assert!(hresult_cancel.contains("zero system changes"));
-    assert!(hresult_cancel.contains("لم يتم إجراء أي تغيير"));
+    assert!(hresult_cancel.contains("Ù„Ù… ÙŠØªÙ… Ø¥Ø¬Ø±Ø§Ø¡ Ø£ÙŠ ØªØºÙŠÙŠØ±"));
 
     let win32_cancel = format_uac_launch_error(1223, "ERROR_CANCELLED");
     assert_eq!(hresult_cancel, win32_cancel);
 
     let other_err = format_uac_launch_error(5, "Access is denied");
     assert!(other_err.contains("Access is denied"));
-    assert!(other_err.contains("فشل طلب تفويض المسؤول"));
+    assert!(other_err.contains("ÙØ´Ù„ Ø·Ù„Ø¨ ØªÙÙˆÙŠØ¶ Ø§Ù„Ù…Ø³Ø¤ÙˆÙ„"));
 }
 
 #[cfg(windows)]
@@ -311,4 +329,259 @@ fn windows_install_inspector_rejects_ntfs_hardlinked_worker_binary() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovery_engine_emergency_recovers_older_tx_when_newer_tx_has_adapter_failure() {
+    struct PartialFailureAdapter {
+        values: BTreeMap<ResourceId, Option<Value>>,
+        broken_resource: Option<ResourceId>,
+    }
+
+    impl ResourceAdapter for PartialFailureAdapter {
+        fn read(&self, id: &ResourceId) -> AdapterRead {
+            if self.broken_resource.as_ref() == Some(id) {
+                return AdapterRead::Error("missing custom power scheme".into());
+            }
+            AdapterRead::Observed {
+                value: self.values.get(id).cloned().flatten(),
+                policy_controlled: false,
+            }
+        }
+
+        fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+            if self.broken_resource.as_ref() == Some(id) {
+                return Err("missing custom power scheme".into());
+            }
+            self.values.insert(id.clone(), desired.clone());
+            Ok(())
+        }
+    }
+
+    let dir = isolated_temp_dir("emerg-partial-continue");
+    let key = SecretKey32::from_slice(&[0x33u8; 32]).unwrap();
+    let store_dir = dir.join("store");
+    let mut engine = RecoveryEngine::create(&store_dir, &key).unwrap();
+
+    let anim_id = ResourceId::new("visual.animation").unwrap();
+    let power_id = ResourceId::new("power.scheme").unwrap();
+    let mut adapter = PartialFailureAdapter {
+        values: BTreeMap::from([
+            (anim_id.clone(), Some(Value::Bool(true))),
+            (
+                power_id.clone(),
+                Some(Value::Text("custom-oem-guid".into())),
+            ),
+        ]),
+        broken_resource: None,
+    };
+
+    let rp1 = RestorePointVerification {
+        verified: true,
+        sequence_number: 2,
+        previous_max_sequence: 1,
+        unique_marker: "PCDX-V7-TX1".into(),
+        description: "PC Detective X V7 [PCDX-V7-TX1]".into(),
+        created_at_utc: "2026-11-27T17:00:00Z".into(),
+    };
+    let rp2 = RestorePointVerification {
+        verified: true,
+        sequence_number: 3,
+        previous_max_sequence: 2,
+        unique_marker: "PCDX-V7-TX2".into(),
+        description: "PC Detective X V7 [PCDX-V7-TX2]".into(),
+        created_at_utc: "2026-11-27T17:01:00Z".into(),
+    };
+
+    engine
+        .apply_transaction(
+            "a".repeat(64),
+            "S-1-5-21-100-200-300-1001".into(),
+            None,
+            rp1,
+            vec![Change {
+                id: anim_id.clone(),
+                desired: Some(Value::Bool(false)),
+                requires: vec![],
+            }],
+            &mut adapter,
+        )
+        .unwrap();
+    engine
+        .apply_transaction(
+            "b".repeat(64),
+            "S-1-5-21-100-200-300-1001".into(),
+            None,
+            rp2,
+            vec![Change {
+                id: power_id.clone(),
+                desired: Some(Value::Text("balanced-guid".into())),
+                requires: vec![],
+            }],
+            &mut adapter,
+        )
+        .unwrap();
+
+    // Break TX #2's power scheme resource; Emergency Recovery MUST still roll back TX #1!
+    adapter.broken_resource = Some(power_id.clone());
+    let outcomes = engine
+        .emergency_recover_all(&mut adapter)
+        .expect("emergency recovery should continue across independent transactions");
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].tx_id, 2);
+    assert_eq!(outcomes[0].conflict_resource.as_ref(), Some(&power_id));
+    assert_eq!(outcomes[1].tx_id, 1);
+    assert_eq!(outcomes[1].conflict_resource, None);
+    assert_eq!(engine.state(1).unwrap(), TransactionState::RolledBack);
+    assert_eq!(adapter.values.get(&anim_id), Some(&Some(Value::Bool(true))));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_point_rejects_empty_or_oversized_utc_timestamp() {
+    struct DummyRpBackend;
+    impl RestorePointBackend for DummyRpBackend {
+        fn probe_protection(&self) -> Result<SystemProtectionInfo, RestorePointError> {
+            Ok(SystemProtectionInfo {
+                availability: SystemRestoreAvailability::Available,
+                system_drive: "C:".into(),
+                protection_enabled: Some(true),
+                frequency_limit_minutes: None,
+                detail: "OK".into(),
+            })
+        }
+        fn list_restore_points(&self) -> Result<Vec<RestorePointRecord>, RestorePointError> {
+            Ok(vec![])
+        }
+        fn create_restore_point(&self, _description: &str) -> Result<(), RestorePointError> {
+            Ok(())
+        }
+    }
+
+    assert!(matches!(
+        create_verified_restore_point(&DummyRpBackend, "TX01", "   "),
+        Err(RestorePointError::InvalidTransactionTag(_))
+    ));
+    let long_ts = "2".repeat(65);
+    assert!(matches!(
+        create_verified_restore_point(&DummyRpBackend, "TX01", &long_ts),
+        Err(RestorePointError::InvalidTransactionTag(_))
+    ));
+}
+
+#[test]
+fn optimizer_adapters_reject_lolbin_startup_nic_delimiter_injection_and_reverse_bth_dep() {
+    let cat = catalog().unwrap();
+    let row = |k: &str, d: &str, e: Option<bool>| Reading {
+        key: k.into(),
+        detail: d.into(),
+        enabled: e,
+    };
+    let known = |rows: Vec<Reading>| Observation {
+        status: Status::Known,
+        rows,
+    };
+
+    // 1. UserPreferenceModel rejects LOLBin/cmd wrapper in startup.pcdx
+    let startup_scan = Scan::from([
+        (
+            "os".into(),
+            known(vec![row("26300", "Microsoft Windows 11 Pro", Some(true))]),
+        ),
+        (
+            "gaming".into(),
+            known(vec![row("gate", "clear", Some(false))]),
+        ),
+        (
+            "capture-user".into(),
+            known(vec![row(
+                "HKCU",
+                "S-1-5-21-1047891111-323519963-375480350-1001",
+                None,
+            )]),
+        ),
+        (
+            STARTUP_PCDX_DETAIL_SCAN_KEY.into(),
+            known(vec![row(
+                STARTUP_PCDX_TARGET,
+                "String cmd.exe /c C:\\PCDX\\pc-detective-x.exe",
+                Some(true),
+            )]),
+        ),
+    ]);
+    let startup_model = UserPreferenceModel::from_scan(&cat["startup.pcdx"], &startup_scan)
+        .expect("read-only observation loads");
+    let safe_desired = startup_model.desired_for_toggle(true).unwrap();
+    // LOLBin wrapper must NOT be echoed back as a safe startup command!
+    assert_ne!(
+        safe_desired,
+        Some(Value::Text(
+            "cmd.exe /c C:\\PCDX\\pc-detective-x.exe".into()
+        ))
+    );
+
+    // 2. NicPropertyModel rejects delimiter injection (';' or '=') in RegistryKeyword
+    let bad_nic_scan = Scan::from([
+        (
+            "os".into(),
+            known(vec![row("26300", "Microsoft Windows 11 Pro", Some(true))]),
+        ),
+        (
+            "gaming".into(),
+            known(vec![row("gate", "clear", Some(false))]),
+        ),
+        (
+            "ethernet".into(),
+            known(vec![row(
+                "{11111111-2222-3333-4444-555555555555}",
+                "Realtek 2.5GbE",
+                None,
+            )]),
+        ),
+        (
+            "adapters".into(),
+            known(vec![row(
+                "Energy-Efficient Ethernet",
+                "Ethernet / *EEE;value=999 / 1 / Enabled",
+                None,
+            )]),
+        ),
+    ]);
+    assert!(
+        NicPropertyModel::from_scan(&cat["nic.energy-efficient-ethernet"], &bad_nic_scan).is_err()
+    );
+
+    // 3. plan_service_rehearsal rejects enabling dependent svc.btagservice while svc.bthserv is disabled
+    let bth_scan = Scan::from([
+        (
+            "os".into(),
+            known(vec![row("26300", "Microsoft Windows 11 Pro", Some(true))]),
+        ),
+        (
+            "gaming".into(),
+            known(vec![row("gate", "clear", Some(false))]),
+        ),
+        ("bluetooth".into(), known(vec![])),
+        (
+            "services".into(),
+            known(vec![
+                row(
+                    "bthserv",
+                    "startup=Disabled;delayed=false;runtime=Stopped",
+                    Some(false),
+                ),
+                row(
+                    "BTAGService",
+                    "startup=Disabled;delayed=false;runtime=Stopped",
+                    Some(false),
+                ),
+            ]),
+        ),
+    ]);
+    let sel = Selection::from([("svc.btagservice".into(), true)]);
+    let err = plan_service_rehearsal(&cat, &bth_scan, &sel, &BTreeMap::new()).expect_err(
+        "enabling dependent Bluetooth service while parent bthserv is disabled must fail",
+    );
+    assert!(err.contains("svc.bthserv"));
 }

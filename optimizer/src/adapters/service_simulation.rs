@@ -329,7 +329,8 @@ pub fn plan_service_rehearsal(
         );
     }
 
-    // Dependency safety: if disabling `svc.bthserv`, ensure Bluetooth dependents are not left active.
+    // Dependency safety: if disabling `svc.bthserv`, ensure Bluetooth dependents are not left active;
+    // conversely, if enabling a dependent Bluetooth service while `svc.bthserv` is disabled, require enabling `svc.bthserv`.
     if selected.get("svc.bthserv") == Some(&false) {
         for dep_id in ["svc.btagservice", "svc.bthavctpsvc"] {
             if let Some(dep_def) = cat.get(dep_id) {
@@ -340,6 +341,24 @@ pub fn plan_service_rehearsal(
                         "Disable dependent Bluetooth service '{dep_id}' alongside 'svc.bthserv' / عطّل خدمة البلوتوث التابعة ({dep_id}) مع svc.bthserv"
                     ));
                 }
+            }
+        }
+    }
+    for dep_id in ["svc.btagservice", "svc.bthavctpsvc"] {
+        if selected.get(dep_id) == Some(&true) && selected.get("svc.bthserv") != Some(&true) {
+            let bth_enabled = ResourceId::new("svc.bthserv")
+                .ok()
+                .and_then(|rid| existing.get(&rid))
+                .map(|m| m.current().is_enabled())
+                .or_else(|| {
+                    cat.get("svc.bthserv")
+                        .and_then(|d| observe(d, scan).toggle())
+                })
+                .unwrap_or(false);
+            if !bth_enabled {
+                return Err(format!(
+                    "Enable parent Bluetooth service 'svc.bthserv' alongside '{dep_id}' / فعّل خدمة البلوتوث الأساسية (svc.bthserv) مع {dep_id}"
+                ));
             }
         }
     }

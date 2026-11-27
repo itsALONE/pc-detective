@@ -157,10 +157,15 @@ impl NicPropertyModel {
                 "Malformed NIC advanced property reading / قراءة غير مكتملة لخاصية محوّل الشبكة"
                     .to_owned()
             })?;
-        // Require numeric raw RegistryValue (0/1 or integer) so toggle semantics are exact.
-        if registry_value.parse::<u32>().is_err() {
+        // Require numeric raw RegistryValue (0/1 or integer) and delimiter-free GUID/keyword so snapshot encoding is injective.
+        if eth_guid.contains(';')
+            || eth_guid.contains('=')
+            || registry_keyword.contains(';')
+            || registry_keyword.contains('=')
+            || registry_value.parse::<u32>().is_err()
+        {
             return Err(
-                "Non-numeric NIC RegistryValue unsupported / القيمة الخام لخاصية الشبكة غير مدعومة"
+                "Malformed or non-numeric NIC RegistryValue unsupported / القيمة الخام أو معرّف خاصية الشبكة غير صالح"
                     .into(),
             );
         }

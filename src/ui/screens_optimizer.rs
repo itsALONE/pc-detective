@@ -1903,6 +1903,45 @@ pub fn render_optimizer_screen_with_context(
         state.trigger_async_readonly_scan();
     }
 
+    // Keyboard navigation & accessibility (only when no text field owns focus):
+    // Alt+1..Alt+7 switches Optimizer sub-views; F5 triggers read-only system refresh.
+    if !ui.ctx().wants_keyboard_input() {
+        let (tab_idx, refresh_pressed) = ui.ctx().input(|i| {
+            let alt = i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift;
+            let idx = if alt {
+                if i.key_pressed(egui::Key::Num1) {
+                    Some(0)
+                } else if i.key_pressed(egui::Key::Num2) {
+                    Some(1)
+                } else if i.key_pressed(egui::Key::Num3) {
+                    Some(2)
+                } else if i.key_pressed(egui::Key::Num4) {
+                    Some(3)
+                } else if i.key_pressed(egui::Key::Num5) {
+                    Some(4)
+                } else if i.key_pressed(egui::Key::Num6) {
+                    Some(5)
+                } else if i.key_pressed(egui::Key::Num7) {
+                    Some(6)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let refresh = i.key_pressed(egui::Key::F5) && !i.modifiers.any();
+            (idx, refresh)
+        });
+        if let Some(idx) = tab_idx {
+            if let Some(&view) = OptimizerSubView::ALL.get(idx) {
+                state.sub_view = view;
+            }
+        }
+        if refresh_pressed && !state.is_scanning() && !state.disable_auto_scan_for_test {
+            state.trigger_async_readonly_scan();
+        }
+    }
+
     render_simulation_safety_banner(ui, lang);
     ui.add_space(8.0);
 
@@ -3712,6 +3751,17 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
         state.trigger_async_recovery_probe();
     }
 
+    // Keyboard shortcut: F5 refreshes Recovery status & install-boundary verification when idle.
+    if !ui.ctx().wants_keyboard_input()
+        && !state.is_probing_recovery()
+        && !state.disable_auto_scan_for_test
+        && ui
+            .ctx()
+            .input(|i| i.key_pressed(egui::Key::F5) && !i.modifiers.any())
+    {
+        state.trigger_async_recovery_probe();
+    }
+
     // 1. Read-Only Real Windows Recovery Foundation Status
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
@@ -4344,6 +4394,38 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
             ] {
                 rtl::label_colored(ui, lang, tr_logical(lang, en, ar), Palette::TEXT_SECONDARY);
             }
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(rtl::rich(
+                lang,
+                tr_logical(
+                    lang,
+                    "First-Launch Safety Guide & Keyboard Shortcuts (Alt+1..7, F5)",
+                    "دليل البدء الآمن واختصارات لوحة المفاتيح (Alt+1..7، F5)",
+                ),
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
+                for (en, ar) in [
+                    (
+                        "• Standard-User Default: Diagnostics, Dry Run, and Simulation run without UAC and perform zero Windows writes.",
+                        "• مستخدم قياسي افتراضياً: التشخيص والمعاينة الجافة والمحاكاة تعمل بدون UAC وبصفر تعديلات على ويندوز.",
+                    ),
+                    (
+                        "• Protected Install Boundary: Live UAC Recovery actions require installation inside hardened C:\\Program Files\\PC Detective X.",
+                        "• حد التثبيت المحمي: أوامر الاسترداد المصعّدة تتطلب التثبيت داخل C:\\Program Files\\PC Detective X المحصّن.",
+                    ),
+                    (
+                        "• Uninstall Protection: If authenticated recovery data exists, uninstall preserves C:\\ProgramData\\PCDetectiveX\\Recovery and a verified copy of pcdx-emergency-recovery.exe.",
+                        "• حماية عند الإزالة: عند وجود سجل استرداد موثّق، تحفظ الإزالة مجلد Recovery ونسخة مستقلة موثّقة من pcdx-emergency-recovery.exe.",
+                    ),
+                    (
+                        "• Shortcuts: Press Alt+1..Alt+7 inside Optimizer to switch sub-tabs, and F5 to refresh read-only scans or Recovery status.",
+                        "• الاختصارات: اضغط Alt+1..Alt+7 داخل المحسّن للتبديل بين التبويبات، وF5 لتحديث الفحص أو حالة الاسترداد.",
+                    ),
+                ] {
+                    rtl::small(ui, lang, tr_logical(lang, en, ar), Palette::TEXT_MUTED);
+                }
+            });
         });
     });
 }
