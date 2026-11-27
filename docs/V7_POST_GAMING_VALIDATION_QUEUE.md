@@ -7,7 +7,7 @@
 ## Distinction: Already Verified (Simulated/Static) vs Pending Real Windows Validation
 
 - **Already Verified While Gaming (Zero Builds / Zero Installs / Zero Windows Writes):**
-  - `tests\v7_installer_acl_simulation.ps1` (**18/18 PASS**): AST checks, `.iss` security directives, cross-binary SHA-256 pinning, path-traversal/UNC rejection, unhardened ACL detection, real NTFS directory junction & hardlink rejection, Emergency Recovery preservation on uninstall (and clean skip when empty), tampered binary rejection, non-admin fail-closed refusal, distinct V7 AppId, and `0x1200A9 & 0x500D0156 == 0`.
+  - `tests\v7_installer_acl_simulation.ps1` (**22/22 PASS**): AST checks, `.iss` security directives, cross-binary SHA-256 pinning, path-traversal/UNC rejection, unhardened ACL detection, real NTFS directory junction & hardlink rejection, Emergency Recovery preservation on uninstall (and clean skip when empty), atomic pre-upgrade backup (`BackupBeforeUpgrade`), broken-upgrade atomic restore (`RestoreUpgradeBackup`), tampered-backup fail-closed rejection, upgrade-backup cleanup, semantic V7 version gating, non-admin fail-closed refusal, distinct V7 AppId, and `0x1200A9 & 0x500D0156 == 0`.
   - `5/5` existing read-only probes (`capture_preference`, `user_preferences`, `feedback_task`, `read_only`, `vm_scripts_guard`) + `cargo +1.94.1 fmt --check` (all 3 crates).
 - **Pending Real Compilation, Execution & Windows Tests (Strictly Post-Gaming):**
   - Everything in Stages 1–6 below has **NOT** been executed yet.
@@ -26,12 +26,12 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\PCDX\pc-detective-x\scripts\v7_phase5c_functional_acceptance.ps1
 ```
 Verifies:
-1. All `6/6` lightweight probes (including `18/18` `tests\v7_installer_acl_simulation.ps1`).
+1. All `6/6` lightweight probes (including `22/22` `tests\v7_installer_acl_simulation.ps1`).
 2. `cargo +1.94.1 fmt -- --check` + `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (`0` warnings) across `recovery`, `optimizer`, and root `pc-detective-x`.
-3. Full Release tests (**expected `359` passed, `0` failed, `2` historical ignored**):
-   - `recovery`: `22` passed (hardened ACE-type & ancestor-reparse checks)
-   - `optimizer`: `48` passed (`verify_self_install_boundary`, NTFS hardlink rejection, `interactive.rs` ACL & PS5.1 fix, UTF-8 safe `ReportBuffer` truncation)
-   - `root`: `289` passed (including **`6/6`** in `tests/v7_installer_recovery_security_test.rs`: Program Files ACL contract, UAC/HMAC key separation, KeyStore preservation, `ReportBuffer` truncation, bilingual UAC cancellation `1223/0x800704C7`, and live `WindowsInstallInspector` NTFS hardlink test)
+3. Full Release tests (**expected `362` passed, `0` failed, `2` historical ignored**):
+   - `recovery`: `22` passed (hardened ACE-type/ancestor-reparse checks, `Error::Adapter` preservation in apply/rollback, resilient `emergency_recover_all`, UTC timestamp & `swprv` probe validation, missing-dir `inspect-v2` handling)
+   - `optimizer`: `48` passed (`verify_self_install_boundary`, NTFS hardlink rejection, `interactive.rs` ACL & PS5.1 fix, UTF-8 safe `ReportBuffer` truncation, LOLBin startup filter, reverse Bluetooth dependency check, NIC snapshot delimiter guard)
+   - `root`: `292` passed (including **`9/9`** in `tests/v7_installer_recovery_security_test.rs`: Program Files ACL contract, UAC/HMAC key separation, KeyStore preservation, `ReportBuffer` truncation, bilingual UAC cancellation, live `WindowsInstallInspector` NTFS hardlink test, partial-failure `emergency_recover_all`, restore-point timestamp validation, and adapter hardening checks)
 4. Dependency-ordered 4-EXE rebuild (`pcdx-emergency-recovery.exe` -> `pcdx-optimizer.exe` & `pcdx-optimizer-worker.exe` -> `pc-detective-x.exe`), fresh verified `dist/V7_RECOVERY_<stamp>`, synced `dist/V7_VM_ACCEPTANCE_PACKAGE`, and 10 live DX12 PNG screenshots (`1366x768`, `1920x1080`, `2560x1440` EN+AR).
 
 ---
