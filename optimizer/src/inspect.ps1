@@ -15,11 +15,17 @@ function Probe($name, [scriptblock]$read) {
         $rows = @(& $read)
         $scan[$name] = @{status='Known'; rows=$rows}
     } catch {
-        $status = switch ($_.CategoryInfo.Category.ToString()) {
+        $failure = $_
+        $statusCode = $failure.Exception.PSObject.Properties['StatusCode']
+        $status = switch ($failure.CategoryInfo.Category.ToString()) {
             'PermissionDenied' {'AccessDenied'}
             'SecurityError' {'AccessDenied'}
             'ObjectNotFound' {'Unavailable'}
-            default {if ($_.Exception.HResult -eq -2147024891 -or $_.Exception.StatusCode -eq 'AccessDenied') {'AccessDenied'} else {'Unknown'}}
+            default {
+                if ($failure.Exception.HResult -eq -2147024891 -or ($statusCode -and $statusCode.Value -eq 'AccessDenied')) {'AccessDenied'}
+                elseif ($failure.Exception.HResult -in -2147024894,-2147024893) {'Unavailable'}
+                else {'Unknown'}
+            }
         }
         $scan[$name] = @{status=$status;rows=@()}
     }

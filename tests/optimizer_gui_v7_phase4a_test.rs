@@ -136,7 +136,7 @@ fn power_rehearsal_restores_custom_scheme_and_preserves_live_gate() {
     use pc_detective_x::ui::screens_optimizer::OptimizerUiState;
     use pcdx_optimizer::adapters::power_scheme::{BALANCED, PERFORMANCE, RESOURCE};
     use pcdx_recovery::Value;
-    let (dir, _store) = temp_store("power");
+    let (dir, store) = temp_store("power");
     let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
     let mut scan = sample_scan();
     let original = scan["power"].rows[0].key.clone();
@@ -179,7 +179,7 @@ fn power_rehearsal_restores_custom_scheme_and_preserves_live_gate() {
     assert_eq!(history[2].tx_id, third);
     assert_eq!(history[2].changes, history[0].changes);
     drop(ui);
-    drop(_store);
+    drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -199,9 +199,17 @@ fn feedback_tasks_require_exact_idle_registrations_and_support_selective_restore
     }
     for (path, state, enabled) in [
         ("wrong", "TaskState=3", Some(true)),
-        (&*ui.catalog[ids[0]].target, "TaskState=2", Some(true)),
-        (&*ui.catalog[ids[0]].target, "TaskState=4", Some(true)),
-        (&*ui.catalog[ids[0]].target, "TaskState=3", None),
+        (
+            ui.catalog[ids[0]].target.as_str(),
+            "TaskState=2",
+            Some(true),
+        ),
+        (
+            ui.catalog[ids[0]].target.as_str(),
+            "TaskState=4",
+            Some(true),
+        ),
+        (ui.catalog[ids[0]].target.as_str(), "TaskState=3", None),
     ] {
         let mut bad = scan.clone();
         bad.insert(ids[0].into(), known(vec![r(path, state, enabled)]));

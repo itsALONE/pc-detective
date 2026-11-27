@@ -107,6 +107,28 @@ impl PowerSchemes {
         })
     }
 }
+impl ResourceAdapter for PowerSchemes {
+    fn read(&self, id: &ResourceId) -> AdapterRead {
+        if id.as_str() != RESOURCE {
+            return AdapterRead::Unsupported(id.as_str().into());
+        }
+        AdapterRead::Observed {
+            value: Some(Value::Text(self.active.clone())),
+            policy_controlled: false,
+        }
+    }
+    fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+        let Some(Value::Text(guid)) = desired else {
+            return Err("Expected an installed scheme GUID".into());
+        };
+        if id.as_str() != RESOURCE || !self.installed.contains(guid) {
+            return Err("Unknown resource or missing scheme".into());
+        }
+        self.active.clone_from(guid);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,27 +156,5 @@ mod tests {
             };
             assert!(PowerSchemes::from_scan(&Scan::from([("power".into(), report)])).is_err());
         }
-    }
-}
-
-impl ResourceAdapter for PowerSchemes {
-    fn read(&self, id: &ResourceId) -> AdapterRead {
-        if id.as_str() != RESOURCE {
-            return AdapterRead::Unsupported(id.as_str().into());
-        }
-        AdapterRead::Observed {
-            value: Some(Value::Text(self.active.clone())),
-            policy_controlled: false,
-        }
-    }
-    fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
-        let Some(Value::Text(guid)) = desired else {
-            return Err("Expected an installed scheme GUID".into());
-        };
-        if id.as_str() != RESOURCE || !self.installed.contains(guid) {
-            return Err("Unknown resource or missing scheme".into());
-        }
-        self.active.clone_from(guid);
-        Ok(())
     }
 }

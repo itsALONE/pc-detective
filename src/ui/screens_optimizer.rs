@@ -2275,6 +2275,59 @@ fn render_detective_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lan
     }
 }
 
+fn rehearsal_status(ui: &mut Ui, state: &OptimizerUiState, plan: &Preview, lang: Language) -> bool {
+    if power_scheme::power_selection(&state.selections) {
+        match state.power_rehearsal() {
+            Ok((model, change)) => {
+                if let Some(Value::Text(target)) = change.desired {
+                    let label = tr_logical(
+                        lang,
+                        "Simulated power plan switch",
+                        "تبديل خطة الطاقة في المحاكاة",
+                    );
+                    rtl::label(ui, lang, &format!("{label}: {} → {target}", model.active()));
+                }
+                true
+            }
+            Err(reason) => {
+                rtl::label(ui, lang, &reason);
+                false
+            }
+        }
+    } else if feedback_tasks::only_feedback_tasks(&state.selections) {
+        match state.feedback_rehearsal() {
+            Ok(tasks) => {
+                let label = |enabled: bool| {
+                    if enabled {
+                        tr_logical(lang, "Enabled", "مفعّلة")
+                    } else {
+                        tr_logical(lang, "Disabled", "معطّلة")
+                    }
+                };
+                for task in tasks {
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{} · {} → {}",
+                            task.id.as_str(),
+                            label(task.observed),
+                            label(task.desired)
+                        ),
+                    );
+                }
+                true
+            }
+            Err(reason) => {
+                rtl::label(ui, lang, &reason);
+                false
+            }
+        }
+    } else {
+        plan.dry_run_valid && plan.all_items_eligible
+    }
+}
+
 fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
     let plan = state.current_preview();
     let (readiness_txt, readiness_tone) = readiness_label_and_tone(plan.readiness, lang);
@@ -2580,22 +2633,7 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                 Palette::TEXT_PRIMARY,
             );
             ui.add_space(6.0);
-            let sim_enabled = if power_scheme::power_selection(&state.selections) {
-                match state.power_rehearsal(){
-                    Ok((model,change))=>{
-                        if let Some(Value::Text(target))=&change.desired{
-                            rtl::label(ui,lang,&format!("{}: {} → {}",tr_logical(lang,"Simulated power plan switch","تبديل خطة الطاقة في المحاكاة"),model.active(),target));
-                        }
-                        true
-                    }
-                    Err(reason)=>{rtl::label(ui,lang,&reason);false}
-                }
-            } else if feedback_tasks::only_feedback_tasks(&state.selections) {
-                match state.feedback_rehearsal(){
-                    Ok(tasks)=>{ for task in tasks {rtl::label(ui,lang,&format!("{} · {} → {}",task.id.as_str(),tr_logical(lang,if task.observed {"Enabled"}else{"Disabled"},if task.observed {"مفعلة"}else{"معطلة"}),tr_logical(lang,if task.desired {"Enabled"}else{"Disabled"},if task.desired {"مفعلة"}else{"معطلة"})));} true }
-                    Err(reason)=>{rtl::label(ui,lang,&reason);false}
-                }
-            }else{plan.dry_run_valid && plan.all_items_eligible};
+            let sim_enabled = rehearsal_status(ui, state, &plan, lang);
             rtl::row_wrapped(ui, lang, |ui| {
                 if rtl::button_styled(
                     ui,
