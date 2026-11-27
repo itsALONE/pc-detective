@@ -410,3 +410,34 @@ On feat/v7-detective-optimizer the existing empty-selection rollback guard is pr
   1. Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/v7_build_recovery_package.ps1` as standard user to execute `fmt`, zero-warning `clippy`, full Release `cargo test --release --locked` across all 3 crates (including the 5 new Rust tests written in `f6b1633` plus Codex's deferred tests), 4-EXE dependency-ordered rebuild, and timestamped package verification.
   2. Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/v7_capture_visual_evidence.ps1` (after build completes & gaming gate is clear) to capture all 10 live DX12 screenshots into `C:\PCDX\visual_evidence\v7_phase5b_ui\` and visually audit AR RTL alignment, clipping, button wrapping, contrast, support badges, and Recovery states at `2560x1440`, `1920x1080`, and `1366x768`.
   3. Record actual post-gaming test counts, rebuilt 4-EXE SHA-256 hashes, and visual audit findings back into `CODEX_HANDOFF.md`. Do NOT run any real-write `visual.animation` canary or create restore points without separate explicit approval.
+
+### 2026-11-27 (+03:00) — Post-Gaming Full Validation, 4-EXE Package Build, Live DX12 Visual Audit & RTL/UI Fixes (`5ba9718`)
+
+- **Post-Gaming Safety Gate:** Verified `GAMING_GATE_CLEAR=True` (`0` active games or anti-cheat processes/drivers) before executing any Cargo command or GUI capture. Zero real optimizer writes, zero Windows restore points created, zero Windows security changes, VM `PCDX-WIN11-TEST` (`01_CLEAN_WIN11`) untouched, repository strictly local (`git remote -v` empty).
+- **Real Defects Caught & Fixed (`5ba9718cdc0cc4327be93dbe1dc9620ec382b680`):**
+  1. `recovery/src/keystore.rs`: Harmonized `RegQueryValueExW` `lp_data` FFI parameter (`*mut u8` matching `recovery/src/animation_policy.rs`) and removed unused `c_void` import in `mod win32_smbios` (fixed `-D clashing-extern-declarations` & `-D unused-imports` under Clippy).
+  2. `scripts/v7_build_recovery_package.ps1`: Fixed `vm_scripts_guard.ps1` copy source path (`optimizer/tests/vm_scripts_guard.ps1` instead of missing `scripts/vm_scripts_guard.ps1`).
+  3. **4 Live DX12 Visual / RTL Defects Caught by Inspecting Actual Screenshots & Fixed:**
+     - Added `localized_bilingual_text` in `src/ui/screens_optimizer.rs` (wired into Recovery restore-point/simulation errors & `src/ui/recovery_controls.rs`) eliminating unshaped reversed Arabic text inside English Recovery mode and redundant English inside Arabic mode.
+     - Removed duplicate `[Protected (Locked)]` / `[محمي (مقفل)]` red pill on Protected Tweaks cards.
+     - Aligned the Arabic Tweaks count header (`المعروض: 145 من أصل 145...`) flush right via `rtl::card_scope`.
+     - Localized `SystemRestoreAvailability`, `DPAPI Key`, `Authenticated Journal/Seal`, and `Checked (UTC) | Store path` pills/labels in Arabic Recovery mode, and added regression assertions in `tests/optimizer_gui_v7_phase4a_test.rs`.
+     - Increased `wait_secs` to `10s` for Tweaks & Dry Run captures in `scripts/v7_capture_visual_evidence.ps1` so completed live scan states and badges are captured.
+- **Verified Full 3-Crate Build & Release Tests (Rust `1.94.1`, `CARGO_INCREMENTAL=0`, `--locked --offline`, `base_commit = 5ba9718cdc0cc4327be93dbe1dc9620ec382b680`):**
+  - `cargo fmt --check` (all 3 manifests): **PASS**
+  - `cargo clippy --all-targets --locked --offline -- -D warnings` (all 3 manifests): **PASS (0 warnings)**
+  - `recovery` Release tests: **22 passed, 0 failed, 0 ignored**
+  - `optimizer` Release tests: **43 passed, 0 failed, 0 ignored**
+  - `root` (`pc-detective-x`) Release tests: **275 passed, 0 failed, 2 historical ignored**
+  - **Total verified Release tests:** **340 passed, 0 failed, 2 historical ignored**
+- **Verified Acceptance Package (`C:\PCDX\pc-detective-x\dist\V7_RECOVERY_20261127T144430777Z`, 7/7 `SHA256SUMS.txt` MATCH, `real_write_acceptance = UNEXECUTED`):**
+  - `bin/pcdx-emergency-recovery.exe`: `10C0A32C3B13AFA89261D0A632AD2DF3B516EEDE73E28F797C9EB57648BBAAAA`
+  - `bin/pcdx-optimizer.exe`: `F726A4E0ABD92F0CB08299469EA2B72ECF56909B8F4CB352B3EB03326C35A739`
+  - `bin/pcdx-optimizer-worker.exe`: `7E351FE3BC4E26101C6D6AB8C180DDB55AF758695868733CDEDC904EBE5EF0A5`
+  - `bin/pc-detective-x.exe`: `D6F18E0DEC5DB9C312FEECA413A80D7118CFBDD9C16D22A82A73C35F5AEBC207`
+  - `scripts/game_safety.ps1`: `FBE79E44F8C7B57143AD3DB937460FB06554C5057E19175A657593F2A65944E8`
+  - `scripts/v7_vm_acceptance_harness.ps1`: `8CC29616D31016381144702FC6CEFE84B57D5DDB500BC0DDD22D8CD4B57CB051`
+  - `scripts/vm_scripts_guard.ps1`: `0243EA5463A81360257E649B3BE4EB70A17C82233B88E5CADF56EB263BACFF2D`
+- **Verified Live DX12 Visual Evidence (`C:\PCDX\visual_evidence\v7_phase5b_ui\`, `CAPTURE_MANIFEST.json`, `exe_sha256 = D6F18E0D...`, NVIDIA RTX 4070 Ti SUPER DX12, isolated `PCDX_DATA_DIR`):**
+  - Captured and visually inspected all **10 real DX12 screenshots** across `2560x1440`, `1920x1080`, and `1366x768` in both English (LTR) and Arabic (RTL) (`01`–`10`), re-verifying all 7 updated screens after `5ba9718`: zero clipped text, zero overlapping controls, clean RTL mirroring, localized Recovery badges/errors, single Protected badge, and live completed Dry Run `Real-Write Canary + Simulation` badge.
+- **Next:** Await explicit user authorization before executing any live real-write acceptance (`visual.animation` canary / restore point creation / disposable VM `VM-01..VM-14`) or beginning the next V7 development slice.
