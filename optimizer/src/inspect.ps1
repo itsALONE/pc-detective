@@ -37,7 +37,7 @@ function Read-Value($target, $binary) {
     } catch [System.Management.Automation.ItemNotFoundException] {
         # An absent policy key proves no value at this path. A missing user key is not
         # a writable value snapshot: do not imply that recovery may recreate its parent.
-        if ($target -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR') { Row $target 'Absent' $null; return }
+        if ($target -in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy') { Row $target 'Absent' $null; return }
         throw
     }
     if ($key.GetValueNames() -contains $name) {
@@ -45,7 +45,7 @@ function Read-Value($target, $binary) {
         $enabled = $null
         if ($binary -and $key.GetValueKind($name) -eq 'DWord' -and $v -in 0,1) { $enabled = [bool]$v }
         Row $target "$($key.GetValueKind($name)) $v" $enabled
-    } elseif ($target -in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR') {
+    } elseif ($target -in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy') {
         Row $target 'Absent' $null
     }
 }
@@ -92,6 +92,21 @@ foreach ($taskName in 'DmClient','DmClientOnScenarioDownload') {
         Row $registered.Path ("TaskState=" + [int]$registered.State) $registered.Enabled
     }
 }
+foreach ($wave2Task in @(
+    @{id='task.mapstoasttask'; folder='\Microsoft\Windows\Maps'; name='MapsToastTask'},
+    @{id='task.mapsupdatetask'; folder='\Microsoft\Windows\Maps'; name='MapsUpdateTask'},
+    @{id='task.background-synchronization'; folder='\Microsoft\Windows\Offline Files'; name='Background Synchronization'},
+    @{id='task.logon-synchronization'; folder='\Microsoft\Windows\Offline Files'; name='Logon Synchronization'}
+)) {
+    Probe $wave2Task.id {
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $folder = $scheduler.GetFolder($wave2Task.folder)
+        $registered = $folder.GetTask($wave2Task.name)
+        if ($registered.Enabled -isnot [bool]) { throw 'Task enabled state unavailable' }
+        Row $registered.Path ("TaskState=" + [int]$registered.State) $registered.Enabled
+    }
+}
 Probe 'adapters' { Get-NetAdapterAdvancedProperty -AllProperties | ForEach-Object {
     Row $_.DisplayName "$($_.Name) / $($_.RegistryKeyword) / $($_.RegistryValue -join ',') / $($_.DisplayValue)"
 } }
@@ -106,9 +121,20 @@ foreach ($q in $queries) {
         } }
     }
 }
+Probe 'privacy.advertising.policy' { Read-Value 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy' $true }
 Probe 'startup.pcdx' {
     $run = Get-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     Row 'PCDetectiveX' 'Run registration only; launch approval is separate' ($run.GetValueNames() -contains 'PCDetectiveX')
+}
+Probe 'startup.pcdx.detail' {
+    $run = Get-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    if ($run.GetValueNames() -contains 'PCDetectiveX') {
+        $kind = $run.GetValueKind('PCDetectiveX')
+        $val = $run.GetValue('PCDetectiveX')
+        Row 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run|PCDetectiveX' "$kind $val" ($kind -eq 'String')
+    } else {
+        Row 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run|PCDetectiveX' 'Absent' $false
+    }
 }
 Probe 'cpu-limit' {
     $raw = & "$env:SystemRoot\System32\powercfg.exe" /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX

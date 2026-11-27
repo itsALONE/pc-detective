@@ -7,7 +7,10 @@
 
 pub mod capture_preferences;
 pub mod feedback_tasks;
+pub mod nic_simulation;
 pub mod power_scheme;
+pub mod service_simulation;
+pub mod user_preferences;
 pub mod visual_animation;
 
 pub use visual_animation::{

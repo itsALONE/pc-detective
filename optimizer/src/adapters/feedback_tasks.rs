@@ -1,4 +1,5 @@
-//! Simulate changes to the Enabled property of two Windows feedback-task candidates. Build-specific dependency safety is unverified.
+//! Simulate changes to the Enabled property of 6 safe Group F scheduled-task candidates
+//! (Feedback Siuf, Maps notifications/updates, Offline Files sync). Build-specific dependency safety is unverified.
 use crate::{
     catalog::Catalog,
     scan::{gaming_clear, supported, Scan, Status},
@@ -7,7 +8,15 @@ use crate::{
 use pcdx_recovery::ResourceId;
 
 pub fn is_candidate(id: &str) -> bool {
-    matches!(id, "task.dmclient" | "task.dmclientonscenariodownload")
+    matches!(
+        id,
+        "task.dmclient"
+            | "task.dmclientonscenariodownload"
+            | "task.mapstoasttask"
+            | "task.mapsupdatetask"
+            | "task.background-synchronization"
+            | "task.logon-synchronization"
+    )
 }
 pub fn only_feedback_tasks(selected: &Selection) -> bool {
     !selected.is_empty() && selected.keys().all(|id| is_candidate(id))
