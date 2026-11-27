@@ -31,6 +31,10 @@ $ErrorActionPreference = 'Stop'
 if ($ReleaseVersion -in @('6.15.8', '6.16.0-rc1', '6.17.0-exp-broker', '6.17.0-exp-rc2', '6.17.0-exp-rc3')) {
     throw "SAFETY ABORT: Refusing to overwrite preserved v6 release version '$ReleaseVersion'."
 }
+if ($ReleaseVersion -notmatch '^7\.(\d+)\.(\d+)(?:-[0-9A-Za-z\.]+)?$') {
+    throw "VERSION ABORT: ReleaseVersion '$ReleaseVersion' must follow V7 semantic format '7.minor.patch[-prerelease]'."
+}
+$VersionInfoVersion = "7.$($Matches[1]).$($Matches[2]).1"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $IssPath = Join-Path $RepoRoot 'installer\PCDetectiveX_V7.iss'
@@ -67,6 +71,9 @@ $requiredIssPatterns = @(
     @{ Name = 'Gaming safety gate (process + driver)'; Pattern = 'IsAnyAntiCheatDriverRunning' },
     @{ Name = 'Reparse-point protection'; Pattern = 'HasReparsePointInInstallChain' },
     @{ Name = 'Partial-install worker quarantine'; Pattern = 'QuarantineUnverifiedWorker' },
+    @{ Name = 'Upgrade pre-backup'; Pattern = 'BackupBeforeUpgrade' },
+    @{ Name = 'Failed-upgrade atomic restore'; Pattern = 'RestoreUpgradeBackup' },
+    @{ Name = 'Upgrade backup cleanup'; Pattern = 'CleanupUpgradeBackup' },
     @{ Name = 'Post-install ACL hardening'; Pattern = 'v7_harden_install_acl\.ps1' },
     @{ Name = 'Recovery-preserving uninstall check'; Pattern = 'HasAuthenticatedRecoveryStore' },
     @{ Name = 'Emergency Recovery preservation on uninstall'; Pattern = 'PreserveEmergencyForUninstall' },
@@ -77,7 +84,12 @@ foreach ($chk in $requiredIssPatterns) {
         throw "SECURITY ABORT: installer/PCDetectiveX_V7.iss failed directive check '$($chk.Name)'."
     }
 }
-foreach ($docRel in @('docs\V7_ARCHITECTURE_AR.md', 'docs\V7_INSTALLER_AND_SECURITY_AUDIT.md')) {
+foreach ($docRel in @(
+    'docs\V7_ARCHITECTURE_AR.md',
+    'docs\V7_INSTALLER_AND_SECURITY_AUDIT.md',
+    'docs\V7_USER_GUIDE_AND_TROUBLESHOOTING_AR_EN.md',
+    'docs\V7_RELEASE_READINESS_AND_TEST_MATRIX.md'
+)) {
     if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $docRel) -PathType Leaf)) {
         throw "PACKAGING ABORT: Required documentation file missing: '$docRel'."
     }
@@ -185,8 +197,14 @@ foreach ($name in $binPaths.Keys) {
 }
 Copy-Item -LiteralPath $HardenPs1 -Destination (Join-Path $OutDir 'scripts\v7_harden_install_acl.ps1') -Force
 Copy-Item -LiteralPath $GameSafety -Destination (Join-Path $OutDir 'scripts\game_safety.ps1') -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot 'docs\V7_ARCHITECTURE_AR.md') -Destination (Join-Path $OutDir 'docs\V7_ARCHITECTURE_AR.md') -Force
-Copy-Item -LiteralPath (Join-Path $RepoRoot 'docs\V7_INSTALLER_AND_SECURITY_AUDIT.md') -Destination (Join-Path $OutDir 'docs\V7_INSTALLER_AND_SECURITY_AUDIT.md') -Force
+foreach ($docName in @(
+    'V7_ARCHITECTURE_AR.md',
+    'V7_INSTALLER_AND_SECURITY_AUDIT.md',
+    'V7_USER_GUIDE_AND_TROUBLESHOOTING_AR_EN.md',
+    'V7_RELEASE_READINESS_AND_TEST_MATRIX.md'
+)) {
+    Copy-Item -LiteralPath (Join-Path $RepoRoot ("docs\" + $docName)) -Destination (Join-Path $OutDir ("docs\" + $docName)) -Force
+}
 
 foreach ($pmFile in @('PresentMon-2.6.0-x64.exe', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt')) {
     $src = Join-Path $RepoRoot ("tools\PresentMon\" + $pmFile)
@@ -207,11 +225,20 @@ foreach ($f in $allFiles) {
 }
 [IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS.txt'), (($sumLines -join "`r`n") + "`r`n"), [Text.UTF8Encoding]::new($false))
 
+$pkgManifestPath = Join-Path $PackageDir 'PACKAGE_MANIFEST.json'
+$pkgMeta = if (Test-Path -LiteralPath $pkgManifestPath -PathType Leaf) {
+    (Get-Content -LiteralPath $pkgManifestPath -Raw) | ConvertFrom-Json
+} else { $null }
+
 $manifest = [ordered]@{
     product                  = 'PC DETECTIVE X V7'
     release_version          = $ReleaseVersion
+    version_info_version     = $VersionInfoVersion
     packaged_at_utc          = [DateTime]::UtcNow.ToString('o')
     source_package           = $PackageDir
+    base_commit              = if ($pkgMeta) { $pkgMeta.base_commit } else { '' }
+    rust_version             = if ($pkgMeta) { $pkgMeta.rust } else { '1.94.1' }
+    verified_test_counts     = if ($pkgMeta) { $pkgMeta.test_counts } else { $null }
     main_app_execution_level = 'asInvoker'
     install_target           = 'C:\Program Files\PC Detective X'
     kernel_drivers_installed = 0
@@ -238,6 +265,7 @@ if (-not [string]::IsNullOrWhiteSpace($IsccPath)) {
 
     & $IsccPath `
         "/DMyAppVersion=$ReleaseVersion" `
+        "/DMyVersionInfoVersion=$VersionInfoVersion" `
         "/DStageDir=$OutDir" `
         "/DExpectedMainExeSha256=$($hashes['pc-detective-x.exe'])" `
         "/DExpectedOptimizerExeSha256=$($hashes['pcdx-optimizer.exe'])" `

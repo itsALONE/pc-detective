@@ -39,6 +39,9 @@
 #ifndef MyAppVersion
   #define MyAppVersion "7.0.0-rc1"
 #endif
+#ifndef MyVersionInfoVersion
+  #define MyVersionInfoVersion "7.0.0.1"
+#endif
 #define MyAppPublisher "PC Detective X Systems Engineering"
 #define MyAppExeName "pc-detective-x.exe"
 #define MyOptimizerExeName "pcdx-optimizer.exe"
@@ -78,11 +81,11 @@ SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayName={#MyAppDisplayName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
-VersionInfoVersion=7.0.0.1
+VersionInfoVersion={#MyVersionInfoVersion}
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=PC DETECTIVE X V7 Unified Detective, Optimizer & Recovery Setup
 VersionInfoProductName={#MyAppDisplayName}
-VersionInfoProductVersion=7.0.0.1
+VersionInfoProductVersion={#MyVersionInfoVersion}
 VersionInfoProductTextVersion={#MyAppVersion}
 
 [Languages]
@@ -103,6 +106,7 @@ english.UpgradeNotice=An existing PC DETECTIVE X V7 installation was detected an
 english.LegacyV6Notice=A legacy per-user PC DETECTIVE X v6.x folder was detected in %LOCALAPPDATA%\Programs\PC DETECTIVE X.%n%nV7 installs into protected C:\Program Files\PC Detective X for hardened UAC Recovery verification. Your telemetry and settings in %LOCALAPPDATA%\PCDetectiveX will be preserved automatically.
 english.PostInstallHashMismatch=SECURITY ABORT: Post-install SHA-256 integrity verification failed on one of the installed V7 executables or the ACL hardening script. Unverified privileged binaries have been quarantined/removed safely. Do not run privileged Recovery actions until a verified installation completes.
 english.PostInstallAclFailed=SECURITY WARNING: Post-install Program Files ACL hardening did not complete cleanly. The unhardened worker binary has been quarantined safely so privileged UAC Recovery actions remain fail-closed until Setup (Repair) completes cleanly.
+english.UpgradeRestoredNotice=SAFE ROLLBACK COMPLETE: Post-install integrity or ACL verification failed during the upgrade, so Setup automatically restored your previously working PC DETECTIVE X V7 installation and re-verified its protected Program Files ACLs.%n%nYour settings (%LOCALAPPDATA%\PCDetectiveX) and Recovery store (C:\ProgramData\PCDetectiveX\Recovery) remain 100% intact.
 english.UninstallGameActiveBlock=SAFE PAUSE: An active game or anti-cheat process or kernel driver is currently running. Uninstall stopped safely without modifying your system. Close all games first and try again.
 english.UninstallRecoveryWarning=RECOVERY DATA DETECTED:%n%nAuthenticated PC DETECTIVE X Recovery data exists in C:\ProgramData\PCDetectiveX\Recovery (or HostCanary_VisualAnimation).%n%n• Uninstalling removes the main application from Program Files, while PRESERVING C:\ProgramData\PCDetectiveX\Recovery, %LOCALAPPDATA%\PCDetectiveX, AND a verified standalone copy of pcdx-emergency-recovery.exe inside C:\ProgramData\PCDetectiveX\EmergencyRecovery.%n• If you still have active tweaks applied, click NO to cancel uninstall and roll them back inside PC DETECTIVE X first.%n%nContinue uninstalling while preserving your Recovery store and Emergency Recovery CLI?
 english.UninstallPreserveFailed=SAFETY ABORT: Could not verify and preserve standalone pcdx-emergency-recovery.exe while authenticated recovery data exists. Uninstall was aborted safely so Emergency Recovery remains accessible.
@@ -120,6 +124,7 @@ arabic.UpgradeNotice=تم رصد تثبيت قائم لـ PC DETECTIVE X V7 وس
 arabic.LegacyV6Notice=تم رصد مجلد قديم لإصدار PC DETECTIVE X v6.x داخل %LOCALAPPDATA%\Programs\PC DETECTIVE X.%n%nيُثبّت الإصدار V7 داخل المجلد المحمي C:\Program Files\PC Detective X للتحقق الصارم من صلاحيات الاسترداد، وستبقى بياناتك وإعداداتك في %LOCALAPPDATA%\PCDetectiveX محفوظة تلقائياً.
 arabic.PostInstallHashMismatch=إيقاف أمني: فشل التحقق من بصمة SHA-256 بعد التثبيت لأحد ملفات V7 التنفيذية أو سكربت تحصين ACL. تم عزل/حذف ملف العامل غير الموثّق بأمان. لا تشغّل أوامر الاسترداد المصعّدة حتى يكتمل تثبيت موثّق.
 arabic.PostInstallAclFailed=تنبيه أمني: لم يكتمل تحصين صلاحيات ACL لمجلد Program Files بنجاح. تم عزل ملف العامل غير المحصّن بأمان وستبقى أوامر الاسترداد المصعّدة محجوبة تلقائياً حتى إعادة تشغيل المثبّت (وضع الإصلاح).
+arabic.UpgradeRestoredNotice=اكتمل التراجع الآمن: فشل التحقق من السلامة أو صلاحيات ACL أثناء الترقية، فقام المثبّت تلقائياً باستعادة نسختك السابقة العاملة من PC DETECTIVE X V7 وإعادة توثيق صلاحيات Program Files.%n%nتبقى إعداداتك في %LOCALAPPDATA%\PCDetectiveX ومخزن الاسترداد في C:\ProgramData\PCDetectiveX\Recovery سليمة 100%.
 arabic.UninstallGameActiveBlock=توقف آمن: توجد لعبة أو نظام أو تعريف مكافحة غش نشط حالياً. توقفت الإزالة بأمان دون أي تعديل على النظام. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
 arabic.UninstallRecoveryWarning=تم رصد بيانات استرداد محمية:%n%nتوجد بيانات استرداد موثّقة لـ PC DETECTIVE X داخل C:\ProgramData\PCDetectiveX\Recovery (أو مجلد اختبار حركة النوافذ).%n%n• ستزيل عملية الإزالة ملفات التطبيق الرئيسي من Program Files فقط، مع حفظ C:\ProgramData\PCDetectiveX\Recovery و%LOCALAPPDATA%\PCDetectiveX ونسخة مستقلة موثّقة من pcdx-emergency-recovery.exe داخل C:\ProgramData\PCDetectiveX\EmergencyRecovery.%n• إذا كانت لديك تعديلات نشطة لم تتراجع عنها بعد، اختر «لا» لإلغاء الإزالة والتراجع عنها من داخل التطبيق أولاً.%n%nهل تريد المتابعة مع حفظ مخزن الاسترداد وأداة الاسترداد الطارئ المستقلة؟
 arabic.UninstallPreserveFailed=إيقاف أمان: تعذّر توثيق وحفظ نسخة مستقلة من pcdx-emergency-recovery.exe أثناء وجود بيانات استرداد موثّقة. تم إلغاء الإزالة بأمان لضمان بقاء الاسترداد الطارئ متاحاً.
@@ -140,6 +145,8 @@ Source: "{#StageDir}\scripts\game_safety.ps1"; DestDir: "{app}\scripts"; Flags: 
 Source: "{#StageDir}\tools\PresentMon\*"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion recursesubdirs
 Source: "{#StageDir}\docs\V7_ARCHITECTURE_AR.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "{#StageDir}\docs\V7_INSTALLER_AND_SECURITY_AUDIT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "{#StageDir}\docs\V7_USER_GUIDE_AND_TROUBLESHOOTING_AR_EN.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "{#StageDir}\docs\V7_RELEASE_READINESS_AND_TEST_MATRIX.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppDisplayName}\{#MyAppDisplayName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
@@ -192,6 +199,7 @@ type
 
 var
   IsUpgradeOrRepair: Boolean;
+  UpgradeBackupCreated: Boolean;
   LegacyV6Detected: Boolean;
   PostInstallVerified: Boolean;
 
@@ -441,6 +449,7 @@ var
   TargetDir, LegacyDir: string;
 begin
   PostInstallVerified := False;
+  UpgradeBackupCreated := False;
   if IsAnyGameOrAntiCheatRunning then
   begin
     if not WizardSilent then
@@ -465,6 +474,62 @@ begin
     else if LegacyV6Detected then
       MsgBox(ExpandConstant('{cm:LegacyV6Notice}'), mbInformation, MB_OK);
   end;
+end;
+
+function BackupExistingInstallBeforeUpgrade(const TargetDir: string): Boolean;
+var
+  ExistingHardenPs1, PsExe, BackupDir, PsParams: string;
+  ResultCode: Integer;
+begin
+  Result := False;
+  ExistingHardenPs1 := AddBackslash(TargetDir) + 'scripts\v7_harden_install_acl.ps1';
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  BackupDir := ExpandConstant('{commonappdata}\PCDetectiveX_UpgradeBackup');
+  if (not FileExists(PsExe)) or (not FileExists(ExistingHardenPs1)) then
+    Exit;
+  PsParams :=
+    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(ExistingHardenPs1) +
+    ' -Mode BackupBeforeUpgrade' +
+    ' -InstallDir ' + SafeQuotedArg(TargetDir) +
+    ' -UpgradeBackupDir ' + SafeQuotedArg(BackupDir);
+  Result := Exec(PsExe, PsParams, TargetDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+function RestorePreviousInstallAfterFailure(const AppDir: string): Boolean;
+var
+  BackupHardenPs1, PsExe, BackupDir, PsParams: string;
+  ResultCode: Integer;
+begin
+  Result := False;
+  BackupDir := ExpandConstant('{commonappdata}\PCDetectiveX_UpgradeBackup');
+  BackupHardenPs1 := AddBackslash(BackupDir) + 'scripts\v7_harden_install_acl.ps1';
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if (not FileExists(PsExe)) or (not FileExists(BackupHardenPs1)) then
+    Exit;
+  PsParams :=
+    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(BackupHardenPs1) +
+    ' -Mode RestoreUpgradeBackup' +
+    ' -InstallDir ' + SafeQuotedArg(AppDir) +
+    ' -UpgradeBackupDir ' + SafeQuotedArg(BackupDir);
+  Result := Exec(PsExe, PsParams, BackupDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+procedure CleanupUpgradeBackup(const AppDir: string);
+var
+  HardenPs1, PsExe, BackupDir, PsParams: string;
+  ResultCode: Integer;
+begin
+  HardenPs1 := AddBackslash(AppDir) + 'scripts\v7_harden_install_acl.ps1';
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  BackupDir := ExpandConstant('{commonappdata}\PCDetectiveX_UpgradeBackup');
+  if (not FileExists(PsExe)) or (not FileExists(HardenPs1)) then
+    Exit;
+  PsParams :=
+    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(HardenPs1) +
+    ' -Mode CleanupUpgradeBackup' +
+    ' -InstallDir ' + SafeQuotedArg(AppDir) +
+    ' -UpgradeBackupDir ' + SafeQuotedArg(BackupDir);
+  Exec(PsExe, PsParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -499,6 +564,9 @@ begin
       Exit;
     end;
   end;
+
+  if IsUpgradeOrRepair then
+    UpgradeBackupCreated := BackupExistingInstallBeforeUpgrade(TargetDir);
 end;
 
 procedure QuarantineUnverifiedWorker(const AppDir: string; const CleanFreshInstall: Boolean);
@@ -541,9 +609,17 @@ begin
      (Uppercase(GetSHA256OfFile(HardenPs1)) <> '{#ExpectedHardenScriptSha256}') then
   begin
     PostInstallVerified := False;
-    QuarantineUnverifiedWorker(AppDir, not IsUpgradeOrRepair);
-    if not WizardSilent then
-      MsgBox(ExpandConstant('{cm:PostInstallHashMismatch}'), mbCriticalError, MB_OK);
+    if UpgradeBackupCreated and RestorePreviousInstallAfterFailure(AppDir) then
+    begin
+      if not WizardSilent then
+        MsgBox(ExpandConstant('{cm:UpgradeRestoredNotice}'), mbInformation, MB_OK);
+    end
+    else
+    begin
+      QuarantineUnverifiedWorker(AppDir, not IsUpgradeOrRepair);
+      if not WizardSilent then
+        MsgBox(ExpandConstant('{cm:PostInstallHashMismatch}'), mbCriticalError, MB_OK);
+    end;
     Exit;
   end;
 
@@ -560,13 +636,23 @@ begin
   if Exec(PsExe, PsParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
   begin
     PostInstallVerified := True;
+    if UpgradeBackupCreated then
+      CleanupUpgradeBackup(AppDir);
   end
   else
   begin
     PostInstallVerified := False;
-    QuarantineUnverifiedWorker(AppDir, False);
-    if not WizardSilent then
-      MsgBox(ExpandConstant('{cm:PostInstallAclFailed}'), mbError, MB_OK);
+    if UpgradeBackupCreated and RestorePreviousInstallAfterFailure(AppDir) then
+    begin
+      if not WizardSilent then
+        MsgBox(ExpandConstant('{cm:UpgradeRestoredNotice}'), mbInformation, MB_OK);
+    end
+    else
+    begin
+      QuarantineUnverifiedWorker(AppDir, False);
+      if not WizardSilent then
+        MsgBox(ExpandConstant('{cm:PostInstallAclFailed}'), mbError, MB_OK);
+    end;
   end;
 end;
 

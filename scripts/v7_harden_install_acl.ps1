@@ -21,12 +21,14 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('VerifyOnly', 'HardenAndVerify', 'CheckUninstallSafety', 'PreserveEmergencyForUninstall')]
+    [ValidateSet('VerifyOnly', 'HardenAndVerify', 'CheckUninstallSafety', 'PreserveEmergencyForUninstall', 'BackupBeforeUpgrade', 'RestoreUpgradeBackup', 'CleanupUpgradeBackup')]
     [string]$Mode = 'VerifyOnly',
 
     [string]$InstallDir = 'C:\Program Files\PC Detective X',
 
     [string]$RecoveryRoot = 'C:\ProgramData\PCDetectiveX',
+
+    [string]$UpgradeBackupDir = 'C:\ProgramData\PCDetectiveX_UpgradeBackup',
 
     [string]$ExpectedMainSha256 = '',
     [string]$ExpectedOptimizerSha256 = '',
@@ -378,6 +380,180 @@ if ($Mode -eq 'CheckUninstallSafety') {
 
 $normInstall = Assert-SafeAbsolutePath -PathValue $InstallDir -Label 'InstallDir'
 Assert-ProtectedInstallRoot -NormInstallDir $normInstall
+
+$script:UPGRADE_BACKUP_FILES = @(
+    'pc-detective-x.exe',
+    'pcdx-optimizer.exe',
+    'pcdx-optimizer-worker.exe',
+    'pcdx-emergency-recovery.exe',
+    'SHA256SUMS.txt',
+    'RELEASE_MANIFEST.json',
+    'scripts\v7_harden_install_acl.ps1'
+)
+
+if ($Mode -eq 'BackupBeforeUpgrade') {
+    if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
+        throw 'SECURITY ABORT: BackupBeforeUpgrade requires Administrator privileges.'
+    }
+    $normBackup = Assert-SafeAbsolutePath -PathValue $UpgradeBackupDir -Label 'UpgradeBackupDir'
+    if (Test-HasReparsePointInAncestors -TargetPath $normInstall) {
+        throw "SECURITY ABORT: Reparse point detected in install path '$normInstall'."
+    }
+    if (Test-HasReparsePointInAncestors -TargetPath $normBackup) {
+        throw "SECURITY ABORT: Reparse point detected in upgrade backup path '$normBackup'."
+    }
+    if (-not (Test-Path -LiteralPath $normInstall -PathType Container)) {
+        throw "BACKUP ABORT: Existing install directory not found: '$normInstall'."
+    }
+    if (Test-Path -LiteralPath $normBackup) {
+        Remove-Item -LiteralPath $normBackup -Recurse -Force
+    }
+    if ($AllowNonProgramFilesForTest) {
+        New-Item -ItemType Directory -Path $normBackup -Force | Out-Null
+    } else {
+        $sd = New-Object System.Security.AccessControl.DirectorySecurity
+        $sd.SetSecurityDescriptorSddlForm($script:RECOVERY_HARDENED_SDDL)
+        [void][IO.Directory]::CreateDirectory($normBackup, $sd)
+    }
+
+    $manifestFiles = [ordered]@{}
+    foreach ($rel in $script:UPGRADE_BACKUP_FILES) {
+        $src = Join-Path $normInstall $rel
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+            continue
+        }
+        if (Test-HasReparsePointInAncestors -TargetPath $src) {
+            throw "SECURITY ABORT: Reparse point detected on existing file '$src'."
+        }
+        Assert-NoHardlink -FilePath $src
+        $dst = Join-Path $normBackup $rel
+        $dstParent = Split-Path -Parent $dst
+        if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        }
+        $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToUpperInvariant()
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        $dstHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($dstHash -ne $srcHash) {
+            throw "BACKUP ABORT: Hash verification failed while backing up '$rel'."
+        }
+        $manifestFiles[$rel] = $srcHash
+    }
+    if ($manifestFiles.Count -eq 0) {
+        throw 'BACKUP ABORT: No existing V7 binaries found to back up.'
+    }
+    $manifest = [ordered]@{
+        version        = 1
+        created_utc    = [DateTime]::UtcNow.ToString('o')
+        install_dir    = $normInstall
+        files_sha256   = $manifestFiles
+    }
+    [IO.File]::WriteAllText((Join-Path $normBackup 'backup_manifest.json'), ($manifest | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+    if (-not $AllowNonProgramFilesForTest) {
+        Set-HardenedSddlOnPath -TargetPath $normBackup -Sddl $script:RECOVERY_HARDENED_SDDL -IsDirectory
+    }
+    $outBackup = [ordered]@{
+        mode         = 'BackupBeforeUpgrade'
+        backup_dir   = $normBackup
+        files_count  = $manifestFiles.Count
+        verified     = $true
+    }
+    Write-Output ($outBackup | ConvertTo-Json -Depth 5)
+    exit 0
+}
+
+if ($Mode -eq 'RestoreUpgradeBackup') {
+    if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
+        throw 'SECURITY ABORT: RestoreUpgradeBackup requires Administrator privileges.'
+    }
+    $normBackup = Assert-SafeAbsolutePath -PathValue $UpgradeBackupDir -Label 'UpgradeBackupDir'
+    if (Test-HasReparsePointInAncestors -TargetPath $normInstall) {
+        throw "SECURITY ABORT: Reparse point detected in install path '$normInstall'."
+    }
+    if (Test-HasReparsePointInAncestors -TargetPath $normBackup) {
+        throw "SECURITY ABORT: Reparse point detected in upgrade backup path '$normBackup'."
+    }
+    $manifestPath = Join-Path $normBackup 'backup_manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "RESTORE ABORT: Upgrade backup manifest not found at '$manifestPath'."
+    }
+    Assert-NoHardlink -FilePath $manifestPath
+    $manifest = (Get-Content -LiteralPath $manifestPath -Raw) | ConvertFrom-Json
+    $restored = New-Object System.Collections.Generic.List[string]
+
+    # Pre-verify every backup file BEFORE overwriting anything in InstallDir!
+    foreach ($prop in $manifest.files_sha256.PSObject.Properties) {
+        $rel = $prop.Name
+        if ($rel -notin $script:UPGRADE_BACKUP_FILES) {
+            throw "SECURITY ABORT: Disallowed relative path '$rel' in backup_manifest.json."
+        }
+        $expHash = ([string]$prop.Value).ToUpperInvariant()
+        $bFile = Join-Path $normBackup $rel
+        if (-not (Test-Path -LiteralPath $bFile -PathType Leaf)) {
+            throw "RESTORE ABORT: Missing backed-up file '$rel'."
+        }
+        if (Test-HasReparsePointInAncestors -TargetPath $bFile) {
+            throw "SECURITY ABORT: Reparse point detected in backup file '$bFile'."
+        }
+        Assert-NoHardlink -FilePath $bFile
+        $actHash = (Get-FileHash -LiteralPath $bFile -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($actHash -ne $expHash) {
+            throw "INTEGRITY ABORT: Backup file '$rel' SHA-256 mismatch ($actHash != $expHash)."
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $normInstall -PathType Container)) {
+        New-Item -ItemType Directory -Path $normInstall -Force | Out-Null
+    }
+    foreach ($prop in $manifest.files_sha256.PSObject.Properties) {
+        $rel = $prop.Name
+        $expHash = ([string]$prop.Value).ToUpperInvariant()
+        $src = Join-Path $normBackup $rel
+        $dst = Join-Path $normInstall $rel
+        $dstParent = Split-Path -Parent $dst
+        if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        $verifyHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($verifyHash -ne $expHash) {
+            throw "RESTORE ABORT: Restored file '$rel' hash verification failed."
+        }
+        if (-not $AllowNonProgramFilesForTest) {
+            Set-HardenedSddlOnPath -TargetPath $dst -Sddl $script:INSTALL_HARDENED_SDDL
+        }
+        $restored.Add($rel)
+    }
+    if (-not $AllowNonProgramFilesForTest) {
+        Set-HardenedSddlOnPath -TargetPath $normInstall -Sddl $script:INSTALL_HARDENED_SDDL -IsDirectory
+    }
+    $outRestore = [ordered]@{
+        mode               = 'RestoreUpgradeBackup'
+        restored_count     = $restored.Count
+        restored_files     = $restored.ToArray()
+        recovery_preserved = $true
+        verified           = $true
+    }
+    Write-Output ($outRestore | ConvertTo-Json -Depth 5)
+    exit 0
+}
+
+if ($Mode -eq 'CleanupUpgradeBackup') {
+    $normBackup = Assert-SafeAbsolutePath -PathValue $UpgradeBackupDir -Label 'UpgradeBackupDir'
+    if (Test-Path -LiteralPath $normBackup) {
+        if (Test-HasReparsePointInAncestors -TargetPath $normBackup) {
+            throw "SECURITY ABORT: Refusing to clean up reparse-point path '$normBackup'."
+        }
+        Remove-Item -LiteralPath $normBackup -Recurse -Force
+    }
+    $outClean = [ordered]@{
+        mode       = 'CleanupUpgradeBackup'
+        backup_dir = $normBackup
+        cleaned    = $true
+    }
+    Write-Output ($outClean | ConvertTo-Json -Depth 5)
+    exit 0
+}
 
 if ($Mode -eq 'PreserveEmergencyForUninstall') {
     $safety = Invoke-UninstallSafetyCheck -NormRecoveryRoot $normRecovery

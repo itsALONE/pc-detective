@@ -323,10 +323,74 @@ try {
             'IsAnyAntiCheatDriverRunning',
             'EasyAntiCheat_EOSSys',
             'PreserveEmergencyRecoveryBeforeUninstall',
-            'UninstallPreserveFailed'
+            'UninstallPreserveFailed',
+            'BackupBeforeUpgrade',
+            'RestoreUpgradeBackup',
+            'CleanupUpgradeBackup'
         )) {
             if ($txt -notmatch $pat) { throw "Missing safety pattern in PCDetectiveX_V7.iss: $pat" }
         }
+    }
+
+    Invoke-Scenario 'S19' 'BackupBeforeUpgrade snapshots working V7 binaries with verified SHA-256 manifest' {
+        $upgInstall = Join-Path $tmpRoot 'upg_install'
+        $upgScripts = Join-Path $upgInstall 'scripts'
+        $upgBackup = Join-Path $tmpRoot 'upg_backup'
+        New-Item -ItemType Directory -Path $upgScripts -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $upgInstall 'pc-detective-x.exe'), 'v7-good-main')
+        [IO.File]::WriteAllText((Join-Path $upgInstall 'pcdx-optimizer.exe'), 'v7-good-opt')
+        [IO.File]::WriteAllText((Join-Path $upgInstall 'pcdx-optimizer-worker.exe'), 'v7-good-worker')
+        [IO.File]::WriteAllText((Join-Path $upgInstall 'pcdx-emergency-recovery.exe'), 'v7-good-emerg')
+        [IO.File]::WriteAllText((Join-Path $upgScripts 'v7_harden_install_acl.ps1'), '# stub')
+
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'BackupBeforeUpgrade', '-InstallDir', $upgInstall, '-UpgradeBackupDir', $upgBackup, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -ne 0) { throw "BackupBeforeUpgrade failed ($($r.ExitCode)): $($r.Output)" }
+        $json = $r.Output | ConvertFrom-Json
+        if (-not $json.verified -or $json.files_count -lt 5 -or (-not (Test-Path -LiteralPath (Join-Path $upgBackup 'backup_manifest.json')))) {
+            throw 'Upgrade backup manifest missing or incomplete'
+        }
+    }
+
+    Invoke-Scenario 'S20' 'RestoreUpgradeBackup restores previously working V7 installation byte-for-byte after simulated broken upgrade' {
+        $upgInstall = Join-Path $tmpRoot 'upg_install'
+        $upgBackup = Join-Path $tmpRoot 'upg_backup'
+        # Simulate broken upgrade corrupting main + worker + emergency binaries
+        [IO.File]::WriteAllText((Join-Path $upgInstall 'pc-detective-x.exe'), 'BROKEN-UPGRADE-CORRUPT')
+        [IO.File]::WriteAllText((Join-Path $upgInstall 'pcdx-optimizer-worker.exe'), 'BROKEN-WORKER')
+        [IO.File]::WriteAllText((Join-Path $upgInstall 'pcdx-emergency-recovery.exe'), 'BROKEN-EMERG')
+
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'RestoreUpgradeBackup', '-InstallDir', $upgInstall, '-UpgradeBackupDir', $upgBackup, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -ne 0) { throw "RestoreUpgradeBackup failed ($($r.ExitCode)): $($r.Output)" }
+        if ((Get-Content -LiteralPath (Join-Path $upgInstall 'pc-detective-x.exe') -Raw) -ne 'v7-good-main' -or
+            (Get-Content -LiteralPath (Join-Path $upgInstall 'pcdx-optimizer-worker.exe') -Raw) -ne 'v7-good-worker' -or
+            (Get-Content -LiteralPath (Join-Path $upgInstall 'pcdx-emergency-recovery.exe') -Raw) -ne 'v7-good-emerg') {
+            throw 'RestoreUpgradeBackup did not restore exact original binary contents!'
+        }
+    }
+
+    Invoke-Scenario 'S21' 'RestoreUpgradeBackup fails closed if backup file is tampered before overwriting InstallDir' {
+        $upgInstall = Join-Path $tmpRoot 'upg_install'
+        $upgBackup = Join-Path $tmpRoot 'upg_backup'
+        [IO.File]::WriteAllText((Join-Path $upgBackup 'pcdx-optimizer-worker.exe'), 'TAMPERED-BACKUP')
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'RestoreUpgradeBackup', '-InstallDir', $upgInstall, '-UpgradeBackupDir', $upgBackup, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -eq 0) { throw 'Tampered upgrade backup was not rejected' }
+        if ($r.Output -notmatch 'SHA-256 mismatch') { throw "Unexpected tamper error: $($r.Output)" }
+        if ((Get-Content -LiteralPath (Join-Path $upgInstall 'pcdx-optimizer-worker.exe') -Raw) -ne 'v7-good-worker') {
+            throw 'InstallDir was modified despite tampered backup!'
+        }
+    }
+
+    Invoke-Scenario 'S22' 'CleanupUpgradeBackup removes temporary backup cleanly & package_v7_installer rejects invalid version strings' {
+        $upgInstall = Join-Path $tmpRoot 'upg_install'
+        $upgBackup = Join-Path $tmpRoot 'upg_backup'
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'CleanupUpgradeBackup', '-InstallDir', $upgInstall, '-UpgradeBackupDir', $upgBackup, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -ne 0 -or (Test-Path -LiteralPath $upgBackup)) {
+            throw "CleanupUpgradeBackup failed: $($r.Output)"
+        }
+        $badVer = Invoke-ChildPs @('-File', $PkgPs1, '-ValidateOnly', '-ReleaseVersion', '6.17.0-exp-rc3')
+        if ($badVer.ExitCode -eq 0) { throw 'package_v7_installer accepted preserved v6 version' }
+        $badVer2 = Invoke-ChildPs @('-File', $PkgPs1, '-ValidateOnly', '-ReleaseVersion', 'invalid-ver')
+        if ($badVer2.ExitCode -eq 0) { throw 'package_v7_installer accepted non-semantic V7 version' }
     }
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
