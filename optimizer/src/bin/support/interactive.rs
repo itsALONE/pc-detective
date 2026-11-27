@@ -19,7 +19,7 @@ pub(super) fn dispatch(args: Vec<String>) -> Result<(), String> {
         Ok(s) => s.clone(),
         Err(e) => format!("Recovery stopped / توقف الاسترداد\n{e}"),
     };
-    output.write(&detail)?;
+    output.write_truncated(&detail)?;
     println!("{detail}");
     result.map(|_| ())
 }

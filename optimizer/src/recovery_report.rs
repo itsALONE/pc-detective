@@ -82,22 +82,28 @@ impl ReportBuffer {
         if !self.writable {
             return Err("Read-only report mapping".into());
         }
-        let max_payload = BYTES - 4;
-        let payload = if report.len() <= max_payload {
-            report.to_string()
-        } else {
-            let suffix = "\n...[truncated / تم اختصار التقرير]";
-            let mut limit = max_payload.saturating_sub(suffix.len());
-            while limit > 0 && !report.is_char_boundary(limit) {
-                limit -= 1;
-            }
-            format!("{}{suffix}", &report[..limit])
-        };
+        if report.len() > BYTES - 4 {
+            return Err("Report exceeds maximum buffer size".into());
+        }
         unsafe {
-            ptr::copy_nonoverlapping(payload.as_ptr(), self.view.add(4), payload.len());
-            ptr::write_volatile(self.view.cast::<u32>(), payload.len() as u32);
+            ptr::copy_nonoverlapping(report.as_ptr(), self.view.add(4), report.len());
+            ptr::write_volatile(self.view.cast::<u32>(), report.len() as u32);
         }
         Ok(())
+    }
+
+    pub fn write_truncated(&mut self, report: &str) -> Result<(), String> {
+        let max_payload = BYTES - 4;
+        if report.len() <= max_payload {
+            return self.write(report);
+        }
+        let suffix = "\n...[truncated / تم اختصار التقرير]";
+        let mut limit = max_payload.saturating_sub(suffix.len());
+        while limit > 0 && !report.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let payload = format!("{}{suffix}", &report[..limit]);
+        self.write(&payload)
     }
     pub fn read(&self) -> Result<String, String> {
         let len = unsafe { ptr::read_volatile(self.view.cast::<u32>()) as usize };

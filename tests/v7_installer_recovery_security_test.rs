@@ -290,12 +290,14 @@ fn recovery_report_buffer_handles_normal_and_oversized_bilingual_payloads_safely
     writer.write(msg).expect("write normal payload");
     assert_eq!(reader.read().expect("read normal payload"), msg);
 
-    // Oversized UTF-8 Arabic payload truncates gracefully on valid UTF-8 boundary instead of failing.
+    // Oversized UTF-8 Arabic payload: strict write() fails closed, while write_truncated()
+    // truncates gracefully on a valid UTF-8 boundary for interactive UI reports.
     let huge_arabic = "نقطة استعادة موثّقة - ".repeat(20_000);
     assert!(huge_arabic.len() > 262_140);
+    assert!(writer.write(&huge_arabic).is_err());
     writer
-        .write(&huge_arabic)
-        .expect("oversized report must truncate gracefully rather than erroring");
+        .write_truncated(&huge_arabic)
+        .expect("oversized interactive report must truncate gracefully rather than erroring");
     let truncated = reader.read().expect("read truncated bilingual payload");
     assert!(truncated.ends_with("...[truncated / تم اختصار التقرير]"));
     assert!(truncated.len() <= 262_140);
