@@ -32,13 +32,60 @@ if ($EnvName) { [Environment]::SetEnvironmentVariable($EnvName, $EnvValue, 'Proc
 $ncpu = [Environment]::ProcessorCount
 $launch = @{FilePath=$exe; PassThru=$true}
 if ($RecoveryQa) { $launch.ArgumentList=@('--area','recovery'); $env:WGPU_BACKEND='dx12' }
+function Get-AppWindowHandle([System.Diagnostics.Process]$Proc) {
+    if (-not ('PcdxMeasureWin.User32' -as [type])) {
+        Add-Type -Name User32 -Namespace PcdxMeasureWin -MemberDefinition @"
+            public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+            [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr hWnd);
+            [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder sb, int max);
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);
+            [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int cmd);
+"@
+    }
+    $Proc.Refresh()
+    $targetPid = [uint32]$Proc.Id
+    $windows = New-Object System.Collections.Generic.List[object]
+    $cb = [PcdxMeasureWin.User32+EnumWindowsProc]{
+        param([IntPtr]$h, [IntPtr]$lp)
+        [uint32]$wp = 0
+        [void][PcdxMeasureWin.User32]::GetWindowThreadProcessId($h, [ref]$wp)
+        if ($wp -eq $targetPid -and [PcdxMeasureWin.User32]::IsWindowVisible($h)) {
+            $len = [PcdxMeasureWin.User32]::GetWindowTextLength($h)
+            $sb = New-Object System.Text.StringBuilder ($len + 2)
+            [void][PcdxMeasureWin.User32]::GetWindowText($h, $sb, $sb.Capacity)
+            $title = $sb.ToString()
+            $windows.Add([pscustomobject]@{
+                Hwnd = $h
+                Preferred = ($title -match 'PC DETECTIVE X')
+                HasTitle = ($title.Length -gt 0)
+            })
+        }
+        return $true
+    }
+    [void][PcdxMeasureWin.User32]::EnumWindows($cb, [IntPtr]::Zero)
+    [GC]::KeepAlive($cb)
+    $best = $windows | Sort-Object Preferred, HasTitle -Descending | Select-Object -First 1
+    if ($best) { return $best.Hwnd }
+    return $Proc.MainWindowHandle
+}
+function Request-CleanWindowClose([System.Diagnostics.Process]$Proc) {
+    $hwnd = Get-AppWindowHandle $Proc
+    if ($hwnd -ne [IntPtr]::Zero) {
+        return [PcdxMeasureWin.User32]::PostMessage($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    return $Proc.CloseMainWindow()
+}
+
 $p = Start-Process @launch
 try {
     $t0 = Get-Date
     Start-Sleep -Seconds 3
     if ($Minimize) {
-        Add-Type -Name W -Namespace N -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c);'
-        $p.Refresh(); [void][N.W]::ShowWindow($p.MainWindowHandle, 6)
+        $hwnd = Get-AppWindowHandle $p
+        if ($hwnd -ne [IntPtr]::Zero) { [void][PcdxMeasureWin.User32]::ShowWindow($hwnd, 6) }
     }
     Start-Sleep -Seconds ($WarmupSec - 3)
     $rows = @()
@@ -73,7 +120,7 @@ try {
         Handles_First = $rows[0].Handles; Handles_Last = $rows[-1].Handles
     }
     if ($RecoveryQa) {
-        if (!$p.CloseMainWindow() -or !$p.WaitForExit(5000) -or $p.ExitCode -ne 0) { throw 'GUI failed clean shutdown' }
+        if (!(Request-CleanWindowClose $p) -or !$p.WaitForExit(5000) -or $p.ExitCode -ne 0) { throw 'GUI failed clean shutdown' }
     }
     $outDir = $EvidenceDir; New-Item -ItemType Directory -Force $outDir | Out-Null
     $rows | Export-Csv (Join-Path $outDir "$Label.csv") -NoTypeInformation
@@ -81,5 +128,5 @@ try {
     $summary | Format-List | Out-String
 }
 finally {
-    if (-not $p.HasExited) { [void]$p.CloseMainWindow(); Start-Sleep 2; if (-not $p.HasExited) { $p.Kill() } }
+    if (-not $p.HasExited) { [void](Request-CleanWindowClose $p); Start-Sleep 2; if (-not $p.HasExited) { $p.Kill() } }
 }
