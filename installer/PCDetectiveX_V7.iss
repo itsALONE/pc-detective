@@ -202,6 +202,7 @@ var
   UpgradeBackupCreated: Boolean;
   LegacyV6Detected: Boolean;
   PostInstallVerified: Boolean;
+  PostInstallFailed: Boolean;
 
 function CreateFileW(
   lpFileName: string;
@@ -228,7 +229,7 @@ function Process32FirstW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
 function Process32NextW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
   external 'Process32NextW@kernel32.dll stdcall';
 
-function OpenSCManagerW(lpMachineName, lpDatabaseName: string; dwDesiredAccess: DWORD): THandle;
+function OpenSCManagerW(lpMachineName, lpDatabaseName: DWORD_PTR; dwDesiredAccess: DWORD): THandle;
   external 'OpenSCManagerW@advapi32.dll stdcall';
 
 function OpenServiceW(hSCManager: THandle; lpServiceName: string; dwDesiredAccess: DWORD): THandle;
@@ -324,7 +325,8 @@ var
   hScm: THandle;
 begin
   Result := False;
-  hScm := OpenSCManagerW('', '', PCDX_SC_MANAGER_CONNECT);
+  { Pass NULL (0, 0) for local machine and SERVICES_ACTIVE_DATABASE; passing '' in Pascal Script passes L"" and fails SCM open. }
+  hScm := OpenSCManagerW(0, 0, PCDX_SC_MANAGER_CONNECT);
   if hScm = 0 then
     Exit;
   try
@@ -440,8 +442,10 @@ begin
     FileExists(AddBackslash(RecDir) + 'recovery-journal.v2') or
     FileExists(AddBackslash(RecDir) + 'recovery-key.v1.dpapi') or
     FileExists(AddBackslash(RecDir) + 'recovery-head.v2.seal') or
+    FileExists(AddBackslash(RecDir) + 'recovery-store.v2.meta') or
     FileExists(AddBackslash(CanaryDir) + 'recovery-journal.v2') or
-    FileExists(AddBackslash(CanaryDir) + 'recovery-key.v1.dpapi');
+    FileExists(AddBackslash(CanaryDir) + 'recovery-key.v1.dpapi') or
+    FileExists(AddBackslash(CanaryDir) + 'recovery-head.v2.seal');
 end;
 
 function InitializeSetup(): Boolean;
@@ -449,6 +453,7 @@ var
   TargetDir, LegacyDir: string;
 begin
   PostInstallVerified := False;
+  PostInstallFailed := False;
   UpgradeBackupCreated := False;
   if IsAnyGameOrAntiCheatRunning then
   begin
@@ -609,6 +614,7 @@ begin
      (Uppercase(GetSHA256OfFile(HardenPs1)) <> '{#ExpectedHardenScriptSha256}') then
   begin
     PostInstallVerified := False;
+    PostInstallFailed := True;
     if UpgradeBackupCreated and RestorePreviousInstallAfterFailure(AppDir) then
     begin
       if not WizardSilent then
@@ -636,12 +642,14 @@ begin
   if Exec(PsExe, PsParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
   begin
     PostInstallVerified := True;
+    PostInstallFailed := False;
     if UpgradeBackupCreated then
       CleanupUpgradeBackup(AppDir);
   end
   else
   begin
     PostInstallVerified := False;
+    PostInstallFailed := True;
     if UpgradeBackupCreated and RestorePreviousInstallAfterFailure(AppDir) then
     begin
       if not WizardSilent then
@@ -654,6 +662,14 @@ begin
         MsgBox(ExpandConstant('{cm:PostInstallAclFailed}'), mbError, MB_OK);
     end;
   end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if PostInstallFailed then
+    Result := 1
+  else
+    Result := 0;
 end;
 
 function PreserveEmergencyRecoveryBeforeUninstall(const AppDir: string): Boolean;

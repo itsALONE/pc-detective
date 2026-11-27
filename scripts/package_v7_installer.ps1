@@ -69,6 +69,8 @@ $requiredIssPatterns = @(
     @{ Name = 'Standard-user postinstall launch'; Pattern = 'Flags:.*runasoriginaluser' },
     @{ Name = 'Gated postinstall launch check'; Pattern = 'Check:\s*IsPostInstallVerified' },
     @{ Name = 'Gaming safety gate (process + driver)'; Pattern = 'IsAnyAntiCheatDriverRunning' },
+    @{ Name = 'OpenSCManagerW NULL pointer invocation'; Pattern = 'OpenSCManagerW\s*\(\s*0\s*,\s*0\s*,' },
+    @{ Name = 'Custom non-zero exit code on post-install failure'; Pattern = 'GetCustomSetupExitCode' },
     @{ Name = 'Reparse-point protection'; Pattern = 'HasReparsePointInInstallChain' },
     @{ Name = 'Partial-install worker quarantine'; Pattern = 'QuarantineUnverifiedWorker' },
     @{ Name = 'Upgrade pre-backup'; Pattern = 'BackupBeforeUpgrade' },
