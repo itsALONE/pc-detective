@@ -3,29 +3,21 @@
     PC DETECTIVE X V7.0 — Resumable, Idempotent Hyper-V PowerShell Direct Setup & Phase 5A Validation (`PCDX-WIN11-TEST`).
 
 .DESCRIPTION
-    Hardened, resumable guest setup & Phase 5A validation orchestrator:
-    1. Uses `System.Diagnostics.Process` (`Invoke-NativeChecked` with async stdout/stderr) for ALL native CLI tools
-       so Windows PowerShell 5.1 remoting never mistakes informational stderr (`rustup`, `cargo`) for failures.
-    2. 100% resumable & idempotent:
-       - Reuses existing guest local accounts (`pcdx_admin`, `pcdx_user`) WITHOUT recreating or resetting passwords.
-       - Reuses already-installed Git, VS 2022 MSVC + Windows 11 SDK, Rust 1.94.1, and already-verified source files
-         under `C:\Dev\pc-detective-x`.
-    3. Permanent fix for Windows Task Scheduler `SCHED_S_TASK_HAS_NOT_RUN` (`267011` / `0x00041303`) & startup races:
-       - Explicitly grants `SeBatchLogonRight` to `pcdx_user` via Win32 `advapi32!LsaAddAccountRights` (zero admin rights).
-       - Pre-validates `pcdx_user` batch logon via Win32 `advapi32!LogonUserW(LOGON32_LOGON_BATCH)` before scheduling.
-       - Enables & inspects `Microsoft-Windows-TaskScheduler/Operational` event history (`100/101/102/200/201/203`).
-       - Uses unique `RunId`, explicit startup acknowledgement (`started.json`), explicit result file (`result.json`),
-         explicit Action `-WorkingDirectory`, and SEPARATE startup timeout (`60s`) vs execution timeout (`45m`).
-       - NEVER treats `Ready` or `267011` (`SCHED_S_TASK_HAS_NOT_RUN`) as completed.
-       - Preserves full diagnostic evidence on failure (task definition, `Get-ScheduledTaskInfo`, Task Scheduler events,
-         runner script, `started.json`, log tail, and host failure diagnostic JSON).
-    4. Runs a lightweight standard-user smoke test (`IsAdmin=False`, no `S-1-5-32-544`, `rustc 1.94.1`, writable `C:\Dev`)
-       BEFORE launching the full Phase 5A `fmt`, `Clippy`, Release tests, 4-EXE rebuild, and `V7_VM_ACCEPTANCE_PACKAGE` refresh.
-    5. Creates `02_DEV_READY_PHASE5A` checkpoint ONLY after verified success (never starts VM-01..VM-14).
+    Fully audited PowerShell 5.1 StrictMode-safe orchestrator:
+    - Zero pipeline pollution: helper functions NEVER call Write-Output for logging (use Write-Host / Write-Warning)
+      and validate exact return types (`[PSCredential]`, `[SecureString]`, `[hashtable]`).
+    - Explicit handling of null/cancelled credentials, bare/host-prefixed/guest-qualified/local username formats,
+      and full original-exception preservation (zero secondary PropertyNotFoundStrict masking).
+    - Uses `System.Diagnostics.Process` (`Invoke-NativeChecked` with async stdout/stderr) for ALL native CLI tools.
+    - Explicit Win32 `LsaAddAccountRights(SeBatchLogonRight)` + `LogonUserW(LOGON32_LOGON_BATCH)` pre-check,
+      unique `RunId`, `started.json` ack, separate Startup (`60s`) & Execution (`45m`) timeouts, lightweight
+      standard-user smoke test (`IsAdmin=False`) before full Phase 5A suite, and full failure diagnostic preservation.
+    - 100% resumable & idempotent across accounts, toolchain, verified source tree, and MIT PresentMon test asset.
+    - Supports `-Mode LibraryOnly` for direct regression testing of production functions under `Set-StrictMode -Version Latest`.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('PlanOnly', 'TestPsDirectOnly', 'ExecuteGuestSetup')]
+    [ValidateSet('PlanOnly', 'LibraryOnly', 'TestPsDirectOnly', 'ExecuteGuestSetup')]
     [string]$Mode = 'PlanOnly',
 
     [string]$VmName = 'PCDX-WIN11-TEST',
@@ -65,6 +57,195 @@ if (-not (Test-Path $GameSafetyScript)) {
 }
 . $GameSafetyScript
 
+function Invoke-NativeChecked {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string]$Arguments = '',
+        [string]$WorkingDirectory = '',
+        [hashtable]$EnvVars = @{},
+        [int[]]$AllowedExitCodes = @(0)
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    foreach ($k in $EnvVars.Keys) {
+        $psi.EnvironmentVariables[$k] = [string]$EnvVars[$k]
+    }
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $outT = $proc.StandardOutput.ReadToEndAsync()
+    $errT = $proc.StandardError.ReadToEndAsync()
+    $proc.WaitForExit()
+    $stdout = $outT.GetAwaiter().GetResult()
+    $stderr = $errT.GetAwaiter().GetResult()
+    if ($AllowedExitCodes -notcontains $proc.ExitCode) {
+        $errTail = (($stderr -split "`r?`n") | Select-Object -Last 35) -join "`n"
+        $outTail = (($stdout -split "`r?`n") | Select-Object -Last 25) -join "`n"
+        throw "Native command '$FilePath $Arguments' failed (ExitCode=$($proc.ExitCode)).`nSTDERR:`n$errTail`nSTDOUT:`n$outTail"
+    }
+    return [ordered]@{ ExitCode = $proc.ExitCode; StdOut = $stdout.Trim(); StdErr = $stderr.Trim() }
+}
+
+function Normalize-GuestCredential {
+    [OutputType([System.Management.Automation.PSCredential])]
+    param(
+        [AllowNull()][object]$Cred,
+        [string]$HostComputerName = $env:COMPUTERNAME
+    )
+    if ($null -eq $Cred) {
+        throw 'CredentialCancelled: Credential entry was cancelled or null.'
+    }
+    if ($Cred -isnot [System.Management.Automation.PSCredential]) {
+        throw "InvalidCredentialType: Expected PSCredential, received '$($Cred.GetType().FullName)'."
+    }
+    $rawUser = if ($null -ne $Cred.UserName) { $Cred.UserName.Trim() } else { '' }
+    if ([string]::IsNullOrWhiteSpace($rawUser)) {
+        throw 'InvalidCredential: Username cannot be empty.'
+    }
+    if ($null -eq $Cred.Password -or $Cred.Password.Length -eq 0) {
+        throw "BlankPasswordNotAllowed: Password for '$rawUser' cannot be empty (Windows LimitBlankPasswordUse blocks blank passwords over PowerShell Direct)."
+    }
+
+    $hostPrefix = "$HostComputerName\"
+    $normalized = $rawUser
+    if ($rawUser.StartsWith($hostPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $suffix = $rawUser.Substring($hostPrefix.Length).Trim()
+        if ([string]::IsNullOrWhiteSpace($suffix)) {
+            throw "InvalidCredential: Username '$rawUser' has no account name after host prefix."
+        }
+        $normalized = '.\' + $suffix
+    } elseif ($rawUser -notmatch '[\\@]') {
+        $normalized = '.\' + $rawUser
+    }
+
+    if ($normalized -ne $rawUser) {
+        # IMPORTANT: Use Write-Host (NEVER Write-Output!) so the return pipeline contains ONLY the single PSCredential!
+        Write-Host "NOTE: Normalized guest username '$rawUser' -> '$normalized' for PowerShell Direct." -ForegroundColor DarkCyan
+    }
+    $resultCred = New-Object System.Management.Automation.PSCredential($normalized, $Cred.Password)
+    return ,$resultCred
+}
+
+function New-StrongRandomSecurePassword {
+    [OutputType([System.Security.SecureString])]
+    param([int]$Length = 28)
+    if ($Length -lt 16) { throw 'Password length must be >= 16 characters.' }
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    try {
+        $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+        $lower = 'abcdefghijkmnopqrstuvwxyz'
+        $digits = '23456789'
+        $syms = '!@#%^&*()-_=+'
+        $all = $upper + $lower + $digits + $syms
+        $chars = New-Object System.Collections.Generic.List[char]
+        foreach ($pool in @($upper, $lower, $digits, $syms)) {
+            $b = New-Object byte[] 4
+            $rng.GetBytes($b)
+            $idx = [int]([BitConverter]::ToUInt32($b, 0) % $pool.Length)
+            $chars.Add($pool[$idx])
+        }
+        for ($i = $chars.Count; $i -lt $Length; $i++) {
+            $b = New-Object byte[] 4
+            $rng.GetBytes($b)
+            $idx = [int]([BitConverter]::ToUInt32($b, 0) % $all.Length)
+            $chars.Add($all[$idx])
+        }
+        for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+            $b = New-Object byte[] 4
+            $rng.GetBytes($b)
+            $j = [int]([BitConverter]::ToUInt32($b, 0) % ($i + 1))
+            $tmp = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $tmp
+        }
+        $sec = New-Object System.Security.SecureString
+        foreach ($ch in $chars) { $sec.AppendChar($ch) }
+        $sec.MakeReadOnly()
+        $chars.Clear()
+        return ,$sec
+    } finally {
+        $rng.Dispose()
+    }
+}
+
+function Connect-GuestPowerShellDirect {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetVmName,
+        [Parameter(Mandatory = $true)][string]$GuestHostLabel,
+        [Parameter(Mandatory = $true)][scriptblock]$PromptCredential,
+        [Parameter(Mandatory = $true)][scriptblock]$OpenSession,
+        [Parameter(Mandatory = $true)][scriptblock]$StageHelper,
+        [Parameter(Mandatory = $true)][scriptblock]$WaitContinue,
+        [string]$HostComputerName = $env:COMPUTERNAME,
+        [int]$MaxAttempts = 2
+    )
+    $session = $null
+    $finalCred = $null
+    $stagedHelper = $false
+    $gsiOriginallyEnabled = $null
+    $lastErrorMsg = ''
+
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $rawCred = $null
+        try {
+            $rawCred = & $PromptCredential $TargetVmName $GuestHostLabel $attempt
+        } catch {
+            throw "CredentialCancelled: Guest credential prompt failed or was cancelled ($($_.Exception.Message))."
+        }
+
+        if ($null -eq $rawCred) {
+            throw 'CredentialCancelled: User cancelled the guest administrator credential prompt.'
+        }
+
+        $guestCred = Normalize-GuestCredential -Cred $rawCred -HostComputerName $HostComputerName
+        if ($null -eq $guestCred -or $guestCred -isnot [System.Management.Automation.PSCredential]) {
+            throw 'InvalidCredentialType: Normalize-GuestCredential did not return a single PSCredential object.'
+        }
+        $credUserLabel = [string]$guestCred.UserName
+
+        try {
+            $session = & $OpenSession $TargetVmName $guestCred
+            if ($null -eq $session) {
+                throw "OpenSession returned null for '$credUserLabel' on VM '$TargetVmName'."
+            }
+            $finalCred = $guestCred
+            break
+        } catch {
+            # Capture original exception FIRST so logging can NEVER mask it!
+            $origMessage = $_.Exception.Message
+            $lastErrorMsg = $origMessage
+            Write-Warning "Attempt $attempt/$MaxAttempts failed for '$credUserLabel' on '$TargetVmName': $origMessage"
+
+            if ($attempt -ge $MaxAttempts) {
+                throw "PowerShell Direct authentication failed after $MaxAttempts attempts for '$credUserLabel' on '$TargetVmName'. Last error: $origMessage"
+            }
+
+            if (-not $stagedHelper) {
+                $gsiOriginallyEnabled = & $StageHelper $TargetVmName
+                $stagedHelper = $true
+                Write-Host 'Placed Create_Guest_pcdx_admin.cmd on the VM desktop. Double-click it inside the VM, set the password, then press Enter.' -ForegroundColor Yellow
+                [void](& $WaitContinue)
+            }
+        }
+    }
+
+    if ($null -eq $session) {
+        throw "Unable to establish PowerShell Direct session on '$TargetVmName'. Last error: $lastErrorMsg"
+    }
+
+    return [ordered]@{
+        session = $session
+        credential = $finalCred
+        authenticated_username = [string]$finalCred.UserName
+        staged_desktop_helper = $stagedHelper
+        gsi_originally_enabled = $gsiOriginallyEnabled
+    }
+}
+
 function Get-HyperVKvpGuestInfo {
     param([string]$TargetVmName)
     $info = [ordered]@{}
@@ -72,7 +253,7 @@ function Get-HyperVKvpGuestInfo {
         $vmObj = Get-CimInstance -Namespace root\virtualization\v2 -ClassName Msvm_ComputerSystem -Filter "ElementName='$TargetVmName'" -ErrorAction Stop
         $kvp = Get-CimAssociatedInstance -InputObject $vmObj -ResultClassName Msvm_KvpExchangeComponent -ErrorAction Stop | Select-Object -First 1
         if ($kvp -and $kvp.GuestIntrinsicExchangeItems) {
-            foreach ($xmlStr in $kvp.GuestIntrinsicExchangeItems) {
+            foreach ($xmlStr in @($kvp.GuestIntrinsicExchangeItems)) {
                 $doc = [xml]$xmlStr
                 $nameNode = $doc.SelectSingleNode("//PROPERTY[@NAME='Name']/VALUE")
                 $dataNode = $doc.SelectSingleNode("//PROPERTY[@NAME='Data']/VALUE")
@@ -87,28 +268,19 @@ function Get-HyperVKvpGuestInfo {
     return $info
 }
 
-function Normalize-GuestCredential {
-    param([System.Management.Automation.PSCredential]$Cred)
-    $rawUser = $Cred.UserName.Trim()
-    $hostPrefix = "$env:COMPUTERNAME\"
-    $normalized = $rawUser
-    if ($rawUser.StartsWith($hostPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        $normalized = '.\' + $rawUser.Substring($hostPrefix.Length)
-    } elseif ($rawUser -notmatch '[\\@]') {
-        $normalized = '.\' + $rawUser
-    }
-    if ($normalized -ne $rawUser) {
-        Write-Output "NOTE: Normalized guest username '$rawUser' -> '$normalized' for PowerShell Direct."
-    }
-    return (New-Object System.Management.Automation.PSCredential($normalized, $Cred.Password))
+function Get-OrderedValueOrNull {
+    param([object]$Dict, [string]$Key)
+    if ($null -ne $Dict -and $Dict.Contains($Key)) { return $Dict[$Key] }
+    return $null
 }
 
 function Stage-OneClickGuestAdminHelper {
+    [OutputType([bool])]
     param([string]$TargetVmName)
     $gsi = Get-VMIntegrationService -VMName $TargetVmName -Name 'Guest Service Interface' -ErrorAction Stop
     $wasEnabled = [bool]$gsi.Enabled
     if (-not $wasEnabled) {
-        Enable-VMIntegrationService -VMName $TargetVmName -Name 'Guest Service Interface'
+        Enable-VMIntegrationService -VMName $TargetVmName -Name 'Guest Service Interface' | Out-Null
         Start-Sleep -Seconds 3
     }
 
@@ -119,6 +291,7 @@ function Stage-OneClickGuestAdminHelper {
         $cmdPath = Join-Path $tmpDir 'Create_Guest_pcdx_admin.cmd'
 
         $psBody = @'
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $cs = Get-CimInstance Win32_ComputerSystem
 $vmParam = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -Name VirtualMachineName -ErrorAction SilentlyContinue
@@ -146,12 +319,12 @@ do {
 if (-not (Get-LocalUser -Name 'pcdx_admin' -ErrorAction SilentlyContinue)) {
     New-LocalUser -Name 'pcdx_admin' -Password $pw1 -FullName 'PCDX Guest Admin' -PasswordNeverExpires:$false | Out-Null
 } else {
-    Set-LocalUser -Name 'pcdx_admin' -Password $pw1
-    Enable-LocalUser -Name 'pcdx_admin'
+    Set-LocalUser -Name 'pcdx_admin' -Password $pw1 | Out-Null
+    Enable-LocalUser -Name 'pcdx_admin' | Out-Null
 }
-Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_admin' -ErrorAction SilentlyContinue
+Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_admin' -ErrorAction SilentlyContinue | Out-Null
 $svc = Get-Service -Name 'vmicvmsession' -ErrorAction SilentlyContinue
-if ($svc -and $svc.Status -ne 'Running') { Start-Service -Name 'vmicvmsession' -ErrorAction SilentlyContinue }
+if ($svc -and $svc.Status -ne 'Running') { Start-Service -Name 'vmicvmsession' -ErrorAction SilentlyContinue | Out-Null }
 Write-Host "SUCCESS: Local admin '.\pcdx_admin' is ready inside guest '$env:COMPUTERNAME'!" -ForegroundColor Green
 Pause
 '@
@@ -162,9 +335,9 @@ powershell.exe -NoProfile -Command "Start-Process powershell.exe -Verb RunAs -Ar
         $psBody | Set-Content -Path $psPath -Encoding UTF8
         $cmdBody | Set-Content -Path $cmdPath -Encoding ASCII
 
-        Copy-VMFile -VMName $TargetVmName -SourcePath $psPath -DestinationPath 'C:\PCDX_TRANSFER\create_guest_pcdx_admin.ps1' -FileSource Host -CreateFullPath -Force
-        Copy-VMFile -VMName $TargetVmName -SourcePath $cmdPath -DestinationPath 'C:\Users\Public\Desktop\Create_Guest_pcdx_admin.cmd' -FileSource Host -CreateFullPath -Force
-        return $wasEnabled
+        Copy-VMFile -VMName $TargetVmName -SourcePath $psPath -DestinationPath 'C:\PCDX_TRANSFER\create_guest_pcdx_admin.ps1' -FileSource Host -CreateFullPath -Force | Out-Null
+        Copy-VMFile -VMName $TargetVmName -SourcePath $cmdPath -DestinationPath 'C:\Users\Public\Desktop\Create_Guest_pcdx_admin.cmd' -FileSource Host -CreateFullPath -Force | Out-Null
+        return [bool]$wasEnabled
     } finally {
         Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -199,11 +372,11 @@ function New-SanitizedSourceZipFromHead {
                 if (-not (Test-Path -LiteralPath $parent)) {
                     New-Item -ItemType Directory -Path $parent -Force | Out-Null
                 }
-                Copy-Item -LiteralPath $src -Destination $dst -Force
+                Copy-Item -LiteralPath $src -Destination $dst -Force | Out-Null
             }
         }
         if (Test-Path -LiteralPath $OutZipPath) {
-            Remove-Item -LiteralPath $OutZipPath -Force
+            Remove-Item -LiteralPath $OutZipPath -Force | Out-Null
         }
         $outParent = Split-Path -Parent $OutZipPath
         if (-not (Test-Path -LiteralPath $outParent)) {
@@ -224,25 +397,30 @@ function New-SanitizedSourceZipFromHead {
     }
 }
 
+if ($Mode -eq 'LibraryOnly') {
+    # Dot-sourced by automated regression test suite (zero side effects!)
+    return
+}
+
 if ($Mode -eq 'PlanOnly') {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $p = New-Object Security.Principal.WindowsPrincipal($id)
     $defaultZip = 'C:\PCDX\VMs\Transfer_Sanitized\pcdx_v7_phase5a_sanitized.zip'
     $plan = [ordered]@{
-        schema_version = 5
+        schema_version = 6
         mode = 'PlanOnly'
         resume_mode = [bool]$Resume
+        auto_reset_guest_user_password = [bool]$AutoResetGuestUserPassword
         zero_writes_performed = $true
         vm_name = $VmName
-        task_scheduler_hardening = @(
+        audited_invariants = @(
+            'Normalize-GuestCredential returns strictly a single PSCredential (zero Write-Output pipeline pollution)',
+            'Connect-GuestPowerShellDirect validates credential types, handles Cancel/null cleanly, and preserves original exceptions',
+            'All deserialized remote arrays wrapped in @(...) for PowerShell 5.1 Set-StrictMode -Version Latest safety',
             'Win32 LsaAddAccountRights(SeBatchLogonRight) + LogonUserW(LOGON32_LOGON_BATCH) pre-check',
-            'TaskScheduler/Operational event log enabled and queried on every launch',
-            'Unique RunId + atomic started.json acknowledgement + atomic result.json collection',
-            'Separate Startup Timeout (60s) and Execution Timeout (45m); NEVER treats Ready or 267011 as completed',
-            'Lightweight standard-user smoke test (IsAdmin=False, rustc 1.94.1) before full Phase 5A suite',
-            'Full diagnostic evidence preserved on failure'
+            'Unique RunId + started.json ack + separate Startup (60s) & Execution (45m) timeouts + smoke test before full Phase 5A suite',
+            'Full diagnostic evidence preserved on failure as plain JSON strings'
         )
-        idempotent_reuse = @('pcdx_admin & pcdx_user (no password reset)', 'Git / MSVC / Win11 SDK / Rust 1.94.1', 'Verified C:\Dev\pc-detective-x source tree')
         existing_sanitized_zip_present = (Test-Path $defaultZip)
         expected_clean_checkpoint = [ordered]@{
             name = $ExpectedCleanCheckpointName
@@ -280,9 +458,13 @@ if ($vm.State -ne 'Running') {
     throw "BLOCKED: VM '$VmName' is in state '$($vm.State)'. Start '$VmName' first."
 }
 $intSvcs = @(Get-VMIntegrationService -VMName $VmName | ForEach-Object {
-    [ordered]@{ name = $_.Name; enabled = $_.Enabled; status = [string]$_.PrimaryStatusDescription }
+    [ordered]@{ name = [string]$_.Name; enabled = [bool]$_.Enabled; status = [string]$_.PrimaryStatusDescription }
 })
 $kvpInfo = Get-HyperVKvpGuestInfo -TargetVmName $VmName
+$kvpFqdn = Get-OrderedValueOrNull -Dict $kvpInfo -Key 'FullyQualifiedDomainName'
+$kvpOs = Get-OrderedValueOrNull -Dict $kvpInfo -Key 'OSName'
+$kvpOsVer = Get-OrderedValueOrNull -Dict $kvpInfo -Key 'OSVersion'
+
 $snaps = @(Get-VMSnapshot -VMName $VmName -ErrorAction Stop)
 $cleanSnap = $snaps | Where-Object {
     $_.Name -eq $ExpectedCleanCheckpointName -or ($_.Id.ToString() -eq $ExpectedCleanCheckpointId)
@@ -293,18 +475,18 @@ if (-not $cleanSnap) {
 
 $hostDiag = [ordered]@{
     timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
-    vm_name = $vm.Name
+    vm_name = [string]$vm.Name
     vm_state = [string]$vm.State
     vm_uptime = [string]$vm.Uptime
-    verified_clean_checkpoint = [ordered]@{ name = $cleanSnap.Name; id = $cleanSnap.Id.ToString() }
-    kvp_guest_fqdn = $kvpInfo['FullyQualifiedDomainName']
-    kvp_guest_os = $kvpInfo['OSName']
-    kvp_guest_os_version = $kvpInfo['OSVersion']
+    verified_clean_checkpoint = [ordered]@{ name = [string]$cleanSnap.Name; id = $cleanSnap.Id.ToString() }
+    kvp_guest_fqdn = $kvpFqdn
+    kvp_guest_os = $kvpOs
+    kvp_guest_os_version = $kvpOsVer
     integration_services = $intSvcs
     resume_requested = [bool]$Resume
 }
 $hostDiag | ConvertTo-Json -Depth 6 | Set-Content -Path $DiagPath -Encoding UTF8
-Write-Host "VERIFIED VM: $($vm.Name) | Guest=$($kvpInfo['FullyQualifiedDomainName']) | OS=$($kvpInfo['OSVersion']) | Checkpoint=$($cleanSnap.Name)" -ForegroundColor Cyan
+Write-Host "VERIFIED VM: $($vm.Name) | Guest=$kvpFqdn | OS=$kvpOsVer | Checkpoint=$($cleanSnap.Name)" -ForegroundColor Cyan
 
 # 4. Resolve & verify sanitized archive
 $archiveMeta = $null
@@ -330,68 +512,70 @@ if ($Mode -eq 'ExecuteGuestSetup') {
     Write-Host "VERIFIED ARCHIVE: $($archiveMeta.path) | SHA256=$($archiveMeta.sha256)" -ForegroundColor Cyan
 }
 
-# 5. Establish PowerShell Direct IMMEDIATELY via secure local Windows CredUI
+# 5. Establish PowerShell Direct via audited Connect-GuestPowerShellDirect (zero pipeline pollution, zero exception masking!)
 $adminSession = $null
 $gsiWasOriginallyEnabled = $null
 $stagedDesktopHelper = $false
 try {
-    $guestHostLabel = if ($kvpInfo['FullyQualifiedDomainName']) { $kvpInfo['FullyQualifiedDomainName'] } else { 'guest VM' }
+    $guestHostLabel = if ($kvpFqdn) { [string]$kvpFqdn } else { 'guest VM' }
 
-    $connected = $false
-    for ($attempt = 1; $attempt -le 2; $attempt++) {
-        $rawCred = Get-Credential -UserName '.\pcdx_admin' -Message "Enter guest Local Administrator credentials INSIDE $VmName ($guestHostLabel) — e.g. .\pcdx_admin"
-        $guestAdminCred = Normalize-GuestCredential -Cred $rawCred
-        try {
-            $adminSession = New-PSSession -VMName $VmName -Credential $guestAdminCred -ErrorAction Stop
-            $connected = $true
-            break
-        } catch {
-            Write-Warning "Attempt $attempt failed for '$($guestAdminCred.UserName)': $($_.Exception.Message)"
-            if (-not $stagedDesktopHelper) {
-                $gsiWasOriginallyEnabled = Stage-OneClickGuestAdminHelper -TargetVmName $VmName
-                $stagedDesktopHelper = $true
-                Write-Host 'Placed Create_Guest_pcdx_admin.cmd on the VM desktop. Double-click it inside the VM, set the password, then press Enter.' -ForegroundColor Yellow
-                Read-Host -Prompt 'Press ENTER when ready to retry PowerShell Direct' | Out-Null
-            } elseif ($attempt -eq 2) {
-                throw "PowerShell Direct authentication failed twice for '$($guestAdminCred.UserName)': $($_.Exception.Message)"
-            }
+    $conn = Connect-GuestPowerShellDirect `
+        -TargetVmName $VmName `
+        -GuestHostLabel $guestHostLabel `
+        -PromptCredential {
+            param($vName, $gLabel, $att)
+            Get-Credential -UserName '.\pcdx_admin' -Message "Enter guest Local Administrator credentials INSIDE $vName ($gLabel) — e.g. .\pcdx_admin (Attempt $att)"
+        } `
+        -OpenSession {
+            param($vName, $cred)
+            New-PSSession -VMName $vName -Credential $cred -ErrorAction Stop
+        } `
+        -StageHelper {
+            param($vName)
+            Stage-OneClickGuestAdminHelper -TargetVmName $vName
+        } `
+        -WaitContinue {
+            Read-Host -Prompt 'Press ENTER when ready to retry PowerShell Direct'
         }
-    }
-    if (-not $connected) { throw 'Unable to establish PowerShell Direct session.' }
-    Write-Host "PASS: PowerShell Direct admin session established as '$($guestAdminCred.UserName)'." -ForegroundColor Green
+
+    $adminSession = $conn.session
+    $stagedDesktopHelper = [bool]$conn.staged_desktop_helper
+    $gsiWasOriginallyEnabled = $conn.gsi_originally_enabled
+    Write-Host "PASS: PowerShell Direct admin session established as '$($conn.authenticated_username)'." -ForegroundColor Green
 
     # 6. Inspect guest computer name, accounts, System Protection, and MSA/OneDrive isolation
     $isolation = Invoke-Command -Session $adminSession -ScriptBlock {
+        Set-StrictMode -Version Latest
         $cs = Get-CimInstance Win32_ComputerSystem
         $os = Get-CimInstance Win32_OperatingSystem
         $guestName = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -Name VirtualMachineName -ErrorAction SilentlyContinue
         $users = @(Get-LocalUser | Select-Object Name, Enabled, PrincipalSource, PasswordRequired, Description)
         $admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | Select-Object Name, PrincipalSource)
-        $msAccountUsers = @($users | Where-Object { $_.PrincipalSource -eq 'MicrosoftAccount' } | Select-Object -ExpandProperty Name)
-        $oneDriveSync = @(Get-ChildItem -Path 'C:\Users\*\OneDrive*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+        $msAccountUsers = @($users | Where-Object { $_.PrincipalSource -eq 'MicrosoftAccount' } | ForEach-Object { [string]$_.Name })
+        $oneDriveSync = @(Get-ChildItem -Path 'C:\Users\*\OneDrive*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.FullName })
         $ci = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction SilentlyContinue
         $srReg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
-        $svcStates = @{}
+        $svcStates = [ordered]@{}
         foreach ($sn in @('vmicvmsession', 'VSS', 'WinRM', 'Schedule')) {
             $s = Get-CimInstance Win32_Service -Filter "Name='$sn'" -ErrorAction SilentlyContinue
             $svcStates[$sn] = if ($s) { "$($s.StartMode)|$($s.State)" } else { 'MISSING' }
         }
         [ordered]@{
-            guest_computer_name = $env:COMPUTERNAME
+            guest_computer_name = [string]$env:COMPUTERNAME
             authenticated_user = "$env:USERDOMAIN\$env:USERNAME"
-            manufacturer = $cs.Manufacturer
-            model = $cs.Model
-            vm_name_param = $guestName
-            os_caption = $os.Caption
-            os_build = $os.BuildNumber
+            manufacturer = [string]$cs.Manufacturer
+            model = [string]$cs.Model
+            vm_name_param = [string]$guestName
+            os_caption = [string]$os.Caption
+            os_build = [string]$os.BuildNumber
             local_users = $users
             local_administrators = $admins
             existing_microsoft_accounts = $msAccountUsers
             onedrive_sync_dirs = $oneDriveSync
-            guest_smart_app_control_state = if ($ci) { $ci.VerifiedAndReputablePolicyState } else { $null }
+            guest_smart_app_control_state = if ($ci -and $ci.PSObject.Properties['VerifiedAndReputablePolicyState']) { $ci.VerifiedAndReputablePolicyState } else { $null }
             system_restore_rpsession = if ($srReg -and $srReg.PSObject.Properties['RPSessionInterval']) { [int]$srReg.RPSessionInterval } else { 0 }
-            has_pcdx_admin = [bool]($users | Where-Object { $_.Name -eq 'pcdx_admin' -and $_.Enabled -and $_.PrincipalSource -eq 'Local' })
-            has_pcdx_user = [bool]($users | Where-Object { $_.Name -eq 'pcdx_user' -and $_.Enabled -and $_.PrincipalSource -eq 'Local' })
+            has_pcdx_admin = [bool](@($users | Where-Object { $_.Name -eq 'pcdx_admin' -and $_.Enabled -and $_.PrincipalSource -eq 'Local' }).Count -gt 0)
+            has_pcdx_user = [bool](@($users | Where-Object { $_.Name -eq 'pcdx_user' -and $_.Enabled -and $_.PrincipalSource -eq 'Local' }).Count -gt 0)
             services = $svcStates
         }
     }
@@ -404,7 +588,7 @@ try {
         $diag = [ordered]@{
             mode = 'TestPsDirectOnly'
             ps_direct_status = 'PASS'
-            verified_clean_checkpoint = [ordered]@{ name = $cleanSnap.Name; id = $cleanSnap.Id.ToString() }
+            verified_clean_checkpoint = [ordered]@{ name = [string]$cleanSnap.Name; id = $cleanSnap.Id.ToString() }
             guest_inspection = $isolation
         }
         $diag | ConvertTo-Json -Depth 6 | Set-Content -Path $DiagPath -Encoding UTF8
@@ -412,18 +596,23 @@ try {
         exit 0
     }
 
-    if ($isolation.existing_microsoft_accounts.Count -gt 0) {
-        Write-Warning "ISOLATION NOTICE: Pre-existing MSA account(s) in guest: $($isolation.existing_microsoft_accounts -join ', '). Proceeding strictly with pure-Local pcdx_admin & pcdx_user in C:\Dev."
+    # STRICT-MODE SAFE: Always wrap deserialized remote collections in @(...) before accessing .Count!
+    $existingMsa = @($isolation.existing_microsoft_accounts | Where-Object { $null -ne $_ -and "$_" -ne '' })
+    if ($existingMsa.Count -gt 0) {
+        Write-Warning "ISOLATION NOTICE: Pre-existing MSA account(s) in guest: $($existingMsa -join ', '). Proceeding strictly with pure-Local pcdx_admin & pcdx_user in C:\Dev."
     }
-    if (@($isolation.onedrive_sync_dirs | Where-Object { $_ -like 'C:\Dev*' -or $_ -like 'C:\PCDX_TRANSFER*' }).Count -gt 0) {
-        throw 'BLOCKED: OneDrive synchronization overlaps C:\Dev or C:\PCDX_TRANSFER!'
+    $badOneDrive = @($isolation.onedrive_sync_dirs | Where-Object { $null -ne $_ -and ("$_" -like 'C:\Dev*' -or "$_" -like 'C:\PCDX_TRANSFER*') })
+    if ($badOneDrive.Count -gt 0) {
+        throw "BLOCKED: OneDrive synchronization overlaps C:\Dev or C:\PCDX_TRANSFER: $($badOneDrive -join ', ')"
     }
 
-    # 7. Guest account verification — preserve working pcdx_admin; optionally rotate pcdx_user inside verified guest
-    #    with a fresh CSPRNG 28-char in-memory password (explicitly authorized by user; zero prompts / zero 1326!)
+    # 7. Guest account verification — preserve working pcdx_admin; rotate pcdx_user in-memory when authorized!
     $createPcdxAdminPw = $null
     if (-not $isolation.has_pcdx_admin) {
         $createPcdxAdminPw = Read-Host -Prompt 'Guest pcdx_admin not found. Enter new local password for pcdx_admin' -AsSecureString
+        if ($null -eq $createPcdxAdminPw -or $createPcdxAdminPw.Length -eq 0) {
+            throw 'BlankPasswordNotAllowed: Password for new guest pcdx_admin cannot be empty.'
+        }
     } else {
         Write-Host 'REUSING EXISTING GUEST ACCOUNT: pcdx_admin (password NOT modified).' -ForegroundColor Green
     }
@@ -431,47 +620,18 @@ try {
     $pcdxUserPw = $null
     $resetUserPw = [bool]$AutoResetGuestUserPassword
     if ($resetUserPw -or (-not $isolation.has_pcdx_user)) {
-        # Generate a cryptographically strong 28-character unique password strictly in RAM (never logged or printed!)
-        $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
-        $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
-        $lower = 'abcdefghijkmnopqrstuvwxyz'
-        $digits = '23456789'
-        $syms = '!@#%^&*()-_=+'
-        $all = $upper + $lower + $digits + $syms
-        $chars = New-Object System.Collections.Generic.List[char]
-        foreach ($pool in @($upper, $lower, $digits, $syms)) {
-            $b = New-Object byte[] 4
-            $rng.GetBytes($b)
-            $idx = [BitConverter]::ToUInt32($b, 0) % $pool.Length
-            $chars.Add($pool[$idx])
-        }
-        for ($i = 0; $i -lt 24; $i++) {
-            $b = New-Object byte[] 4
-            $rng.GetBytes($b)
-            $idx = [BitConverter]::ToUInt32($b, 0) % $all.Length
-            $chars.Add($all[$idx])
-        }
-        # Fisher-Yates shuffle with CSPRNG
-        for ($i = $chars.Count - 1; $i -gt 0; $i--) {
-            $b = New-Object byte[] 4
-            $rng.GetBytes($b)
-            $j = [int]([BitConverter]::ToUInt32($b, 0) % ($i + 1))
-            $tmp = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $tmp
-        }
-        $rng.Dispose()
-        $pcdxUserPw = New-Object System.Security.SecureString
-        foreach ($ch in $chars) { $pcdxUserPw.AppendChar($ch) }
-        $pcdxUserPw.MakeReadOnly()
-        $chars.Clear()
+        $pcdxUserPw = New-StrongRandomSecurePassword -Length 28
         Write-Host 'AUTHORIZED GUEST ROTATION: Generated fresh 28-char CSPRNG in-memory password for guest pcdx_user (never logged).' -ForegroundColor Cyan
     } else {
         Write-Host 'REUSING EXISTING GUEST ACCOUNT: pcdx_user (password NOT modified).' -ForegroundColor Green
-        $usrCredPrompt = Get-Credential -UserName '.\pcdx_user' -Message "Enter EXISTING password for standard guest user '.\pcdx_user' (used ONLY in-memory for Limited batch logon; password will NOT be reset)"
-        $pcdxUserPw = $usrCredPrompt.Password
+        $usrCredRaw = Get-Credential -UserName '.\pcdx_user' -Message "Enter EXISTING password for standard guest user '.\pcdx_user' (used ONLY in-memory; password will NOT be reset)"
+        $usrCredNorm = Normalize-GuestCredential -Cred $usrCredRaw
+        $pcdxUserPw = $usrCredNorm.Password
     }
 
     $acctRes = Invoke-Command -Session $adminSession -ArgumentList $isolation.has_pcdx_admin, $createPcdxAdminPw, $isolation.has_pcdx_user, $pcdxUserPw, $resetUserPw -ScriptBlock {
         param([bool]$AdminExists, [SecureString]$NewAdmPw, [bool]$UserExists, [SecureString]$UsrPw, [bool]$ShouldResetUserPw)
+        Set-StrictMode -Version Latest
         $ErrorActionPreference = 'Stop'
 
         function Invoke-NativeChecked {
@@ -492,14 +652,14 @@ try {
 
         if (-not $AdminExists) {
             New-LocalUser -Name 'pcdx_admin' -Password $NewAdmPw -FullName 'PCDX Guest Admin' -PasswordNeverExpires:$false | Out-Null
-            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_admin' -ErrorAction SilentlyContinue
+            Add-LocalGroupMember -SID 'S-1-5-32-544' -Member 'pcdx_admin' -ErrorAction SilentlyContinue | Out-Null
         }
         if (-not $UserExists) {
             New-LocalUser -Name 'pcdx_user' -Password $UsrPw -FullName 'PCDX Guest Standard User' -PasswordNeverExpires:$false | Out-Null
-            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'pcdx_user' -ErrorAction SilentlyContinue
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'pcdx_user' -ErrorAction SilentlyContinue | Out-Null
         } elseif ($ShouldResetUserPw) {
-            Set-LocalUser -Name 'pcdx_user' -Password $UsrPw
-            Enable-LocalUser -Name 'pcdx_user'
+            Set-LocalUser -Name 'pcdx_user' -Password $UsrPw | Out-Null
+            Enable-LocalUser -Name 'pcdx_user' | Out-Null
             [void](Invoke-NativeChecked -FilePath 'net.exe' -Arguments 'user pcdx_user /logonpasswordchg:no')
         }
 
@@ -513,7 +673,6 @@ try {
             throw 'Guest role verification failed for pcdx_admin / pcdx_user.'
         }
 
-        # Explicitly grant SeBatchLogonRight to pcdx_user (ZERO admin rights!) and verify batch logon via Win32 LogonUserW!
         if (-not ('PcdxGuestBatchLogon' -as [type])) {
             Add-Type -TypeDefinition @'
 using System;
@@ -557,7 +716,6 @@ public static class PcdxGuestBatchLogon {
         sid.GetBinaryForm(sidBytes, 0);
         var attr = new LSA_OBJECT_ATTRIBUTES { Length = Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES)) };
         IntPtr policy = IntPtr.Zero;
-        // POLICY_CREATE_ACCOUNT (0x10) | POLICY_LOOKUP_NAMES (0x800)
         uint st = LsaOpenPolicy(IntPtr.Zero, ref attr, 0x00000810u, out policy);
         if (st != 0) throw new Win32Exception((int)LsaNtStatusToWinError(st), "LsaOpenPolicy failed");
         var sidHandle = GCHandle.Alloc(sidBytes, GCHandleType.Pinned);
@@ -598,18 +756,16 @@ public static class PcdxGuestBatchLogon {
             $logonRc = [PcdxGuestBatchLogon]::VerifyBatchLogon('pcdx_user', $env:COMPUTERNAME, $plainCheck)
             $plainCheck = $null
             if ($logonRc -ne 0) {
-                throw "Pre-flight Win32 LogonUserW(LOGON32_LOGON_BATCH) for '$env:COMPUTERNAME\pcdx_user' failed with Win32 error $logonRc (1326=wrong password, 1385=batch logon right denied, 1331=account disabled, 1907=password must change)."
+                throw "Pre-flight Win32 LogonUserW(LOGON32_LOGON_BATCH) for '$env:COMPUTERNAME\pcdx_user' failed with Win32 error $logonRc."
             }
         } finally {
             [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstrCheck)
         }
 
-        # Enable TaskScheduler/Operational event log so every task lifecycle transition is recorded!
         [void](Invoke-NativeChecked -FilePath 'wevtutil.exe' -Arguments 'sl Microsoft-Windows-TaskScheduler/Operational /e:true' -AllowedExitCodes @(0))
         $schedSvc = Get-Service -Name 'Schedule' -ErrorAction Stop
-        if ($schedSvc.Status -ne 'Running') { Start-Service -Name 'Schedule' }
+        if ($schedSvc.Status -ne 'Running') { Start-Service -Name 'Schedule' | Out-Null }
 
-        # Idempotent System Protection check (NEVER alters SystemRestorePointCreationFrequency!)
         $srReg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
         $srAlreadyOn = ($srReg -and $srReg.PSObject.Properties['RPSessionInterval'] -and ([int]$srReg.RPSessionInterval -ge 1))
         if (-not $srAlreadyOn) {
@@ -623,8 +779,9 @@ public static class PcdxGuestBatchLogon {
         [ordered]@{
             pcdx_admin_reused = $AdminExists
             pcdx_user_reused = $UserExists
-            pcdx_admin_sid = $admUser.SID.Value
-            pcdx_user_sid = $stdUser.SID.Value
+            pcdx_user_password_rotated = $ShouldResetUserPw
+            pcdx_admin_sid = [string]$admUser.SID.Value
+            pcdx_user_sid = [string]$stdUser.SID.Value
             se_batch_logon_right_granted = $true
             batch_logon_preflight_win32_error = 0
             task_scheduler_service_state = [string](Get-Service -Name 'Schedule').Status
@@ -638,6 +795,7 @@ public static class PcdxGuestBatchLogon {
     # 8. Idempotent Toolchain Verification & Completion (reuses already-installed tools!)
     Write-Host 'Verifying Guest toolchain (reusing already-installed Git, VS 2022 MSVC+SDK, Rust 1.94.1)...' -ForegroundColor Cyan
     $toolchainRes = Invoke-Command -Session $adminSession -ScriptBlock {
+        Set-StrictMode -Version Latest
         $ErrorActionPreference = 'Stop'
         $ProgressPreference = 'SilentlyContinue'
 
@@ -663,6 +821,7 @@ public static class PcdxGuestBatchLogon {
         if (-not $gitReused) {
             $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -Headers @{ 'User-Agent' = 'PCDX-VM-Setup' }
             $asset = $rel.assets | Where-Object { $_.name -match '^Git-.*-64-bit\.exe$' } | Select-Object -First 1
+            if ($null -eq $asset) { throw 'Failed to resolve Git for Windows 64-bit installer URL.' }
             $gitInst = 'C:\PCDX_TRANSFER\Git-Setup-64bit.exe'
             if (-not (Test-Path $gitInst)) { Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $gitInst -UseBasicParsing }
             [void](Invoke-NativeChecked -FilePath $gitInst -Arguments '/VERYSILENT /NORESTART /NOCANCEL /SP-')
@@ -679,6 +838,9 @@ public static class PcdxGuestBatchLogon {
             [void](Invoke-NativeChecked -FilePath $vsInst -Arguments '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' -AllowedExitCodes @(0, 3010))
             $vcPath = (Invoke-NativeChecked -FilePath $vsWhere -Arguments '-latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath').StdOut
             $winSdkLib = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.*\um\x64\kernel32.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ([string]::IsNullOrWhiteSpace($vcPath) -or $null -eq $winSdkLib) {
+                throw 'MSVC Build Tools or Windows SDK kernel32.lib missing after VS Build Tools installation.'
+            }
         }
 
         New-Item -ItemType Directory -Path 'C:\Rust\rustup', 'C:\Rust\cargo' -Force | Out-Null
@@ -716,7 +878,7 @@ public static class PcdxGuestBatchLogon {
 
         [ordered]@{
             git = $gitVer; git_reused = $gitReused
-            vs_install_path = $vcPath; windows_sdk_lib = $winSdkLib.FullName; msvc_and_sdk_reused = $msvcReused
+            vs_install_path = $vcPath; windows_sdk_lib = [string]$winSdkLib.FullName; msvc_and_sdk_reused = $msvcReused
             rustc = $rustcVer; cargo = $cargoVer; rustfmt = $rustfmtVer; clippy = $clippyVer; rust_1_94_1_reused = $rustReused
         }
     }
@@ -726,7 +888,8 @@ public static class PcdxGuestBatchLogon {
     $guestZip = 'C:\PCDX_TRANSFER\pcdx_sanitized_source.zip'
     $alreadyVerified = Invoke-Command -Session $adminSession -ArgumentList $guestZip, $archiveMeta.sha256 -ScriptBlock {
         param([string]$ZipPath, [string]$ExpectedSha)
-        $zipOk = (Test-Path $ZipPath) -and ((Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash -eq $ExpectedSha.ToUpperInvariant())
+        Set-StrictMode -Version Latest
+        $zipOk = (Test-Path $ZipPath) -and ((Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant() -eq $ExpectedSha.ToUpperInvariant())
         $treeOk = (Test-Path 'C:\Dev\pc-detective-x\Cargo.toml') -and (Test-Path 'C:\Dev\pc-detective-x\recovery\Cargo.toml') -and (Test-Path 'C:\Dev\pc-detective-x\optimizer\Cargo.toml')
         $fileCount = if ($treeOk) { @(Get-ChildItem -Path 'C:\Dev\pc-detective-x' -Recurse -File -ErrorAction SilentlyContinue).Count } else { 0 }
         [ordered]@{ can_reuse = ($zipOk -and $treeOk -and $fileCount -ge 200); file_count = $fileCount }
@@ -744,8 +907,9 @@ public static class PcdxGuestBatchLogon {
         Copy-Item -Path $archiveMeta.path -Destination $guestZip -ToSession $adminSession -Force
         $unpackRes = Invoke-Command -Session $adminSession -ArgumentList $guestZip, $archiveMeta.sha256 -ScriptBlock {
             param([string]$ZipPath, [string]$ExpectedSha)
+            Set-StrictMode -Version Latest
             $ErrorActionPreference = 'Stop'
-            $actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash
+            $actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToUpperInvariant()
             if ($actual -ne $ExpectedSha.ToUpperInvariant()) {
                 throw "Guest SHA-256 verification FAILED! Expected=$ExpectedSha Actual=$actual"
             }
@@ -774,30 +938,30 @@ public static class PcdxGuestBatchLogon {
     if (Test-Path $hostPm) {
         $guestPmOk = Invoke-Command -Session $adminSession -ArgumentList $expectedPmSha -ScriptBlock {
             param([string]$ExpSha)
+            Set-StrictMode -Version Latest
             $gp = 'C:\Dev\pc-detective-x\tools\PresentMon\PresentMon-2.6.0-x64.exe'
-            (Test-Path $gp) -and ((Get-FileHash -Path $gp -Algorithm SHA256).Hash -eq $ExpSha)
+            (Test-Path $gp) -and ((Get-FileHash -Path $gp -Algorithm SHA256).Hash.ToUpperInvariant() -eq $ExpSha.ToUpperInvariant())
         }
         if (-not $guestPmOk) {
-            Invoke-Command -Session $adminSession -ScriptBlock { New-Item -ItemType Directory -Path 'C:\Dev\pc-detective-x\tools\PresentMon' -Force | Out-Null }
+            Invoke-Command -Session $adminSession -ScriptBlock { Set-StrictMode -Version Latest; New-Item -ItemType Directory -Path 'C:\Dev\pc-detective-x\tools\PresentMon' -Force | Out-Null }
             Copy-Item -Path $hostPm -Destination 'C:\Dev\pc-detective-x\tools\PresentMon\PresentMon-2.6.0-x64.exe' -ToSession $adminSession -Force
-            $pmCheck = Invoke-Command -Session $adminSession -ArgumentList $expectedPmSha -ScriptBlock {
+            [void](Invoke-Command -Session $adminSession -ArgumentList $expectedPmSha -ScriptBlock {
                 param([string]$ExpSha)
+                Set-StrictMode -Version Latest
                 $gp = 'C:\Dev\pc-detective-x\tools\PresentMon\PresentMon-2.6.0-x64.exe'
-                $h = (Get-FileHash -Path $gp -Algorithm SHA256).Hash
-                if ($h -ne $ExpSha) { throw "Guest PresentMon SHA-256 mismatch: $h" }
+                $h = (Get-FileHash -Path $gp -Algorithm SHA256).Hash.ToUpperInvariant()
+                if ($h -ne $ExpSha.ToUpperInvariant()) { throw "Guest PresentMon SHA-256 mismatch: $h" }
                 $psi = New-Object System.Diagnostics.ProcessStartInfo
                 $psi.FileName = 'icacls.exe'; $psi.Arguments = '"C:\Dev\pc-detective-x\tools" /grant pcdx_user:(OI)(CI)RX'
                 $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
                 $p = [System.Diagnostics.Process]::Start($psi); $p.WaitForExit()
                 $true
-            }
+            })
             Write-Host 'PASS: Verified MIT PresentMon-2.6.0-x64.exe synced to guest C:\Dev\pc-detective-x\tools\PresentMon\.' -ForegroundColor Green
         }
     }
 
-    # 10. Helper scriptblock executed on guest to orchestrate a standard-user (`pcdx_user`, `-RunLevel Limited`)
-    #     Scheduled Task with: unique RunId, started.json ack, separate Startup/Execution timeouts,
-    #     NEVER treating Ready or 267011 (SCHED_S_TASK_HAS_NOT_RUN) as completed, and preserving full diagnostics on failure!
+    # 10. Standard-user (`pcdx_user`, `-RunLevel Limited`) Scheduled Task orchestrator
     $runStdUserTaskRemote = {
         param(
             [SecureString]$UsrPw,
@@ -807,6 +971,7 @@ public static class PcdxGuestBatchLogon {
             [int]$StartupTimeoutSec,
             [int]$ExecutionTimeoutSec
         )
+        Set-StrictMode -Version Latest
         $ErrorActionPreference = 'Stop'
 
         $runDir = Join-Path 'C:\Dev\_runs' $RunId
@@ -818,7 +983,6 @@ public static class PcdxGuestBatchLogon {
 
         $InnerScriptBody | Set-Content -Path $runnerPath -Encoding UTF8
 
-        # Grant pcdx_user full control on this run directory explicitly
         $psiAcl = New-Object System.Diagnostics.ProcessStartInfo
         $psiAcl.FileName = 'icacls.exe'
         $psiAcl.Arguments = "`"$runDir`" /grant pcdx_user:(OI)(CI)F pcdx_admin:(OI)(CI)F"
@@ -831,14 +995,16 @@ public static class PcdxGuestBatchLogon {
             $tInfo = Get-ScheduledTaskInfo -TaskName $TName -ErrorAction SilentlyContinue
             $events = @()
             try {
-                $rawEv = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; StartTime = $SinceUtc.ToLocalTime().AddSeconds(-5) } -MaxEvents 40 -ErrorAction SilentlyContinue
-                $events = @($rawEv | Where-Object { $_.Message -like "*$TName*" } | ForEach-Object {
-                    [ordered]@{ time = $_.TimeCreated.ToString('o'); id = $_.Id; level = $_.LevelDisplayName; message = $_.Message }
+                $rawEv = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; StartTime = $SinceUtc.ToLocalTime().AddSeconds(-5) } -MaxEvents 40 -ErrorAction SilentlyContinue)
+                $events = @($rawEv | Where-Object { $null -ne $_ -and $null -ne $_.Message -and $_.Message -like "*$TName*" } | ForEach-Object {
+                    [ordered]@{ time = $_.TimeCreated.ToString('o'); id = [int]$_.Id; level = [string]$_.LevelDisplayName; message = [string]$_.Message }
                 })
             } catch {}
-            $logTail = if (Test-Path $LPath) { @(Get-Content -Path $LPath -Tail 60) } else { @() }
+            # Convert lines to plain strings (strips PSPath/PSDrive NoteProperties!)
+            $logTail = if (Test-Path $LPath) { @(Get-Content -Path $LPath -Tail 60 | ForEach-Object { "$_" }) } else { @() }
             $startedObj = if (Test-Path $SPath) { try { Get-Content -Path $SPath -Raw | ConvertFrom-Json } catch { $null } } else { $null }
             $resultObj = if (Test-Path $ResPath) { try { Get-Content -Path $ResPath -Raw | ConvertFrom-Json } catch { $null } } else { $null }
+            $actionsArr = if ($tObj) { @($tObj.Actions) } else { @() }
             return [ordered]@{
                 task_name = $TName
                 run_dir = $RDir
@@ -850,11 +1016,11 @@ public static class PcdxGuestBatchLogon {
                         run_level = [string]$tObj.Principal.RunLevel
                     }
                 } else { $null }
-                action = if ($tObj -and $tObj.Actions.Count -gt 0) {
+                action = if ($actionsArr.Count -gt 0) {
                     [ordered]@{
-                        execute = [string]$tObj.Actions[0].Execute
-                        arguments = [string]$tObj.Actions[0].Arguments
-                        working_directory = [string]$tObj.Actions[0].WorkingDirectory
+                        execute = [string]$actionsArr[0].Execute
+                        arguments = [string]$actionsArr[0].Arguments
+                        working_directory = [string]$actionsArr[0].WorkingDirectory
                     }
                 } else { $null }
                 task_info = if ($tInfo) {
@@ -910,16 +1076,15 @@ public static class PcdxGuestBatchLogon {
             if (Test-Path $startedPath) {
                 try {
                     $cand = Get-Content -Path $startedPath -Raw | ConvertFrom-Json
-                    if ($cand.run_id -eq $RunId) {
+                    if ($null -ne $cand -and $cand.PSObject.Properties['run_id'] -and $cand.run_id -eq $RunId) {
                         $startedAck = $cand
                         break
                     }
                 } catch {}
             }
-            # Fail fast ONLY if Task Scheduler explicitly logged a launch failure event (101 / 103 / 203)!
             try {
-                $failEv = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; Id = @(101, 103, 203); StartTime = $launchUtc.ToLocalTime().AddSeconds(-2) } -MaxEvents 10 -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Message -like "*$TaskName*" } | Select-Object -First 1
+                $failEv = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; Id = @(101, 103, 203); StartTime = $launchUtc.ToLocalTime().AddSeconds(-2) } -MaxEvents 10 -ErrorAction SilentlyContinue) |
+                    Where-Object { $null -ne $_ -and $null -ne $_.Message -and $_.Message -like "*$TaskName*" } | Select-Object -First 1
                 if ($failEv) {
                     $sawLaunchFailEvent = $failEv
                     break
@@ -933,7 +1098,7 @@ public static class PcdxGuestBatchLogon {
             return [ordered]@{
                 ok = $false
                 failure_stage = 'STARTUP_ACK_TIMEOUT_OR_LAUNCH_FAILURE'
-                launch_fail_event = if ($sawLaunchFailEvent) { $sawLaunchFailEvent.Message } else { $null }
+                launch_fail_event = if ($sawLaunchFailEvent) { [string]$sawLaunchFailEvent.Message } else { $null }
                 diagnostics = $diag
             }
         }
@@ -948,7 +1113,7 @@ public static class PcdxGuestBatchLogon {
             if (Test-Path $resultPath) {
                 try {
                     $candRes = Get-Content -Path $resultPath -Raw | ConvertFrom-Json
-                    if ($candRes.run_id -eq $RunId) {
+                    if ($null -ne $candRes -and $candRes.PSObject.Properties['run_id'] -and $candRes.run_id -eq $RunId) {
                         $resultObj = $candRes
                         break
                     }
@@ -956,12 +1121,11 @@ public static class PcdxGuestBatchLogon {
             }
             $procAlive = [bool](Get-Process -Id $workerPid -ErrorAction SilentlyContinue)
             if (-not $procAlive) {
-                # Give filesystem 1 second to flush final result.json if process just exited
                 Start-Sleep -Seconds 1
                 if (Test-Path $resultPath) {
                     try {
                         $candRes = Get-Content -Path $resultPath -Raw | ConvertFrom-Json
-                        if ($candRes.run_id -eq $RunId) { $resultObj = $candRes }
+                        if ($null -ne $candRes -and $candRes.PSObject.Properties['run_id'] -and $candRes.run_id -eq $RunId) { $resultObj = $candRes }
                     } catch {}
                 }
                 break
@@ -972,8 +1136,8 @@ public static class PcdxGuestBatchLogon {
         $diag = Collect-TaskDiagnostics -TName $TaskName -SinceUtc $launchUtc -RDir $runDir -SPath $startedPath -ResPath $resultPath -LPath $logPath
         $durationMs = [int](((Get-Date).ToUniversalTime() - $launchUtc).TotalMilliseconds)
 
-        if (-not $resultObj -or $resultObj.status -ne 'PASS') {
-            # PRESERVE task & runDir diagnostic evidence on failure!
+        $resultStatus = if ($null -ne $resultObj -and $resultObj.PSObject.Properties['status']) { [string]$resultObj.status } else { '' }
+        if (-not $resultObj -or $resultStatus -ne 'PASS') {
             return [ordered]@{
                 ok = $false
                 failure_stage = if (-not $resultObj) { 'EXECUTION_TIMEOUT_OR_MISSING_RESULT' } else { 'VALIDATION_RETURNED_FAIL' }
@@ -983,7 +1147,6 @@ public static class PcdxGuestBatchLogon {
             }
         }
 
-        # Clean up temporary Scheduled Task ONLY on verified PASS
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
         return [ordered]@{
             ok = $true
@@ -995,15 +1158,16 @@ public static class PcdxGuestBatchLogon {
                 principal = $diag.principal
                 action = $diag.action
                 task_info = $diag.task_info
-                event_count = $diag.task_scheduler_events.Count
+                event_count = @($diag.task_scheduler_events).Count
             }
         }
     }
 
-    # 10A. LIGHTWEIGHT STANDARD-USER SMOKE TEST FIRST (verifies pcdx_user IsAdmin=False, rustc 1.94.1, writable C:\Dev!)
+    # 10A. LIGHTWEIGHT STANDARD-USER SMOKE TEST FIRST
     $smokeRunId = 'smoke_' + [guid]::NewGuid().ToString('N').Substring(0, 12)
     $smokeScript = @'
 param([string]$RunId, [string]$RunDir)
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $startedPath = Join-Path $RunDir 'started.json'
 $resultPath = Join-Path $RunDir 'result.json'
@@ -1016,8 +1180,8 @@ $isAdmin = [bool]$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $ack = [ordered]@{
     run_id = $RunId
     pid = $PID
-    username = $env:USERNAME
-    domain = $env:USERDOMAIN
+    username = [string]$env:USERNAME
+    domain = [string]$env:USERDOMAIN
     is_admin = $isAdmin
     cwd = (Get-Location).Path
     started_utc = (Get-Date).ToUniversalTime().ToString('o')
@@ -1029,16 +1193,13 @@ try {
     if ($env:USERNAME -ne 'pcdx_user') { throw "Expected pcdx_user, got $env:USERNAME" }
     if ($isAdmin) { throw 'SAFETY VIOLATION: pcdx_user smoke test is running elevated!' }
 
-    $groups = $id.Groups | ForEach-Object { $_.Value }
+    $groups = @($id.Groups | ForEach-Object { $_.Value })
     if ($groups -contains 'S-1-5-32-544') { throw 'SAFETY VIOLATION: S-1-5-32-544 (Administrators) present in token!' }
 
-    # Verify writable C:\Dev\_tmp_pcdx_user
     $probeFile = Join-Path 'C:\Dev\_tmp_pcdx_user' "smoke_$RunId.tmp"
     'ok' | Set-Content -Path $probeFile -Encoding ASCII
     Remove-Item -Path $probeFile -Force
 
-    # Verify rustc 1.94.1, cargo, rustfmt, clippy execute cleanly as pcdx_user!
-    # NOTE: Never name a PowerShell parameter $args (reserved automatic variable)!
     function Run-Ver([string]$exePath, [string]$argLine) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exePath; $psi.Arguments = $argLine
@@ -1061,7 +1222,7 @@ try {
     $res = [ordered]@{
         run_id = $RunId
         status = 'PASS'
-        username = $env:USERNAME
+        username = [string]$env:USERNAME
         is_admin = $isAdmin
         has_admin_sid_in_token = $false
         rustc = $rustcV
@@ -1089,6 +1250,7 @@ try {
     $valRunId = 'phase5a_' + [guid]::NewGuid().ToString('N').Substring(0, 12)
     $fullValidationScript = @'
 param([string]$RunId, [string]$RunDir)
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $startedPath = Join-Path $RunDir 'started.json'
 $resultPath = Join-Path $RunDir 'result.json'
@@ -1101,8 +1263,8 @@ $isAdmin = [bool]$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $ack = [ordered]@{
     run_id = $RunId
     pid = $PID
-    username = $env:USERNAME
-    domain = $env:USERDOMAIN
+    username = [string]$env:USERNAME
+    domain = [string]$env:USERDOMAIN
     is_admin = $isAdmin
     cwd = (Get-Location).Path
     started_utc = (Get-Date).ToUniversalTime().ToString('o')
@@ -1213,12 +1375,12 @@ try {
         $h = (Get-FileHash -Path $dst -Algorithm SHA256).Hash
         $shaLines += "$h  scripts/$name"
     }
-    $shaLines | Set-Content -Path (Join-Path $pkg 'SHA256SUMS.txt') -Encoding UTF8
+    [System.IO.File]::WriteAllLines((Join-Path $pkg 'SHA256SUMS.txt'), [string[]]$shaLines, (New-Object System.Text.UTF8Encoding($false)))
     $manifest = [ordered]@{
         package_version = 'V7.0-Phase5A-GuestVerified'
         created_utc = (Get-Date).ToUniversalTime().ToString('o')
         run_id = $RunId
-        built_as_standard_user = $env:USERNAME
+        built_as_standard_user = [string]$env:USERNAME
         built_inside_vm = $true
         rebuild_required_after_gaming = $false
         binaries = $binMeta
@@ -1227,18 +1389,18 @@ try {
 
     $sumLines = {
         param([string]$text)
-        @($text -split "`r?`n" | Where-Object { $_ -match '^test result:' })
+        @($text -split "`r?`n" | Where-Object { $_ -match '^test result:' } | ForEach-Object { "$_" })
     }
     $out = [ordered]@{
         run_id = $RunId
         status = 'PASS'
-        executed_as_user = $env:USERNAME
+        executed_as_user = [string]$env:USERNAME
         is_admin = $false
         fmt_all_3 = 'PASS'
         clippy_all_3 = 'PASS'
-        recovery_test_summaries = (& $sumLines $recTest.StdOut)
-        optimizer_test_summaries = (& $sumLines $optTest.StdOut)
-        root_test_summaries = (& $sumLines $rootTest.StdOut)
+        recovery_test_summaries = @(& $sumLines $recTest.StdOut)
+        optimizer_test_summaries = @(& $sumLines $optTest.StdOut)
+        root_test_summaries = @(& $sumLines $rootTest.StdOut)
         release_binaries = $binMeta
         package_dir = $pkg
         finished_utc = (Get-Date).ToUniversalTime().ToString('o')
@@ -1249,7 +1411,7 @@ try {
     $errOut = [ordered]@{
         run_id = $RunId
         status = 'FAIL'
-        executed_as_user = $env:USERNAME
+        executed_as_user = [string]$env:USERNAME
         is_admin = $isAdmin
         error = $_.Exception.Message
         failed_utc = (Get-Date).ToUniversalTime().ToString('o')
@@ -1269,44 +1431,73 @@ try {
     $valRes = $valOutcome.result
     Write-Host "PASS: Full Phase 5A fmt, Clippy, ALL Release tests & 4-EXE rebuild succeeded as '$($valRes.executed_as_user)' in $([math]::Round($valOutcome.duration_ms / 1000, 1))s!" -ForegroundColor Green
 
-    # 11. Refresh host V7_VM_ACCEPTANCE_PACKAGE from guest-verified Release binaries & cross-verify SHA-256!
+    # 11. Refresh host V7_VM_ACCEPTANCE_PACKAGE from guest-verified Release binaries & scripts, then verify ALL SHA256SUMS.txt!
     $hostPkg = Join-Path $RepoRoot 'dist\V7_VM_ACCEPTANCE_PACKAGE'
     $hostBin = Join-Path $hostPkg 'bin'
     $hostScr = Join-Path $hostPkg 'scripts'
     New-Item -ItemType Directory -Path $hostBin, $hostScr -Force | Out-Null
-    foreach ($b in $valRes.release_binaries) {
+    foreach ($b in @($valRes.release_binaries)) {
         $guestBin = "C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\bin\$($b.name)"
         $dstHost = Join-Path $hostBin $b.name
         Copy-Item -Path $guestBin -Destination $dstHost -FromSession $adminSession -Force
-        $hostSha = (Get-FileHash -Path $dstHost -Algorithm SHA256).Hash
-        if ($hostSha -ne $b.sha256.ToUpperInvariant()) {
+        $hostSha = (Get-FileHash -Path $dstHost -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($hostSha -ne ([string]$b.sha256).ToUpperInvariant()) {
             throw "Host/Guest SHA-256 mismatch for $($b.name)!"
         }
     }
+    foreach ($sn in @('v7_vm_acceptance_harness.ps1', 'game_safety.ps1', 'vm_scripts_guard.ps1')) {
+        Copy-Item -Path "C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\scripts\$sn" -Destination (Join-Path $hostScr $sn) -FromSession $adminSession -Force
+    }
     Copy-Item -Path 'C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\SHA256SUMS.txt' -Destination (Join-Path $hostPkg 'SHA256SUMS.txt') -FromSession $adminSession -Force
     Copy-Item -Path 'C:\Dev\pc-detective-x\dist\V7_VM_ACCEPTANCE_PACKAGE\PACKAGE_MANIFEST.json' -Destination (Join-Path $hostPkg 'PACKAGE_MANIFEST.json') -FromSession $adminSession -Force
-    Write-Host 'PASS: Refreshed host V7_VM_ACCEPTANCE_PACKAGE with all 4 guest-verified Release binaries & SHA256SUMS.txt.' -ForegroundColor Green
+
+    # Cross-verify EVERY entry in host SHA256SUMS.txt (fail-closed on BOM or missing entries!)
+    $verifiedEntries = 0
+    foreach ($rawLine in @(Get-Content -Path (Join-Path $hostPkg 'SHA256SUMS.txt') -Encoding UTF8)) {
+        $line = "$rawLine".TrimStart([char]0xFEFF).Trim()
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -match '^([0-9A-Fa-f]{64})\s+(.+)$') {
+            $exp = $matches[1].ToUpperInvariant()
+            $rel = $matches[2].Trim()
+            $full = Join-Path $hostPkg ($rel -replace '/', '\')
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+                throw "Host package file missing for SHA256SUMS.txt entry: $rel"
+            }
+            $act = (Get-FileHash -Path $full -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($act -ne $exp) { throw "Host package SHA256SUMS.txt verification failed for $rel" }
+            $verifiedEntries++
+        } else {
+            throw "Malformed line in host SHA256SUMS.txt: $line"
+        }
+    }
+    if ($verifiedEntries -ne 7) {
+        throw "Host package SHA256SUMS.txt expected 7 verified entries, got $verifiedEntries."
+    }
+    Write-Host "PASS: Refreshed host V7_VM_ACCEPTANCE_PACKAGE and verified $verifiedEntries/7 entries in SHA256SUMS.txt." -ForegroundColor Green
 
     # Clean up temporary desktop helper before taking the dev-ready checkpoint
     Invoke-Command -Session $adminSession -ScriptBlock {
         Remove-Item -Path 'C:\Users\Public\Desktop\Create_Guest_pcdx_admin.cmd', 'C:\PCDX_TRANSFER\create_guest_pcdx_admin.ps1' -Force -ErrorAction SilentlyContinue
     }
     if ($stagedDesktopHelper -and ($gsiWasOriginallyEnabled -eq $false)) {
-        Disable-VMIntegrationService -VMName $VmName -Name 'Guest Service Interface' -ErrorAction SilentlyContinue
+        Disable-VMIntegrationService -VMName $VmName -Name 'Guest Service Interface' -ErrorAction SilentlyContinue | Out-Null
         $stagedDesktopHelper = $false
     }
 
     # 12. Create development-ready Hyper-V checkpoint ONLY after 100% verified success!
-    Checkpoint-VM -Name $VmName -SnapshotName $DevReadyCheckpointName
-    $devSnap = Get-VMSnapshot -VMName $VmName | Where-Object { $_.Name -eq $DevReadyCheckpointName } | Sort-Object CreationTime -Descending | Select-Object -First 1
+    Checkpoint-VM -Name $VmName -SnapshotName $DevReadyCheckpointName | Out-Null
+    $devSnap = @(Get-VMSnapshot -VMName $VmName | Where-Object { $_.Name -eq $DevReadyCheckpointName } | Sort-Object CreationTime -Descending) | Select-Object -First 1
+    if ($null -eq $devSnap) {
+        throw "Failed to verify newly created checkpoint '$DevReadyCheckpointName' on '$VmName'."
+    }
     Write-Host "PASS: Created checkpoint '$($devSnap.Name)' ($($devSnap.Id))." -ForegroundColor Green
 
     $finalReport = [ordered]@{
         status = 'PASS'
         timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
         vm_name = $VmName
-        preserved_clean_checkpoint = [ordered]@{ name = $cleanSnap.Name; id = $cleanSnap.Id.ToString() }
-        created_dev_checkpoint = [ordered]@{ name = $devSnap.Name; id = $devSnap.Id.ToString() }
+        preserved_clean_checkpoint = [ordered]@{ name = [string]$cleanSnap.Name; id = $cleanSnap.Id.ToString() }
+        created_dev_checkpoint = [ordered]@{ name = [string]$devSnap.Name; id = $devSnap.Id.ToString() }
         host_diag = $hostDiag
         isolation = $isolation
         accounts = $acctRes
@@ -1322,14 +1513,21 @@ try {
     $finalReport | ConvertTo-Json -Depth 8 | Set-Content -Path $ReportPath -Encoding UTF8
     Write-Host "ALL DONE! Full report saved to: $ReportPath" -ForegroundColor Green
 } catch {
-    $failReport = [ordered]@{
-        status = 'FAIL'
-        timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
-        error = $_.Exception.Message
-        failure_diag_path = if (Test-Path $FailureDiagPath) { $FailureDiagPath } else { $null }
-    }
-    $failReport | ConvertTo-Json -Depth 5 | Set-Content -Path $ReportPath -Encoding UTF8
-    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    $origErrMsg = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message } else { "$_" }
+    try {
+        $repParent = Split-Path -Parent $ReportPath
+        if ($repParent -and (-not (Test-Path -LiteralPath $repParent))) {
+            New-Item -ItemType Directory -Path $repParent -Force | Out-Null
+        }
+        $failReport = [ordered]@{
+            status = 'FAIL'
+            timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
+            error = $origErrMsg
+            failure_diag_path = if ($FailureDiagPath -and (Test-Path -LiteralPath $FailureDiagPath)) { $FailureDiagPath } else { $null }
+        }
+        $failReport | ConvertTo-Json -Depth 5 | Set-Content -Path $ReportPath -Encoding UTF8
+    } catch {}
+    Write-Host "ERROR: $origErrMsg" -ForegroundColor Red
     throw
 } finally {
     if ($adminSession) {
@@ -1341,6 +1539,6 @@ try {
         Remove-PSSession -Session $adminSession -ErrorAction SilentlyContinue
     }
     if ($stagedDesktopHelper -and ($gsiWasOriginallyEnabled -eq $false)) {
-        Disable-VMIntegrationService -VMName $VmName -Name 'Guest Service Interface' -ErrorAction SilentlyContinue
+        Disable-VMIntegrationService -VMName $VmName -Name 'Guest Service Interface' -ErrorAction SilentlyContinue | Out-Null
     }
 }
