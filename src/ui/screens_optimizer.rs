@@ -378,9 +378,10 @@ pub struct SimulatedTxSummary {
 }
 
 pub struct SimulatedRecoverySandbox {
-    temp_dir: PathBuf,
-    master_key: SecretKey32,
     engine: RecoveryEngine,
+    // Rust drops fields in declaration order; release the engine file lock before cleanup.
+    _directory: SimulationDirectory,
+    last_integrity_check: Option<Result<(), String>>,
     adapter: InMemorySimAdapter,
     next_rp_seq: u32,
     pub history: Vec<SimulatedTxSummary>,
@@ -388,9 +389,12 @@ pub struct SimulatedRecoverySandbox {
     pub last_message: Option<(SeverityTone, String, String)>,
 }
 
-impl Drop for SimulatedRecoverySandbox {
+struct SimulationDirectory(PathBuf);
+impl Drop for SimulationDirectory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.temp_dir);
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!("Simulation directory cleanup failed: {e}");
+        }
     }
 }
 
@@ -405,8 +409,8 @@ impl SimulatedRecoverySandbox {
         let key = SecretKey32::generate().map_err(|e| e.to_string())?;
         let engine = RecoveryEngine::create(&dir, &key).map_err(|e| e.to_string())?;
         Ok(Self {
-            temp_dir: dir,
-            master_key: key,
+            _directory: SimulationDirectory(dir),
+            last_integrity_check: None,
             engine,
             adapter: InMemorySimAdapter::default(),
             next_rp_seq: 100,
@@ -444,6 +448,7 @@ impl SimulatedRecoverySandbox {
         changes: Vec<pcdx_recovery::Change>,
         digest: String,
     ) -> Result<u64, String> {
+        self.last_integrity_check = None;
         let mut summary_rows = Vec::with_capacity(changes.len());
         for change in &changes {
             let AdapterRead::Observed {
@@ -497,6 +502,7 @@ impl SimulatedRecoverySandbox {
     }
 
     pub fn undo_last(&mut self) -> Result<u64, String> {
+        self.last_integrity_check = None;
         let tx_id = self
             .engine
             .undo_last_optimization(&mut self.adapter)
@@ -511,6 +517,7 @@ impl SimulatedRecoverySandbox {
     }
 
     pub fn restore_selected(&mut self, tx_id: u64) -> Result<(), String> {
+        self.last_integrity_check = None;
         let names = self
             .selected_restore_resources
             .get(&tx_id)
@@ -537,6 +544,7 @@ impl SimulatedRecoverySandbox {
     }
 
     pub fn restore_all_emergency(&mut self) -> Result<usize, String> {
+        self.last_integrity_check = None;
         let outcomes = self
             .engine
             .emergency_recover_all(&mut self.adapter)
@@ -558,11 +566,8 @@ impl SimulatedRecoverySandbox {
         Ok(count)
     }
 
-    pub fn verify_authenticated_reopen(&self) -> bool {
-        // Confirm our master key is non-trivial & temp dir still has valid seal/journal files.
-        !self.master_key.fingerprint_sha256_hex().is_empty()
-            && self.temp_dir.join("recovery-journal.v2").exists()
-            && self.temp_dir.join("recovery-head.v2.seal").exists()
+    pub fn verify_journal(&self) -> Result<(), String> {
+        self.engine.verify_journal().map_err(|e| e.to_string())
     }
 }
 
@@ -2864,20 +2869,14 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                     rtl::small(ui, lang, tr_logical(lang, en, ar), tone.color());
                     ui.add_space(4.0);
                 }
-                let integrity_ok = sandbox.verify_authenticated_reopen();
-                rtl::small(
-                    ui,
-                    lang,
-                    &format!(
-                        "Simulated Authenticated Journal & Head Seal (Windows CNG HMAC-SHA256): {}",
-                        if integrity_ok { "VERIFIED" } else { "ERROR" }
-                    ),
-                    if integrity_ok {
-                        Palette::ACCENT_EMERALD
-                    } else {
-                        Palette::ACCENT_ROSE
-                    },
-                );
+                if rtl::button(ui,lang,tr_logical(lang,"Verify simulated journal and seal","التحقق من سجل المحاكاة وختمه")).clicked(){
+                    sandbox.last_integrity_check=Some(sandbox.verify_journal());
+                }
+                match &sandbox.last_integrity_check {
+                    Some(Ok(()))=>{rtl::small(ui,lang,tr_logical(lang,"Journal and seal verified","تم التحقق من السجل والختم"),Palette::ACCENT_EMERALD);}
+                    Some(Err(e))=>{rtl::small(ui,lang,&format!("{}: {e}",tr_logical(lang,"Verification failed","فشل التحقق")),Palette::ACCENT_ROSE);}
+                    None=>{}
+                }
                 ui.add_space(6.0);
 
                 if sandbox.history.is_empty() {

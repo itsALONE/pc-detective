@@ -161,6 +161,75 @@ struct AuthenticatedLog {
     healed_lagging_seal: bool,
 }
 
+struct JournalHead {
+    count: u64,
+    latest: String,
+    parent: String,
+}
+
+/// Stream and authenticate one bounded frame at a time. Both reopen and read-only audit use
+/// exactly the same framing, sequence and MAC checks; only reopen may subsequently heal a seal.
+fn read_authenticated_frames<T: DeserializeOwned>(
+    file: &mut File,
+    store_id: &str,
+    domain: &'static str,
+    key: &SecretKey32,
+    mut accept: impl FnMut(T) -> Result<()>,
+) -> Result<JournalHead> {
+    use std::io::{BufRead, BufReader};
+    if file.metadata()?.len() > LIMIT {
+        return Err(Error::Limit);
+    }
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut total = 0u64;
+    let mut head = JournalHead {
+        count: 0,
+        latest: ZERO_TAG.into(),
+        parent: ZERO_TAG.into(),
+    };
+    loop {
+        line.clear();
+        let len = (&mut reader)
+            .take(FRAME_LIMIT as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if len == 0 {
+            break;
+        }
+        total += len as u64;
+        if len > FRAME_LIMIT || total > LIMIT {
+            return Err(Error::Limit);
+        }
+        if !line.ends_with(b"\n") {
+            return Err(Error::Integrity(domain));
+        }
+        let frame: AuthFrame =
+            serde_json::from_slice(&line).map_err(|_| Error::Integrity(domain))?;
+        if frame.version != 2 {
+            return Err(Error::Unsupported(frame.version));
+        }
+        let expected = frame_mac(
+            key,
+            store_id,
+            domain,
+            head.count,
+            &head.latest,
+            &frame.payload,
+        );
+        if frame.sequence != head.count
+            || !constant_time_eq(frame.previous_mac.as_bytes(), head.latest.as_bytes())
+            || !constant_time_eq(frame.mac.as_bytes(), expected.as_bytes())
+        {
+            return Err(Error::Integrity(domain));
+        }
+        accept(serde_json::from_str(&frame.payload)?)?;
+        head.parent = frame.previous_mac;
+        head.latest = frame.mac;
+        head.count += 1;
+    }
+    Ok(head)
+}
+
 impl AuthenticatedLog {
     fn create(
         dir: &Path,
@@ -188,49 +257,23 @@ impl AuthenticatedLog {
         let seal_path = dir.join(seal_name);
         // Clean up any abandoned temporary seal file left by a crash before atomic replacement.
         let tmp_seal = seal_path.with_extension("seal.tmp");
-        if tmp_seal.exists() {
-            let _ = fs::remove_file(&tmp_seal);
+        match fs::remove_file(&tmp_seal) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
 
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
             .open(dir.join(domain))?;
-        if file.metadata()?.len() > LIMIT {
-            return Err(Error::Limit);
-        }
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-        if !data.is_empty() && !data.ends_with(b"\n") {
-            return Err(Error::Integrity(domain));
-        }
-
         let mut entries = Vec::new();
-        let mut frame_macs: Vec<(String, String)> = Vec::new(); // (previous_mac, mac)
-        let mut previous_mac = ZERO_TAG.to_string();
-        for line in data.split_inclusive(|b| *b == b'\n') {
-            if line.len() > FRAME_LIMIT {
-                return Err(Error::Limit);
-            }
-            let f: AuthFrame =
-                serde_json::from_slice(line).map_err(|_| Error::Integrity(domain))?;
-            if f.version != 2 {
-                return Err(Error::Unsupported(f.version));
-            }
-            let n = entries.len() as u64;
-            let expected = frame_mac(&key, &store_id, domain, n, &previous_mac, &f.payload);
-            if f.sequence != n
-                || !constant_time_eq(f.previous_mac.as_bytes(), previous_mac.as_bytes())
-                || !constant_time_eq(f.mac.as_bytes(), expected.as_bytes())
-            {
-                return Err(Error::Integrity(domain));
-            }
-            entries.push(serde_json::from_str(&f.payload)?);
-            frame_macs.push((f.previous_mac, f.mac.clone()));
-            previous_mac = f.mac;
-        }
-
-        let sequence = entries.len() as u64;
+        let head = read_authenticated_frames(&mut file, &store_id, domain, &key, |event| {
+            entries.push(event);
+            Ok(())
+        })?;
+        let sequence = head.count;
+        let previous_mac = head.latest;
         let seal = read_and_verify_seal_structure(&seal_path, &store_id, domain, &key)?;
 
         let mut healed_lagging_seal = false;
@@ -242,17 +285,11 @@ impl AuthenticatedLog {
             // Crash-consistency window: journal synced frame N, process crashed BEFORE seal moved
             // from N -> N+1. Only reconcile if the single unsealed frame is HMAC-authenticated
             // (already verified above) AND chains directly onto `seal.latest_mac`.
-            let last_idx = seal.count as usize;
-            if let Some((last_prev, last_mac)) = frame_macs.get(last_idx) {
-                if constant_time_eq(last_prev.as_bytes(), seal.latest_mac.as_bytes()) {
-                    write_seal(&seal_path, &store_id, domain, sequence, last_mac, &key)?;
-                    healed_lagging_seal = true;
-                } else {
-                    return Err(Error::Integrity(ENGINE_SEAL));
-                }
-            } else {
+            if !constant_time_eq(head.parent.as_bytes(), seal.latest_mac.as_bytes()) {
                 return Err(Error::Integrity(ENGINE_SEAL));
             }
+            write_seal(&seal_path, &store_id, domain, sequence, &previous_mac, &key)?;
+            healed_lagging_seal = true;
         } else {
             // Any truncation (`sequence < seal.count`) OR multi-frame seal rollback
             // (`sequence > seal.count + 1`) OR divergent MAC fails closed immediately.
@@ -720,6 +757,38 @@ impl RecoveryEngine {
         })
     }
 
+    /// Audit the on-disk chain, metadata and seal against the current locked writer's head.
+    /// Never writes, heals or rotates files.
+    pub fn verify_journal(&self) -> Result<()> {
+        self.check_available()?;
+        let log = &self.journal;
+        let dir = log
+            .seal_path
+            .parent()
+            .ok_or(Error::Invalid("missing recovery directory"))?;
+        if read_store_meta(dir)? != log.store_id {
+            return Err(Error::Integrity(ENGINE_META));
+        }
+        let mut file = File::open(dir.join(log.domain))?;
+        let head = read_authenticated_frames(
+            &mut file,
+            &log.store_id,
+            log.domain,
+            &log.key,
+            |_: EngineEvent| Ok(()),
+        )?;
+        let seal =
+            read_and_verify_seal_structure(&log.seal_path, &log.store_id, log.domain, &log.key)?;
+        if head.count != log.sequence
+            || head.count != seal.count
+            || !constant_time_eq(head.latest.as_bytes(), log.previous_mac.as_bytes())
+            || !constant_time_eq(head.latest.as_bytes(), seal.latest_mac.as_bytes())
+        {
+            return Err(Error::Integrity(ENGINE_SEAL));
+        }
+        Ok(())
+    }
+
     pub fn store_id(&self) -> &str {
         &self.journal.store_id
     }
@@ -1104,6 +1173,44 @@ mod phase3_tests {
             self.values.insert(id.clone(), desired.clone());
             Ok(())
         }
+    }
+
+    #[test]
+    fn read_only_audit_detects_truncated_chain_and_authentic_but_stale_seal_without_healing() {
+        let dir = TempDir::new("journal-audit");
+        let key = SecretKey32::from_bytes([0x42; 32]);
+        let mut engine = RecoveryEngine::create(&dir.0, &key).unwrap();
+        engine.verify_journal().unwrap();
+        let old_seal = fs::read(dir.0.join(ENGINE_SEAL)).unwrap();
+        let id = ResourceId::new("visual.animation").unwrap();
+        engine
+            .apply_transaction(
+                digest_hex(),
+                "test-user".into(),
+                None,
+                valid_rp(2),
+                vec![Change {
+                    id,
+                    desired: Some(Value::Bool(true)),
+                    requires: vec![],
+                }],
+                &mut MockAdapter::default(),
+            )
+            .unwrap();
+        engine.verify_journal().unwrap();
+        let path = dir.0.join(ENGINE_SEAL);
+        let good_seal = fs::read(&path).unwrap();
+        fs::write(&path, &old_seal).unwrap();
+        assert!(matches!(engine.verify_journal(), Err(Error::Integrity(_))));
+        assert_eq!(fs::read(&path).unwrap(), old_seal);
+        fs::write(&path, &good_seal).unwrap();
+        let journal = dir.0.join(ENGINE_JOURNAL);
+        let mut truncated = fs::read(&journal).unwrap();
+        truncated.pop();
+        fs::write(&journal, &truncated).unwrap();
+        assert!(matches!(engine.verify_journal(), Err(Error::Integrity(_))));
+        assert_eq!(fs::read(&journal).unwrap(), truncated);
+        assert_eq!(fs::read(path).unwrap(), good_seal);
     }
 
     #[test]
