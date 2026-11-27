@@ -242,21 +242,31 @@ fn host_canary_rollback_visual_animation(
 }
 
 fn inspect_v2_read_only(dir: &Path) -> std::result::Result<(), String> {
-    let acl_report = WindowsStorageAclChecker
-        .inspect_storage_acl(dir)
-        .map_err(|e| format!("{e:?}"))?;
+    let dir_exists = dir.exists();
+    let acl_report = if dir_exists {
+        Some(
+            WindowsStorageAclChecker
+                .inspect_storage_acl(dir)
+                .map_err(|e| format!("{e:?}"))?,
+        )
+    } else {
+        None
+    };
+    let acl_ok = acl_report
+        .as_ref()
+        .is_some_and(|r| r.is_restrictive_admin_only());
     let hw_vm = detect_disposable_vm_hardware_readonly();
     let report = serde_json::json!({
         "mode": "inspect-v2",
         "read_only": true,
         "zero_writes_performed": true,
         "dir": dir,
-        "dir_exists": dir.exists(),
-        "key_file_present": dir.join(KEY_FILE_NAME).exists(),
-        "store_meta_present": dir.join("recovery-store.v2.meta").exists(),
-        "journal_v2_present": dir.join("recovery-journal.v2").exists(),
-        "head_seal_v2_present": dir.join("recovery-head.v2.seal").exists(),
-        "acl_restrictive_admin_only": acl_report.is_restrictive_admin_only(),
+        "dir_exists": dir_exists,
+        "key_file_present": dir_exists && dir.join(KEY_FILE_NAME).exists(),
+        "store_meta_present": dir_exists && dir.join("recovery-store.v2.meta").exists(),
+        "journal_v2_present": dir_exists && dir.join("recovery-journal.v2").exists(),
+        "head_seal_v2_present": dir_exists && dir.join("recovery-head.v2.seal").exists(),
+        "acl_restrictive_admin_only": acl_ok,
         "acl_report": acl_report,
         "hardware_vm_evidence": hw_vm,
     });

@@ -927,11 +927,15 @@ impl RecoveryEngine {
                     policy_controlled: true,
                     ..
                 } => return Err(Error::Invalid("resource is policy-controlled")),
-                AdapterRead::Unsupported(_) => return Err(Error::Invalid("resource unsupported")),
-                AdapterRead::AccessDenied(_) => {
-                    return Err(Error::Invalid("snapshot read access denied"))
+                AdapterRead::Unsupported(detail)
+                | AdapterRead::AccessDenied(detail)
+                | AdapterRead::Error(detail) => {
+                    return Err(Error::Adapter {
+                        resource: c.id.clone(),
+                        operation: "snapshot / لقطة",
+                        detail,
+                    })
                 }
-                AdapterRead::Error(_) => return Err(Error::Invalid("snapshot read failed")),
             }
         }
         validate_snapshots(&snapshots)?;
@@ -962,10 +966,18 @@ impl RecoveryEngine {
             self.inject(EngineFault::BeforeApplyWrite)?;
             adapter
                 .apply(&c.id, &c.desired)
-                .map_err(|_| Error::Invalid("adapter apply failed"))?;
+                .map_err(|detail| Error::Adapter {
+                    resource: c.id.clone(),
+                    operation: "apply / تطبيق",
+                    detail,
+                })?;
             let verified = adapter
                 .verify(&c.id, &c.desired)
-                .map_err(|_| Error::Invalid("adapter post-apply verification failed"))?;
+                .map_err(|detail| Error::Adapter {
+                    resource: c.id.clone(),
+                    operation: "verify / تحقق",
+                    detail,
+                })?;
             if !verified {
                 return Err(Error::Invalid("adapter state mismatch after apply"));
             }
@@ -1079,6 +1091,15 @@ impl RecoveryEngine {
                 {
                     value != s.original
                 }
+                AdapterRead::Error(detail)
+                | AdapterRead::AccessDenied(detail)
+                | AdapterRead::Unsupported(detail) => {
+                    return Err(Error::Adapter {
+                        resource: s.change.id.clone(),
+                        operation: "read / قراءة",
+                        detail,
+                    })
+                }
                 _ => return Err(Error::Conflict(s.change.id.clone())),
             };
             if needs_restore {
@@ -1146,6 +1167,13 @@ impl RecoveryEngine {
                     tx_id,
                     final_state: format!("{:?}", self.state(tx_id)?),
                     conflict_resource: Some(rid),
+                }),
+                Err(Error::Adapter {
+                    resource, detail, ..
+                }) if !self.poisoned => outcomes.push(EmergencyRecoveryOutcome {
+                    tx_id,
+                    final_state: format!("{:?} ({detail})", self.state(tx_id)?),
+                    conflict_resource: Some(resource),
                 }),
                 Err(e) => return Err(e),
             }

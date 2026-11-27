@@ -157,6 +157,14 @@ pub fn create_verified_restore_point(
     tx_tag: &str,
     created_at_utc: &str,
 ) -> Result<RestorePointVerification, RestorePointError> {
+    if created_at_utc.trim().is_empty() || created_at_utc.len() > 64 {
+        return Err(RestorePointError::InvalidTransactionTag(
+            BilingualError::new(
+                "Invalid restore point UTC timestamp.",
+                "طابع الوقت UTC لنقطة الاستعادة غير صالح.",
+            ),
+        ));
+    }
     let marker = format_restore_point_marker(tx_tag)?;
     let info = backend.probe_protection()?;
     match info.availability {
@@ -343,6 +351,7 @@ $lastIdx = if ($reg -and $null -ne $reg.LastIndex) { [int]$reg.LastIndex } else 
 $diskPct = if ($cfg -and $null -ne $cfg.DiskPercent) { [int]$cfg.DiskPercent } else { $null }
 $freq = if ($reg -and $null -ne $reg.SystemRestorePointCreationFrequency) { [int]$reg.SystemRestorePointCreationFrequency } else { $null }
 $vss = Get-Service VSS -ErrorAction SilentlyContinue
+$swprv = Get-Service swprv -ErrorAction SilentlyContinue
 $vssCim = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction SilentlyContinue
 $swprvCim = Get-CimInstance Win32_Service -Filter "Name='swprv'" -ErrorAction SilentlyContinue
 $vssDisabled = ($null -ne $vssCim -and $vssCim.StartMode -eq 'Disabled') -or ($null -ne $swprvCim -and $swprvCim.StartMode -eq 'Disabled')
@@ -390,7 +399,7 @@ try {
     $protEnabled = $null
 }
 
-$avail = if ($null -eq $vss -or $vssDisabled) {
+$avail = if ($null -eq $vss -or $null -eq $swprv -or $vssDisabled) {
     'ServiceUnavailable'
 } elseif ($polDisableSr -ne 0 -or $disableSr -ne 0) {
     $protEnabled = $false
