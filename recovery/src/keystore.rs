@@ -435,11 +435,7 @@ pub struct HardwareVmEvidence {
 }
 
 /// Pure classifier for SMBIOS hardware strings to distinguish known hypervisor VMs from bare-metal hosts.
-pub fn is_known_hypervisor_signature(
-    manufacturer: &str,
-    product: &str,
-    bios_vendor: &str,
-) -> bool {
+pub fn is_known_hypervisor_signature(manufacturer: &str, product: &str, bios_vendor: &str) -> bool {
     let combined = format!("{manufacturer} {product} {bios_vendor}").to_ascii_lowercase();
     let hypervisor_tokens = [
         "vmware",
@@ -463,8 +459,7 @@ pub fn is_known_hypervisor_signature(
 /// Fails closed (`is_verified_hypervisor_vm = false`) if unavailable or on bare-metal physical hardware.
 #[cfg(windows)]
 pub fn detect_disposable_vm_hardware_readonly() -> HardwareVmEvidence {
-    let manufacturer =
-        win32_smbios::read_bios_reg_sz("SystemManufacturer").unwrap_or_default();
+    let manufacturer = win32_smbios::read_bios_reg_sz("SystemManufacturer").unwrap_or_default();
     let product = win32_smbios::read_bios_reg_sz("SystemProductName").unwrap_or_default();
     let bios_vendor = win32_smbios::read_bios_reg_sz("BIOSVendor").unwrap_or_default();
     let is_vm = is_known_hypervisor_signature(&manufacturer, &product, &bios_vendor);
@@ -524,9 +519,8 @@ mod win32_smbios {
             .chain(std::iter::once(0))
             .collect();
         let mut hkey: isize = 0;
-        let open_rc = unsafe {
-            RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey)
-        };
+        let open_rc =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
         if open_rc != 0 || hkey == 0 {
             return None;
         }
@@ -615,7 +609,12 @@ impl WindowsDpapiProvider {
                 ),
             )));
         }
-        Ok((Self { allow_live_dpapi: true }, hw))
+        Ok((
+            Self {
+                allow_live_dpapi: true,
+            },
+            hw,
+        ))
     }
 }
 
@@ -1194,7 +1193,11 @@ mod vm_hardware_gate_tests {
             "VirtualBox",
             "innotek GmbH"
         ));
-        assert!(is_known_hypervisor_signature("QEMU", "Standard PC", "SeaBIOS"));
+        assert!(is_known_hypervisor_signature(
+            "QEMU",
+            "Standard PC",
+            "SeaBIOS"
+        ));
         assert!(!is_known_hypervisor_signature(
             "ASUS",
             "System Product Name",
