@@ -105,8 +105,9 @@ function Invoke-StageStep([string]$Id, [string]$Name, [scriptblock]$Action) {
     }
 }
 
-$steps += Invoke-StageStep 'W01' 'Lightweight PowerShell read-only & probe suite' {
+$steps += Invoke-StageStep 'W01' 'Lightweight PowerShell read-only, installer ACL & probe suite' {
     $probes = @(
+        'tests\v7_installer_acl_simulation.ps1',
         'optimizer\tests\capture_preference_probe.ps1',
         'optimizer\tests\user_preferences_probe.ps1',
         'optimizer\tests\feedback_task_probe.ps1',
@@ -117,7 +118,7 @@ $steps += Invoke-StageStep 'W01' 'Lightweight PowerShell read-only & probe suite
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot $p) | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Probe failed: $p (Exit=$LASTEXITCODE)" }
     }
-    "5/5 lightweight probes passed"
+    "6/6 lightweight probes passed"
 }
 
 $steps += Invoke-StageStep 'W07' 'Full 3-crate fmt, Clippy, Release tests & 4-EXE verified package' {

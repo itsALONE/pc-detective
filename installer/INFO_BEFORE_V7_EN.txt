@@ -1,0 +1,36 @@
+PC DETECTIVE X V7 — Security, Permissions, Upgrade & Recovery Notice
+=====================================================================
+
+1. PROTECTED PROGRAM FILES INSTALLATION + STANDARD-USER APPLICATION
+   - PC DETECTIVE X V7 installs into the protected administrator directory
+     (C:\Program Files\PC Detective X) with hardened NTFS permissions
+     (SE_DACL_PROTECTED enabled, owned by Administrators, read/execute only
+     for standard users, zero non-admin write access, zero symlinks/junctions).
+   - The main PC DETECTIVE X application ALWAYS runs as a Standard User
+     (asInvoker) — zero UAC prompts are required to launch the app or use
+     all 15 diagnostic tabs, PresentMon FPS sessions, Smart Hardware Detection,
+     Tweak Detective, Dry Run previews, or isolated Optimizer simulations.
+   - Windows UAC elevation is requested strictly on demand ONLY when you
+     explicitly initiate a privileged Recovery or authorized Optimizer action.
+
+2. ZERO KERNEL DRIVERS & ZERO PERMANENT BACKGROUND SERVICES
+   - PC DETECTIVE X V7 installs NO kernel drivers and registers NO permanent
+     background Windows services.
+   - The privileged recovery worker (pcdx-optimizer-worker.exe) is strictly
+     short-lived, verifies its protected Program Files path, hardened ACLs,
+     caller SID/session, and SHA-256 integrity, and exits immediately after
+     each authorized command.
+   - Active games and anti-cheat software are protected by a fail-closed
+     gaming safety gate. Close all games before installing, upgrading,
+     repairing, or running Recovery actions.
+
+3. SAFE UPGRADES, REPAIR & RECOVERY-PRESERVING UNINSTALL
+   - Installing over an existing V7 installation cleanly upgrades or repairs
+     all verified binaries and re-applies hardened Program Files ACLs.
+   - Your diagnostic settings, telemetry database, BlackBox flight ring, and
+     saved game sessions in %LOCALAPPDATA%\PCDetectiveX are ALWAYS preserved.
+   - Your authenticated Recovery store in C:\ProgramData\PCDetectiveX\Recovery
+     (DPAPI key, HMAC-chained journal, head seal) is NEVER overwritten,
+     regenerated, or deleted during upgrades, repairs, or uninstalls.
+   - If you previously installed v6.x in %LOCALAPPDATA%\Programs\PC DETECTIVE X,
+     your user data in %LOCALAPPDATA%\PCDetectiveX remains intact and compatible.

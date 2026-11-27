@@ -1,0 +1,514 @@
+; PC DETECTIVE X V7 — Unified Bilingual All-in-One Windows Setup (Inno Setup 6)
+;
+; Architecture, Security, Upgrade, Repair & Uninstall Guarantees:
+;   1. Installs into protected C:\Program Files\PC Detective X (DisableDirPage=yes,
+;      PrivilegesRequired=admin) so verify_recovery_binary() in optimizer/src/worker.rs
+;      passes cleanly on UAC Recovery actions without weakening any ACL/path check.
+;   2. Main application pc-detective-x.exe embeds level="asInvoker" and launches as the
+;      original standard user (Flags: runasoriginaluser) — ZERO permanent services,
+;      ZERO kernel drivers, ZERO UAC prompts for everyday diagnostics/simulation.
+;   3. Refuses to install, upgrade, repair, or uninstall while active games or anti-cheat
+;      processes (ROB RUN, EasyAntiCheat, Vanguard, FACEIT, BattlEye, etc.) are running.
+;   4. Never forcibly kills a running PC DETECTIVE X instance (CloseApplications=no).
+;   5. Refuses any reparse point / symlink / directory junction in the installation path.
+;   6. Post-install verifies pinned SHA-256 of all 4 V7 executables + v7_harden_install_acl.ps1
+;      and applies hardened SE_DACL_PROTECTED NTFS ACLs (Administrators/SYSTEM Full, Users RX).
+;   7. Cleanly handles fresh install, in-place V7 upgrade, repair, and legacy v6.x detection
+;      while strictly preserving %LOCALAPPDATA%\PCDetectiveX and C:\ProgramData\PCDetectiveX\Recovery.
+;   8. Recovery-aware uninstall NEVER deletes C:\ProgramData\PCDetectiveX\Recovery or
+;      %LOCALAPPDATA%\PCDetectiveX, and warns explicitly if authenticated recovery journals exist.
+
+#ifndef ExpectedMainExeSha256
+  #error ExpectedMainExeSha256 must be supplied by package_v7_installer.ps1
+#endif
+#ifndef ExpectedOptimizerExeSha256
+  #error ExpectedOptimizerExeSha256 must be supplied by package_v7_installer.ps1
+#endif
+#ifndef ExpectedWorkerExeSha256
+  #error ExpectedWorkerExeSha256 must be supplied by package_v7_installer.ps1
+#endif
+#ifndef ExpectedEmergencyExeSha256
+  #error ExpectedEmergencyExeSha256 must be supplied by package_v7_installer.ps1
+#endif
+#ifndef ExpectedHardenScriptSha256
+  #error ExpectedHardenScriptSha256 must be supplied by package_v7_installer.ps1
+#endif
+
+#define MyAppName "PC Detective X"
+#define MyAppDisplayName "PC DETECTIVE X V7"
+#ifndef MyAppVersion
+  #define MyAppVersion "7.0.0-rc1"
+#endif
+#define MyAppPublisher "PC Detective X Systems Engineering"
+#define MyAppExeName "pc-detective-x.exe"
+#define MyOptimizerExeName "pcdx-optimizer.exe"
+#define MyWorkerExeName "pcdx-optimizer-worker.exe"
+#define MyEmergencyExeName "pcdx-emergency-recovery.exe"
+#define MyLegacyHelperExeName "pcdx-sensor-helper.exe"
+#ifndef StageDir
+  #define StageDir "..\dist\PCDetectiveX_V7_INSTALLER_STAGE"
+#endif
+
+[Setup]
+AppId={{E9C4B812-3D71-4A95-8B2E-7F04C91A5E70}
+AppName={#MyAppDisplayName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppDisplayName} ({#MyAppVersion})
+AppPublisher={#MyAppPublisher}
+DefaultDirName={commonpf64}\{#MyAppName}
+DefaultGroupName={#MyAppDisplayName}
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=
+MinVersion=10.0
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+DisableDirPage=yes
+UsePreviousAppDir=no
+DisableProgramGroupPage=yes
+DisableWelcomePage=no
+ShowLanguageDialog=yes
+UsePreviousTasks=yes
+CloseApplications=no
+RestartApplications=no
+OutputDir=..\dist\installer_output
+OutputBaseFilename=PCDetectiveX-{#MyAppVersion}-Setup
+Compression=lzma2/normal
+LZMANumBlockThreads=1
+SolidCompression=yes
+WizardStyle=modern
+UninstallDisplayName={#MyAppDisplayName}
+UninstallDisplayIcon={app}\{#MyAppExeName}
+VersionInfoVersion=7.0.0.1
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoDescription=PC DETECTIVE X V7 Unified Detective, Optimizer & Recovery Setup
+VersionInfoProductName={#MyAppDisplayName}
+VersionInfoProductVersion=7.0.0.1
+VersionInfoProductTextVersion={#MyAppVersion}
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"; InfoBeforeFile: "INFO_BEFORE_V7_EN.txt"
+Name: "arabic"; MessagesFile: "compiler:Languages\Arabic.isl"; InfoBeforeFile: "INFO_BEFORE_V7_AR.txt"
+
+[CustomMessages]
+; --- English ---
+english.ShortcutsGroup=Shortcuts:
+english.DesktopShortcutTask=Create a Desktop shortcut for PC DETECTIVE X V7 (Standard User)
+english.RecoveryShortcutTask=Create a Desktop shortcut for PC DETECTIVE X Recovery & Rollback (--area recovery)
+english.LaunchAppDesc=Launch PC DETECTIVE X V7 (Standard User — non-elevated)
+english.GameActiveBlock=SAFE PAUSE: An active game or anti-cheat process is currently running.%n%nTo avoid any interference with your game or anti-cheat software, setup will stop safely without making any changes. Close all games first and try again.
+english.AppRunningRetryPrompt=PC DETECTIVE X (or one of its companion tools) is currently running from this folder and may have an active recording or recovery operation.%n%nThis installer will NOT forcibly close the application. Please save your work and close PC DETECTIVE X normally (including from the system tray), then click Retry — or click Cancel to abort safely.
+english.AppRunningAbortMsg=Operation cancelled safely because PC DETECTIVE X is still running. Close the application before installing, upgrading, repairing, or uninstalling.
+english.ReparsePointAbort=SECURITY ABORT: A symbolic link or directory junction was detected in the installation path. Setup stopped safely to protect the privileged worker security boundary.
+english.UpgradeNotice=An existing PC DETECTIVE X V7 installation was detected and will be cleanly upgraded/repaired.%n%nYour user settings (%LOCALAPPDATA%\PCDetectiveX) and authenticated Recovery store (C:\ProgramData\PCDetectiveX\Recovery) will be strictly preserved untouched.
+english.LegacyV6Notice=A legacy per-user PC DETECTIVE X v6.x folder was detected in %LOCALAPPDATA%\Programs\PC DETECTIVE X.%n%nV7 installs into protected C:\Program Files\PC Detective X for hardened UAC Recovery verification. Your telemetry and settings in %LOCALAPPDATA%\PCDetectiveX will be preserved automatically.
+english.PostInstallHashMismatch=SECURITY ABORT: Post-install SHA-256 integrity verification failed on one of the installed V7 executables or the ACL hardening script. Do not run privileged Recovery actions until a verified installation completes.
+english.PostInstallAclFailed=SECURITY WARNING: Post-install Program Files ACL hardening did not complete cleanly. Privileged UAC Recovery actions will remain fail-closed until verified administrator ACLs are restored by re-running Setup (Repair).
+english.UninstallGameActiveBlock=SAFE PAUSE: An active game or anti-cheat process is currently running. Uninstall stopped safely without modifying your system. Close all games first and try again.
+english.UninstallRecoveryWarning=RECOVERY DATA DETECTED:%n%nAuthenticated PC DETECTIVE X Recovery data exists in C:\ProgramData\PCDetectiveX\Recovery (or HostCanary_VisualAnimation).%n%n• Uninstalling removes the application binaries from Program Files, but will PRESERVE C:\ProgramData\PCDetectiveX\Recovery and %LOCALAPPDATA%\PCDetectiveX untouched.%n• If you still have active tweaks applied, click NO to cancel uninstall and roll them back inside PC DETECTIVE X first.%n%nContinue uninstalling PC DETECTIVE X V7 binaries while keeping your Recovery store preserved?
+
+; --- Arabic ---
+arabic.ShortcutsGroup=الاختصارات:
+arabic.DesktopShortcutTask=إنشاء اختصار على سطح المكتب لتطبيق PC DETECTIVE X V7 (مستخدم قياسي)
+arabic.RecoveryShortcutTask=إنشاء اختصار على سطح المكتب لشاشة الاسترداد والتراجع (--area recovery)
+arabic.LaunchAppDesc=تشغيل PC DETECTIVE X V7 (مستخدم قياسي — بدون تصعيد مسؤول)
+arabic.GameActiveBlock=توقف آمن: تم رصد لعبة أو نظام مكافحة غش نشط حالياً.%n%nحفاظاً على استقرار لعبتك وعدم التداخل مع مضادات الغش، سيتوقف المثبّت بأمان دون إجراء أي تغيير. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
+arabic.AppRunningRetryPrompt=تطبيق PC DETECTIVE X (أو إحدى أدواته المرافقة) يعمل حالياً من هذا المجلد وقد يحتوي على جلسة تسجيل نشطة أو عملية استرداد.%n%nلن يقوم هذا المثبّت بإغلاق التطبيق قسراً. يرجى حفظ عملك وإغلاق التطبيق بشكل طبيعي (بما في ذلك من أيقونة شريط المهام)، ثم الضغط على «إعادة المحاولة» — أو «إلغاء» للتوقف بأمان.
+arabic.AppRunningAbortMsg=تم إلغاء العملية بأمان لأن PC DETECTIVE X لا يزال يعمل. يرجى إغلاق التطبيق قبل التثبيت أو الترقية أو الإصلاح أو الإزالة.
+arabic.ReparsePointAbort=إيقاف أمني: تم اكتشاف رابط رمزي أو نقطة إعادة تحليل (Junction) في مسار التثبيت. توقف المثبّت بأمان لحماية حدود أمان العامل المصعّد.
+arabic.UpgradeNotice=تم رصد تثبيت قائم لـ PC DETECTIVE X V7 وسيتم تنفيذ ترقية أو إصلاح نظيف.%n%nستبقى إعداداتك في %LOCALAPPDATA%\PCDetectiveX ومخزن الاسترداد الموثّق في C:\ProgramData\PCDetectiveX\Recovery محفوظة بالكامل دون أي مساس.
+arabic.LegacyV6Notice=تم رصد مجلد قديم لإصدار PC DETECTIVE X v6.x داخل %LOCALAPPDATA%\Programs\PC DETECTIVE X.%n%nيُثبّت الإصدار V7 داخل المجلد المحمي C:\Program Files\PC Detective X للتحقق الصارم من صلاحيات الاسترداد، وستبقى بياناتك وإعداداتك في %LOCALAPPDATA%\PCDetectiveX محفوظة تلقائياً.
+arabic.PostInstallHashMismatch=إيقاف أمني: فشل التحقق من بصمة SHA-256 بعد التثبيت لأحد ملفات V7 التنفيذية أو سكربت تحصين ACL. لا تشغّل أوامر الاسترداد المصعّدة حتى يكتمل تثبيت موثّق.
+arabic.PostInstallAclFailed=تنبيه أمني: لم يكتمل تحصين صلاحيات ACL لمجلد Program Files بنجاح. ستبقى أوامر الاسترداد المصعّدة محجوبة تلقائياً (Fail-Closed) حتى إعادة تشغيل المثبّت (وضع الإصلاح).
+arabic.UninstallGameActiveBlock=توقف آمن: توجد لعبة أو نظام مكافحة غش نشط حالياً. توقفت الإزالة بأمان دون أي تعديل على النظام. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
+arabic.UninstallRecoveryWarning=تم رصد بيانات استرداد محمية:%n%nتوجد بيانات استرداد موثّقة لـ PC DETECTIVE X داخل C:\ProgramData\PCDetectiveX\Recovery (أو مجلد اختبار حركة النوافذ).%n%n• ستزيل عملية الإزالة ملفات البرنامج من Program Files فقط، وستحفظ C:\ProgramData\PCDetectiveX\Recovery و%LOCALAPPDATA%\PCDetectiveX بالكامل دون حذف.%n• إذا كانت لديك تعديلات نشطة لم تتراجع عنها بعد، اختر «لا» لإلغاء الإزالة والتراجع عنها من داخل التطبيق أولاً.%n%nهل تريد المتابعة بإزالة ملفات PC DETECTIVE X V7 مع الإبقاء على مخزن الاسترداد محفوظاً؟
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:DesktopShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"
+Name: "recoveryshortcut"; Description: "{cm:RecoveryShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"; Flags: unchecked
+
+[Files]
+Source: "{#StageDir}\pc-detective-x.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\pcdx-optimizer.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\pcdx-optimizer-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\pcdx-emergency-recovery.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\RELEASE_MANIFEST.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\scripts\v7_harden_install_acl.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "{#StageDir}\scripts\game_safety.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "{#StageDir}\tools\PresentMon\*"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion recursesubdirs
+Source: "{#StageDir}\docs\V7_ARCHITECTURE_AR.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "{#StageDir}\docs\V7_INSTALLER_AND_SECURITY_AUDIT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#MyAppDisplayName}\{#MyAppDisplayName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
+Name: "{autoprograms}\{#MyAppDisplayName}\{#MyAppDisplayName} — Recovery"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--area recovery"; WorkingDir: "{app}"
+Name: "{autoprograms}\{#MyAppDisplayName}\{cm:UninstallProgram,{#MyAppDisplayName}}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppDisplayName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppDisplayName} — Recovery"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--area recovery"; WorkingDir: "{app}"; Tasks: recoveryshortcut
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAppDesc}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[Code]
+const
+  PCDX_GENERIC_WRITE = $40000000;
+  PCDX_OPEN_EXISTING = 3;
+  PCDX_FILE_ATTR_NORMAL = $00000080;
+  PCDX_FILE_ATTR_REPARSE_POINT = $00000400;
+  PCDX_INVALID_FILE_ATTRIBUTES = $FFFFFFFF;
+  PCDX_INVALID_HANDLE = -1;
+  PCDX_TH32CS_SNAPPROCESS = $00000002;
+  PCDX_MAX_PATH = 260;
+
+type
+  TProcessEntry32W = record
+    dwSize: DWORD;
+    cntUsage: DWORD;
+    th32ProcessID: DWORD;
+    th32DefaultHeapID: DWORD_PTR;
+    th32ModuleID: DWORD;
+    cntThreads: DWORD;
+    th32ParentProcessID: DWORD;
+    pcPriClassBase: Longint;
+    dwFlags: DWORD;
+    szExeFile: array[0..PCDX_MAX_PATH - 1] of WideChar;
+  end;
+
+var
+  IsUpgradeOrRepair: Boolean;
+  LegacyV6Detected: Boolean;
+  PostInstallVerified: Boolean;
+
+function CreateFileW(
+  lpFileName: string;
+  dwDesiredAccess: DWORD;
+  dwShareMode: DWORD;
+  lpSecurityAttributes: DWORD_PTR;
+  dwCreationDisposition: DWORD;
+  dwFlagsAndAttributes: DWORD;
+  hTemplateFile: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function GetFileAttributesW(lpFileName: string): DWORD;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function CreateToolhelp32Snapshot(dwFlags, th32ProcessID: DWORD): THandle;
+  external 'CreateToolhelp32Snapshot@kernel32.dll stdcall';
+
+function Process32FirstW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
+  external 'Process32FirstW@kernel32.dll stdcall';
+
+function Process32NextW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
+  external 'Process32NextW@kernel32.dll stdcall';
+
+function SafeQuotedArg(const Value: string): string;
+var
+  Clean: string;
+begin
+  Clean := RemoveBackslashUnlessRoot(Value);
+  if (Length(Clean) > 0) and (Clean[Length(Clean)] = '\') then
+    Clean := Clean + '\';
+  Result := '"' + Clean + '"';
+end;
+
+function WideCharArrayToLowerStr(const Arr: array of WideChar): string;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 0 to GetArrayLength(Arr) - 1 do
+  begin
+    if Arr[I] = #0 then
+      Break;
+    Result := Result + Arr[I];
+  end;
+  Result := Lowercase(Result);
+end;
+
+function IsBlockedGameOrAntiCheatName(const LowerName: string): Boolean;
+begin
+  Result :=
+    (Pos('rob run', LowerName) > 0) or
+    (Pos('easyanticheat', LowerName) > 0) or
+    (Pos('vgc.exe', LowerName) > 0) or
+    (Pos('vgtray.exe', LowerName) > 0) or
+    (Pos('vanguard', LowerName) > 0) or
+    (Pos('faceit', LowerName) > 0) or
+    (Pos('beservice', LowerName) > 0) or
+    (Pos('bedaisy', LowerName) > 0) or
+    (Pos('battleye', LowerName) > 0) or
+    (Pos('ricochet', LowerName) > 0) or
+    (Pos('eaanticheat', LowerName) > 0) or
+    (Pos('esportal', LowerName) > 0) or
+    (Pos('eseaclient', LowerName) > 0) or
+    (Pos('hoyokprotect', LowerName) > 0) or
+    (Pos('xhunter1', LowerName) > 0) or
+    (LowerName = 'cs2.exe') or
+    (Pos('valorant', LowerName) > 0) or
+    (LowerName = 'overwatch.exe') or
+    (LowerName = 'cod.exe') or
+    (LowerName = 'r5apex.exe') or
+    (Pos('fortniteclient', LowerName) > 0) or
+    (Pos('tslgame', LowerName) > 0) or
+    (Pos('pubg', LowerName) > 0) or
+    (LowerName = 'eldenring.exe') or
+    (LowerName = 'cyberpunk2077.exe');
+end;
+
+function IsAnyGameOrAntiCheatRunning: Boolean;
+var
+  Snap: THandle;
+  PE: TProcessEntry32W;
+  ExeLower: string;
+begin
+  Result := False;
+  Snap := CreateToolhelp32Snapshot(PCDX_TH32CS_SNAPPROCESS, 0);
+  if Snap = THandle(PCDX_INVALID_HANDLE) then
+    Exit;
+  try
+    PE.dwSize := SizeOf(PE);
+    if Process32FirstW(Snap, PE) then
+    begin
+      repeat
+        ExeLower := WideCharArrayToLowerStr(PE.szExeFile);
+        if IsBlockedGameOrAntiCheatName(ExeLower) then
+        begin
+          Result := True;
+          Break;
+        end;
+      until not Process32NextW(Snap, PE);
+    end;
+  finally
+    CloseHandle(Snap);
+  end;
+end;
+
+function IsFileInUseByRunningApp(const FilePath: string): Boolean;
+var
+  H: THandle;
+begin
+  Result := False;
+  if not FileExists(FilePath) then
+    Exit;
+  H := CreateFileW(FilePath, PCDX_GENERIC_WRITE, 0, 0, PCDX_OPEN_EXISTING, PCDX_FILE_ATTR_NORMAL, 0);
+  if H = THandle(PCDX_INVALID_HANDLE) then
+    Result := True
+  else
+    CloseHandle(H);
+end;
+
+function IsAnyPcdxBinaryRunning(const TargetDir: string): Boolean;
+begin
+  Result :=
+    IsFileInUseByRunningApp(AddBackslash(TargetDir) + '{#MyAppExeName}') or
+    IsFileInUseByRunningApp(AddBackslash(TargetDir) + '{#MyOptimizerExeName}') or
+    IsFileInUseByRunningApp(AddBackslash(TargetDir) + '{#MyWorkerExeName}') or
+    IsFileInUseByRunningApp(AddBackslash(TargetDir) + '{#MyEmergencyExeName}') or
+    IsFileInUseByRunningApp(AddBackslash(TargetDir) + '{#MyLegacyHelperExeName}');
+end;
+
+function IsPathReparsePoint(const PathStr: string): Boolean;
+var
+  Attrs: DWORD;
+begin
+  Result := False;
+  if (not DirExists(PathStr)) and (not FileExists(PathStr)) then
+    Exit;
+  Attrs := GetFileAttributesW(PathStr);
+  if (Attrs <> PCDX_INVALID_FILE_ATTRIBUTES) and ((Attrs and PCDX_FILE_ATTR_REPARSE_POINT) <> 0) then
+    Result := True;
+end;
+
+function HasReparsePointInInstallChain(const TargetDir: string): Boolean;
+var
+  Cur, ParentDir: string;
+begin
+  Result := False;
+  Cur := RemoveBackslashUnlessRoot(TargetDir);
+  while Length(Cur) > 0 do
+  begin
+    if IsPathReparsePoint(Cur) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    ParentDir := ExtractFileDir(Cur);
+    if (ParentDir = '') or (ParentDir = Cur) then
+      Break;
+    Cur := ParentDir;
+  end;
+end;
+
+function HasAuthenticatedRecoveryStore(): Boolean;
+var
+  RecDir, CanaryDir: string;
+begin
+  RecDir := ExpandConstant('{commonappdata}\PCDetectiveX\Recovery');
+  CanaryDir := ExpandConstant('{commonappdata}\PCDetectiveX\HostCanary_VisualAnimation');
+  Result :=
+    FileExists(AddBackslash(RecDir) + 'recovery-journal.v2') or
+    FileExists(AddBackslash(RecDir) + 'recovery-key.v1.dpapi') or
+    FileExists(AddBackslash(RecDir) + 'recovery-head.v2.seal') or
+    FileExists(AddBackslash(CanaryDir) + 'recovery-journal.v2') or
+    FileExists(AddBackslash(CanaryDir) + 'recovery-key.v1.dpapi');
+end;
+
+function InitializeSetup(): Boolean;
+var
+  TargetDir, LegacyDir: string;
+begin
+  PostInstallVerified := False;
+  if IsAnyGameOrAntiCheatRunning then
+  begin
+    if not WizardSilent then
+      MsgBox(ExpandConstant('{cm:GameActiveBlock}'), mbInformation, MB_OK);
+    Result := False;
+    Exit;
+  end;
+
+  TargetDir := ExpandConstant('{commonpf64}\{#MyAppName}');
+  IsUpgradeOrRepair := FileExists(AddBackslash(TargetDir) + '{#MyAppExeName}');
+  LegacyDir := ExpandConstant('{localappdata}\Programs\PC DETECTIVE X');
+  LegacyV6Detected := FileExists(AddBackslash(LegacyDir) + '{#MyAppExeName}');
+  Result := True;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpReady) and (not WizardSilent) then
+  begin
+    if IsUpgradeOrRepair then
+      MsgBox(ExpandConstant('{cm:UpgradeNotice}'), mbInformation, MB_OK)
+    else if LegacyV6Detected then
+      MsgBox(ExpandConstant('{cm:LegacyV6Notice}'), mbInformation, MB_OK);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TargetDir: string;
+begin
+  Result := '';
+  TargetDir := WizardDirValue;
+
+  if IsAnyGameOrAntiCheatRunning then
+  begin
+    Result := ExpandConstant('{cm:GameActiveBlock}');
+    Exit;
+  end;
+
+  if HasReparsePointInInstallChain(TargetDir) then
+  begin
+    Result := ExpandConstant('{cm:ReparsePointAbort}');
+    Exit;
+  end;
+
+  while IsAnyPcdxBinaryRunning(TargetDir) do
+  begin
+    if WizardSilent then
+    begin
+      Result := ExpandConstant('{cm:AppRunningAbortMsg}');
+      Exit;
+    end;
+    if MsgBox(ExpandConstant('{cm:AppRunningRetryPrompt}'), mbError, MB_RETRYCANCEL) <> IDRETRY then
+    begin
+      Result := ExpandConstant('{cm:AppRunningAbortMsg}');
+      Exit;
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  AppDir, MainExe, OptExe, WorkerExe, EmergExe, HardenPs1, PsExe, AuditDir, PsParams: string;
+  ResultCode: Integer;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+
+  AppDir := ExpandConstant('{app}');
+  MainExe := AddBackslash(AppDir) + '{#MyAppExeName}';
+  OptExe := AddBackslash(AppDir) + '{#MyOptimizerExeName}';
+  WorkerExe := AddBackslash(AppDir) + '{#MyWorkerExeName}';
+  EmergExe := AddBackslash(AppDir) + '{#MyEmergencyExeName}';
+  HardenPs1 := AddBackslash(AppDir) + 'scripts\v7_harden_install_acl.ps1';
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  AuditDir := ExpandConstant('{commonappdata}\PCDetectiveX_Audit');
+
+  if (not FileExists(PsExe)) or (not FileExists(MainExe)) or (not FileExists(OptExe)) or
+     (not FileExists(WorkerExe)) or (not FileExists(EmergExe)) or (not FileExists(HardenPs1)) or
+     (Uppercase(GetSHA256OfFile(MainExe)) <> '{#ExpectedMainExeSha256}') or
+     (Uppercase(GetSHA256OfFile(OptExe)) <> '{#ExpectedOptimizerExeSha256}') or
+     (Uppercase(GetSHA256OfFile(WorkerExe)) <> '{#ExpectedWorkerExeSha256}') or
+     (Uppercase(GetSHA256OfFile(EmergExe)) <> '{#ExpectedEmergencyExeSha256}') or
+     (Uppercase(GetSHA256OfFile(HardenPs1)) <> '{#ExpectedHardenScriptSha256}') then
+  begin
+    PostInstallVerified := False;
+    if not WizardSilent then
+      MsgBox(ExpandConstant('{cm:PostInstallHashMismatch}'), mbCriticalError, MB_OK);
+    Exit;
+  end;
+
+  PsParams :=
+    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(HardenPs1) +
+    ' -Mode HardenAndVerify' +
+    ' -InstallDir ' + SafeQuotedArg(AppDir) +
+    ' -ExpectedMainSha256 {#ExpectedMainExeSha256}' +
+    ' -ExpectedOptimizerSha256 {#ExpectedOptimizerExeSha256}' +
+    ' -ExpectedWorkerSha256 {#ExpectedWorkerExeSha256}' +
+    ' -ExpectedEmergencySha256 {#ExpectedEmergencyExeSha256}' +
+    ' -AuditDir ' + SafeQuotedArg(AuditDir);
+
+  if Exec(PsExe, PsParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+  begin
+    PostInstallVerified := True;
+  end
+  else
+  begin
+    PostInstallVerified := False;
+    if not WizardSilent then
+      MsgBox(ExpandConstant('{cm:PostInstallAclFailed}'), mbError, MB_OK);
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  AppDir: string;
+begin
+  Result := True;
+
+  if IsAnyGameOrAntiCheatRunning then
+  begin
+    if not UninstallSilent then
+      MsgBox(ExpandConstant('{cm:UninstallGameActiveBlock}'), mbInformation, MB_OK);
+    Result := False;
+    Exit;
+  end;
+
+  AppDir := ExpandConstant('{app}');
+  while IsAnyPcdxBinaryRunning(AppDir) do
+  begin
+    if UninstallSilent then
+    begin
+      Result := False;
+      Exit;
+    end;
+    if MsgBox(ExpandConstant('{cm:AppRunningRetryPrompt}'), mbError, MB_RETRYCANCEL) <> IDRETRY then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+
+  if HasAuthenticatedRecoveryStore() and (not UninstallSilent) then
+  begin
+    if MsgBox(ExpandConstant('{cm:UninstallRecoveryWarning}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;

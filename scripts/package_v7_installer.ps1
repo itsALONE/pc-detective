@@ -1,0 +1,253 @@
+<#
+.SYNOPSIS
+    Packages PC DETECTIVE X V7 into a verified staging bundle and compiles the unified bilingual
+    Inno Setup 6 installer (`PCDetectiveX-<version>-Setup.exe`) targeting protected Program Files.
+
+.DESCRIPTION
+    Safety & Integrity Guarantees:
+      - Enforces the gaming & anti-cheat safety gate (`scripts/game_safety.ps1`) before packaging
+        or invoking ISCC.exe.
+      - `-ValidateOnly` is 100% gaming-safe: parses PowerShell ASTs, audits `installer/PCDetectiveX_V7.iss`
+        security directives, and checks existing verified binaries without running Cargo, ISCC, or writes.
+      - Verifies all 4 V7 Release binaries embed `level="asInvoker"` (NEVER `requireAdministrator`)
+        and have ZERO dynamic `VCRUNTIME140.dll` dependency (`+crt-static`).
+      - Verifies cross-binary SHA-256 pinning (worker pin inside `pc-detective-x.exe` and emergency
+        recovery pin inside `pcdx-optimizer-worker.exe`).
+      - NEVER overwrites preserved v6.15.8 / v6.16 / v6.17 installers or backup directories.
+      - Ensures UTF-8 BOM on `.iss` and bilingual `INFO_BEFORE_V7_*.txt` before Inno Setup compilation.
+#>
+[CmdletBinding()]
+param(
+    [string]$PackageDir = '',
+    [string]$OutDir = '',
+    [string]$IsccPath = '',
+    [string]$ReleaseVersion = '7.0.0-rc1',
+    [switch]$ValidateOnly
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if ($ReleaseVersion -in @('6.15.8', '6.16.0-rc1', '6.17.0-exp-broker', '6.17.0-exp-rc2', '6.17.0-exp-rc3')) {
+    throw "SAFETY ABORT: Refusing to overwrite preserved v6 release version '$ReleaseVersion'."
+}
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$IssPath = Join-Path $RepoRoot 'installer\PCDetectiveX_V7.iss'
+$InfoEn = Join-Path $RepoRoot 'installer\INFO_BEFORE_V7_EN.txt'
+$InfoAr = Join-Path $RepoRoot 'installer\INFO_BEFORE_V7_AR.txt'
+$HardenPs1 = Join-Path $RepoRoot 'scripts\v7_harden_install_acl.ps1'
+$GameSafety = Join-Path $RepoRoot 'scripts\game_safety.ps1'
+
+foreach ($req in @($IssPath, $InfoEn, $InfoAr, $HardenPs1, $GameSafety)) {
+    if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
+        throw "PACKAGING ABORT: Required file missing: '$req'."
+    }
+}
+
+# 1. PowerShell AST syntax verification (safe even while gaming)
+foreach ($psFile in @($HardenPs1, $GameSafety, $PSCommandPath)) {
+    $tokens = $null; $errs = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($psFile, [ref]$tokens, [ref]$errs)
+    if (@($errs).Count -gt 0) {
+        $msg = ($errs | ForEach-Object { "$($_.Extent.StartLineNumber): $($_.Message)" }) -join '; '
+        throw "SYNTAX ABORT: PowerShell AST error in '$psFile': $msg"
+    }
+}
+
+# 2. Static security audit of installer/PCDetectiveX_V7.iss
+$issText = Get-Content -LiteralPath $IssPath -Raw
+$requiredIssPatterns = @(
+    @{ Name = 'PrivilegesRequired=admin'; Pattern = 'PrivilegesRequired\s*=\s*admin' },
+    @{ Name = 'DisableDirPage=yes'; Pattern = 'DisableDirPage\s*=\s*yes' },
+    @{ Name = 'DefaultDirName Program Files'; Pattern = 'DefaultDirName\s*=\s*\{commonpf64\}\\\{#MyAppName\}' },
+    @{ Name = 'CloseApplications=no'; Pattern = 'CloseApplications\s*=\s*no' },
+    @{ Name = 'Standard-user postinstall launch'; Pattern = 'Flags:.*runasoriginaluser' },
+    @{ Name = 'Gaming safety gate'; Pattern = 'IsAnyGameOrAntiCheatRunning' },
+    @{ Name = 'Reparse-point protection'; Pattern = 'HasReparsePointInInstallChain' },
+    @{ Name = 'Post-install ACL hardening'; Pattern = 'v7_harden_install_acl\.ps1' },
+    @{ Name = 'Recovery-preserving uninstall check'; Pattern = 'HasAuthenticatedRecoveryStore' },
+    @{ Name = 'Compile-time binary SHA-256 pins'; Pattern = 'ExpectedWorkerExeSha256' }
+)
+foreach ($chk in $requiredIssPatterns) {
+    if ($issText -notmatch $chk.Pattern) {
+        throw "SECURITY ABORT: installer/PCDetectiveX_V7.iss failed directive check '$($chk.Name)'."
+    }
+}
+
+# Locate verified V7 binaries (prefer explicit -PackageDir, else newest dist/V7_RECOVERY_*)
+if ([string]::IsNullOrWhiteSpace($PackageDir)) {
+    $latestPkg = Get-ChildItem -Directory (Join-Path $RepoRoot 'dist') -Filter 'V7_RECOVERY_*' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($null -ne $latestPkg) {
+        $PackageDir = $latestPkg.FullName
+    }
+}
+if ([string]::IsNullOrWhiteSpace($PackageDir) -or (-not (Test-Path -LiteralPath (Join-Path $PackageDir 'bin') -PathType Container))) {
+    throw "PACKAGING ABORT: Verified V7_RECOVERY_* package directory not found. Run scripts/v7_build_recovery_package.ps1 post-gaming first."
+}
+
+$binDir = Join-Path $PackageDir 'bin'
+$binPaths = [ordered]@{
+    'pc-detective-x.exe'          = (Join-Path $binDir 'pc-detective-x.exe')
+    'pcdx-optimizer.exe'          = (Join-Path $binDir 'pcdx-optimizer.exe')
+    'pcdx-optimizer-worker.exe'   = (Join-Path $binDir 'pcdx-optimizer-worker.exe')
+    'pcdx-emergency-recovery.exe' = (Join-Path $binDir 'pcdx-emergency-recovery.exe')
+}
+
+$hashes = [ordered]@{}
+foreach ($name in $binPaths.Keys) {
+    $path = $binPaths[$name]
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "PACKAGING ABORT: Missing V7 binary '$path'."
+    }
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+    if ($ascii -match 'level="requireAdministrator"') {
+        throw "SECURITY ABORT: '$name' must NEVER embed level=`"requireAdministrator`"."
+    }
+    if ($name -eq 'pc-detective-x.exe' -and $ascii -notmatch 'level="asInvoker"') {
+        throw "SECURITY ABORT: '$name' must embed level=`"asInvoker`"."
+    }
+    if ($ascii -match '(?i)VCRUNTIME140\.dll') {
+        throw "PACKAGING ABORT: '$name' dynamically imports VCRUNTIME140.dll; rebuild with +crt-static."
+    }
+    $hashes[$name] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToUpperInvariant()
+}
+
+# Cross-binary SHA-256 pin verification:
+# pc-detective-x.exe must embed pcdx-optimizer-worker.exe SHA-256,
+# pcdx-optimizer-worker.exe must embed pcdx-emergency-recovery.exe SHA-256.
+$mainAscii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($binPaths['pc-detective-x.exe']))
+$workerAscii = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($binPaths['pcdx-optimizer-worker.exe']))
+if ($mainAscii.IndexOf($hashes['pcdx-optimizer-worker.exe'], [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    throw "SECURITY ABORT: pc-detective-x.exe does not embed current pcdx-optimizer-worker.exe SHA-256 ($($hashes['pcdx-optimizer-worker.exe']))."
+}
+if ($workerAscii.IndexOf($hashes['pcdx-emergency-recovery.exe'], [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+    throw "SECURITY ABORT: pcdx-optimizer-worker.exe does not embed current pcdx-emergency-recovery.exe SHA-256 ($($hashes['pcdx-emergency-recovery.exe']))."
+}
+
+$hardenHash = (Get-FileHash -LiteralPath $HardenPs1 -Algorithm SHA256).Hash.ToUpperInvariant()
+
+if ($ValidateOnly) {
+    $valOut = [ordered]@{
+        mode                    = 'ValidateOnly'
+        zero_builds_executed    = $true
+        zero_iscc_executed      = $true
+        zero_writes_performed   = $true
+        iss_security_checks     = 'PASS'
+        ast_checks              = 'PASS'
+        cross_pin_verified      = $true
+        package_source          = $PackageDir
+        binary_hashes           = $hashes
+        harden_script_sha256    = $hardenHash
+    }
+    Write-Output ($valOut | ConvertTo-Json -Depth 5)
+    exit 0
+}
+
+# Post-gaming gate BEFORE any staging or ISCC compilation
+. $GameSafety
+$activeGames = @(Find-ActiveGamesOrAntiCheat)
+if ($activeGames.Count -gt 0) {
+    throw "BLOCKED (GAMING SAFETY GATE): Active game/anti-cheat detected ($($activeGames -join ', ')). Defer installer packaging/compilation until gaming ends."
+}
+
+if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $OutDir = Join-Path $RepoRoot 'dist\PCDetectiveX_V7_INSTALLER_STAGE'
+}
+$normOut = ([IO.Path]::GetFullPath($OutDir)).TrimEnd('\').ToLowerInvariant()
+if ($normOut -like '*pcdetectivex_v6158*' -or
+    $normOut -like '*full_backup*' -or
+    $normOut -like '*617_exp_rc3_stage*' -or
+    $normOut -like '*617_exp_rc2_stage*') {
+    throw "SAFETY ABORT: Refusing to write V7 stage into preserved directory '$OutDir'."
+}
+
+if (Test-Path -LiteralPath $OutDir) {
+    Remove-Item -LiteralPath $OutDir -Recurse -Force
+}
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir 'scripts') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir 'docs') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir 'tools\PresentMon') -Force | Out-Null
+
+foreach ($name in $binPaths.Keys) {
+    Copy-Item -LiteralPath $binPaths[$name] -Destination (Join-Path $OutDir $name) -Force
+}
+Copy-Item -LiteralPath $HardenPs1 -Destination (Join-Path $OutDir 'scripts\v7_harden_install_acl.ps1') -Force
+Copy-Item -LiteralPath $GameSafety -Destination (Join-Path $OutDir 'scripts\game_safety.ps1') -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'docs\V7_ARCHITECTURE_AR.md') -Destination (Join-Path $OutDir 'docs\V7_ARCHITECTURE_AR.md') -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'docs\V7_INSTALLER_AND_SECURITY_AUDIT.md') -Destination (Join-Path $OutDir 'docs\V7_INSTALLER_AND_SECURITY_AUDIT.md') -Force
+
+foreach ($pmFile in @('PresentMon-2.6.0-x64.exe', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt')) {
+    $src = Join-Path $RepoRoot ("tools\PresentMon\" + $pmFile)
+    if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+        throw "PACKAGING ABORT: Missing PresentMon file '$src'."
+    }
+    Copy-Item -LiteralPath $src -Destination (Join-Path $OutDir ("tools\PresentMon\" + $pmFile)) -Force
+}
+
+$allFiles = @(Get-ChildItem -LiteralPath $OutDir -Recurse -File | Sort-Object FullName)
+$sumLines = New-Object System.Collections.Generic.List[string]
+$fileMap = [ordered]@{}
+foreach ($f in $allFiles) {
+    $rel = $f.FullName.Substring($OutDir.Length + 1).Replace('\', '/')
+    $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+    $sumLines.Add("$h  $rel")
+    $fileMap[$rel] = [ordered]@{ size_bytes = [int64]$f.Length; sha256 = $h }
+}
+[IO.File]::WriteAllText((Join-Path $OutDir 'SHA256SUMS.txt'), (($sumLines -join "`r`n") + "`r`n"), [Text.UTF8Encoding]::new($false))
+
+$manifest = [ordered]@{
+    product                  = 'PC DETECTIVE X V7'
+    release_version          = $ReleaseVersion
+    packaged_at_utc          = [DateTime]::UtcNow.ToString('o')
+    source_package           = $PackageDir
+    main_app_execution_level = 'asInvoker'
+    install_target           = 'C:\Program Files\PC Detective X'
+    kernel_drivers_installed = 0
+    permanent_services       = 0
+    real_write_allowlist     = @('visual.animation')
+    files                    = $fileMap
+}
+[IO.File]::WriteAllText((Join-Path $OutDir 'RELEASE_MANIFEST.json'), ($manifest | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
+
+Write-Output "=== V7 INSTALLER STAGE READY ==="
+Write-Output "Stage Dir : $OutDir"
+
+if (-not [string]::IsNullOrWhiteSpace($IsccPath)) {
+    if (-not (Test-Path -LiteralPath $IsccPath -PathType Leaf)) {
+        throw "ISCC.exe not found at '$IsccPath'."
+    }
+    foreach ($bomFile in @($IssPath, $InfoEn, $InfoAr)) {
+        $rawBytes = [IO.File]::ReadAllBytes($bomFile)
+        if ($rawBytes.Length -lt 3 -or $rawBytes[0] -ne 0xEF -or $rawBytes[1] -ne 0xBB -or $rawBytes[2] -ne 0xBF) {
+            $txt = [Text.Encoding]::UTF8.GetString($rawBytes)
+            [IO.File]::WriteAllText($bomFile, $txt, [Text.UTF8Encoding]::new($true))
+        }
+    }
+
+    & $IsccPath `
+        "/DMyAppVersion=$ReleaseVersion" `
+        "/DStageDir=$OutDir" `
+        "/DExpectedMainExeSha256=$($hashes['pc-detective-x.exe'])" `
+        "/DExpectedOptimizerExeSha256=$($hashes['pcdx-optimizer.exe'])" `
+        "/DExpectedWorkerExeSha256=$($hashes['pcdx-optimizer-worker.exe'])" `
+        "/DExpectedEmergencyExeSha256=$($hashes['pcdx-emergency-recovery.exe'])" `
+        "/DExpectedHardenScriptSha256=$hardenHash" `
+        $IssPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC.exe failed with exit code $LASTEXITCODE."
+    }
+
+    $setupExe = Join-Path $RepoRoot "dist\installer_output\PCDetectiveX-$ReleaseVersion-Setup.exe"
+    if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
+        throw "Expected V7 Setup.exe not produced at '$setupExe'."
+    }
+    $setupSha = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToUpperInvariant()
+    [IO.File]::WriteAllText(($setupExe + '.sha256'), "$setupSha  $(Split-Path -Leaf $setupExe)`r`n", [Text.UTF8Encoding]::new($false))
+    Write-Output "=== V7 SETUP.EXE COMPILED SUCCESSFULLY ==="
+    Write-Output "Setup EXE : $setupExe"
+    Write-Output "SHA-256   : $setupSha"
+}

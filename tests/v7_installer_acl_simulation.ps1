@@ -1,0 +1,257 @@
+﻿<#
+.SYNOPSIS
+    PC DETECTIVE X V7 — Offline Gaming-Safe Installer, ACL & Recovery Preservation Regression Suite.
+
+.DESCRIPTION
+    Validates 12 end-to-end installer, Program Files ACL, reparse-point, cross-pin, and
+    recovery-store preservation scenarios inside an isolated temp directory with:
+      - ZERO Cargo builds or Rust compilations
+      - ZERO Inno Setup (ISCC.exe) executions
+      - ZERO Program Files or ProgramData writes
+      - ZERO UAC prompts or Windows security changes
+      - 100% safe to run while gaming (ROB RUN / EasyAntiCheat active).
+#>
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$HardenPs1 = Join-Path $RepoRoot 'scripts\v7_harden_install_acl.ps1'
+$PkgPs1 = Join-Path $RepoRoot 'scripts\package_v7_installer.ps1'
+$IssV7 = Join-Path $RepoRoot 'installer\PCDetectiveX_V7.iss'
+$IssV6 = Join-Path $RepoRoot 'installer\PCDetectiveX_ThermalBroker_Exp.iss'
+
+$passed = 0
+$failed = 0
+$results = New-Object System.Collections.Generic.List[string]
+
+function Invoke-Scenario {
+    param(
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][string]$Title,
+        [Parameter(Mandatory)][scriptblock]$Body
+    )
+    try {
+        & $Body
+        $script:passed++
+        $results.Add("PASS [$Id] $Title")
+    } catch {
+        $script:failed++
+        $results.Add("FAIL [$Id] $Title :: $($_.Exception.Message)")
+    }
+}
+
+function Invoke-ChildPs {
+    param([Parameter(Mandatory)][string[]]$Arguments)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass @Arguments 2>&1
+        $code = $LASTEXITCODE
+        return [ordered]@{
+            ExitCode = $code
+            Output   = (($output | ForEach-Object { $_.ToString() }) -join "`n")
+        }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+$tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ("pcdx_v7_inst_sim_" + [Guid]::NewGuid().ToString('N').Substring(0, 10))
+New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+
+try {
+    Invoke-Scenario 'S01' 'PowerShell AST syntax clean across all V7 installer & packaging scripts' {
+        $scripts = @(
+            'scripts\v7_harden_install_acl.ps1',
+            'scripts\package_v7_installer.ps1',
+            'scripts\v7_build_recovery_package.ps1',
+            'scripts\v7_phase5c_functional_acceptance.ps1',
+            'scripts\game_safety.ps1'
+        )
+        foreach ($rel in $scripts) {
+            $full = Join-Path $RepoRoot $rel
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "Missing script: $rel" }
+            $tokens = $null; $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($full, [ref]$tokens, [ref]$errs)
+            if (@($errs).Count -gt 0) { throw "AST error in $rel" }
+        }
+    }
+
+    Invoke-Scenario 'S02' 'PCDetectiveX_V7.iss enforces admin Program Files root, asInvoker launch, gaming/reparse gates & recovery preservation' {
+        $txt = Get-Content -LiteralPath $IssV7 -Raw
+        $mustMatch = @(
+            'PrivilegesRequired\s*=\s*admin',
+            'DisableDirPage\s*=\s*yes',
+            'UsePreviousAppDir\s*=\s*no',
+            'DefaultDirName\s*=\s*\{commonpf64\}\\\{#MyAppName\}',
+            'CloseApplications\s*=\s*no',
+            'Flags:.*runasoriginaluser',
+            'ExpectedMainExeSha256',
+            'ExpectedOptimizerExeSha256',
+            'ExpectedWorkerExeSha256',
+            'ExpectedEmergencyExeSha256',
+            'ExpectedHardenScriptSha256',
+            'IsAnyGameOrAntiCheatRunning',
+            'HasReparsePointInInstallChain',
+            'HasAuthenticatedRecoveryStore',
+            'v7_harden_install_acl\.ps1',
+            'INFO_BEFORE_V7_EN\.txt',
+            'INFO_BEFORE_V7_AR\.txt'
+        )
+        foreach ($pat in $mustMatch) {
+            if ($txt -notmatch $pat) { throw "Missing required pattern: $pat" }
+        }
+        if ($txt -match 'PrivilegesRequired\s*=\s*lowest') {
+            throw 'V7 installer must not silently downgrade to PrivilegesRequired=lowest'
+        }
+        if ($txt -match 'DelTree.*PCDetectiveX' -or $txt -match 'RemoveDir.*Recovery') {
+            throw 'Installer must NEVER delete Recovery or user data stores'
+        }
+        foreach ($info in @('installer\INFO_BEFORE_V7_EN.txt', 'installer\INFO_BEFORE_V7_AR.txt')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $info) -PathType Leaf)) {
+                throw "Missing InfoBefore file: $info"
+            }
+        }
+    }
+
+    Invoke-Scenario 'S03' 'package_v7_installer.ps1 -ValidateOnly passes with cross-binary SHA-256 pin verification' {
+        $r = Invoke-ChildPs @('-File', $PkgPs1, '-ValidateOnly')
+        if ($r.ExitCode -ne 0) { throw "ValidateOnly failed ($($r.ExitCode)): $($r.Output)" }
+        $json = $r.Output | ConvertFrom-Json
+        if (-not $json.zero_builds_executed -or -not $json.zero_iscc_executed -or -not $json.cross_pin_verified) {
+            throw 'Unexpected ValidateOnly report flags'
+        }
+    }
+
+    Invoke-Scenario 'S04' 'v7_harden_install_acl.ps1 rejects non-Program-Files, UNC, and traversal paths by default' {
+        $badPaths = @(
+            'C:\Temp\PC Detective X',
+            '\\evilserver\share\PC Detective X',
+            'C:\Program Files\PC Detective X\..\Evil'
+        )
+        foreach ($bp in $badPaths) {
+            $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'VerifyOnly', '-InstallDir', $bp)
+            if ($r.ExitCode -eq 0) { throw "Accepted unsafe path: $bp" }
+        }
+    }
+
+    Invoke-Scenario 'S05' 'v7_harden_install_acl.ps1 -Mode VerifyOnly flags unhardened temp directory as non-compliant' {
+        $fakeDir = Join-Path $tmpRoot 'unhardened_install'
+        New-Item -ItemType Directory -Path $fakeDir -Force | Out-Null
+        foreach ($b in @('pc-detective-x.exe', 'pcdx-optimizer.exe', 'pcdx-optimizer-worker.exe', 'pcdx-emergency-recovery.exe')) {
+            [IO.File]::WriteAllText((Join-Path $fakeDir $b), "dummy-$b")
+        }
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'VerifyOnly', '-InstallDir', $fakeDir, '-RecoveryRoot', (Join-Path $tmpRoot 'rec_empty'), '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -ne 2) { throw "Expected exit code 2 for non-compliant ACL, got $($r.ExitCode): $($r.Output)" }
+        $json = $r.Output | ConvertFrom-Json
+        if ($json.all_compliant -ne $false -or $json.zero_writes_performed -ne $true) {
+            throw 'Expected all_compliant=false and zero_writes_performed=true'
+        }
+    }
+
+    Invoke-Scenario 'S06' 'v7_harden_install_acl.ps1 fails closed on binary SHA-256 pin mismatch' {
+        $fakeDir = Join-Path $tmpRoot 'tampered_install'
+        New-Item -ItemType Directory -Path $fakeDir -Force | Out-Null
+        foreach ($b in @('pc-detective-x.exe', 'pcdx-optimizer.exe', 'pcdx-optimizer-worker.exe', 'pcdx-emergency-recovery.exe')) {
+            [IO.File]::WriteAllText((Join-Path $fakeDir $b), "binary-$b")
+        }
+        $badPin = '0' * 64
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'VerifyOnly', '-InstallDir', $fakeDir, '-ExpectedWorkerSha256', $badPin, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -eq 0) { throw 'Tampered worker SHA-256 pin was not rejected' }
+        if ($r.Output -notmatch 'SHA-256 mismatch') { throw "Unexpected error output: $($r.Output)" }
+    }
+
+    Invoke-Scenario 'S07' 'v7_harden_install_acl.ps1 detects NTFS directory junction (reparse point) and fails closed' {
+        $realTarget = Join-Path $tmpRoot 'real_target'
+        $junctionPath = Join-Path $tmpRoot 'junction_install'
+        New-Item -ItemType Directory -Path $realTarget -Force | Out-Null
+        $null = New-Item -ItemType Junction -Path $junctionPath -Target $realTarget
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'VerifyOnly', '-InstallDir', $junctionPath, '-RecoveryRoot', (Join-Path $tmpRoot 'rec_junc'), '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -ne 2) { throw "Expected exit code 2 on junction path, got $($r.ExitCode): $($r.Output)" }
+        $json = $r.Output | ConvertFrom-Json
+        if ($json.acl_audits[0].has_reparse_point -ne $true -or $json.acl_audits[0].compliant -ne $false) {
+            throw 'Junction was not detected as has_reparse_point=true'
+        }
+    }
+
+    Invoke-Scenario 'S08' 'CheckUninstallSafety reports warning_required=false on empty recovery root' {
+        $emptyRec = Join-Path $tmpRoot 'rec_none'
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'CheckUninstallSafety', '-RecoveryRoot', $emptyRec)
+        if ($r.ExitCode -ne 0) { throw "CheckUninstallSafety failed ($($r.ExitCode)): $($r.Output)" }
+        $json = $r.Output | ConvertFrom-Json
+        if ($json.warning_required -ne $false -or $json.preserve_recovery_store -ne $true -or $json.zero_writes_performed -ne $true) {
+            throw 'Unexpected CheckUninstallSafety result for empty store'
+        }
+    }
+
+    Invoke-Scenario 'S09' 'CheckUninstallSafety detects active recovery journal/key/seal and preserves all files untouched' {
+        $activeRec = Join-Path $tmpRoot 'rec_active'
+        $recSub = Join-Path $activeRec 'Recovery'
+        New-Item -ItemType Directory -Path $recSub -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $recSub 'recovery-journal.v2'), 'journal-data')
+        [IO.File]::WriteAllText((Join-Path $recSub 'recovery-key.v1.dpapi'), 'sealed-key')
+        [IO.File]::WriteAllText((Join-Path $recSub 'recovery-head.v2.seal'), 'head-seal')
+
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'CheckUninstallSafety', '-RecoveryRoot', $activeRec)
+        if ($r.ExitCode -ne 0) { throw "CheckUninstallSafety failed ($($r.ExitCode)): $($r.Output)" }
+        $json = $r.Output | ConvertFrom-Json
+        if (-not $json.warning_required -or -not $json.has_recovery_journal -or -not $json.has_recovery_key -or -not $json.has_head_seal -or -not $json.preserve_recovery_store) {
+            throw 'CheckUninstallSafety did not detect all recovery files'
+        }
+        if ((Get-Content -LiteralPath (Join-Path $recSub 'recovery-journal.v2') -Raw) -ne 'journal-data') {
+            throw 'CheckUninstallSafety mutated recovery-journal.v2'
+        }
+    }
+
+    Invoke-Scenario 'S10' 'HardenAndVerify refuses execution when non-elevated (standard user fail-closed)' {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $pr = New-Object Security.Principal.WindowsPrincipal($id)
+        if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'HardenAndVerify', '-InstallDir', (Join-Path $tmpRoot 'unhardened_install'), '-AllowNonProgramFilesForTest', '-SkipGamingGateForTest')
+            if ($r.ExitCode -eq 0) { throw 'Non-elevated HardenAndVerify should have failed closed' }
+            if ($r.Output -notmatch 'Administrator privileges') { throw "Unexpected error: $($r.Output)" }
+        }
+    }
+
+    Invoke-Scenario 'S11' 'V7 installer AppId is distinct from legacy v6.17 experimental installer AppId' {
+        $v7Id = ([regex]::Match((Get-Content -LiteralPath $IssV7 -Raw), 'AppId\s*=\s*(\{\{[^}]+\})')).Groups[1].Value
+        $v6Id = ([regex]::Match((Get-Content -LiteralPath $IssV6 -Raw), 'AppId\s*=\s*(\{\{[^}]+\})')).Groups[1].Value
+        if ([string]::IsNullOrWhiteSpace($v7Id) -or [string]::IsNullOrWhiteSpace($v6Id) -or $v7Id -eq $v6Id) {
+            throw "V7 AppId ('$v7Id') must be non-empty and distinct from V6 AppId ('$v6Id')"
+        }
+    }
+
+    Invoke-Scenario 'S12' 'Program Files Users RX mask (0x1200a9) has ZERO bit overlap with worker WRITE_MASK (0x500D0156)' {
+        $usersRx = [int64]0x1200a9
+        $writeMask = [int64]0x500D0156
+        if (($usersRx -band $writeMask) -ne 0) {
+            throw 'Users RX mask overlaps with WRITE_MASK!'
+        }
+        $workerRs = Get-Content -LiteralPath (Join-Path $RepoRoot 'optimizer\src\worker.rs') -Raw
+        $interactiveRs = Get-Content -LiteralPath (Join-Path $RepoRoot 'optimizer\src\bin\support\interactive.rs') -Raw
+        if ($workerRs -notmatch 'verify_self_install_boundary' -or $interactiveRs -notmatch '0x500D0156' -or $interactiveRs -notmatch 'AreAccessRulesProtected') {
+            throw 'Worker / interactive.rs ACL hardening invariants missing!'
+        }
+    }
+} finally {
+    if (Test-Path -LiteralPath $tmpRoot) {
+        # Remove junction safely before recursive cleanup
+        $j = Join-Path $tmpRoot 'junction_install'
+        if (Test-Path -LiteralPath $j) {
+            [IO.Directory]::Delete($j, $false)
+        }
+        Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+foreach ($line in $results) {
+    Write-Output $line
+}
+Write-Output "SUMMARY: $passed passed, $failed failed (total $($passed + $failed))"
+if ($failed -gt 0) {
+    exit 1
+}
+exit 0
