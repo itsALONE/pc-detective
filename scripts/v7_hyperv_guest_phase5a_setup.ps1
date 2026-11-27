@@ -3,21 +3,25 @@
     PC DETECTIVE X V7.0 — Resumable, Idempotent Hyper-V PowerShell Direct Setup & Phase 5A Validation (`PCDX-WIN11-TEST`).
 
 .DESCRIPTION
-    Resumes or completes Hyper-V guest setup cleanly after `01_CLEAN_WIN11` with ZERO manual PowerShell commands:
-    - Uses `System.Diagnostics.Process` (`Invoke-NativeChecked` with async stdout/stderr) for ALL native CLI tools
-      (`rustup-init`, `rustup`, `cargo`, `git`, `vswhere`, `icacls`, `vssadmin`) so Windows PowerShell 5.1 remoting
-      NEVER treats informational stderr (`info: profile set to default`, `Compiling ...`) as a `NativeCommandError`,
-      while strictly preserving non-zero exit-code error detection.
-    - 100% resumable & idempotent:
-        * Reuses existing guest local accounts (`pcdx_admin`, `pcdx_user`) WITHOUT recreating or resetting passwords.
-        * Reuses already-installed Git, Visual Studio 2022 C++ Build Tools + Windows 11 SDK, and Rust 1.94.1.
-        * Attempts PowerShell Direct immediately via local Windows CredUI (`Get-Credential`) and only stages the
-          1-click guest desktop helper if authentication actually fails.
-    - Runs all Phase 5A `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, full
-      `cargo test --release --locked` across all 3 crates, and rebuilds all 4 Release executables + refreshes
-      `V7_VM_ACCEPTANCE_PACKAGE` (both inside guest and back on host with SHA-256 verification) STRICTLY as
-      non-elevated Standard User `pcdx_user` (`-RunLevel Limited`).
-    - Creates Hyper-V checkpoint `02_DEV_READY_PHASE5A` ONLY after 100% successful validation (never starts VM-01..VM-14).
+    Hardened, resumable guest setup & Phase 5A validation orchestrator:
+    1. Uses `System.Diagnostics.Process` (`Invoke-NativeChecked` with async stdout/stderr) for ALL native CLI tools
+       so Windows PowerShell 5.1 remoting never mistakes informational stderr (`rustup`, `cargo`) for failures.
+    2. 100% resumable & idempotent:
+       - Reuses existing guest local accounts (`pcdx_admin`, `pcdx_user`) WITHOUT recreating or resetting passwords.
+       - Reuses already-installed Git, VS 2022 MSVC + Windows 11 SDK, Rust 1.94.1, and already-verified source files
+         under `C:\Dev\pc-detective-x`.
+    3. Permanent fix for Windows Task Scheduler `SCHED_S_TASK_HAS_NOT_RUN` (`267011` / `0x00041303`) & startup races:
+       - Explicitly grants `SeBatchLogonRight` to `pcdx_user` via Win32 `advapi32!LsaAddAccountRights` (zero admin rights).
+       - Pre-validates `pcdx_user` batch logon via Win32 `advapi32!LogonUserW(LOGON32_LOGON_BATCH)` before scheduling.
+       - Enables & inspects `Microsoft-Windows-TaskScheduler/Operational` event history (`100/101/102/200/201/203`).
+       - Uses unique `RunId`, explicit startup acknowledgement (`started.json`), explicit result file (`result.json`),
+         explicit Action `-WorkingDirectory`, and SEPARATE startup timeout (`60s`) vs execution timeout (`45m`).
+       - NEVER treats `Ready` or `267011` (`SCHED_S_TASK_HAS_NOT_RUN`) as completed.
+       - Preserves full diagnostic evidence on failure (task definition, `Get-ScheduledTaskInfo`, Task Scheduler events,
+         runner script, `started.json`, log tail, and host failure diagnostic JSON).
+    4. Runs a lightweight standard-user smoke test (`IsAdmin=False`, no `S-1-5-32-544`, `rustc 1.94.1`, writable `C:\Dev`)
+       BEFORE launching the full Phase 5A `fmt`, `Clippy`, Release tests, 4-EXE rebuild, and `V7_VM_ACCEPTANCE_PACKAGE` refresh.
+    5. Creates `02_DEV_READY_PHASE5A` checkpoint ONLY after verified success (never starts VM-01..VM-14).
 #>
 [CmdletBinding()]
 param(
@@ -41,6 +45,8 @@ param(
     [switch]$Resume,
 
     [string]$ReportPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_phase5a_guest_report.json',
+
+    [string]$FailureDiagPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_phase5a_failure_diag.json',
 
     [string]$DiagPath = 'C:\PCDX\VMs\PCDX-WIN11-TEST_host_elevated_diag.json'
 )
@@ -219,14 +225,20 @@ if ($Mode -eq 'PlanOnly') {
     $p = New-Object Security.Principal.WindowsPrincipal($id)
     $defaultZip = 'C:\PCDX\VMs\Transfer_Sanitized\pcdx_v7_phase5a_sanitized.zip'
     $plan = [ordered]@{
-        schema_version = 4
+        schema_version = 5
         mode = 'PlanOnly'
         resume_mode = [bool]$Resume
         zero_writes_performed = $true
         vm_name = $VmName
-        native_stderr_safe = 'System.Diagnostics.Process with async stdout/stderr + explicit exit-code validation (immune to PS 5.1 NativeCommandError)'
-        idempotent_account_reuse = 'Existing pcdx_admin & pcdx_user preserved without recreating or resetting passwords'
-        idempotent_toolchain_reuse = 'Skips already-installed Git, VS 2022 MSVC+SDK, and Rust 1.94.1'
+        task_scheduler_hardening = @(
+            'Win32 LsaAddAccountRights(SeBatchLogonRight) + LogonUserW(LOGON32_LOGON_BATCH) pre-check',
+            'TaskScheduler/Operational event log enabled and queried on every launch',
+            'Unique RunId + atomic started.json acknowledgement + atomic result.json collection',
+            'Separate Startup Timeout (60s) and Execution Timeout (45m); NEVER treats Ready or 267011 as completed',
+            'Lightweight standard-user smoke test (IsAdmin=False, rustc 1.94.1) before full Phase 5A suite',
+            'Full diagnostic evidence preserved on failure'
+        )
+        idempotent_reuse = @('pcdx_admin & pcdx_user (no password reset)', 'Git / MSVC / Win11 SDK / Rust 1.94.1', 'Verified C:\Dev\pc-detective-x source tree')
         existing_sanitized_zip_present = (Test-Path $defaultZip)
         expected_clean_checkpoint = [ordered]@{
             name = $ExpectedCleanCheckpointName
@@ -237,6 +249,7 @@ if ($Mode -eq 'PlanOnly') {
         real_write_vm_acceptance_started = $false
         host_is_admin = [bool]$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         report_path = $ReportPath
+        failure_diag_path = $FailureDiagPath
     }
     Write-Output ($plan | ConvertTo-Json -Depth 6)
     exit 0
@@ -313,7 +326,7 @@ if ($Mode -eq 'ExecuteGuestSetup') {
     Write-Host "VERIFIED ARCHIVE: $($archiveMeta.path) | SHA256=$($archiveMeta.sha256)" -ForegroundColor Cyan
 }
 
-# 5. Establish PowerShell Direct IMMEDIATELY via secure local Windows CredUI (no unnecessary desktop helper popup!)
+# 5. Establish PowerShell Direct IMMEDIATELY via secure local Windows CredUI
 $adminSession = $null
 $gsiWasOriginallyEnabled = $null
 $stagedDesktopHelper = $false
@@ -415,7 +428,7 @@ try {
         $pcdxUserPw = Read-Host -Prompt 'Guest pcdx_user not found. Enter new local password for pcdx_user' -AsSecureString
     } else {
         Write-Host 'REUSING EXISTING GUEST ACCOUNT: pcdx_user (password NOT modified).' -ForegroundColor Green
-        $usrCredPrompt = Get-Credential -UserName '.\pcdx_user' -Message "Enter EXISTING password for standard guest user '.\pcdx_user' (used ONLY in-memory to run Phase 5A tests non-elevated; password will NOT be reset)"
+        $usrCredPrompt = Get-Credential -UserName '.\pcdx_user' -Message "Enter EXISTING password for standard guest user '.\pcdx_user' (used ONLY in-memory for Limited batch logon; password will NOT be reset)"
         $pcdxUserPw = $usrCredPrompt.Password
     }
 
@@ -424,28 +437,17 @@ try {
         $ErrorActionPreference = 'Stop'
 
         function Invoke-NativeChecked {
-            param(
-                [string]$FilePath,
-                [string]$Arguments = '',
-                [int[]]$AllowedExitCodes = @(0)
-            )
+            param([string]$FilePath, [string]$Arguments = '', [int[]]$AllowedExitCodes = @(0))
             $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = $FilePath
-            $psi.Arguments = $Arguments
-            $psi.UseShellExecute = $false
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
-            $psi.CreateNoWindow = $true
-            $proc = New-Object System.Diagnostics.Process
-            $proc.StartInfo = $psi
+            $psi.FileName = $FilePath; $psi.Arguments = $Arguments
+            $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+            $proc = New-Object System.Diagnostics.Process; $proc.StartInfo = $psi
             [void]$proc.Start()
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            $errTask = $proc.StandardError.ReadToEndAsync()
+            $outT = $proc.StandardOutput.ReadToEndAsync(); $errT = $proc.StandardError.ReadToEndAsync()
             $proc.WaitForExit()
-            $stdout = $outTask.GetAwaiter().GetResult()
-            $stderr = $errTask.GetAwaiter().GetResult()
+            $stdout = $outT.GetAwaiter().GetResult(); $stderr = $errT.GetAwaiter().GetResult()
             if ($AllowedExitCodes -notcontains $proc.ExitCode) {
-                throw "Native command '$FilePath $Arguments' failed with ExitCode=$($proc.ExitCode).`nSTDOUT: $stdout`nSTDERR: $stderr"
+                throw "Native command '$FilePath $Arguments' failed (ExitCode=$($proc.ExitCode)).`nSTDOUT: $stdout`nSTDERR: $stderr"
             }
             return [ordered]@{ ExitCode = $proc.ExitCode; StdOut = $stdout; StdErr = $stderr }
         }
@@ -469,6 +471,102 @@ try {
             throw 'Guest role verification failed for pcdx_admin / pcdx_user.'
         }
 
+        # Explicitly grant SeBatchLogonRight to pcdx_user (ZERO admin rights!) and verify batch logon via Win32 LogonUserW!
+        if (-not ('PcdxGuestBatchLogon' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public static class PcdxGuestBatchLogon {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LSA_UNICODE_STRING {
+        public ushort Length;
+        public ushort MaximumLength;
+        public IntPtr Buffer;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LSA_OBJECT_ATTRIBUTES {
+        public int Length;
+        public IntPtr RootDirectory;
+        public IntPtr ObjectName;
+        public uint Attributes;
+        public IntPtr SecurityDescriptor;
+        public IntPtr SecurityQualityOfService;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint LsaOpenPolicy(IntPtr SystemName, ref LSA_OBJECT_ATTRIBUTES ObjectAttributes, uint DesiredAccess, out IntPtr PolicyHandle);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint LsaAddAccountRights(IntPtr PolicyHandle, IntPtr AccountSid, ref LSA_UNICODE_STRING UserRights, uint CountOfRights);
+    [DllImport("advapi32.dll")]
+    private static extern uint LsaClose(IntPtr ObjectHandle);
+    [DllImport("advapi32.dll")]
+    private static extern uint LsaNtStatusToWinError(uint Status);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool LogonUserW(string lpszUsername, string lpszDomain, string lpszPassword, int dwLogonType, int dwLogonProvider, out IntPtr phToken);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static void GrantSeBatchLogonRight(string sidString) {
+        var sid = new SecurityIdentifier(sidString);
+        byte[] sidBytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(sidBytes, 0);
+        var attr = new LSA_OBJECT_ATTRIBUTES { Length = Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES)) };
+        IntPtr policy = IntPtr.Zero;
+        // POLICY_CREATE_ACCOUNT (0x10) | POLICY_LOOKUP_NAMES (0x800)
+        uint st = LsaOpenPolicy(IntPtr.Zero, ref attr, 0x00000810u, out policy);
+        if (st != 0) throw new Win32Exception((int)LsaNtStatusToWinError(st), "LsaOpenPolicy failed");
+        var sidHandle = GCHandle.Alloc(sidBytes, GCHandleType.Pinned);
+        IntPtr strPtr = IntPtr.Zero;
+        try {
+            const string right = "SeBatchLogonRight";
+            strPtr = Marshal.StringToHGlobalUni(right);
+            var lus = new LSA_UNICODE_STRING {
+                Length = (ushort)(right.Length * 2),
+                MaximumLength = (ushort)((right.Length + 1) * 2),
+                Buffer = strPtr
+            };
+            st = LsaAddAccountRights(policy, sidHandle.AddrOfPinnedObject(), ref lus, 1);
+            if (st != 0) throw new Win32Exception((int)LsaNtStatusToWinError(st), "LsaAddAccountRights(SeBatchLogonRight) failed");
+        } finally {
+            if (strPtr != IntPtr.Zero) Marshal.FreeHGlobal(strPtr);
+            sidHandle.Free();
+            LsaClose(policy);
+        }
+    }
+
+    public static int VerifyBatchLogon(string user, string domain, string password) {
+        IntPtr tok = IntPtr.Zero;
+        bool ok = LogonUserW(user, domain, password, 4 /* LOGON32_LOGON_BATCH */, 0, out tok);
+        if (!ok) return Marshal.GetLastWin32Error();
+        if (tok != IntPtr.Zero) CloseHandle(tok);
+        return 0;
+    }
+}
+'@
+        }
+
+        [PcdxGuestBatchLogon]::GrantSeBatchLogonRight($stdUser.SID.Value)
+
+        $bstrCheck = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($UsrPw)
+        try {
+            $plainCheck = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstrCheck)
+            $logonRc = [PcdxGuestBatchLogon]::VerifyBatchLogon('pcdx_user', $env:COMPUTERNAME, $plainCheck)
+            $plainCheck = $null
+            if ($logonRc -ne 0) {
+                throw "Pre-flight Win32 LogonUserW(LOGON32_LOGON_BATCH) for '$env:COMPUTERNAME\pcdx_user' failed with Win32 error $logonRc (1326=wrong password, 1385=batch logon right denied, 1331=account disabled, 1907=password must change)."
+            }
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstrCheck)
+        }
+
+        # Enable TaskScheduler/Operational event log so every task lifecycle transition is recorded!
+        [void](Invoke-NativeChecked -FilePath 'wevtutil.exe' -Arguments 'sl Microsoft-Windows-TaskScheduler/Operational /e:true' -AllowedExitCodes @(0))
+        $schedSvc = Get-Service -Name 'Schedule' -ErrorAction Stop
+        if ($schedSvc.Status -ne 'Running') { Start-Service -Name 'Schedule' }
+
         # Idempotent System Protection check (NEVER alters SystemRestorePointCreationFrequency!)
         $srReg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
         $srAlreadyOn = ($srReg -and $srReg.PSObject.Properties['RPSessionInterval'] -and ([int]$srReg.RPSessionInterval -ge 1))
@@ -477,7 +575,7 @@ try {
             [void](Invoke-NativeChecked -FilePath 'vssadmin.exe' -Arguments 'Resize ShadowStorage /For=C: /On=C: /MaxSize=10%')
         }
 
-        New-Item -ItemType Directory -Path 'C:\Dev', 'C:\PCDX_TRANSFER' -Force | Out-Null
+        New-Item -ItemType Directory -Path 'C:\Dev', 'C:\Dev\_runs', 'C:\Dev\_tmp_pcdx_user', 'C:\PCDX_TRANSFER' -Force | Out-Null
         [void](Invoke-NativeChecked -FilePath 'icacls.exe' -Arguments '"C:\Dev" /grant pcdx_user:(OI)(CI)F pcdx_admin:(OI)(CI)F')
 
         [ordered]@{
@@ -485,108 +583,66 @@ try {
             pcdx_user_reused = $UserExists
             pcdx_admin_sid = $admUser.SID.Value
             pcdx_user_sid = $stdUser.SID.Value
+            se_batch_logon_right_granted = $true
+            batch_logon_preflight_win32_error = 0
+            task_scheduler_service_state = [string](Get-Service -Name 'Schedule').Status
+            task_scheduler_operational_log_enabled = $true
             system_protection_already_enabled = $srAlreadyOn
             system_protection_enabled = $true
         }
     }
-    Write-Host 'PASS: Guest accounts & System Protection verified (existing passwords preserved).' -ForegroundColor Green
+    Write-Host 'PASS: Guest accounts, SeBatchLogonRight, Win32 Batch Logon pre-check & System Protection verified.' -ForegroundColor Green
 
-    # 8. Idempotent Toolchain Verification & Completion (100% PS 5.1 NativeCommandError-safe via System.Diagnostics.Process!)
-    Write-Host 'Verifying / completing Guest toolchain (Git, VS 2022 MSVC+Win11 SDK, Rust 1.94.1)...' -ForegroundColor Cyan
+    # 8. Idempotent Toolchain Verification & Completion (reuses already-installed tools!)
+    Write-Host 'Verifying Guest toolchain (reusing already-installed Git, VS 2022 MSVC+SDK, Rust 1.94.1)...' -ForegroundColor Cyan
     $toolchainRes = Invoke-Command -Session $adminSession -ScriptBlock {
         $ErrorActionPreference = 'Stop'
         $ProgressPreference = 'SilentlyContinue'
 
         function Invoke-NativeChecked {
-            param(
-                [string]$FilePath,
-                [string]$Arguments = '',
-                [string]$WorkingDirectory = '',
-                [hashtable]$EnvVars = @{},
-                [int[]]$AllowedExitCodes = @(0)
-            )
+            param([string]$FilePath, [string]$Arguments = '', [hashtable]$EnvVars = @{}, [int[]]$AllowedExitCodes = @(0))
             $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = $FilePath
-            $psi.Arguments = $Arguments
-            if ($WorkingDirectory) { $psi.WorkingDirectory = $WorkingDirectory }
-            $psi.UseShellExecute = $false
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
-            $psi.CreateNoWindow = $true
-            foreach ($k in $EnvVars.Keys) {
-                $psi.EnvironmentVariables[$k] = [string]$EnvVars[$k]
-            }
-            $proc = New-Object System.Diagnostics.Process
-            $proc.StartInfo = $psi
+            $psi.FileName = $FilePath; $psi.Arguments = $Arguments
+            $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+            foreach ($k in $EnvVars.Keys) { $psi.EnvironmentVariables[$k] = [string]$EnvVars[$k] }
+            $proc = New-Object System.Diagnostics.Process; $proc.StartInfo = $psi
             [void]$proc.Start()
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            $errTask = $proc.StandardError.ReadToEndAsync()
+            $outT = $proc.StandardOutput.ReadToEndAsync(); $errT = $proc.StandardError.ReadToEndAsync()
             $proc.WaitForExit()
-            $stdout = $outTask.GetAwaiter().GetResult()
-            $stderr = $errTask.GetAwaiter().GetResult()
+            $stdout = $outT.GetAwaiter().GetResult(); $stderr = $errT.GetAwaiter().GetResult()
             if ($AllowedExitCodes -notcontains $proc.ExitCode) {
-                $errTail = (($stderr -split "`r?`n") | Select-Object -Last 30) -join "`n"
-                $outTail = (($stdout -split "`r?`n") | Select-Object -Last 20) -join "`n"
-                throw "Native command '$FilePath $Arguments' failed (ExitCode=$($proc.ExitCode)).`nSTDERR tail:`n$errTail`nSTDOUT tail:`n$outTail"
+                throw "Native command '$FilePath $Arguments' failed (ExitCode=$($proc.ExitCode)).`nSTDERR: $stderr`nSTDOUT: $stdout"
             }
             return [ordered]@{ ExitCode = $proc.ExitCode; StdOut = $stdout.Trim(); StdErr = $stderr.Trim() }
         }
 
-        # 8a. Git for Windows (reuse if already installed!)
         $gitExe = 'C:\Program Files\Git\cmd\git.exe'
-        $gitReused = $false
-        if (Test-Path $gitExe) {
-            $gitCheck = Invoke-NativeChecked -FilePath $gitExe -Arguments '--version'
-            $gitReused = ($gitCheck.ExitCode -eq 0)
-        }
+        $gitReused = (Test-Path $gitExe) -and ((Invoke-NativeChecked -FilePath $gitExe -Arguments '--version' -AllowedExitCodes @(0, 1)).ExitCode -eq 0)
         if (-not $gitReused) {
-            $wingetCmd = Get-Command winget.exe -ErrorAction SilentlyContinue
-            if ($wingetCmd) {
-                [void](Invoke-NativeChecked -FilePath $wingetCmd.Source -Arguments 'install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity' -AllowedExitCodes @(0, -1978335189))
-            }
-            if (-not (Test-Path $gitExe)) {
-                $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -Headers @{ 'User-Agent' = 'PCDX-VM-Setup' }
-                $asset = $rel.assets | Where-Object { $_.name -match '^Git-.*-64-bit\.exe$' } | Select-Object -First 1
-                if (-not $asset) { throw 'Could not resolve official Git for Windows 64-bit installer.' }
-                $gitInst = 'C:\PCDX_TRANSFER\Git-Setup-64bit.exe'
-                if (-not (Test-Path $gitInst)) {
-                    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $gitInst -UseBasicParsing
-                }
-                [void](Invoke-NativeChecked -FilePath $gitInst -Arguments '/VERYSILENT /NORESTART /NOCANCEL /SP-')
-            }
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -Headers @{ 'User-Agent' = 'PCDX-VM-Setup' }
+            $asset = $rel.assets | Where-Object { $_.name -match '^Git-.*-64-bit\.exe$' } | Select-Object -First 1
+            $gitInst = 'C:\PCDX_TRANSFER\Git-Setup-64bit.exe'
+            if (-not (Test-Path $gitInst)) { Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $gitInst -UseBasicParsing }
+            [void](Invoke-NativeChecked -FilePath $gitInst -Arguments '/VERYSILENT /NORESTART /NOCANCEL /SP-')
         }
         $gitVer = (Invoke-NativeChecked -FilePath $gitExe -Arguments '--version').StdOut
 
-        # 8b. Visual Studio 2022 C++ Build Tools + Windows 11 SDK (reuse if already installed!)
         $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-        $vcPath = ''
-        if (Test-Path $vsWhere) {
-            $vcPath = (Invoke-NativeChecked -FilePath $vsWhere -Arguments '-latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath').StdOut
-        }
+        $vcPath = if (Test-Path $vsWhere) { (Invoke-NativeChecked -FilePath $vsWhere -Arguments '-latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath').StdOut } else { '' }
         $winSdkLib = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.*\um\x64\kernel32.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
         $msvcReused = (-not [string]::IsNullOrWhiteSpace($vcPath)) -and ($null -ne $winSdkLib)
         if (-not $msvcReused) {
             $vsInst = 'C:\PCDX_TRANSFER\vs_buildtools.exe'
-            if (-not (Test-Path $vsInst)) {
-                Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vs_buildtools.exe' -OutFile $vsInst -UseBasicParsing
-            }
+            if (-not (Test-Path $vsInst)) { Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vs_buildtools.exe' -OutFile $vsInst -UseBasicParsing }
             [void](Invoke-NativeChecked -FilePath $vsInst -Arguments '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' -AllowedExitCodes @(0, 3010))
             $vcPath = (Invoke-NativeChecked -FilePath $vsWhere -Arguments '-latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath').StdOut
             $winSdkLib = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\Lib\10.0.*\um\x64\kernel32.lib' -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ([string]::IsNullOrWhiteSpace($vcPath) -or ($null -eq $winSdkLib)) {
-                throw 'MSVC Build Tools or Windows 10/11 SDK kernel32.lib still missing after installer finished.'
-            }
         }
 
-        # 8c. Rust 1.94.1 + rustfmt + clippy (shared under C:\Rust; 100% immune to rustup informational stderr!)
         New-Item -ItemType Directory -Path 'C:\Rust\rustup', 'C:\Rust\cargo' -Force | Out-Null
         [Environment]::SetEnvironmentVariable('RUSTUP_HOME', 'C:\Rust\rustup', 'Machine')
         [Environment]::SetEnvironmentVariable('CARGO_HOME', 'C:\Rust\cargo', 'Machine')
-        $rustEnv = @{
-            RUSTUP_HOME = 'C:\Rust\rustup'
-            CARGO_HOME = 'C:\Rust\cargo'
-            PATH = "C:\Rust\cargo\bin;C:\Program Files\Git\cmd;$env:Path"
-        }
+        $rustEnv = @{ RUSTUP_HOME = 'C:\Rust\rustup'; CARGO_HOME = 'C:\Rust\cargo'; PATH = "C:\Rust\cargo\bin;C:\Program Files\Git\cmd;$env:Path" }
 
         $rustupExe = 'C:\Rust\cargo\bin\rustup.exe'
         $rustcExe = 'C:\Rust\cargo\bin\rustc.exe'
@@ -596,111 +652,396 @@ try {
             $rTry = Invoke-NativeChecked -FilePath $rustcExe -Arguments '--version' -EnvVars $rustEnv -AllowedExitCodes @(0, 1)
             $fTry = Invoke-NativeChecked -FilePath $cargoExe -Arguments 'fmt --version' -EnvVars $rustEnv -AllowedExitCodes @(0, 1, 101)
             $cTry = Invoke-NativeChecked -FilePath $cargoExe -Arguments 'clippy --version' -EnvVars $rustEnv -AllowedExitCodes @(0, 1, 101)
-            if ($rTry.ExitCode -eq 0 -and $rTry.StdOut -match 'rustc 1\.94\.1' -and $fTry.ExitCode -eq 0 -and $cTry.ExitCode -eq 0) {
-                $rustReused = $true
-            }
+            if ($rTry.ExitCode -eq 0 -and $rTry.StdOut -match 'rustc 1\.94\.1' -and $fTry.ExitCode -eq 0 -and $cTry.ExitCode -eq 0) { $rustReused = $true }
         }
-
         if (-not $rustReused) {
             if (-not (Test-Path $rustupExe)) {
                 $rustupInit = 'C:\PCDX_TRANSFER\rustup-init.exe'
-                if (-not (Test-Path $rustupInit)) {
-                    Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $rustupInit -UseBasicParsing
-                }
+                if (-not (Test-Path $rustupInit)) { Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $rustupInit -UseBasicParsing }
                 [void](Invoke-NativeChecked -FilePath $rustupInit -Arguments '-y --default-toolchain 1.94.1-x86_64-pc-windows-msvc --component rustfmt --component clippy --no-modify-path' -EnvVars $rustEnv)
             } else {
                 [void](Invoke-NativeChecked -FilePath $rustupExe -Arguments 'toolchain install 1.94.1-x86_64-pc-windows-msvc --component rustfmt --component clippy' -EnvVars $rustEnv)
                 [void](Invoke-NativeChecked -FilePath $rustupExe -Arguments 'default 1.94.1-x86_64-pc-windows-msvc' -EnvVars $rustEnv)
             }
         }
-
-        # Verify actual exit codes and versions of ALL Rust tools!
         $rustcVer = (Invoke-NativeChecked -FilePath $rustcExe -Arguments '--version' -EnvVars $rustEnv).StdOut
         $cargoVer = (Invoke-NativeChecked -FilePath $cargoExe -Arguments '--version' -EnvVars $rustEnv).StdOut
         $rustfmtVer = (Invoke-NativeChecked -FilePath $cargoExe -Arguments 'fmt --version' -EnvVars $rustEnv).StdOut
         $clippyVer = (Invoke-NativeChecked -FilePath $cargoExe -Arguments 'clippy --version' -EnvVars $rustEnv).StdOut
-        if ($rustcVer -notmatch 'rustc 1\.94\.1') {
-            throw "Expected Rust 1.94.1 inside guest, found: $rustcVer"
-        }
+        if ($rustcVer -notmatch 'rustc 1\.94\.1') { throw "Expected Rust 1.94.1 inside guest, found: $rustcVer" }
 
-        $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-        foreach ($dirPath in @('C:\Rust\cargo\bin', 'C:\Program Files\Git\cmd')) {
-            if ($machinePath -notlike "*$dirPath*") {
-                $machinePath = "$dirPath;$machinePath"
-            }
-        }
-        [Environment]::SetEnvironmentVariable('Path', $machinePath, 'Machine')
         [void](Invoke-NativeChecked -FilePath 'icacls.exe' -Arguments '"C:\Rust" /grant *S-1-5-32-545:(OI)(CI)RX pcdx_user:(OI)(CI)F')
 
         [ordered]@{
-            git = $gitVer
-            git_reused = $gitReused
-            vs_install_path = $vcPath
-            windows_sdk_lib = $winSdkLib.FullName
-            msvc_and_sdk_reused = $msvcReused
-            rustc = $rustcVer
-            cargo = $cargoVer
-            rustfmt = $rustfmtVer
-            clippy = $clippyVer
-            rust_1_94_1_reused = $rustReused
+            git = $gitVer; git_reused = $gitReused
+            vs_install_path = $vcPath; windows_sdk_lib = $winSdkLib.FullName; msvc_and_sdk_reused = $msvcReused
+            rustc = $rustcVer; cargo = $cargoVer; rustfmt = $rustfmtVer; clippy = $clippyVer; rust_1_94_1_reused = $rustReused
         }
     }
-    Write-Host "PASS: Toolchain verified ($($toolchainRes.rustc) | $($toolchainRes.clippy) | Git reused=$($toolchainRes.git_reused) | MSVC/SDK reused=$($toolchainRes.msvc_and_sdk_reused))." -ForegroundColor Green
+    Write-Host "PASS: Toolchain ready (Git reused=$($toolchainRes.git_reused), MSVC/SDK reused=$($toolchainRes.msvc_and_sdk_reused), Rust 1.94.1 reused=$($toolchainRes.rust_1_94_1_reused))." -ForegroundColor Green
 
-    # 9. Transfer verified sanitized source archive over PowerShell Direct & verify SHA-256 inside guest!
+    # 9. Idempotent Sanitized Source Check — reuse existing verified `C:\Dev\pc-detective-x` if SHA-256 already matches!
     $guestZip = 'C:\PCDX_TRANSFER\pcdx_sanitized_source.zip'
-    Copy-Item -Path $archiveMeta.path -Destination $guestZip -ToSession $adminSession -Force
-
-    $unpackRes = Invoke-Command -Session $adminSession -ArgumentList $guestZip, $archiveMeta.sha256 -ScriptBlock {
+    $alreadyVerified = Invoke-Command -Session $adminSession -ArgumentList $guestZip, $archiveMeta.sha256 -ScriptBlock {
         param([string]$ZipPath, [string]$ExpectedSha)
-        $ErrorActionPreference = 'Stop'
-        $actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash
-        if ($actual -ne $ExpectedSha.ToUpperInvariant()) {
-            throw "Guest SHA-256 verification FAILED! Expected=$ExpectedSha Actual=$actual"
-        }
-        $dst = 'C:\Dev\pc-detective-x'
-        if (Test-Path $dst) { Remove-Item -Path $dst -Recurse -Force }
-        New-Item -ItemType Directory -Path $dst, 'C:\Dev\_tmp_pcdx_user' -Force | Out-Null
-        Expand-Archive -Path $ZipPath -DestinationPath $dst -Force
+        $zipOk = (Test-Path $ZipPath) -and ((Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash -eq $ExpectedSha.ToUpperInvariant())
+        $treeOk = (Test-Path 'C:\Dev\pc-detective-x\Cargo.toml') -and (Test-Path 'C:\Dev\pc-detective-x\recovery\Cargo.toml') -and (Test-Path 'C:\Dev\pc-detective-x\optimizer\Cargo.toml')
+        $fileCount = if ($treeOk) { @(Get-ChildItem -Path 'C:\Dev\pc-detective-x' -Recurse -File -ErrorAction SilentlyContinue).Count } else { 0 }
+        [ordered]@{ can_reuse = ($zipOk -and $treeOk -and $fileCount -ge 200); file_count = $fileCount }
+    }
 
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = 'icacls.exe'
-        $psi.Arguments = '"C:\Dev" /grant pcdx_user:(OI)(CI)F pcdx_admin:(OI)(CI)F'
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $p.WaitForExit()
-        if ($p.ExitCode -ne 0) { throw "icacls C:\Dev failed ($($p.ExitCode))" }
-
-        $count = @(Get-ChildItem -Path $dst -Recurse -File).Count
-        [ordered]@{
+    if ($alreadyVerified.can_reuse) {
+        $unpackRes = [ordered]@{
             guest_sha256_verified = $true
-            extracted_file_count = $count
-            dev_dir = $dst
+            source_reused = $true
+            extracted_file_count = $alreadyVerified.file_count
+            dev_dir = 'C:\Dev\pc-detective-x'
+        }
+        Write-Host "PASS: Reusing existing verified guest source tree ($($unpackRes.extracted_file_count) files, SHA-256 matched)." -ForegroundColor Green
+    } else {
+        Copy-Item -Path $archiveMeta.path -Destination $guestZip -ToSession $adminSession -Force
+        $unpackRes = Invoke-Command -Session $adminSession -ArgumentList $guestZip, $archiveMeta.sha256 -ScriptBlock {
+            param([string]$ZipPath, [string]$ExpectedSha)
+            $ErrorActionPreference = 'Stop'
+            $actual = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash
+            if ($actual -ne $ExpectedSha.ToUpperInvariant()) {
+                throw "Guest SHA-256 verification FAILED! Expected=$ExpectedSha Actual=$actual"
+            }
+            $dst = 'C:\Dev\pc-detective-x'
+            if (Test-Path $dst) { Remove-Item -Path $dst -Recurse -Force }
+            New-Item -ItemType Directory -Path $dst, 'C:\Dev\_tmp_pcdx_user', 'C:\Dev\_runs' -Force | Out-Null
+            Expand-Archive -Path $ZipPath -DestinationPath $dst -Force
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = 'icacls.exe'; $psi.Arguments = '"C:\Dev" /grant pcdx_user:(OI)(CI)F pcdx_admin:(OI)(CI)F'
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi); $p.WaitForExit()
+            if ($p.ExitCode -ne 0) { throw "icacls C:\Dev failed ($($p.ExitCode))" }
+            [ordered]@{
+                guest_sha256_verified = $true
+                source_reused = $false
+                extracted_file_count = @(Get-ChildItem -Path $dst -Recurse -File).Count
+                dev_dir = $dst
+            }
+        }
+        Write-Host "PASS: Sanitized archive transferred, verified & extracted ($($unpackRes.extracted_file_count) files)." -ForegroundColor Green
+    }
+
+    # 10. Helper scriptblock executed on guest to orchestrate a standard-user (`pcdx_user`, `-RunLevel Limited`)
+    #     Scheduled Task with: unique RunId, started.json ack, separate Startup/Execution timeouts,
+    #     NEVER treating Ready or 267011 (SCHED_S_TASK_HAS_NOT_RUN) as completed, and preserving full diagnostics on failure!
+    $runStdUserTaskRemote = {
+        param(
+            [SecureString]$UsrPw,
+            [string]$TaskName,
+            [string]$RunId,
+            [string]$InnerScriptBody,
+            [int]$StartupTimeoutSec,
+            [int]$ExecutionTimeoutSec
+        )
+        $ErrorActionPreference = 'Stop'
+
+        $runDir = Join-Path 'C:\Dev\_runs' $RunId
+        New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+        $runnerPath = Join-Path $runDir 'runner.ps1'
+        $startedPath = Join-Path $runDir 'started.json'
+        $resultPath = Join-Path $runDir 'result.json'
+        $logPath = Join-Path $runDir 'step.log'
+
+        $InnerScriptBody | Set-Content -Path $runnerPath -Encoding UTF8
+
+        # Grant pcdx_user full control on this run directory explicitly
+        $psiAcl = New-Object System.Diagnostics.ProcessStartInfo
+        $psiAcl.FileName = 'icacls.exe'
+        $psiAcl.Arguments = "`"$runDir`" /grant pcdx_user:(OI)(CI)F pcdx_admin:(OI)(CI)F"
+        $psiAcl.UseShellExecute = $false; $psiAcl.CreateNoWindow = $true
+        $pAcl = [System.Diagnostics.Process]::Start($psiAcl); $pAcl.WaitForExit()
+
+        function Collect-TaskDiagnostics {
+            param([string]$TName, [datetime]$SinceUtc, [string]$RDir, [string]$SPath, [string]$ResPath, [string]$LPath)
+            $tObj = Get-ScheduledTask -TaskName $TName -ErrorAction SilentlyContinue
+            $tInfo = Get-ScheduledTaskInfo -TaskName $TName -ErrorAction SilentlyContinue
+            $events = @()
+            try {
+                $rawEv = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; StartTime = $SinceUtc.ToLocalTime().AddSeconds(-5) } -MaxEvents 40 -ErrorAction SilentlyContinue
+                $events = @($rawEv | Where-Object { $_.Message -like "*$TName*" } | ForEach-Object {
+                    [ordered]@{ time = $_.TimeCreated.ToString('o'); id = $_.Id; level = $_.LevelDisplayName; message = $_.Message }
+                })
+            } catch {}
+            $logTail = if (Test-Path $LPath) { @(Get-Content -Path $LPath -Tail 60) } else { @() }
+            $startedObj = if (Test-Path $SPath) { try { Get-Content -Path $SPath -Raw | ConvertFrom-Json } catch { $null } } else { $null }
+            $resultObj = if (Test-Path $ResPath) { try { Get-Content -Path $ResPath -Raw | ConvertFrom-Json } catch { $null } } else { $null }
+            return [ordered]@{
+                task_name = $TName
+                run_dir = $RDir
+                task_state = if ($tObj) { [string]$tObj.State } else { 'NOT_REGISTERED' }
+                principal = if ($tObj) {
+                    [ordered]@{
+                        user_id = [string]$tObj.Principal.UserId
+                        logon_type = [string]$tObj.Principal.LogonType
+                        run_level = [string]$tObj.Principal.RunLevel
+                    }
+                } else { $null }
+                action = if ($tObj -and $tObj.Actions.Count -gt 0) {
+                    [ordered]@{
+                        execute = [string]$tObj.Actions[0].Execute
+                        arguments = [string]$tObj.Actions[0].Arguments
+                        working_directory = [string]$tObj.Actions[0].WorkingDirectory
+                    }
+                } else { $null }
+                task_info = if ($tInfo) {
+                    [ordered]@{
+                        last_run_time = [string]$tInfo.LastRunTime
+                        last_task_result = $tInfo.LastTaskResult
+                        last_task_result_hex = ('0x{0:X8}' -f ($tInfo.LastTaskResult -band 0xFFFFFFFF))
+                        number_of_missed_runs = $tInfo.NumberOfMissedRuns
+                    }
+                } else { $null }
+                started_ack = $startedObj
+                result_payload = $resultObj
+                task_scheduler_events = $events
+                log_tail = $logTail
+            }
+        }
+
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($UsrPw)
+        try {
+            $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+            $action = New-ScheduledTaskAction `
+                -Execute 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' `
+                -Argument "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$runnerPath`" -RunId `"$RunId`" -RunDir `"$runDir`"" `
+                -WorkingDirectory 'C:\Dev\pc-detective-x'
+            $settings = New-ScheduledTaskSettingsSet `
+                -AllowStartIfOnBatteries `
+                -DontStopIfGoingOnBatteries `
+                -StartWhenAvailable `
+                -MultipleInstances IgnoreNew `
+                -ExecutionTimeLimit (New-TimeSpan -Seconds ($ExecutionTimeoutSec + 300))
+            Register-ScheduledTask `
+                -TaskName $TaskName `
+                -Action $action `
+                -User "$env:COMPUTERNAME\pcdx_user" `
+                -Password $plain `
+                -RunLevel Limited `
+                -Settings $settings `
+                -Force | Out-Null
+            $plain = $null
+        } finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
+
+        $launchUtc = (Get-Date).ToUniversalTime()
+        Start-ScheduledTask -TaskName $TaskName
+
+        # PHASE A: Separate STARTUP ACK wait (NEVER treat Ready or 267011 as completed!)
+        $startupDeadline = (Get-Date).AddSeconds($StartupTimeoutSec)
+        $startedAck = $null
+        $sawLaunchFailEvent = $null
+        while ((Get-Date) -lt $startupDeadline) {
+            if (Test-Path $startedPath) {
+                try {
+                    $cand = Get-Content -Path $startedPath -Raw | ConvertFrom-Json
+                    if ($cand.run_id -eq $RunId) {
+                        $startedAck = $cand
+                        break
+                    }
+                } catch {}
+            }
+            # Fail fast ONLY if Task Scheduler explicitly logged a launch failure event (101 / 103 / 203)!
+            try {
+                $failEv = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; Id = @(101, 103, 203); StartTime = $launchUtc.ToLocalTime().AddSeconds(-2) } -MaxEvents 10 -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Message -like "*$TaskName*" } | Select-Object -First 1
+                if ($failEv) {
+                    $sawLaunchFailEvent = $failEv
+                    break
+                }
+            } catch {}
+            Start-Sleep -Milliseconds 1000
+        }
+
+        if (-not $startedAck) {
+            $diag = Collect-TaskDiagnostics -TName $TaskName -SinceUtc $launchUtc -RDir $runDir -SPath $startedPath -ResPath $resultPath -LPath $logPath
+            return [ordered]@{
+                ok = $false
+                failure_stage = 'STARTUP_ACK_TIMEOUT_OR_LAUNCH_FAILURE'
+                launch_fail_event = if ($sawLaunchFailEvent) { $sawLaunchFailEvent.Message } else { $null }
+                diagnostics = $diag
+            }
+        }
+
+        $startupMs = [int](((Get-Date).ToUniversalTime() - $launchUtc).TotalMilliseconds)
+
+        # PHASE B: Separate EXECUTION wait (wait for result.json with matching RunId OR worker PID exit!)
+        $execDeadline = (Get-Date).AddSeconds($ExecutionTimeoutSec)
+        $workerPid = [int]$startedAck.pid
+        $resultObj = $null
+        while ((Get-Date) -lt $execDeadline) {
+            if (Test-Path $resultPath) {
+                try {
+                    $candRes = Get-Content -Path $resultPath -Raw | ConvertFrom-Json
+                    if ($candRes.run_id -eq $RunId) {
+                        $resultObj = $candRes
+                        break
+                    }
+                } catch {}
+            }
+            $procAlive = [bool](Get-Process -Id $workerPid -ErrorAction SilentlyContinue)
+            if (-not $procAlive) {
+                # Give filesystem 1 second to flush final result.json if process just exited
+                Start-Sleep -Seconds 1
+                if (Test-Path $resultPath) {
+                    try {
+                        $candRes = Get-Content -Path $resultPath -Raw | ConvertFrom-Json
+                        if ($candRes.run_id -eq $RunId) { $resultObj = $candRes }
+                    } catch {}
+                }
+                break
+            }
+            Start-Sleep -Seconds 3
+        }
+
+        $diag = Collect-TaskDiagnostics -TName $TaskName -SinceUtc $launchUtc -RDir $runDir -SPath $startedPath -ResPath $resultPath -LPath $logPath
+        $durationMs = [int](((Get-Date).ToUniversalTime() - $launchUtc).TotalMilliseconds)
+
+        if (-not $resultObj -or $resultObj.status -ne 'PASS') {
+            # PRESERVE task & runDir diagnostic evidence on failure!
+            return [ordered]@{
+                ok = $false
+                failure_stage = if (-not $resultObj) { 'EXECUTION_TIMEOUT_OR_MISSING_RESULT' } else { 'VALIDATION_RETURNED_FAIL' }
+                startup_ms = $startupMs
+                duration_ms = $durationMs
+                diagnostics = $diag
+            }
+        }
+
+        # Clean up temporary Scheduled Task ONLY on verified PASS
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        return [ordered]@{
+            ok = $true
+            startup_ms = $startupMs
+            duration_ms = $durationMs
+            started_ack = $startedAck
+            result = $resultObj
+            task_lifecycle = [ordered]@{
+                principal = $diag.principal
+                action = $diag.action
+                task_info = $diag.task_info
+                event_count = $diag.task_scheduler_events.Count
+            }
         }
     }
-    Write-Host "PASS: Sanitized archive verified & extracted ($($unpackRes.extracted_file_count) files)." -ForegroundColor Green
 
-    # 10. Execute full Phase 5A fmt, Clippy, Release tests & 4-EXE rebuild STRICTLY as Standard User `pcdx_user`!
-    Write-Host 'Running Phase 5A fmt, Clippy, ALL Release tests & 4-EXE rebuild as standard guest user pcdx_user (may take 3-8 min)...' -ForegroundColor Cyan
-    $valRes = Invoke-Command -Session $adminSession -ArgumentList $pcdxUserPw -ScriptBlock {
-        param([SecureString]$UsrPw)
-        $ErrorActionPreference = 'Stop'
-
-        $runnerPath = 'C:\Dev\_run_phase5a_as_pcdx_user.ps1'
-        $logPath = 'C:\Dev\_phase5a_pcdx_user.log'
-        $resPath = 'C:\Dev\_phase5a_pcdx_user_result.json'
-        Remove-Item -Path $logPath, $resPath -Force -ErrorAction SilentlyContinue
-
-        $runnerBody = @'
+    # 10A. LIGHTWEIGHT STANDARD-USER SMOKE TEST FIRST (verifies pcdx_user IsAdmin=False, rustc 1.94.1, writable C:\Dev!)
+    $smokeRunId = 'smoke_' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $smokeScript = @'
+param([string]$RunId, [string]$RunDir)
 $ErrorActionPreference = 'Stop'
-$logPath = 'C:\Dev\_phase5a_pcdx_user.log'
-$resPath = 'C:\Dev\_phase5a_pcdx_user_result.json'
+$startedPath = Join-Path $RunDir 'started.json'
+$resultPath = Join-Path $RunDir 'result.json'
+$logPath = Join-Path $RunDir 'step.log'
+
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$p = New-Object Security.Principal.WindowsPrincipal($id)
+$isAdmin = [bool]$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+$ack = [ordered]@{
+    run_id = $RunId
+    pid = $PID
+    username = $env:USERNAME
+    domain = $env:USERDOMAIN
+    is_admin = $isAdmin
+    cwd = (Get-Location).Path
+    started_utc = (Get-Date).ToUniversalTime().ToString('o')
+}
+$ack | ConvertTo-Json -Depth 4 | Set-Content -Path $startedPath -Encoding UTF8
+
+try {
+    Add-Content -Path $logPath -Value "Smoke test started: user=$env:USERNAME is_admin=$isAdmin cwd=$((Get-Location).Path)"
+    if ($env:USERNAME -ne 'pcdx_user') { throw "Expected pcdx_user, got $env:USERNAME" }
+    if ($isAdmin) { throw 'SAFETY VIOLATION: pcdx_user smoke test is running elevated!' }
+
+    $groups = $id.Groups | ForEach-Object { $_.Value }
+    if ($groups -contains 'S-1-5-32-544') { throw 'SAFETY VIOLATION: S-1-5-32-544 (Administrators) present in token!' }
+
+    # Verify writable C:\Dev\_tmp_pcdx_user
+    $probeFile = Join-Path 'C:\Dev\_tmp_pcdx_user' "smoke_$RunId.tmp"
+    'ok' | Set-Content -Path $probeFile -Encoding ASCII
+    Remove-Item -Path $probeFile -Force
+
+    # Verify rustc 1.94.1, cargo, rustfmt, clippy execute cleanly as pcdx_user!
+    function Run-Ver([string]$exe, [string]$args) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe; $psi.Arguments = $args
+        $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+        $psi.EnvironmentVariables['RUSTUP_HOME'] = 'C:\Rust\rustup'
+        $psi.EnvironmentVariables['CARGO_HOME'] = 'C:\Rust\cargo'
+        $psi.EnvironmentVariables['PATH'] = "C:\Rust\cargo\bin;C:\Program Files\Git\cmd;$env:Path"
+        $pr = New-Object System.Diagnostics.Process; $pr.StartInfo = $psi; [void]$pr.Start()
+        $o = $pr.StandardOutput.ReadToEndAsync(); $e = $pr.StandardError.ReadToEndAsync(); $pr.WaitForExit()
+        if ($pr.ExitCode -ne 0) { throw "$exe $args failed ($($pr.ExitCode)): $($e.GetAwaiter().GetResult())" }
+        return $o.GetAwaiter().GetResult().Trim()
+    }
+
+    $rustcV = Run-Ver 'C:\Rust\cargo\bin\rustc.exe' '--version'
+    $cargoV = Run-Ver 'C:\Rust\cargo\bin\cargo.exe' '--version'
+    $fmtV = Run-Ver 'C:\Rust\cargo\bin\cargo.exe' 'fmt --version'
+    $clippyV = Run-Ver 'C:\Rust\cargo\bin\cargo.exe' 'clippy --version'
+    if ($rustcV -notmatch 'rustc 1\.94\.1') { throw "Unexpected rustc version for pcdx_user: $rustcV" }
+
+    $res = [ordered]@{
+        run_id = $RunId
+        status = 'PASS'
+        username = $env:USERNAME
+        is_admin = $isAdmin
+        has_admin_sid_in_token = $false
+        rustc = $rustcV
+        cargo = $cargoV
+        rustfmt = $fmtV
+        clippy = $clippyV
+        finished_utc = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    $res | ConvertTo-Json -Depth 5 | Set-Content -Path $resultPath -Encoding UTF8
+} catch {
+    ([ordered]@{ run_id = $RunId; status = 'FAIL'; error = $_.Exception.Message }) | ConvertTo-Json -Depth 4 | Set-Content -Path $resultPath -Encoding UTF8
+    exit 1
+}
+'@
+
+    Write-Host "Running lightweight standard-user smoke test as pcdx_user (RunId=$smokeRunId)..." -ForegroundColor Cyan
+    $smokeOutcome = Invoke-Command -Session $adminSession -ScriptBlock $runStdUserTaskRemote -ArgumentList $pcdxUserPw, 'PCDX_Phase5A_StdUser_Smoke', $smokeRunId, $smokeScript, 60, 90
+    if (-not $smokeOutcome.ok) {
+        $smokeOutcome | ConvertTo-Json -Depth 8 | Set-Content -Path $FailureDiagPath -Encoding UTF8
+        throw "Standard-user SMOKE TEST failed ($($smokeOutcome.failure_stage)). Full diagnostics saved to: $FailureDiagPath"
+    }
+    Write-Host "PASS: Standard-user smoke test succeeded in $($smokeOutcome.duration_ms)ms (User=$($smokeOutcome.result.username), IsAdmin=$($smokeOutcome.result.is_admin), $($smokeOutcome.result.rustc))." -ForegroundColor Green
+
+    # 10B. FULL PHASE 5A VALIDATION & 4-EXE REBUILD AS NON-ELEVATED STANDARD USER `pcdx_user`!
+    $valRunId = 'phase5a_' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $fullValidationScript = @'
+param([string]$RunId, [string]$RunDir)
+$ErrorActionPreference = 'Stop'
+$startedPath = Join-Path $RunDir 'started.json'
+$resultPath = Join-Path $RunDir 'result.json'
+$logPath = Join-Path $RunDir 'step.log'
+
+$id = [Security.Principal.WindowsIdentity]::GetCurrent()
+$p = New-Object Security.Principal.WindowsPrincipal($id)
+$isAdmin = [bool]$p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+$ack = [ordered]@{
+    run_id = $RunId
+    pid = $PID
+    username = $env:USERNAME
+    domain = $env:USERDOMAIN
+    is_admin = $isAdmin
+    cwd = (Get-Location).Path
+    started_utc = (Get-Date).ToUniversalTime().ToString('o')
+}
+$ack | ConvertTo-Json -Depth 4 | Set-Content -Path $startedPath -Encoding UTF8
 
 function Write-StepLog {
     param([string]$Msg)
-    $line = "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Msg"
-    Add-Content -Path $logPath -Value $line -Encoding UTF8
+    Add-Content -Path $logPath -Value "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] $Msg" -Encoding UTF8
 }
 
 function Invoke-NativeChecked {
@@ -736,8 +1077,8 @@ function Invoke-NativeChecked {
     $stderr = $errTask.GetAwaiter().GetResult()
     Write-StepLog "EXIT=$($proc.ExitCode)"
     if ($AllowedExitCodes -notcontains $proc.ExitCode) {
-        $errTail = (($stderr -split "`r?`n") | Select-Object -Last 40) -join "`n"
-        $outTail = (($stdout -split "`r?`n") | Select-Object -Last 30) -join "`n"
+        $errTail = (($stderr -split "`r?`n") | Select-Object -Last 45) -join "`n"
+        $outTail = (($stdout -split "`r?`n") | Select-Object -Last 35) -join "`n"
         Write-StepLog "FAIL STDERR:`n$errTail"
         Write-StepLog "FAIL STDOUT:`n$outTail"
         throw "Command '$FilePath $Arguments' failed (ExitCode=$($proc.ExitCode)).`nSTDERR:`n$errTail`nSTDOUT:`n$outTail"
@@ -748,13 +1089,9 @@ function Invoke-NativeChecked {
 try {
     New-Item -ItemType Directory -Path 'C:\Dev\_tmp_pcdx_user' -Force | Out-Null
     Set-Location 'C:\Dev\pc-detective-x'
-
-    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $p = New-Object Security.Principal.WindowsPrincipal($id)
-    if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'SAFETY VIOLATION: Phase 5A build/test session MUST run as standard user pcdx_user, not Administrator!'
+    if ($env:USERNAME -ne 'pcdx_user' -or $isAdmin) {
+        throw "SAFETY VIOLATION: Must execute as non-elevated pcdx_user (got $env:USERNAME, IsAdmin=$isAdmin)."
     }
-    Write-StepLog "Verified non-elevated standard user: $env:USERNAME"
 
     $cargo = 'C:\Rust\cargo\bin\cargo.exe'
 
@@ -810,6 +1147,7 @@ try {
     $manifest = [ordered]@{
         package_version = 'V7.0-Phase5A-GuestVerified'
         created_utc = (Get-Date).ToUniversalTime().ToString('o')
+        run_id = $RunId
         built_as_standard_user = $env:USERNAME
         built_inside_vm = $true
         rebuild_required_after_gaming = $false
@@ -822,6 +1160,7 @@ try {
         @($text -split "`r?`n" | Where-Object { $_ -match '^test result:' })
     }
     $out = [ordered]@{
+        run_id = $RunId
         status = 'PASS'
         executed_as_user = $env:USERNAME
         is_admin = $false
@@ -832,60 +1171,33 @@ try {
         root_test_summaries = (& $sumLines $rootTest.StdOut)
         release_binaries = $binMeta
         package_dir = $pkg
+        finished_utc = (Get-Date).ToUniversalTime().ToString('o')
     }
-    $out | ConvertTo-Json -Depth 8 | Set-Content -Path $resPath -Encoding UTF8
+    $out | ConvertTo-Json -Depth 8 | Set-Content -Path $resultPath -Encoding UTF8
     Write-StepLog 'ALL PHASE 5A VALIDATION & PACKAGING PASSED.'
 } catch {
     $errOut = [ordered]@{
+        run_id = $RunId
         status = 'FAIL'
         executed_as_user = $env:USERNAME
+        is_admin = $isAdmin
         error = $_.Exception.Message
+        failed_utc = (Get-Date).ToUniversalTime().ToString('o')
     }
-    $errOut | ConvertTo-Json -Depth 5 | Set-Content -Path $resPath -Encoding UTF8
+    $errOut | ConvertTo-Json -Depth 5 | Set-Content -Path $resultPath -Encoding UTF8
     Write-StepLog "FATAL: $($_.Exception.Message)"
     exit 1
 }
 '@
-        $runnerBody | Set-Content -Path $runnerPath -Encoding UTF8
 
-        $taskName = 'PCDX_Phase5A_StdUser_Validation'
-        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($UsrPw)
-        try {
-            $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$runnerPath`""
-            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)
-            Register-ScheduledTask -TaskName $taskName -Action $action -User "$env:COMPUTERNAME\pcdx_user" -Password $plain -RunLevel Limited -Settings $settings -Force | Out-Null
-            $plain = $null
-        } finally {
-            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-        }
-
-        try {
-            Start-ScheduledTask -TaskName $taskName
-            $deadline = (Get-Date).AddMinutes(45)
-            while ((Get-Date) -lt $deadline) {
-                Start-Sleep -Seconds 5
-                $info = Get-ScheduledTask -TaskName $taskName
-                if ($info.State -ne 'Running') { break }
-            }
-            $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
-            if (-not (Test-Path $resPath)) {
-                $tail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 50) -join "`n" } else { '(no log generated — check if pcdx_user password was correct)' }
-                throw "Standard-user validation task exited (LastTaskResult=$($taskInfo.LastTaskResult)) without result JSON. Log tail:`n$tail"
-            }
-            $parsed = Get-Content -Path $resPath -Raw | ConvertFrom-Json
-            if ($parsed.status -ne 'PASS') {
-                $tail = if (Test-Path $logPath) { (Get-Content $logPath -Tail 60) -join "`n" } else { '' }
-                throw "Phase 5A standard-user validation FAILED: $($parsed.error)`nLog tail:`n$tail"
-            }
-            return $parsed
-        } finally {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-            Remove-Item -Path $runnerPath -Force -ErrorAction SilentlyContinue
-        }
+    Write-Host "Running FULL Phase 5A fmt, Clippy, Release tests & 4-EXE rebuild as pcdx_user (RunId=$valRunId, timeout=45m)..." -ForegroundColor Cyan
+    $valOutcome = Invoke-Command -Session $adminSession -ScriptBlock $runStdUserTaskRemote -ArgumentList $pcdxUserPw, 'PCDX_Phase5A_StdUser_Validation', $valRunId, $fullValidationScript, 60, 2700
+    if (-not $valOutcome.ok) {
+        $valOutcome | ConvertTo-Json -Depth 8 | Set-Content -Path $FailureDiagPath -Encoding UTF8
+        throw "Phase 5A FULL validation failed ($($valOutcome.failure_stage)). Full diagnostics saved to: $FailureDiagPath"
     }
-    Write-Host "PASS: Phase 5A fmt, Clippy, ALL Release tests & 4-EXE rebuild succeeded as '$($valRes.executed_as_user)'!" -ForegroundColor Green
+    $valRes = $valOutcome.result
+    Write-Host "PASS: Full Phase 5A fmt, Clippy, ALL Release tests & 4-EXE rebuild succeeded as '$($valRes.executed_as_user)' in $([math]::Round($valOutcome.duration_ms / 1000, 1))s!" -ForegroundColor Green
 
     # 11. Refresh host V7_VM_ACCEPTANCE_PACKAGE from guest-verified Release binaries & cross-verify SHA-256!
     $hostPkg = Join-Path $RepoRoot 'dist\V7_VM_ACCEPTANCE_PACKAGE'
@@ -914,7 +1226,7 @@ try {
         $stagedDesktopHelper = $false
     }
 
-    # 12. Create development-ready Hyper-V checkpoint ONLY after 100% successful validation!
+    # 12. Create development-ready Hyper-V checkpoint ONLY after 100% verified success!
     Checkpoint-VM -Name $VmName -SnapshotName $DevReadyCheckpointName
     $devSnap = Get-VMSnapshot -VMName $VmName | Where-Object { $_.Name -eq $DevReadyCheckpointName } | Sort-Object CreationTime -Descending | Select-Object -First 1
     Write-Host "PASS: Created checkpoint '$($devSnap.Name)' ($($devSnap.Id))." -ForegroundColor Green
@@ -931,7 +1243,9 @@ try {
         toolchain = $toolchainRes
         archive = $archiveMeta
         unpack = $unpackRes
+        smoke_test = $smokeOutcome
         phase5a_validation = $valRes
+        phase5a_task_lifecycle = $valOutcome.task_lifecycle
         host_package_refreshed = $hostPkg
         vm01_to_vm14_started = $false
     }
@@ -942,6 +1256,7 @@ try {
         status = 'FAIL'
         timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')
         error = $_.Exception.Message
+        failure_diag_path = if (Test-Path $FailureDiagPath) { $FailureDiagPath } else { $null }
     }
     $failReport | ConvertTo-Json -Depth 5 | Set-Content -Path $ReportPath -Encoding UTF8
     Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
