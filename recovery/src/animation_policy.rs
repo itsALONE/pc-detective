@@ -3,6 +3,8 @@ const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
 const KEY_READ: u32 = 0x0002_0019;
 const REG_DWORD: u32 = 4;
 const ERROR_SUCCESS: i32 = 0;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_PATH_NOT_FOUND: i32 = 3;
 
 #[link(name = "advapi32")]
 extern "system" {
@@ -33,7 +35,7 @@ fn read_policy_dword(root: isize, subkey: &str, value_name: &str) -> Result<Opti
     let value_w = wide_z(value_name);
     let mut hkey: isize = 0;
     let open_rc = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
-    if open_rc == 2 {
+    if open_rc == ERROR_FILE_NOT_FOUND || open_rc == ERROR_PATH_NOT_FOUND {
         return Ok(None);
     }
     if open_rc != ERROR_SUCCESS || hkey == 0 {
@@ -59,7 +61,7 @@ fn read_policy_dword(root: isize, subkey: &str, value_name: &str) -> Result<Opti
     }
     if query_rc == ERROR_SUCCESS && val_type == REG_DWORD && len == 4 {
         Ok(Some(u32::from_le_bytes(buf)))
-    } else if query_rc == 2 {
+    } else if query_rc == ERROR_FILE_NOT_FOUND {
         Ok(None)
     } else {
         Err(format!("Unreadable animation policy: {query_rc}"))

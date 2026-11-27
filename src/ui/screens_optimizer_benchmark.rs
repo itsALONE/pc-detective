@@ -8,8 +8,8 @@
 use crate::diagnostics::v7_benchmark::{
     compare_benchmark_groups, BenchmarkComparisonReport, BenchmarkLibraryState,
     BenchmarkNetworkMetrics, BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning,
-    BenchmarkVerdict, ConditionVerificationStatus, MetricOutcome, SavedBenchmarkComparison,
-    SessionConditionAnnotations, StatisticalConfidence,
+    BenchmarkVerdict, CaptureQualityTier, ConditionVerificationStatus, MetricOutcome,
+    SavedBenchmarkComparison, SessionConditionAnnotations, StatisticalConfidence,
 };
 use crate::diagnostics::v7_health_check::read_current_gpu_driver_version_readonly;
 use crate::settings::Language;
@@ -189,6 +189,19 @@ fn outcome_badge(outcome: MetricOutcome, lang: Language) -> (&'static str, Sever
         (MetricOutcome::Contextual, Language::Arabic) => ("سياقي فقط", SeverityTone::Info),
         (MetricOutcome::Unavailable, Language::English) => ("Unavailable", SeverityTone::Neutral),
         (MetricOutcome::Unavailable, Language::Arabic) => ("غير متاح", SeverityTone::Neutral),
+    }
+}
+
+fn capture_quality_label(tier: CaptureQualityTier, lang: Language) -> &'static str {
+    match (tier, lang) {
+        (CaptureQualityTier::High, Language::English) => "High Quality",
+        (CaptureQualityTier::High, Language::Arabic) => "جودة عالية",
+        (CaptureQualityTier::Moderate, Language::English) => "Moderate Quality",
+        (CaptureQualityTier::Moderate, Language::Arabic) => "جودة متوسطة",
+        (CaptureQualityTier::Low, Language::English) => "Low Quality",
+        (CaptureQualityTier::Low, Language::Arabic) => "جودة منخفضة",
+        (CaptureQualityTier::Insufficient, Language::English) => "Insufficient Samples",
+        (CaptureQualityTier::Insufficient, Language::Arabic) => "عينات غير كافية",
     }
 }
 
@@ -400,17 +413,36 @@ pub fn render_benchmark_subview(
                                     );
                                 }
                                 let fps_lbl = match (run.avg_fps, run.low_1_pct_fps) {
-                                    (Some(a), Some(l1)) => format!("Avg {a:.1} FPS • 1% Low {l1:.1}"),
-                                    (Some(a), None) => format!("Avg {a:.1} FPS"),
+                                    (Some(a), Some(l1)) => if lang == Language::Arabic {
+                                        format!("المتوسط {a:.1} FPS • أدنى 1% {l1:.1}")
+                                    } else {
+                                        format!("Avg {a:.1} FPS • 1% Low {l1:.1}")
+                                    },
+                                    (Some(a), None) => if lang == Language::Arabic {
+                                        format!("المتوسط {a:.1} FPS")
+                                    } else {
+                                        format!("Avg {a:.1} FPS")
+                                    },
                                     _ => tr_logical(lang, "No FPS data", "بلا بيانات إطارات").to_string(),
                                 };
                                 rtl::pill(ui, lang, SeverityTone::Info, &fps_lbl);
-                                let meta = format!(
-                                    "{} frames • {:.0}s • {:?}",
-                                    run.conditions.sample_count,
-                                    run.conditions.capture_duration_s,
-                                    run.conditions.capture_quality
-                                );
+                                let quality_lbl =
+                                    capture_quality_label(run.conditions.capture_quality, lang);
+                                let meta = if lang == Language::Arabic {
+                                    format!(
+                                        "{} إطار • {:.0} ث • {}",
+                                        run.conditions.sample_count,
+                                        run.conditions.capture_duration_s,
+                                        quality_lbl
+                                    )
+                                } else {
+                                    format!(
+                                        "{} frames • {:.0}s • {}",
+                                        run.conditions.sample_count,
+                                        run.conditions.capture_duration_s,
+                                        quality_lbl
+                                    )
+                                };
                                 rtl::small(ui, lang, &meta, Palette::TEXT_MUTED);
                             });
                             ui.add_space(4.0);
@@ -547,17 +579,59 @@ pub fn render_benchmark_subview(
                                         let t = s.trim();
                                         (!t.is_empty()).then(|| t.to_string())
                                     };
-                                    let fps_cap = state.benchmark.edit_fps_cap.trim().parse::<u32>().ok().filter(|&v| v > 0);
-                                    let ann = SessionConditionAnnotations {
-                                        game_version: opt_trim(&state.benchmark.edit_game_version),
-                                        resolution: opt_trim(&state.benchmark.edit_resolution),
-                                        graphics_settings: opt_trim(&state.benchmark.edit_graphics),
-                                        fps_cap,
-                                        ..Default::default()
+                                    let raw_cap = state.benchmark.edit_fps_cap.trim();
+                                    let parsed_cap: Result<Option<u32>, ()> = if raw_cap.is_empty()
+                                    {
+                                        Ok(None)
+                                    } else {
+                                        raw_cap
+                                            .parse::<u32>()
+                                            .ok()
+                                            .filter(|&v| (1..=2000).contains(&v))
+                                            .map(Some)
+                                            .ok_or(())
                                     };
-                                    state.benchmark.library.annotations.insert(sid.clone(), ann);
-                                    let _ = state.benchmark.persist();
-                                    state.benchmark.active_annotation_session_id = None;
+                                    match parsed_cap {
+                                        Ok(fps_cap) => {
+                                            let ann = SessionConditionAnnotations {
+                                                game_version: opt_trim(
+                                                    &state.benchmark.edit_game_version,
+                                                ),
+                                                resolution: opt_trim(
+                                                    &state.benchmark.edit_resolution,
+                                                ),
+                                                graphics_settings: opt_trim(
+                                                    &state.benchmark.edit_graphics,
+                                                ),
+                                                fps_cap,
+                                                ..Default::default()
+                                            };
+                                            state
+                                                .benchmark
+                                                .library
+                                                .annotations
+                                                .insert(sid.clone(), ann);
+                                            if state.benchmark.persist() {
+                                                state.benchmark.last_feedback = Some((
+                                                    SeverityTone::Ok,
+                                                    format!(
+                                                        "Saved session condition annotations for '{sid}'."
+                                                    ),
+                                                    format!(
+                                                        "تم حفظ توثيق ظروف الجلسة «{sid}»."
+                                                    ),
+                                                ));
+                                            }
+                                            state.benchmark.active_annotation_session_id = None;
+                                        }
+                                        Err(()) => {
+                                            state.benchmark.last_feedback = Some((
+                                                SeverityTone::Warn,
+                                                "Invalid FPS Cap: enter a whole number between 1 and 2000 (or leave empty).".into(),
+                                                "حد إطارات غير صالح: أدخل رقماً صحيحاً بين 1 و2000 (أو اتركه فارغاً).".into(),
+                                            ));
+                                        }
+                                    }
                                 }
                                 if rtl::button_styled(
                                     ui,

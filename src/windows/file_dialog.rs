@@ -53,6 +53,35 @@ impl ProfileFileDialogProvider for MockFileDialogProvider {
     }
 }
 
+fn is_windows_reserved_device_stem(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Sanitize a profile name into a safe Windows filename stem (`.json` appended by caller).
 pub fn sanitize_suggested_filename(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(64) + 5);
@@ -63,11 +92,17 @@ pub fn sanitize_suggested_filename(raw: &str) -> String {
     }
     let stem = out.trim().trim_matches('.');
     if stem.is_empty() {
-        "pcdx_profile.json".to_string()
-    } else if stem.to_ascii_lowercase().ends_with(".json") {
-        stem.to_string()
+        return "pcdx_profile.json".to_string();
+    }
+    let prefixed = if is_windows_reserved_device_stem(stem) {
+        format!("pcdx_{stem}")
     } else {
-        format!("{stem}.json")
+        stem.to_string()
+    };
+    if prefixed.to_ascii_lowercase().ends_with(".json") {
+        prefixed
+    } else {
+        format!("{prefixed}.json")
     }
 }
 
@@ -258,5 +293,27 @@ pub fn native_save_profile_json(title: &str, suggested_file_name: &str) -> FileD
     {
         let _ = (title, suggested_file_name);
         FileDialogOutcome::Error("Native Windows file dialog is available on Windows only.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_suggested_filename;
+
+    #[test]
+    fn sanitize_suggested_filename_neutralizes_reserved_devices_and_illegal_chars() {
+        assert_eq!(sanitize_suggested_filename("CON"), "pcdx_CON.json");
+        assert_eq!(sanitize_suggested_filename("nul.json"), "pcdx_nul.json");
+        assert_eq!(sanitize_suggested_filename("COM1"), "pcdx_COM1.json");
+        assert_eq!(sanitize_suggested_filename("lpt9.json"), "pcdx_lpt9.json");
+        assert_eq!(sanitize_suggested_filename("..."), "pcdx_profile.json");
+        assert_eq!(
+            sanitize_suggested_filename("My<Bad>:Profile?"),
+            "MyBadProfile.json"
+        );
+        assert_eq!(
+            sanitize_suggested_filename("Competitive Gaming"),
+            "Competitive Gaming.json"
+        );
     }
 }

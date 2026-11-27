@@ -99,11 +99,30 @@ pub fn check_gaming_safety_gate() -> Result<GamingSafetyGateReport, String> {
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_gaming_safety_gate_json(&stdout)
 }
+/// Formats active game/anti-cheat blockers cleanly for bilingual UI/CLI messages
+/// without leaking raw Rust `Debug` representation.
+pub fn format_blockers_bilingual(gate: &GamingSafetyGateReport) -> String {
+    if let Some(ref err) = gate.error {
+        return format!(
+            "Gaming safety gate check failed ({err}) / فشل فحص بوابة أمان الألعاب ({err})"
+        );
+    }
+    let items: Vec<&str> = gate.blockers.iter().map(|b| b.raw.as_str()).collect();
+    let list = if items.is_empty() {
+        "active game or anti-cheat".to_string()
+    } else {
+        items.join(", ")
+    };
+    format!(
+        "Active game or anti-cheat detected ({list}) / تم رصد لعبة أو نظام مكافحة غش نشط ({list})"
+    )
+}
+
 pub fn require_clear() -> Result<(), String> {
     let gate = check_gaming_safety_gate()?;
     if gate.clear {
         Ok(())
     } else {
-        Err(format!("Gaming gate / بوابة الألعاب: {:?}", gate.blockers))
+        Err(format_blockers_bilingual(&gate))
     }
 }

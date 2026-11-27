@@ -102,12 +102,16 @@ pub fn preflight_host_canary_read_only(
     };
 
     let rp_backend = WindowsRestorePointBackend::read_only();
-    let sys_prot = rp_backend
-        .probe_protection()
-        .map_err(|e| e.bilingual().en.clone())?;
+    let sys_prot = rp_backend.probe_protection().map_err(|e| {
+        let b = e.bilingual();
+        format!("{} / {}", b.en, b.ar)
+    })?;
     let (rp_count, rp_note) = match rp_backend.list_restore_points() {
         Ok(list) => (Some(list.len()), "enumerated".to_string()),
-        Err(e) => (None, e.bilingual().en.clone()),
+        Err(e) => {
+            let b = e.bilingual();
+            (None, format!("{} / {}", b.en, b.ar))
+        }
     };
 
     let acl_ok = if store_dir.exists() {
@@ -279,8 +283,11 @@ where
     let toggled = !orig;
 
     // Step 2: Verified recovery prerequisites (System Protection + unique marked restore point + DPAPI/ACL store).
-    let rp_verif = create_verified_restore_point(rp_backend, tx_tag, created_at_utc)
-        .map_err(|e| e.bilingual().en.clone())?;
+    let rp_verif =
+        create_verified_restore_point(rp_backend, tx_tag, created_at_utc).map_err(|e| {
+            let b = e.bilingual();
+            format!("{} / {}", b.en, b.ar)
+        })?;
     let mut engine = RecoveryEngine::create_with_keystore(store_dir, dpapi, acl)
         .map_err(|e| format!("KeyStore/RecoveryEngine init failed: {e:?}"))?;
 
@@ -492,6 +499,7 @@ pub struct ProtectedJournalInspectionReport {
     pub key_file_exists: bool,
     pub journal_file_exists: bool,
     pub seal_file_exists: bool,
+    pub store_meta_exists: bool,
     pub integrity_verified: bool,
     pub transaction_count: usize,
     pub transactions: Vec<ProtectedJournalTxEntry>,
@@ -517,6 +525,7 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
             key_file_exists: false,
             journal_file_exists: false,
             seal_file_exists: false,
+            store_meta_exists: false,
             integrity_verified: false,
             transaction_count: 0,
             transactions: Vec::new(),
@@ -540,8 +549,9 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
     let key_file_exists = store_dir.join("recovery-key.v1.dpapi").exists();
     let journal_file_exists = store_dir.join("recovery-journal.v2").exists();
     let seal_file_exists = store_dir.join("recovery-head.v2.seal").exists();
+    let store_meta_exists = store_dir.join("recovery-store.v2.meta").exists();
 
-    if !key_file_exists && !journal_file_exists && !seal_file_exists {
+    if !key_file_exists && !journal_file_exists && !seal_file_exists && !store_meta_exists {
         return Ok(ProtectedJournalInspectionReport {
             status: ProtectedJournalStatus::MissingJournalOrKey,
             store_dir: dir_str,
@@ -550,6 +560,7 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
             key_file_exists: false,
             journal_file_exists: false,
             seal_file_exists: false,
+            store_meta_exists: false,
             integrity_verified: false,
             transaction_count: 0,
             transactions: Vec::new(),
@@ -558,7 +569,7 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
         });
     }
 
-    if !(key_file_exists && journal_file_exists && seal_file_exists) {
+    if !(key_file_exists && journal_file_exists && seal_file_exists && store_meta_exists) {
         return Ok(ProtectedJournalInspectionReport {
             status: ProtectedJournalStatus::IncompleteStore,
             store_dir: dir_str,
@@ -567,11 +578,12 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
             key_file_exists,
             journal_file_exists,
             seal_file_exists,
+            store_meta_exists,
             integrity_verified: false,
             transaction_count: 0,
             transactions: Vec::new(),
-            message_en: "Protected recovery store is incomplete (one or more required key/journal/seal files are missing); existing files were preserved untouched.".into(),
-            message_ar: "مخزن الاسترداد المحمي غير مكتمل (أحد ملفات المفتاح أو السجل أو الختم مفقود)؛ تم الحفاظ على الملفات الموجودة دون تعديل.".into(),
+            message_en: "Protected recovery store is incomplete (one or more required key/journal/seal/metadata files are missing); existing files were preserved untouched.".into(),
+            message_ar: "مخزن الاسترداد المحمي غير مكتمل (أحد ملفات المفتاح أو السجل أو الختم أو البيانات الوصفية مفقود)؛ تم الحفاظ على الملفات الموجودة دون تعديل.".into(),
         });
     }
 
@@ -606,6 +618,7 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
         key_file_exists: true,
         journal_file_exists: true,
         seal_file_exists: true,
+        store_meta_exists: true,
         integrity_verified: true,
         transaction_count,
         transactions,

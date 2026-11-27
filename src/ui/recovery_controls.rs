@@ -153,7 +153,7 @@ impl Controls {
                             self.report = Some(format!(
                                 "{}: {}",
                                 tr_logical(lang, "Stopped", "توقفت العملية"),
-                                localized_bilingual_text(&e, lang)
+                                localized_multiline_bilingual_text(&e, lang)
                             ));
                         }
                     }
@@ -453,9 +453,9 @@ fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
             )
         };
         if result.0 as isize <= 32 {
+            let code = result.0 as isize;
             return Err(format!(
-                "Windows System Restore launch failed ({})",
-                result.0 as isize
+                "Windows System Restore launch failed ({code}) / تعذّر فتح استعادة النظام في ويندوز ({code})"
             ));
         }
         return Ok("Windows System Restore opened / تم فتح استعادة النظام".into());
@@ -512,7 +512,13 @@ fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
         if code != 0 {
             return Err(report
                 .read()
-                .unwrap_or_else(|e| format!("Worker exit {code}: {e}")));
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "Recovery worker exited with code {code} / توقّف عامل الاسترداد برمز خروج {code}"
+                    )
+                }));
         }
         if waited.0 != 0 {
             return Err(format!("Recovery worker / عامل الاسترداد ({code})"));
