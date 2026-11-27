@@ -248,7 +248,8 @@ function Invoke-CleanInstallChecks {
                 $selfObj.inspection.parent_owner_is_privileged -and
                 (-not $selfObj.inspection.parent_non_admin_write_acl_present) -and
                 $selfObj.inspection.parent_dacl_protected -and
-                (-not $selfObj.inspection.has_reparse_point_in_path)
+                (-not $selfObj.inspection.has_reparse_point_in_path) -and
+                (-not $selfObj.has_hardlink)
             )
         }
         # A standard-user negative-path probe requires separate evidence.

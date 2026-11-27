@@ -10,9 +10,8 @@ use pcdx_optimizer::{
     adapters::{VisualAnimationBackend, Win32VisualAnimationBackend, PHASE3_EXECUTABLE_ALLOWLIST},
     host_acceptance::{preflight_host_canary_read_only, run_visual_animation_acceptance_workflow},
     worker::{
-        parse_worker_request, InstallInspector, InstallIntegrityPolicy, OsIdentityProvider,
-        WindowsInstallInspector, WindowsOsIdentityProvider, MAX_REQUEST_BYTES,
-        WORKER_PROTOCOL_VERSION,
+        parse_worker_request, InstallIntegrityPolicy, OsIdentityProvider, WindowsInstallInspector,
+        WindowsOsIdentityProvider, MAX_REQUEST_BYTES, WORKER_PROTOCOL_VERSION,
     },
 };
 use pcdx_recovery::{
@@ -57,7 +56,7 @@ fn run() -> Result<(), String> {
         "self-check" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let inspector = WindowsInstallInspector;
-            let inspection = inspector.inspect(&exe, &[], None)?;
+            let (inspection, hardlink_count) = inspector.inspect_for_self_check(&exe)?;
             let os_identity = WindowsOsIdentityProvider.inspect_current_caller()?;
             let roots = InstallIntegrityPolicy::default_protected_roots();
             let exe_lower = inspection
@@ -82,6 +81,8 @@ fn run() -> Result<(), String> {
                 "is_elevated": os_identity.is_elevated,
                 "os_identity": os_identity,
                 "under_protected_install_root": under_protected_root,
+                "hardlink_count": hardlink_count,
+                "has_hardlink": hardlink_count > 1,
                 "executable_allowlist": PHASE3_EXECUTABLE_ALLOWLIST,
                 "inspection": inspection,
             });

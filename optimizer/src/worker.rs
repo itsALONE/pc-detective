@@ -2354,13 +2354,25 @@ pub fn current_process_is_elevated() -> bool {
         .unwrap_or(false)
 }
 
-impl InstallInspector for WindowsInstallInspector {
-    fn inspect(
+impl WindowsInstallInspector {
+    /// Read-only diagnostic inspection used strictly by `pcdx-optimizer-worker.exe self-check`.
+    /// Unlike `InstallInspector::inspect` (which ALWAYS fails closed on `nNumberOfLinks > 1`),
+    /// this reports the exact NTFS link count so `self-check` can inspect Cargo-hardlinked
+    /// development binaries while still exposing `hardlink_count` / `has_hardlink` transparently.
+    pub fn inspect_for_self_check(
+        &self,
+        exe_path: &Path,
+    ) -> Result<(InstallInspection, u32), String> {
+        self.inspect_inner(exe_path, &[], None, false)
+    }
+
+    fn inspect_inner(
         &self,
         exe_path: &Path,
         dep_names: &[String],
         manifest_name: Option<&str>,
-    ) -> Result<InstallInspection, String> {
+        reject_exe_hardlink: bool,
+    ) -> Result<(InstallInspection, u32), String> {
         // Open executable ONCE to eliminate path-lookup TOCTOU between ACL check, final-path check,
         // and SHA-256 hashing.
         let mut exe_file =
@@ -2368,24 +2380,26 @@ impl InstallInspector for WindowsInstallInspector {
 
         #[cfg(windows)]
         let (
+            link_count,
             canonical_executable_path,
             (owner_is_privileged, non_admin_write_acl_present, dacl_protected_from_inheritance),
         ) = {
             let link_count = win32_security::file_hardlink_count(&exe_file)?;
-            if link_count > 1 {
+            if reject_exe_hardlink && link_count > 1 {
                 return Err(format!(
                     "hardlink detected on privileged worker binary (nNumberOfLinks={link_count})"
                 ));
             }
             let final_path = win32_security::final_path_for_handle(&exe_file)?;
             let acl = win32_security::inspect_handle_acl(&exe_file)?;
-            (final_path, acl)
+            (link_count, final_path, acl)
         };
         #[cfg(not(windows))]
         let (
+            link_count,
             canonical_executable_path,
             (owner_is_privileged, non_admin_write_acl_present, dacl_protected_from_inheritance),
-        ) = (exe_path.to_path_buf(), (false, true, false));
+        ) = (1u32, exe_path.to_path_buf(), (false, true, false));
 
         let worker_sha256 = hash_reader_sha256(
             &mut exe_file,
@@ -2481,20 +2495,35 @@ impl InstallInspector for WindowsInstallInspector {
             }
         }
 
-        Ok(InstallInspection {
-            requested_path: exe_path.to_path_buf(),
-            canonical_executable_path,
-            worker_sha256,
-            dependency_hashes,
-            manifest_sha256,
-            manifest_bytes,
-            has_reparse_point_in_path,
-            owner_is_privileged,
-            non_admin_write_acl_present,
-            dacl_protected_from_inheritance,
-            parent_owner_is_privileged,
-            parent_non_admin_write_acl_present,
-            parent_dacl_protected,
-        })
+        Ok((
+            InstallInspection {
+                requested_path: exe_path.to_path_buf(),
+                canonical_executable_path,
+                worker_sha256,
+                dependency_hashes,
+                manifest_sha256,
+                manifest_bytes,
+                has_reparse_point_in_path,
+                owner_is_privileged,
+                non_admin_write_acl_present,
+                dacl_protected_from_inheritance,
+                parent_owner_is_privileged,
+                parent_non_admin_write_acl_present,
+                parent_dacl_protected,
+            },
+            link_count,
+        ))
+    }
+}
+
+impl InstallInspector for WindowsInstallInspector {
+    fn inspect(
+        &self,
+        exe_path: &Path,
+        dep_names: &[String],
+        manifest_name: Option<&str>,
+    ) -> Result<InstallInspection, String> {
+        self.inspect_inner(exe_path, dep_names, manifest_name, true)
+            .map(|(inspection, _)| inspection)
     }
 }
