@@ -726,10 +726,14 @@ fn phase5b_support_badges_value_formatting_and_recovery_selection_guards() {
             assert!(is_simulation_rehearsal_supported(sim_id));
         }
 
-        let (ro_lbl, ro_tone) = execution_support_badge("svc.spooler", Class::Conditional, lang);
+        let (ro_lbl, ro_tone) = execution_support_badge("svc.sysmain", Class::Conditional, lang);
         assert_eq!(ro_tone, SeverityTone::Neutral);
         assert!(!ro_lbl.is_empty());
-        assert!(!is_simulation_rehearsal_supported("svc.spooler"));
+        assert!(!is_simulation_rehearsal_supported("svc.sysmain"));
+        assert_eq!(
+            execution_support_badge("svc.spooler", Class::Conditional, lang).1,
+            SeverityTone::Info
+        );
 
         let (prot_lbl, prot_tone) =
             execution_support_badge("svc.windefend", Class::Protected, lang);

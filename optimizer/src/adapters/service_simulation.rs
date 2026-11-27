@@ -357,7 +357,23 @@ pub fn plan_service_rehearsal(
     if planned.is_empty() {
         return Err("No service state changes / لا توجد تغييرات في حالة الخدمات".into());
     }
-    Ok(planned)
+    // Topologically order changes so any required parent service (e.g. svc.bthserv) appears
+    // before its dependents (e.g. svc.btagservice, svc.bthavctpsvc), as required by RecoveryEngine.
+    let mut remaining = planned;
+    let mut ordered: Vec<(ResourceId, ServiceModel, Change)> = Vec::with_capacity(remaining.len());
+    let mut placed: BTreeSet<String> = BTreeSet::new();
+    while !remaining.is_empty() {
+        let next_idx = remaining
+            .iter()
+            .position(|(_, _, ch)| ch.requires.iter().all(|req| placed.contains(req.as_str())));
+        let Some(idx) = next_idx else {
+            return Err("Cyclic service dependency / تبعية دائرية بين الخدمات".into());
+        };
+        let item = remaining.remove(idx);
+        placed.insert(item.0.as_str().to_owned());
+        ordered.push(item);
+    }
+    Ok(ordered)
 }
 
 #[cfg(test)]

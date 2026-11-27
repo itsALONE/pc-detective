@@ -472,7 +472,7 @@ fn phase5c_03_protected_journal_inspection_missing_permissions_incomplete_verifi
         };
         engine
             .apply_transaction(
-                "digest-phase5c".into(),
+                pcdx_recovery::crypto::sha256_hex(b"phase5c-plan"),
                 "S-1-5-21-101-202-303-1001".into(),
                 None,
                 rp,
