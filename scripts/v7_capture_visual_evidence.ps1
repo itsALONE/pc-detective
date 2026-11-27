@@ -36,10 +36,10 @@ if (-not (Test-Path -LiteralPath $CaptureWin)) { throw "Missing $CaptureWin" }
 $matrix = @(
     @{ name = '01_detective_dashboard_en_2560x1440.png'; args = '--lang en --area detective --tab 1'; w = 2560; h = 1440; desc = 'Detective main dashboard (EN, 2560x1440)' },
     @{ name = '02_detective_dashboard_ar_1920x1080.png'; args = '--lang ar --area detective --tab 1'; w = 1920; h = 1080; desc = 'Detective main dashboard (AR RTL, 1920x1080)' },
-    @{ name = '03_optimizer_tweaks_en_1920x1080.png';    args = '--lang en --area optimizer --optimizer-view tweaks'; w = 1920; h = 1080; desc = 'Optimizer tweaks & support badges (EN, 1920x1080)' },
-    @{ name = '04_optimizer_tweaks_ar_1366x768.png';     args = '--lang ar --area optimizer --optimizer-view tweaks'; w = 1366; h = 768;  desc = 'Optimizer tweaks & RTL overflow audit (AR RTL, 1366x768)' },
-    @{ name = '05_optimizer_review_en_1920x1080.png';    args = '--lang en --area optimizer --optimizer-view review'; w = 1920; h = 1080; desc = 'Optimizer Dry Run & simulation review (EN, 1920x1080)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=on' } },
-    @{ name = '06_optimizer_review_ar_2560x1440.png';    args = '--lang ar --area optimizer --optimizer-view review'; w = 2560; h = 1440; desc = 'Optimizer Dry Run & simulation review (AR RTL, 2560x1440)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=on' } },
+    @{ name = '03_optimizer_tweaks_en_1920x1080.png';    args = '--lang en --area optimizer --optimizer-view tweaks'; w = 1920; h = 1080; wait_secs = 10; desc = 'Optimizer tweaks & support badges (EN, 1920x1080)' },
+    @{ name = '04_optimizer_tweaks_ar_1366x768.png';     args = '--lang ar --area optimizer --optimizer-view tweaks'; w = 1366; h = 768;  wait_secs = 10; desc = 'Optimizer tweaks & RTL overflow audit (AR RTL, 1366x768)' },
+    @{ name = '05_optimizer_review_en_1920x1080.png';    args = '--lang en --area optimizer --optimizer-view review'; w = 1920; h = 1080; wait_secs = 10; desc = 'Optimizer Dry Run & simulation review (EN, 1920x1080)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=on' } },
+    @{ name = '06_optimizer_review_ar_2560x1440.png';    args = '--lang ar --area optimizer --optimizer-view review'; w = 2560; h = 1440; wait_secs = 10; desc = 'Optimizer Dry Run & simulation review (AR RTL, 2560x1440)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=on' } },
     @{ name = '07_optimizer_benchmark_en_1920x1080.png'; args = '--lang en --area optimizer --optimizer-view benchmark'; w = 1920; h = 1080; desc = 'Before & After Benchmark view (EN, 1920x1080)' },
     @{ name = '08_recovery_main_en_2560x1440.png';       args = '--lang en --area recovery'; w = 2560; h = 1440; desc = 'Recovery main screen & System Restore integration (EN, 2560x1440)' },
     @{ name = '09_recovery_main_ar_1920x1080.png';       args = '--lang ar --area recovery'; w = 1920; h = 1080; desc = 'Recovery main screen & System Restore integration (AR RTL, 1920x1080)' },
@@ -90,7 +90,8 @@ foreach ($item in $matrix) {
     }
     $proc = [System.Diagnostics.Process]::Start($psi)
     try {
-        Start-Sleep -Seconds 4
+        $waitSecs = if ($item.ContainsKey('wait_secs')) { [int]$item.wait_secs } else { 4 }
+        Start-Sleep -Seconds $waitSecs
         if ($proc.HasExited) { throw "App exited prematurely for $($item.name) (Exit=$($proc.ExitCode))" }
         $outPng = Join-Path $OutputDir $item.name
         & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $CaptureWin `

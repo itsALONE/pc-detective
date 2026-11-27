@@ -487,8 +487,6 @@ pub fn detect_disposable_vm_hardware_readonly() -> HardwareVmEvidence {
 
 #[cfg(windows)]
 mod win32_smbios {
-    use std::ffi::c_void;
-
     const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
     const KEY_READ: u32 = 0x20019;
     const REG_SZ: u32 = 1;
@@ -507,7 +505,7 @@ mod win32_smbios {
             lp_value_name: *const u16,
             lp_reserved: *mut u32,
             lp_type: *mut u32,
-            lp_data: *mut c_void,
+            lp_data: *mut u8,
             lpcb_data: *mut u32,
         ) -> i32;
         fn RegCloseKey(hkey: isize) -> i32;
@@ -554,7 +552,7 @@ mod win32_smbios {
                 val_w.as_ptr(),
                 std::ptr::null_mut(),
                 &mut reg_type,
-                buf.as_mut_ptr().cast::<c_void>(),
+                buf.as_mut_ptr().cast::<u8>(),
                 &mut actual_bytes,
             )
         };

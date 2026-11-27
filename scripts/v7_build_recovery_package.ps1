@@ -65,9 +65,15 @@ try {
         Copy-Item -LiteralPath $binaries[$name] -Destination "$pkg/bin/$name"
         $hashes += "$( (Get-FileHash $binaries[$name]).Hash )  bin/$name"
     }
-    foreach ($name in 'game_safety.ps1','v7_vm_acceptance_harness.ps1','vm_scripts_guard.ps1') {
-        Copy-Item -LiteralPath "scripts/$name" -Destination "$pkg/scripts/$name"
-        $hashes += "$( (Get-FileHash "scripts/$name").Hash )  scripts/$name"
+    $scriptSources = [ordered]@{
+        'game_safety.ps1'              = 'scripts/game_safety.ps1'
+        'v7_vm_acceptance_harness.ps1' = 'scripts/v7_vm_acceptance_harness.ps1'
+        'vm_scripts_guard.ps1'         = 'optimizer/tests/vm_scripts_guard.ps1'
+    }
+    foreach ($name in $scriptSources.Keys) {
+        $src = $scriptSources[$name]
+        Copy-Item -LiteralPath $src -Destination "$pkg/scripts/$name"
+        $hashes += "$( (Get-FileHash -LiteralPath $src).Hash )  scripts/$name"
     }
     Copy-Item -LiteralPath "$base/VM_ACCEPTANCE_RUNBOOK_W10_W11.md" -Destination $pkg
     foreach ($line in $hashes) {

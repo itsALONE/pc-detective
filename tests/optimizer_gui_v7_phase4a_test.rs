@@ -6,8 +6,9 @@ use pc_detective_x::{
     ui::{
         screens_optimizer::{
             category_label_logical, class_label_logical, execution_support_badge,
-            format_recovery_value, is_simulation_rehearsal_supported, status_label_logical,
-            transaction_state_label, HostRecoveryReadOnlyStatus, OptimizerSubView, ALL_CATEGORIES,
+            format_recovery_value, is_simulation_rehearsal_supported, localized_bilingual_text,
+            status_label_logical, transaction_state_label, HostRecoveryReadOnlyStatus,
+            OptimizerSubView, ALL_CATEGORIES,
         },
         theme::SeverityTone,
         AppArea, ScreenTab,
@@ -766,6 +767,22 @@ fn phase5b_support_badges_value_formatting_and_recovery_selection_guards() {
             }
         }
     }
+
+    // 3b. Bilingual error splitter prevents unshaped Arabic in English mode and mixed English in Arabic mode.
+    let mixed =
+        "Administrator privileges are required. / تتطلب قراءة قائمة نقاط الاستعادة صلاحيات المسؤول.";
+    assert_eq!(
+        localized_bilingual_text(mixed, Language::English),
+        "Administrator privileges are required."
+    );
+    assert_eq!(
+        localized_bilingual_text(mixed, Language::Arabic),
+        "تتطلب قراءة قائمة نقاط الاستعادة صلاحيات المسؤول."
+    );
+    assert_eq!(
+        localized_bilingual_text("Plain ASCII / path", Language::English),
+        "Plain ASCII / path"
+    );
 
     // 4. Recovery GUI selection semantics: empty/unknown/mismatched selections NEVER trigger Restore All,
     //    and pending Restore All confirmation is invalidated on undo, selective restore, or new simulation.

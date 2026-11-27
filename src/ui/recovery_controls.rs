@@ -82,7 +82,11 @@ impl Controls {
                             }
                             report.detail
                         }
-                        Err(e) => format!("{}: {e}", tr_logical(lang, "Stopped", "توقفت العملية")),
+                        Err(e) => format!(
+                            "{}: {}",
+                            tr_logical(lang, "Stopped", "توقفت العملية"),
+                            localized_bilingual_text(&e, lang)
+                        ),
                     });
                     self.job = None;
                 }

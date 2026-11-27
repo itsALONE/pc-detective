@@ -304,6 +304,20 @@ pub fn transaction_state_label(
     }
 }
 
+/// Extracts the language-appropriate half from backend bilingual errors formatted as `"EN / AR"`.
+/// Prevents unshaped Arabic text from appearing in English mode and redundant English in Arabic mode.
+pub fn localized_bilingual_text(raw: &str, lang: Language) -> &str {
+    if let Some((en, ar)) = raw.split_once(" / ") {
+        if ar.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)) {
+            return match lang {
+                Language::English => en.trim(),
+                Language::Arabic => ar.trim(),
+            };
+        }
+    }
+    raw
+}
+
 /// Human-readable bilingual formatting for Recovery journal values (clearly distinguishes Absent vs DWORD 0).
 pub fn format_recovery_value(val: &Option<Value>, lang: Language) -> String {
     match val {
@@ -1662,7 +1676,9 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
             state.catalog.len()
         )
     };
-    rtl::small(ui, lang, &count_line, Palette::TEXT_SECONDARY);
+    rtl::card_scope(ui, lang, |ui| {
+        rtl::small(ui, lang, &count_line, Palette::TEXT_SECONDARY);
+    });
     ui.add_space(6.0);
 
     if rows.is_empty() {
@@ -1713,9 +1729,11 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                         class_tone(def.class),
                         class_label_logical(def.class, lang),
                     );
-                    let (support_lbl, support_tone) =
-                        execution_support_badge(&def.id, def.class, lang);
-                    rtl::pill(ui, lang, support_tone, support_lbl);
+                    if def.class != Class::Protected {
+                        let (support_lbl, support_tone) =
+                            execution_support_badge(&def.id, def.class, lang);
+                        rtl::pill(ui, lang, support_tone, support_lbl);
+                    }
                     let scope_lbl = match (def.scope, lang) {
                         (Scope::User, Language::English) => "User Scope",
                         (Scope::User, Language::Arabic) => "نطاق المستخدم",
@@ -3004,10 +3022,44 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
 
             if let Some(ref host) = state.host_recovery_status {
                 match &host.restore_points {
-                    Ok(points) if points.is_empty() => { rtl::small(ui,lang,tr_logical(lang,"No Windows restore points found","لم يعثر ويندوز على نقاط استعادة"),Palette::TEXT_MUTED); }
-                    Ok(points) => for p in points.iter().rev() { ui.label(format!("#{}   {}   {}",p.sequence_number,p.creation_time,p.description)); },
-                    Err(e) => { rtl::small(ui,lang,&format!("{} — {e}",tr_logical(lang,"Restore point listing unavailable","تعذر عرض نقاط الاستعادة")),Palette::ACCENT_AMBER); }
+                    Ok(points) if points.is_empty() => {
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "No Windows restore points found",
+                                "لم يعثر ويندوز على نقاط استعادة",
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
+                    Ok(points) => {
+                        for p in points.iter().rev() {
+                            ui.label(format!(
+                                "#{}   {}   {}",
+                                p.sequence_number, p.creation_time, p.description
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        let detail = localized_bilingual_text(e, lang);
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "{} — {detail}",
+                                tr_logical(
+                                    lang,
+                                    "Restore point listing unavailable",
+                                    "تعذر عرض نقاط الاستعادة"
+                                )
+                            ),
+                            Palette::ACCENT_AMBER,
+                        );
+                    }
                 }
+                ui.add_space(4.0);
                 rtl::row_wrapped(ui, lang, |ui| {
                     match &host.protection {
                         Ok(info) => {
@@ -3019,25 +3071,48 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                 }
                                 _ => SeverityTone::Warn,
                             };
+                            let avail_lbl = match info.availability {
+                                SystemRestoreAvailability::Available => {
+                                    tr_logical(lang, "Available", "متاح")
+                                }
+                                SystemRestoreAvailability::SystemProtectionDisabled => {
+                                    tr_logical(lang, "Protection Disabled", "حماية النظام معطّلة")
+                                }
+                                SystemRestoreAvailability::ServiceUnavailable => {
+                                    tr_logical(lang, "Service Unavailable", "الخدمة غير متاحة")
+                                }
+                                SystemRestoreAvailability::AccessDenied => tr_logical(
+                                    lang,
+                                    "Admin Privileges Required",
+                                    "يتطلب صلاحية مسؤول",
+                                ),
+                                SystemRestoreAvailability::Unsupported => {
+                                    tr_logical(lang, "Unsupported", "غير مدعوم")
+                                }
+                                SystemRestoreAvailability::Unknown => {
+                                    tr_logical(lang, "Unknown", "غير معروف")
+                                }
+                            };
                             rtl::pill(
                                 ui,
                                 lang,
                                 tone,
                                 &format!(
-                                    "{}: {:?} ({})",
+                                    "{}: {} ({})",
                                     tr_logical(lang, "System Restore", "استعادة النظام"),
-                                    info.availability,
+                                    avail_lbl,
                                     info.system_drive
                                 ),
                             );
                         }
                         Err(err) => {
+                            let detail = localized_bilingual_text(err, lang);
                             rtl::pill(
                                 ui,
                                 lang,
                                 SeverityTone::Warn,
                                 &format!(
-                                    "{}: {err}",
+                                    "{}: {detail}",
                                     tr_logical(lang, "System Restore Probe", "فحص استعادة النظام")
                                 ),
                             );
@@ -3052,11 +3127,12 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                             SeverityTone::Neutral
                         },
                         &format!(
-                            "DPAPI Key: {}",
+                            "{}: {}",
+                            tr_logical(lang, "DPAPI Key", "مفتاح DPAPI"),
                             if host.key_file_exists {
-                                "Present"
+                                tr_logical(lang, "Present", "موجود")
                             } else {
-                                "Not observed"
+                                tr_logical(lang, "Not observed", "غير مرصود")
                             }
                         ),
                     );
@@ -3069,25 +3145,33 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                             SeverityTone::Neutral
                         },
                         &format!(
-                            "Authenticated Journal/Seal: {}",
+                            "{}: {}",
+                            tr_logical(
+                                lang,
+                                "Authenticated Journal/Seal",
+                                "السجل والختم الموثّق"
+                            ),
                             if host.journal_file_exists && host.seal_file_exists {
-                                "Present"
+                                tr_logical(lang, "Present", "موجود")
                             } else {
-                                "Not observed"
+                                tr_logical(lang, "Not observed", "غير مرصود")
                             }
                         ),
                     );
                 });
                 ui.add_space(4.0);
-                rtl::small(
-                    ui,
-                    lang,
-                    &format!(
+                let checked_line = if lang == Language::Arabic {
+                    format!(
+                        "آخر فحص (UTC): {} | مسار المخزن: C:\\ProgramData\\PCDetectiveX\\Recovery",
+                        host.checked_at_utc
+                    )
+                } else {
+                    format!(
                         "Checked (UTC): {} | Store path: C:\\ProgramData\\PCDetectiveX\\Recovery",
                         host.checked_at_utc
-                    ),
-                    Palette::TEXT_MUTED,
-                );
+                    )
+                };
+                rtl::small(ui, lang, &checked_line, Palette::TEXT_MUTED);
             } else {
                 rtl::small(
                     ui,
@@ -3184,7 +3268,14 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
 
             ui.add_space(6.0);
 
-            if let Some(err)=&state.sim_error{rtl::label_colored(ui,lang,err,Palette::ACCENT_ROSE);}
+            if let Some(err) = &state.sim_error {
+                rtl::label_colored(
+                    ui,
+                    lang,
+                    localized_bilingual_text(err, lang),
+                    Palette::ACCENT_ROSE,
+                );
+            }
             if let Some(ref mut sandbox) = state.sim_sandbox {
                 let mut cancel_pending_all = false;
                 if let Some(scope) = &sandbox.pending_all {
@@ -3323,7 +3414,12 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                     );
                                 }
                                 if let Some(reason) = sandbox.recovery_errors.get(&tx.tx_id) {
-                                    rtl::label_colored(ui, lang, reason, Palette::ACCENT_ROSE);
+                                    rtl::label_colored(
+                                        ui,
+                                        lang,
+                                        localized_bilingual_text(reason, lang),
+                                        Palette::ACCENT_ROSE,
+                                    );
                                 }
                                 let sel_set = sandbox
                                     .selected_restore_resources
