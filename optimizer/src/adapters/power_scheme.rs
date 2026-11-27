@@ -1,0 +1,160 @@
+//! One active scheme per machine, including OEM and user-created schemes.
+//! The model is seeded from the standard-user power inventory. Rehearsal writes only memory.
+use crate::{
+    catalog::Catalog,
+    scan::{gaming_clear, supported, Scan, Status},
+    Selection,
+};
+use pcdx_recovery::{
+    engine::{AdapterRead, ResourceAdapter},
+    Change, ResourceId, Value,
+};
+use std::collections::BTreeSet;
+
+pub const RESOURCE: &str = "power.active-scheme";
+pub const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+pub const PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+pub fn power_selection(selected: &Selection) -> bool {
+    !selected.is_empty()
+        && selected
+            .keys()
+            .all(|id| matches!(id.as_str(), "power.balanced" | "power.performance"))
+}
+
+fn valid_guid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PowerSchemes {
+    installed: BTreeSet<String>,
+    active: String,
+}
+
+impl PowerSchemes {
+    pub fn from_scan(scan: &Scan) -> Result<Self, String> {
+        let inventory = scan
+            .get("power")
+            .filter(|o| o.status == Status::Known)
+            .ok_or("Power plan inventory unavailable / تعذر قراءة خطط الطاقة")?;
+        let mut installed = BTreeSet::new();
+        let mut active = None;
+        for row in &inventory.rows {
+            let id = row.key.to_ascii_lowercase();
+            if !valid_guid(&id) || !installed.insert(id.clone()) {
+                return Err("Invalid or duplicate power plan / معرّف خطة غير صالح أو مكرر".into());
+            }
+            match row.enabled {
+                Some(true) if active.is_none() => active = Some(id),
+                Some(false) => {}
+                _ => return Err("Ambiguous power plan inventory / تعذر تحديد الخطة النشطة".into()),
+            }
+        }
+        Ok(Self {
+            installed,
+            active: active.ok_or("Missing active plan / لم تُرصد الخطة النشطة")?,
+        })
+    }
+
+    pub fn active(&self) -> &str {
+        &self.active
+    }
+    pub fn same_inventory(&self, other: &Self) -> bool {
+        self.installed == other.installed
+    }
+
+    pub fn proposed_change(
+        &self,
+        cat: &Catalog,
+        scan: &Scan,
+        selected: &Selection,
+    ) -> Result<Change, String> {
+        if !power_selection(selected) || !gaming_clear(scan) {
+            return Err("Power rehearsal requires an isolated selection and clear gaming scan / تتطلب المحاكاة اختيار خطط الطاقة وحدها واجتياز فحص الألعاب".into());
+        }
+        let mut target = None;
+        for (id, enabled) in selected {
+            if !cat.get(id).is_some_and(|def| supported(def, scan)) {
+                return Err("Unsupported Windows build / إصدار ويندوز غير مدعوم".into());
+            }
+            if *enabled {
+                if target.is_some() {
+                    return Err("Choose one active plan / اختر خطة نشطة واحدة".into());
+                }
+                target = Some(if id == "power.balanced" {
+                    BALANCED
+                } else {
+                    PERFORMANCE
+                });
+            }
+        }
+        let target = target.ok_or("Choose a destination plan / اختر الخطة المطلوبة")?;
+        if !self.installed.contains(target) {
+            return Err("Destination plan is not installed / الخطة المطلوبة غير مثبتة".into());
+        }
+        if self.active == target {
+            return Err("Plan is already active / الخطة نشطة بالفعل".into());
+        }
+        Ok(Change {
+            id: ResourceId::new(RESOURCE).map_err(|e| e.to_string())?,
+            desired: Some(Value::Text(target.into())),
+            requires: vec![],
+        })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::{Observation, Reading};
+    #[test]
+    fn ambiguous_inventories_do_not_seed_rollback() {
+        for rows in [
+            vec![],
+            vec![(BALANCED, Some(false))],
+            vec![(BALANCED, None)],
+            vec![(BALANCED, Some(true)), (PERFORMANCE, Some(true))],
+            vec![(BALANCED, Some(true)), (BALANCED, Some(false))],
+            vec![("custom label", Some(true))],
+        ] {
+            let report = Observation {
+                status: Status::Known,
+                rows: rows
+                    .into_iter()
+                    .map(|(id, enabled)| Reading {
+                        key: id.into(),
+                        detail: String::new(),
+                        enabled,
+                    })
+                    .collect(),
+            };
+            assert!(PowerSchemes::from_scan(&Scan::from([("power".into(), report)])).is_err());
+        }
+    }
+}
+
+impl ResourceAdapter for PowerSchemes {
+    fn read(&self, id: &ResourceId) -> AdapterRead {
+        if id.as_str() != RESOURCE {
+            return AdapterRead::Unsupported(id.as_str().into());
+        }
+        AdapterRead::Observed {
+            value: Some(Value::Text(self.active.clone())),
+            policy_controlled: false,
+        }
+    }
+    fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+        let Some(Value::Text(guid)) = desired else {
+            return Err("Expected an installed scheme GUID".into());
+        };
+        if id.as_str() != RESOURCE || !self.installed.contains(guid) {
+            return Err("Unknown resource or missing scheme".into());
+        }
+        self.active.clone_from(guid);
+        Ok(())
+    }
+}

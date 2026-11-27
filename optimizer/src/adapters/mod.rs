@@ -5,6 +5,7 @@
 //! API. All other catalog resources remain fail-closed until dedicated, verified adapters
 //! are implemented and validated inside a disposable Windows VM in future phases.
 
+pub mod power_scheme;
 pub mod visual_animation;
 
 pub use visual_animation::{

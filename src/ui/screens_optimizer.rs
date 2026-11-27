@@ -26,6 +26,7 @@ use crate::windows::{
 };
 use crossbeam_channel::Receiver;
 use egui::{Color32, RichText, TextEdit, Ui};
+use pcdx_optimizer::adapters::power_scheme::{self, PowerSchemes};
 use pcdx_optimizer::{
     cards,
     catalog::{catalog, Catalog, Category, Class, Definition, Scope},
@@ -334,10 +335,18 @@ impl HostRecoveryReadOnlyStatus {
 #[derive(Default)]
 struct InMemorySimAdapter {
     values: BTreeMap<ResourceId, Option<Value>>,
+    power: Option<PowerSchemes>,
 }
 
 impl ResourceAdapter for InMemorySimAdapter {
     fn read(&self, id: &ResourceId) -> AdapterRead {
+        if id.as_str() == power_scheme::RESOURCE {
+            return self
+                .power
+                .as_ref()
+                .map(|p| p.read(id))
+                .unwrap_or_else(|| AdapterRead::Unsupported("Power inventory unavailable".into()));
+        }
         AdapterRead::Observed {
             value: self.values.get(id).cloned().flatten(),
             policy_controlled: false,
@@ -345,6 +354,13 @@ impl ResourceAdapter for InMemorySimAdapter {
     }
 
     fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+        if id.as_str() == power_scheme::RESOURCE {
+            return self
+                .power
+                .as_mut()
+                .ok_or("Power inventory unavailable")?
+                .apply(id, desired);
+        }
         self.values.insert(id.clone(), desired.clone());
         Ok(())
     }
@@ -357,7 +373,7 @@ pub struct SimulatedTxSummary {
     pub created_at_utc: String,
     pub plan_digest: String,
     pub restore_point_marker: String,
-    pub changes: Vec<(String, Option<bool>, bool)>, // (resource_id, original, desired)
+    pub changes: Vec<(String, Option<Value>, Option<Value>)>, // (resource_id, original, desired)
 }
 
 pub struct SimulatedRecoverySandbox {
@@ -413,19 +429,30 @@ impl SimulatedRecoverySandbox {
         preview_plan: &Preview,
     ) -> Result<u64, String> {
         let changes = preview_plan.to_recovery_changes(catalog)?;
-        let mut summary_rows = Vec::with_capacity(changes.len());
         for item in &preview_plan.items {
-            let orig = item.observed.toggle();
-            let desired_bool = match item.desired {
-                Value::Bool(b) => b,
-                _ => false,
-            };
-            // Seed simulated adapter if not already tracked.
             self.adapter
                 .values
                 .entry(item.resource.clone())
-                .or_insert_with(|| orig.map(Value::Bool));
-            summary_rows.push((item.resource.as_str().to_string(), orig, desired_bool));
+                .or_insert_with(|| item.observed.toggle().map(Value::Bool));
+        }
+        self.record_simulation(changes, preview_plan.plan_digest.clone())
+    }
+
+    fn record_simulation(
+        &mut self,
+        changes: Vec<pcdx_recovery::Change>,
+        digest: String,
+    ) -> Result<u64, String> {
+        let mut summary_rows = Vec::with_capacity(changes.len());
+        for change in &changes {
+            let AdapterRead::Observed {
+                value,
+                policy_controlled: false,
+            } = self.adapter.read(&change.id)
+            else {
+                return Err("Missing simulation snapshot".into());
+            };
+            summary_rows.push((change.id.as_str().to_owned(), value, change.desired.clone()));
         }
         let prev_seq = self.next_rp_seq;
         self.next_rp_seq += 1;
@@ -443,7 +470,7 @@ impl SimulatedRecoverySandbox {
         let tx_id = self
             .engine
             .apply_transaction(
-                preview_plan.plan_digest.clone(),
+                digest.clone(),
                 "S-1-5-21-0-0-0-1000".into(),
                 None,
                 rp,
@@ -451,15 +478,12 @@ impl SimulatedRecoverySandbox {
                 &mut self.adapter,
             )
             .map_err(|e| e.to_string())?;
-        let state = self
-            .engine
-            .state(tx_id)
-            .unwrap_or(TransactionState::Committed);
+        let state = self.engine.state(tx_id).map_err(|e| e.to_string())?;
         self.history.push(SimulatedTxSummary {
             tx_id,
             state,
             created_at_utc: now_utc,
-            plan_digest: preview_plan.plan_digest.clone(),
+            plan_digest: digest,
             restore_point_marker: marker,
             changes: summary_rows,
         });
@@ -729,7 +753,43 @@ impl OptimizerUiState {
         preview(&self.catalog, scan_ref, &self.selections)
     }
 
+    fn power_rehearsal(&self) -> Result<(PowerSchemes, pcdx_recovery::Change), String> {
+        let scan = self
+            .scan
+            .as_ref()
+            .ok_or("Inspect Windows first / افحص ويندوز أولاً")?;
+        let mut model = PowerSchemes::from_scan(scan)?;
+        if let Some(existing) = self
+            .sim_sandbox
+            .as_ref()
+            .and_then(|s| s.adapter.power.as_ref())
+        {
+            if !existing.same_inventory(&model) {
+                return Err("Installed plans changed since rehearsal / تغيّرت خطط الطاقة المثبتة منذ المحاكاة".into());
+            }
+            model = existing.clone();
+        }
+        let change = model.proposed_change(&self.catalog, scan, &self.selections)?;
+        Ok((model, change))
+    }
+
     pub fn run_isolated_simulation(&mut self) -> Result<u64, String> {
+        if power_scheme::power_selection(&self.selections) {
+            let (model, change) = self.power_rehearsal()?;
+            let payload =
+                serde_json::to_vec(&(power_scheme::RESOURCE, model.active(), &change.desired))
+                    .map_err(|e| e.to_string())?;
+            let digest = pcdx_recovery::crypto::sha256_hex(&payload);
+            if self.sim_sandbox.is_none() {
+                self.sim_sandbox = Some(SimulatedRecoverySandbox::create_isolated()?);
+            }
+            let sandbox = self
+                .sim_sandbox
+                .as_mut()
+                .ok_or("Missing simulation store")?;
+            sandbox.adapter.power = Some(model);
+            return sandbox.record_simulation(vec![change], digest);
+        }
         let plan = self.current_preview();
         if !plan.dry_run_valid || !plan.all_items_eligible {
             let msg = "Simulation requires a valid Dry Run plan with eligible, adapter-backed items only.".to_string();
@@ -2465,7 +2525,17 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                 Palette::TEXT_PRIMARY,
             );
             ui.add_space(6.0);
-            let sim_enabled = plan.dry_run_valid && plan.all_items_eligible;
+            let sim_enabled = if power_scheme::power_selection(&state.selections) {
+                match state.power_rehearsal(){
+                    Ok((model,change))=>{
+                        if let Some(Value::Text(target))=&change.desired{
+                            rtl::label(ui,lang,&format!("{}: {} → {}",tr_logical(lang,"Simulated power plan switch","تبديل خطة الطاقة في المحاكاة"),model.active(),target));
+                        }
+                        true
+                    }
+                    Err(reason)=>{rtl::label(ui,lang,&reason);false}
+                }
+            }else{plan.dry_run_valid && plan.all_items_eligible};
             rtl::row_wrapped(ui, lang, |ui| {
                 if rtl::button_styled(
                     ui,
@@ -2491,7 +2561,7 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                 )
                 .clicked()
                 {
-                    let _ = state.run_isolated_simulation();
+                    state.sim_error=state.run_isolated_simulation().err();
                 }
 
                 // Real Windows Apply button is ALWAYS DISABLED in Phase 4A!
@@ -2810,7 +2880,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                                 egui::Checkbox::new(
                                                     &mut checked,
                                                     RichText::new(format!(
-                                                        "{res_id} (original={orig:?} -> desired={desired})"
+                                                        "{res_id} ({orig:?} → {desired:?})"
                                                     ))
                                                     .color(Palette::TEXT_SECONDARY),
                                                 ),

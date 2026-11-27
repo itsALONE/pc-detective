@@ -131,6 +131,58 @@ fn sample_scan() -> Scan {
     ])
 }
 
+#[test]
+fn power_rehearsal_restores_custom_scheme_and_preserves_live_gate() {
+    use pc_detective_x::ui::screens_optimizer::OptimizerUiState;
+    use pcdx_optimizer::adapters::power_scheme::{BALANCED, PERFORMANCE, RESOURCE};
+    use pcdx_recovery::Value;
+    let (dir, _store) = temp_store("power");
+    let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
+    let mut scan = sample_scan();
+    let original = scan["power"].rows[0].key.clone();
+    scan.get_mut("power").unwrap().rows.extend([
+        r(BALANCED, "", Some(false)),
+        r(PERFORMANCE, "", Some(false)),
+    ]);
+    ui.apply_scan_result(scan, "now".into());
+    ui.selections.insert("power.balanced".into(), true);
+    assert!(!ui.current_preview().authorized_for_execution);
+    let first = ui.run_isolated_simulation().unwrap();
+    ui.selections.clear();
+    ui.selections.insert("power.performance".into(), true);
+    let second = ui.run_isolated_simulation().unwrap();
+    let sb = ui.sim_sandbox.as_mut().unwrap();
+    assert_eq!(
+        sb.history[0].changes[0],
+        (
+            RESOURCE.into(),
+            Some(Value::Text(original)),
+            Some(Value::Text(BALANCED.into()))
+        )
+    );
+    assert_eq!(
+        sb.history[1].changes[0].1,
+        Some(Value::Text(BALANCED.into()))
+    );
+    sb.selected_restore_resources
+        .entry(first)
+        .or_default()
+        .insert(RESOURCE.into());
+    assert!(sb.restore_selected(first).is_err());
+    assert_eq!(sb.undo_last().unwrap(), second);
+    sb.restore_selected(first).unwrap();
+    assert_eq!(sb.history[0].state, TransactionState::RolledBack);
+    ui.selections.clear();
+    ui.selections.insert("power.balanced".into(), true);
+    let third = ui.run_isolated_simulation().unwrap();
+    let history = &ui.sim_sandbox.as_ref().unwrap().history;
+    assert_eq!(history[2].tx_id, third);
+    assert_eq!(history[2].changes, history[0].changes);
+    drop(ui);
+    drop(_store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn sample_host_recovery() -> HostRecoveryReadOnlyStatus {
     HostRecoveryReadOnlyStatus {
         checked_at_utc: "2026-11-26T12:50:00Z".into(),
