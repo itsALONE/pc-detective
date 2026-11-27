@@ -130,3 +130,34 @@ Also verify interactively inside the VM: `INST-02` (standard-user `runasoriginal
 
 ### Stage 7 — Public Distribution Gate (Pre-GA Requirement)
 - Obtain EV/OV Authenticode code-signing certificate with RFC 3161 timestamping and sign `PCDetectiveX-7.0.0-rc1-Setup.exe`, all 4 `.exe` binaries, and shipped `.ps1` scripts before any public GitHub release.
+
+## One-command entry point (supersedes separate host commands above)
+
+From the repository root in Windows PowerShell, invoke one mode per authorization boundary. Use the existing process-scoped script launch convention on machines with restricted local script execution. There is no watcher or automatic transition.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode PlanOnly
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode Safe
+```
+
+PlanOnly records the inventory. Safe parses scripts and runs only the two mock provider suites and the read-only source inventory. Reports are local under target/release-qa/<run-id>/report.json and report.html. Zero exit means the selected scope succeeded. Manual requirements remain NOT RUN. Preserve the whole evidence directory including child logs and the build package manifest's evidence directory.
+
+After fresh owner authorization and from a clean standard-user checkout, run the host pipeline once. This includes the installer simulations, remaining probes, pinned Rust checks and builds, package validation, ISCC, captures and idle samples. Use -IsccPath if the reviewed compiler is elsewhere. Use the installer path and digest printed in this run's installer stage. Older dist packages and old test counts are insufficient.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode Host -GamingEnded
+```
+
+For clean-install checks, transfer the exact installer and matching trusted checkout into each separately approved disposable guest. Use an administrator-controlled checkout and installer directory inside the guest. Set the guest-only approval marker from Stage 5 above. Supply the digest independently from the host report. Run the following once per clean guest, changing Win10 to Win11 in the second guest. A game-free guest cannot establish whether its host is in use; confirm the host is idle immediately before dispatch. Never run this command on the physical host.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode VM -GamingEnded -ConfirmDisposableVm -Guest Win10 -InstallerPath C:\QA\Setup.exe -InstallerSha256 <approved-host-sha256>
+```
+
+Copy the two resulting reports back as evidence. Join them to the host report at the same revision with one read-only aggregation command. Use only reports received through the trusted evidence transfer. This checks revision, target OS label, stage completion, installer digest and all four binary digests. Full upgrade/uninstall, negative worker launch as a standard user, UAC cancellation, power cut and Safe Mode require their own matrix evidence. Use the release matrix as the authority for scenario IDs; older installer harness IDs describe narrower checks. Public signing and the separately authorized host canary remain open.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode Summary -HostReport C:\QA\host.json -Win10Report C:\QA\win10.json -Win11Report C:\QA\win11.json
+```
+
+**Antigravity visual handoff.** Wait for owner authorization and a passing host captures stage. Open that run's captures/CAPTURE_MANIFEST.json. Match its exe_sha256 to the host rust_package main binary. Open each of the ten PNGs at native scale. Check the manifest's language, view and resolution against the visible content, Arabic shaping and RTL order, clipping, overlap, support badges, simulation wording, and Recovery controls. Record filename, SHA-256, dimensions, PASS/FAIL, and defect coordinates or an annotated copy per image in visual-review.md alongside the run. A blank frame or wrong screen fails even with correct dimensions. Do not click UAC, apply or restore. Return the review and capture manifest with the run ID. Repeat affected captures and review after any source fix.
