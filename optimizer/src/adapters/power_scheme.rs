@@ -70,6 +70,13 @@ impl PowerSchemes {
     pub fn active(&self) -> &str {
         &self.active
     }
+    pub fn is_inventory_verified(&self) -> bool {
+        self.inventory_verified
+    }
+    pub fn contains_scheme(&self, guid: &str) -> bool {
+        let norm = guid.to_ascii_lowercase();
+        valid_guid(&norm) && self.installed.contains(&norm)
+    }
     pub fn refresh(&mut self, scan: &Scan) {
         let Ok(mut fresh) = Self::from_scan(scan) else {
             self.inventory_verified = false;
@@ -138,15 +145,26 @@ impl ResourceAdapter for PowerSchemes {
     }
     fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
         let Some(Value::Text(guid)) = desired else {
-            return Err("Expected an installed scheme GUID".into());
+            return Err("Expected an installed scheme GUID / مطلوب معرّف خطة طاقة مثبتة".into());
         };
         if !self.inventory_verified || id.as_str() != RESOURCE {
-            return Err("Power inventory unavailable or resource mismatch".into());
+            return Err(
+                "Power inventory unavailable or resource mismatch / مخزون خطط الطاقة غير متاح أو غير مطابق"
+                    .into(),
+            );
         }
-        if !self.installed.contains(guid) {
-            return Err(format!("Scheme {guid} is missing; restore can be retried if it returns / خطة الطاقة الأصلية غير متوفرة"));
+        let norm = guid.to_ascii_lowercase();
+        if !valid_guid(&norm) {
+            return Err(format!(
+                "Invalid power scheme GUID '{guid}' / معرّف خطة الطاقة غير صالح"
+            ));
         }
-        self.active.clone_from(guid);
+        if !self.installed.contains(&norm) {
+            return Err(format!(
+                "Scheme {norm} is missing; restore remains pending and can be retried if it returns / خطة الطاقة الأصلية ({norm}) غير متوفرة حالياً؛ يبقى الاسترداد معلقاً ويمكن إعادة المحاولة عند عودتها"
+            ));
+        }
+        self.active = norm;
         Ok(())
     }
 }
@@ -155,6 +173,7 @@ impl ResourceAdapter for PowerSchemes {
 mod tests {
     use super::*;
     use crate::scan::{Observation, Reading};
+
     #[test]
     fn ambiguous_inventories_do_not_seed_rollback() {
         for rows in [
@@ -179,5 +198,74 @@ mod tests {
             };
             assert!(PowerSchemes::from_scan(&Scan::from([("power".into(), report)])).is_err());
         }
+    }
+
+    #[test]
+    fn custom_guid_rollback_normalizes_case_and_retries_after_missing_scheme_returns() {
+        let custom = "a284b342-d427-4254-9f46-3f850b1a2dc2";
+        let make_scan = |rows: Vec<(&str, bool)>| {
+            Scan::from([(
+                "power".into(),
+                Observation {
+                    status: Status::Known,
+                    rows: rows
+                        .into_iter()
+                        .map(|(id, active)| Reading {
+                            key: id.into(),
+                            detail: String::new(),
+                            enabled: Some(active),
+                        })
+                        .collect(),
+                },
+            )])
+        };
+        let rid = ResourceId::new(RESOURCE).unwrap();
+        let mut model =
+            PowerSchemes::from_scan(&make_scan(vec![(custom, true), (BALANCED, false)])).unwrap();
+        assert!(model.is_inventory_verified());
+        assert!(model.contains_scheme(&custom.to_ascii_uppercase()));
+
+        // Switch to Balanced (uppercase input accepted & normalized)
+        model
+            .apply(&rid, &Some(Value::Text(BALANCED.to_ascii_uppercase())))
+            .unwrap();
+        assert_eq!(model.active(), BALANCED);
+
+        // Null GUID & non-Text value fail closed
+        assert!(model
+            .apply(
+                &rid,
+                &Some(Value::Text("00000000-0000-0000-0000-000000000000".into()))
+            )
+            .is_err());
+        assert!(model.apply(&rid, &None).is_err());
+
+        // Custom OEM scheme disappears from Windows inventory -> rollback fails pending retry
+        model.refresh(&make_scan(vec![(BALANCED, true), (PERFORMANCE, false)]));
+        assert!(!model.contains_scheme(custom));
+        let err = model
+            .apply(&rid, &Some(Value::Text(custom.into())))
+            .unwrap_err();
+        assert!(err.contains("retried"));
+
+        // Transient AccessDenied scan marks inventory unverified and blocks reads/applies
+        model.refresh(&Scan::from([(
+            "power".into(),
+            Observation::empty(Status::AccessDenied),
+        )]));
+        assert!(!model.is_inventory_verified());
+        assert!(matches!(model.read(&rid), AdapterRead::Error(_)));
+        assert!(model
+            .apply(&rid, &Some(Value::Text(custom.into())))
+            .is_err());
+
+        // Custom OEM scheme returns -> retry restores exact custom GUID cleanly
+        model.refresh(&make_scan(vec![(BALANCED, true), (custom, false)]));
+        assert!(model.is_inventory_verified());
+        assert!(model.contains_scheme(custom));
+        model
+            .apply(&rid, &Some(Value::Text(custom.to_ascii_uppercase())))
+            .unwrap();
+        assert_eq!(model.active(), custom);
     }
 }

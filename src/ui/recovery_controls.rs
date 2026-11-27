@@ -48,7 +48,6 @@ struct OperationReport {
     canary_preflight: Option<bool>,
 }
 
-#[derive(Default)]
 pub(super) struct Controls {
     confirm: Option<&'static str>,
     job: Option<Receiver<Result<OperationReport, String>>>,
@@ -56,6 +55,19 @@ pub(super) struct Controls {
     canary_store: bool,
     tx: u64,
     preflight_seen: bool,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            confirm: None,
+            job: None,
+            report: None,
+            canary_store: false,
+            tx: 1,
+            preflight_seen: false,
+        }
+    }
 }
 
 impl Controls {
@@ -127,7 +139,11 @@ impl Controls {
             });
             rtl::row_wrapped(ui, lang, |ui| {
                 for &(op, en, ar) in ACTIONS {
-                    let enabled = op != "canary" || self.preflight_seen;
+                    let enabled = match op {
+                        "canary" => self.preflight_seen,
+                        "selected" => self.tx >= 1,
+                        _ => true,
+                    };
                     if rtl::button_styled(
                         ui,
                         lang,

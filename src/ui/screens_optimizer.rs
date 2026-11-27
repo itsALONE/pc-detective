@@ -29,7 +29,7 @@ use egui::{Color32, RichText, TextEdit, Ui};
 use pcdx_optimizer::adapters::power_scheme::{self, PowerSchemes};
 use pcdx_optimizer::adapters::{
     capture_preferences::{self, CaptureValue},
-    feedback_tasks,
+    feedback_tasks, has_executable_adapter,
 };
 use pcdx_optimizer::{
     cards,
@@ -225,6 +225,94 @@ pub fn status_tone(status: Status) -> SeverityTone {
         Status::PolicyControlled => SeverityTone::Warn,
         Status::AccessDenied => SeverityTone::Critical,
         Status::Unknown => SeverityTone::Neutral,
+    }
+}
+
+/// Returns true when a catalog item has an isolated simulation/rehearsal model in V7.
+pub fn is_simulation_rehearsal_supported(id: &str) -> bool {
+    has_executable_adapter(id)
+        || matches!(id, "power.balanced" | "power.performance")
+        || capture_preferences::candidate(id)
+        || feedback_tasks::is_candidate(id)
+}
+
+/// Bilingual execution-support tier badge shown across Tweaks and Dry Run & Review.
+pub fn execution_support_badge(
+    id: &str,
+    class: Class,
+    lang: Language,
+) -> (&'static str, SeverityTone) {
+    if class == Class::Protected {
+        return (
+            tr_logical(lang, "Protected (Locked)", "محمي (مقفل)"),
+            SeverityTone::Critical,
+        );
+    }
+    if has_executable_adapter(id) {
+        return (
+            tr_logical(
+                lang,
+                "Real-Write Canary + Simulation",
+                "كتابة فعلية محدودة + محاكاة",
+            ),
+            SeverityTone::Ok,
+        );
+    }
+    if is_simulation_rehearsal_supported(id) {
+        return (
+            tr_logical(
+                lang,
+                "Simulation Rehearsal Only",
+                "محاكاة معزولة فقط (بلا كتابة فعلية)",
+            ),
+            SeverityTone::Info,
+        );
+    }
+    (
+        tr_logical(lang, "Read-Only Inspection", "فحص للقراءة فقط"),
+        SeverityTone::Neutral,
+    )
+}
+
+/// Bilingual label and tone for a Recovery transaction state.
+pub fn transaction_state_label(
+    state: TransactionState,
+    lang: Language,
+) -> (&'static str, SeverityTone) {
+    match state {
+        TransactionState::Prepared => (tr_logical(lang, "Prepared", "مُجهّز"), SeverityTone::Neutral),
+        TransactionState::Applying => (
+            tr_logical(lang, "Applying", "قيد التطبيق"),
+            SeverityTone::Warn,
+        ),
+        TransactionState::Committed => (
+            tr_logical(lang, "Committed (Active)", "مُثبّت (نشط)"),
+            SeverityTone::Info,
+        ),
+        TransactionState::RollingBack => (
+            tr_logical(
+                lang,
+                "Pending Recovery — Retry Available",
+                "استرداد معلّق — يمكن إعادة المحاولة",
+            ),
+            SeverityTone::Warn,
+        ),
+        TransactionState::RolledBack => (
+            tr_logical(lang, "Restored (Rolled Back)", "تمت الاستعادة"),
+            SeverityTone::Ok,
+        ),
+    }
+}
+
+/// Human-readable bilingual formatting for Recovery journal values (clearly distinguishes Absent vs DWORD 0).
+pub fn format_recovery_value(val: &Option<Value>, lang: Language) -> String {
+    match val {
+        None => tr_logical(lang, "Absent (Not Set)", "غير موجود").to_owned(),
+        Some(Value::Bool(true)) => tr_logical(lang, "ON", "مفعّل").to_owned(),
+        Some(Value::Bool(false)) => tr_logical(lang, "OFF", "معطّل").to_owned(),
+        Some(Value::Integer(n)) => format!("DWORD {n}"),
+        Some(Value::Text(s)) => s.clone(),
+        Some(Value::Bytes(b)) => format!("Bytes({})", b.len()),
     }
 }
 
@@ -474,6 +562,7 @@ impl SimulatedRecoverySandbox {
         digest: String,
     ) -> Result<u64, String> {
         self.last_integrity_check = None;
+        self.pending_all = None;
         let mut capture_owner = None;
         let mut summary_rows = Vec::with_capacity(changes.len());
         for change in &changes {
@@ -535,6 +624,7 @@ impl SimulatedRecoverySandbox {
 
     pub fn undo_last(&mut self) -> Result<u64, String> {
         self.last_integrity_check = None;
+        self.pending_all = None;
         let latest = self
             .history
             .iter()
@@ -557,6 +647,19 @@ impl SimulatedRecoverySandbox {
 
     pub fn restore_selected(&mut self, tx_id: u64) -> Result<(), String> {
         self.last_integrity_check = None;
+        self.pending_all = None;
+        let tx = self
+            .history
+            .iter()
+            .find(|t| t.tx_id == tx_id)
+            .ok_or_else(|| {
+                format!("Transaction #{tx_id} not found / المعاملة #{tx_id} غير موجودة")
+            })?;
+        if tx.state == TransactionState::RolledBack {
+            return Err(format!(
+                "Transaction #{tx_id} is already restored / المعاملة #{tx_id} مستعادة بالفعل"
+            ));
+        }
         let names = self
             .selected_restore_resources
             .get(&tx_id)
@@ -564,6 +667,13 @@ impl SimulatedRecoverySandbox {
             .unwrap_or_default();
         if names.is_empty() {
             return Err("Select at least one resource / اختر تعديلاً واحداً على الأقل".into());
+        }
+        for name in &names {
+            if !tx.changes.iter().any(|(res_id, _, _)| res_id == name) {
+                return Err(format!(
+                    "Selected resource '{name}' does not belong to transaction #{tx_id} / المورد المحدد «{name}» لا ينتمي إلى المعاملة #{tx_id}"
+                ));
+            }
         }
         let rids: Vec<ResourceId> = names
             .iter()
@@ -585,6 +695,10 @@ impl SimulatedRecoverySandbox {
             format!("اكتملت الاستعادة الانتقائية المحاكاة للمعاملة #{tx_id}."),
         ));
         Ok(())
+    }
+
+    pub fn has_pending_restore_all(&self) -> bool {
+        self.pending_all.is_some()
     }
 
     pub fn review_all(&mut self) -> Result<(), String> {
@@ -629,9 +743,14 @@ impl SimulatedRecoverySandbox {
             }
         }
         if let Some(conflict) = outcomes.iter().find(|o| o.conflict_resource.is_some()) {
+            let res = conflict
+                .conflict_resource
+                .as_ref()
+                .map(ResourceId::as_str)
+                .unwrap_or("unknown");
             return Err(format!(
-                "Transaction #{}: recovery conflict / تعارض في الاسترداد: {:?}",
-                conflict.tx_id, conflict.conflict_resource
+                "Transaction #{}: recovery conflict / تعارض في الاسترداد: {res}",
+                conflict.tx_id
             ));
         }
         self.selected_restore_resources.clear();
@@ -1594,6 +1713,9 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                         class_tone(def.class),
                         class_label_logical(def.class, lang),
                     );
+                    let (support_lbl, support_tone) =
+                        execution_support_badge(&def.id, def.class, lang);
+                    rtl::pill(ui, lang, support_tone, support_lbl);
                     let scope_lbl = match (def.scope, lang) {
                         (Scope::User, Language::English) => "User Scope",
                         (Scope::User, Language::Arabic) => "نطاق المستخدم",
@@ -2628,30 +2750,12 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                                         item.desired
                                     ),
                                 );
-                                rtl::pill(
-                                    ui,
+                                let (support_lbl, support_tone) = execution_support_badge(
+                                    item.resource.as_str(),
+                                    def.map(|d| d.class).unwrap_or(Class::Conditional),
                                     lang,
-                                    if item.executable_adapter_available && !item.conditional {
-                                        SeverityTone::Ok
-                                    } else {
-                                        SeverityTone::Warn
-                                    },
-                                    if item.conditional {
-                                        tr_logical(
-                                            lang,
-                                            "Conditional (Preview Only)",
-                                            "مشروط (معاينة فقط)",
-                                        )
-                                    } else if item.executable_adapter_available {
-                                        tr_logical(
-                                            lang,
-                                            "Adapter Available (Simulation)",
-                                            "محوّل متوفر (محاكاة)",
-                                        )
-                                    } else {
-                                        tr_logical(lang, "No Adapter Yet", "لا يوجد محوّل بعد")
-                                    },
                                 );
+                                rtl::pill(ui, lang, support_tone, support_lbl);
                             });
                         });
                     });
@@ -3082,10 +3186,80 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
 
             if let Some(err)=&state.sim_error{rtl::label_colored(ui,lang,err,Palette::ACCENT_ROSE);}
             if let Some(ref mut sandbox) = state.sim_sandbox {
-                if let Some(scope)=&sandbox.pending_all {
-                    rtl::label(ui,lang,&format!("{} {:?}",tr_logical(lang,"Simulation · restore these transactions, newest first?","محاكاة · هل تريد استعادة هذه المعاملات بدءاً من الأحدث؟"),scope.transactions));
-                    if rtl::button(ui,lang,tr_logical(lang,"Confirm full journal restore","تأكيد استعادة السجل بالكامل")).clicked(){do_restore_all=true;}
-                    if rtl::button(ui,lang,tr_logical(lang,"Cancel restore","إلغاء الاستعادة")).clicked(){sandbox.pending_all=None;}
+                let mut cancel_pending_all = false;
+                if let Some(scope) = &sandbox.pending_all {
+                    let tx_list = scope
+                        .transactions
+                        .iter()
+                        .map(|id| format!("#{id}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    subcard_frame(true).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::strong(
+                                ui,
+                                lang,
+                                &format!(
+                                    "{} ({tx_list})",
+                                    tr_logical(
+                                        lang,
+                                        "Simulation · confirm full journal restore (newest first)",
+                                        "محاكاة · تأكيد استعادة السجل بالكامل (بدءاً من الأحدث)",
+                                    )
+                                ),
+                                Palette::ACCENT_AMBER,
+                            );
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Explicit confirmation required. Empty or partial selections never trigger Restore All.",
+                                    "يتطلب تأكيداً صريحاً. الاختيارات الفارغة أو الجزئية لا تُشغّل «استعادة الكل» مطلقاً.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                            ui.add_space(4.0);
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Destructive,
+                                    tr_logical(
+                                        lang,
+                                        "Confirm full journal restore",
+                                        "تأكيد استعادة السجل بالكامل",
+                                    ),
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    do_restore_all = true;
+                                }
+                                if rtl::button_styled(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(lang, "Cancel restore", "إلغاء الاستعادة"),
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    cancel_pending_all = true;
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+                if cancel_pending_all {
+                    sandbox.pending_all = None;
                 }
                 if let Some((tone, ref en, ref ar)) = sandbox.last_message {
                     rtl::small(ui, lang, tr_logical(lang, en, ar), tone.color());
@@ -3113,8 +3287,10 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                         Palette::TEXT_MUTED,
                     );
                 } else {
+                    let mut selection_changed = false;
                     for tx in sandbox.history.iter().rev() {
                         let active = tx.state != TransactionState::RolledBack;
+                        let (state_lbl, state_tone) = transaction_state_label(tx.state, lang);
                         subcard_frame(active).show(ui, |ui| {
                             rtl::card_scope(ui, lang, |ui| {
                                 rtl::row_wrapped(ui, lang, |ui| {
@@ -3124,16 +3300,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                         &format!("SIMULATED TX #{}", tx.tx_id),
                                         Palette::TEXT_PRIMARY,
                                     );
-                                    rtl::pill(
-                                        ui,
-                                        lang,
-                                        if active {
-                                            SeverityTone::Info
-                                        } else {
-                                            SeverityTone::Ok
-                                        },
-                                        &format!("{:?}", tx.state),
-                                    );
+                                    rtl::pill(ui, lang, state_tone, state_lbl);
                                     rtl::pill(
                                         ui,
                                         lang,
@@ -3143,13 +3310,29 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                     rtl::small(ui, lang, &tx.created_at_utc, Palette::TEXT_MUTED);
                                 });
 
-                                if let Some(reason)=sandbox.recovery_errors.get(&tx.tx_id){rtl::label_colored(ui,lang,reason,Palette::ACCENT_ROSE);}
+                                if tx.state == TransactionState::RollingBack {
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "Recovery is pending (for example, a missing custom power plan or external change). Refresh Windows state and retry rollback safely.",
+                                            "الاسترداد معلّق حالياً (مثلاً بسبب غياب خطة طاقة مخصصة أو تغيير خارجي). حدّث فحص ويندوز ثم أعد محاولة التراجع بأمان.",
+                                        ),
+                                        Palette::ACCENT_AMBER,
+                                    );
+                                }
+                                if let Some(reason) = sandbox.recovery_errors.get(&tx.tx_id) {
+                                    rtl::label_colored(ui, lang, reason, Palette::ACCENT_ROSE);
+                                }
                                 let sel_set = sandbox
                                     .selected_restore_resources
                                     .entry(tx.tx_id)
                                     .or_default();
                                 for (res_id, orig, desired) in &tx.changes {
                                     let mut checked = sel_set.contains(res_id);
+                                    let orig_lbl = format_recovery_value(orig, lang);
+                                    let desired_lbl = format_recovery_value(desired, lang);
                                     ui.horizontal(|ui| {
                                         if ui
                                             .add_enabled(
@@ -3157,7 +3340,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                                 egui::Checkbox::new(
                                                     &mut checked,
                                                     RichText::new(format!(
-                                                        "{res_id} ({orig:?} → {desired:?})"
+                                                        "{res_id} ({orig_lbl} → {desired_lbl})"
                                                     ))
                                                     .color(Palette::TEXT_SECONDARY),
                                                 ),
@@ -3169,6 +3352,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                             } else {
                                                 sel_set.remove(res_id);
                                             }
+                                            selection_changed = true;
                                         }
                                     });
                                 }
@@ -3196,6 +3380,9 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                             });
                         });
                         ui.add_space(4.0);
+                    }
+                    if selection_changed {
+                        sandbox.pending_all = None;
                     }
                 }
             } else {

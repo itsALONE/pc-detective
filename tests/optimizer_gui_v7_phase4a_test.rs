@@ -5,9 +5,11 @@ use pc_detective_x::{
     storage::TelemetryStore,
     ui::{
         screens_optimizer::{
-            category_label_logical, class_label_logical, status_label_logical,
-            HostRecoveryReadOnlyStatus, OptimizerSubView, ALL_CATEGORIES,
+            category_label_logical, class_label_logical, execution_support_badge,
+            format_recovery_value, is_simulation_rehearsal_supported, status_label_logical,
+            transaction_state_label, HostRecoveryReadOnlyStatus, OptimizerSubView, ALL_CATEGORIES,
         },
+        theme::SeverityTone,
         AppArea, ScreenTab,
     },
 };
@@ -692,5 +694,290 @@ fn phase4a_headless_render_matrix_1280x800_and_2560x1440_en_and_ar() {
             );
         }
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn phase5b_support_badges_value_formatting_and_recovery_selection_guards() {
+    use pc_detective_x::ui::screens_optimizer::OptimizerUiState;
+    use pcdx_recovery::Value;
+
+    // 1. Execution support badges clearly distinguish real-write canary, simulation rehearsal,
+    //    read-only inspection, and protected targets in both EN and AR.
+    for lang in [Language::English, Language::Arabic] {
+        let (vis_lbl, vis_tone) =
+            execution_support_badge("visual.animation", Class::Eligible, lang);
+        assert_eq!(vis_tone, SeverityTone::Ok);
+        assert!(!vis_lbl.is_empty());
+        assert!(is_simulation_rehearsal_supported("visual.animation"));
+
+        for sim_id in [
+            "power.balanced",
+            "power.performance",
+            "reg.gamedvr-enabled",
+            "reg.appcaptureenabled",
+            "task.dmclient",
+            "task.dmclientonscenariodownload",
+        ] {
+            let (lbl, tone) = execution_support_badge(sim_id, Class::Conditional, lang);
+            assert_eq!(tone, SeverityTone::Info, "expected Info badge for {sim_id}");
+            assert!(!lbl.is_empty());
+            assert!(is_simulation_rehearsal_supported(sim_id));
+        }
+
+        let (ro_lbl, ro_tone) = execution_support_badge("svc.spooler", Class::Conditional, lang);
+        assert_eq!(ro_tone, SeverityTone::Neutral);
+        assert!(!ro_lbl.is_empty());
+        assert!(!is_simulation_rehearsal_supported("svc.spooler"));
+
+        let (prot_lbl, prot_tone) =
+            execution_support_badge("svc.windefend", Class::Protected, lang);
+        assert_eq!(prot_tone, SeverityTone::Critical);
+        assert!(!prot_lbl.is_empty());
+
+        // 2. Recovery value formatting distinguishes Absent from DWORD 0 and unsigned max DWORD.
+        let absent = format_recovery_value(&None, lang);
+        let zero = format_recovery_value(&Some(Value::Integer(0)), lang);
+        let max_dword = format_recovery_value(&Some(Value::Integer(4_294_967_295)), lang);
+        assert_ne!(absent, zero);
+        assert_eq!(zero, "DWORD 0");
+        assert_eq!(max_dword, "DWORD 4294967295");
+        assert_ne!(
+            format_recovery_value(&Some(Value::Bool(true)), lang),
+            format_recovery_value(&Some(Value::Bool(false)), lang)
+        );
+        assert_eq!(
+            format_recovery_value(&Some(Value::Text("custom-guid".into())), lang),
+            "custom-guid"
+        );
+
+        // 3. All TransactionState variants have non-empty bilingual labels, with RollingBack highlighted.
+        for state in [
+            TransactionState::Prepared,
+            TransactionState::Applying,
+            TransactionState::Committed,
+            TransactionState::RollingBack,
+            TransactionState::RolledBack,
+        ] {
+            let (lbl, tone) = transaction_state_label(state, lang);
+            assert!(!lbl.is_empty());
+            if state == TransactionState::RollingBack {
+                assert_eq!(tone, SeverityTone::Warn);
+            }
+        }
+    }
+
+    // 4. Recovery GUI selection semantics: empty/unknown/mismatched selections NEVER trigger Restore All,
+    //    and pending Restore All confirmation is invalidated on undo, selective restore, or new simulation.
+    let (dir, store) = temp_store("phase5b-recovery-guards");
+    let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
+    ui.apply_scan_result(sample_scan(), "2026-11-27T17:00:00Z".into());
+    ui.selections.insert("visual.animation".into(), true);
+    let tx1 = ui.run_isolated_simulation().unwrap();
+
+    {
+        let sb = ui.sim_sandbox.as_mut().unwrap();
+        // Empty selection fails closed without restoring anything
+        assert!(sb.restore_selected(tx1).is_err());
+        assert_eq!(sb.history[0].state, TransactionState::Committed);
+
+        // Unknown transaction IDs (0 and 999) fail closed
+        assert!(sb.restore_selected(0).is_err());
+        assert!(sb.restore_selected(999).is_err());
+
+        // Mismatched resource ID not belonging to tx1 fails closed
+        sb.selected_restore_resources
+            .entry(tx1)
+            .or_default()
+            .insert("power.active-scheme".into());
+        assert!(sb.restore_selected(tx1).is_err());
+        assert_eq!(sb.history[0].state, TransactionState::Committed);
+        sb.selected_restore_resources.clear();
+
+        // Reviewing Restore All sets pending_all, which is invalidated if undo_last runs
+        sb.review_all().unwrap();
+        assert!(sb.has_pending_restore_all());
+        assert_eq!(sb.undo_last().unwrap(), tx1);
+        assert!(!sb.has_pending_restore_all());
+        assert!(sb.restore_all_emergency().is_err());
+
+        // Attempting restore_selected on already RolledBack tx fails closed
+        sb.selected_restore_resources
+            .entry(tx1)
+            .or_default()
+            .insert("visual.animation".into());
+        assert!(sb.restore_selected(tx1).is_err());
+        sb.selected_restore_resources.clear();
+    }
+
+    // Recording a new simulation invalidates any pending Restore All scope
+    let tx2 = ui.run_isolated_simulation().unwrap();
+    {
+        let sb = ui.sim_sandbox.as_mut().unwrap();
+        sb.review_all().unwrap();
+        assert!(sb.has_pending_restore_all());
+        sb.selected_restore_resources
+            .entry(tx2)
+            .or_default()
+            .insert("visual.animation".into());
+        sb.restore_selected(tx2).unwrap();
+        assert!(!sb.has_pending_restore_all());
+        assert_eq!(sb.history[1].state, TransactionState::RolledBack);
+    }
+
+    drop(ui);
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn phase5b_headless_render_matrix_1366_1920_2560_recovery_states_en_and_ar() {
+    use pc_detective_x::ui::{
+        configure_workstation_theme_and_fonts,
+        screens_optimizer::{
+            render_optimizer_screen, render_optimizer_sidebar, render_recovery_screen,
+            render_recovery_sidebar, OptimizerUiState,
+        },
+    };
+    use pcdx_optimizer::adapters::power_scheme::{BALANCED, PERFORMANCE};
+
+    let ctx = Context::default();
+    configure_workstation_theme_and_fonts(&ctx);
+
+    let (dir, _store) = temp_store("phase5b-render-matrix");
+    let mut state = OptimizerUiState::new_with_data_dir(dir.join("profiles"));
+    state.disable_auto_scan_for_test = true;
+    state.host_recovery_status = Some(sample_host_recovery());
+
+    // Pass A: Force a real TransactionState::RollingBack pending-recovery state via missing OEM scheme
+    let mut scan = sample_scan();
+    let original = scan["power"].rows[0].key.clone();
+    scan.get_mut("power").unwrap().rows.extend([
+        r(BALANCED, "", Some(false)),
+        r(PERFORMANCE, "", Some(false)),
+    ]);
+    state.apply_scan_result(scan.clone(), "2026-11-27T17:00:00Z".into());
+    state.selections.insert("power.balanced".into(), true);
+    let _tx = state.run_isolated_simulation().unwrap();
+
+    let mut missing_oem = scan.clone();
+    missing_oem.get_mut("power").unwrap().rows =
+        vec![r(PERFORMANCE, "", Some(false)), r(BALANCED, "", Some(true))];
+    state.apply_scan_result(missing_oem, "2026-11-27T17:01:00Z".into());
+    let _ = state.sim_sandbox.as_mut().unwrap().undo_last();
+    assert_eq!(
+        state.sim_sandbox.as_ref().unwrap().history[0].state,
+        TransactionState::RollingBack
+    );
+
+    let viewports = [
+        (1366.0f32, 768.0f32),
+        (1920.0f32, 1080.0f32),
+        (2560.0f32, 1440.0f32),
+    ];
+    for (w, h) in viewports {
+        for lang in [Language::English, Language::Arabic] {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let side = if lang == Language::Arabic {
+                    egui::SidePanel::right("rec_p5b_rb").default_width(240.0)
+                } else {
+                    egui::SidePanel::left("rec_p5b_rb").default_width(240.0)
+                };
+                side.show(ctx, |ui| {
+                    render_recovery_sidebar(ui, &mut state, lang, false, 210.0);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_recovery_screen(ui, &mut state, lang);
+                    });
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "expected painted shapes for RollingBack Recovery {lang:?} {w}x{h}"
+            );
+        }
+    }
+
+    // Pass B: Restore OEM scheme, complete retry, run visual.animation simulation, open pending_all dialog
+    let mut oem_back = scan;
+    oem_back.get_mut("power").unwrap().rows = vec![
+        r(PERFORMANCE, "", Some(false)),
+        r(BALANCED, "", Some(true)),
+        r(&original, "", Some(false)),
+    ];
+    state.apply_scan_result(oem_back, "2026-11-27T17:02:00Z".into());
+    state.sim_sandbox.as_mut().unwrap().undo_last().unwrap();
+    state.selections.clear();
+    state.selections.insert("visual.animation".into(), true);
+    let _tx2 = state.run_isolated_simulation().unwrap();
+    state.sim_sandbox.as_mut().unwrap().review_all().unwrap();
+    assert!(state
+        .sim_sandbox
+        .as_ref()
+        .unwrap()
+        .has_pending_restore_all());
+
+    for (w, h) in viewports {
+        for lang in [Language::English, Language::Arabic] {
+            for view in [OptimizerSubView::Tweaks, OptimizerSubView::Review] {
+                state.sub_view = view;
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    let side = if lang == Language::Arabic {
+                        egui::SidePanel::right("opt_p5b_test").default_width(240.0)
+                    } else {
+                        egui::SidePanel::left("opt_p5b_test").default_width(240.0)
+                    };
+                    side.show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_optimizer_sidebar(ui, &mut state, lang, false, 210.0);
+                        });
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            render_optimizer_screen(ui, &mut state, lang);
+                        });
+                    });
+                });
+                assert!(
+                    !out.shapes.is_empty(),
+                    "expected painted shapes for {view:?} {lang:?} {w}x{h}"
+                );
+            }
+
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let side = if lang == Language::Arabic {
+                    egui::SidePanel::right("rec_p5b_all").default_width(240.0)
+                } else {
+                    egui::SidePanel::left("rec_p5b_all").default_width(240.0)
+                };
+                side.show(ctx, |ui| {
+                    render_recovery_sidebar(ui, &mut state, lang, false, 210.0);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        render_recovery_screen(ui, &mut state, lang);
+                    });
+                });
+            });
+            assert!(
+                !out.shapes.is_empty(),
+                "expected painted shapes for pending_all Recovery {lang:?} {w}x{h}"
+            );
+        }
+    }
+
     let _ = std::fs::remove_dir_all(dir);
 }
