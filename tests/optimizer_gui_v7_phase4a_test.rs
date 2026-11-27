@@ -212,6 +212,10 @@ fn power_rollback_respects_fresh_inventory_and_can_retry_after_original_returns(
         vec![r(PERFORMANCE, "", Some(false)), r(BALANCED, "", Some(true))];
     ui.apply_scan_result(scan.clone(), "missing-original".into());
     assert!(ui.sim_sandbox.as_mut().unwrap().undo_last().is_err());
+    assert_eq!(
+        ui.sim_sandbox.as_ref().unwrap().history[0].state,
+        TransactionState::RollingBack
+    );
     scan.get_mut("power")
         .unwrap()
         .rows

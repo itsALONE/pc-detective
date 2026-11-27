@@ -521,11 +521,9 @@ impl SimulatedRecoverySandbox {
 
     pub fn undo_last(&mut self) -> Result<u64, String> {
         self.last_integrity_check = None;
-        let tx_id = self
-            .engine
-            .undo_last_optimization(&mut self.adapter)
-            .map_err(|e| e.to_string())?;
+        let result = self.engine.undo_last_optimization(&mut self.adapter);
         self.sync_states();
+        let tx_id = result.map_err(|e| e.to_string())?;
         self.last_message = Some((
             SeverityTone::Ok,
             format!("Simulated Undo Last completed for transaction #{tx_id} (no restore point required)."),
@@ -548,10 +546,11 @@ impl SimulatedRecoverySandbox {
             .iter()
             .map(|n| ResourceId::new(n).map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
-        self.engine
-            .rollback_transaction(tx_id, &rids, &mut self.adapter)
-            .map_err(|e| e.to_string())?;
+        let result = self
+            .engine
+            .rollback_transaction(tx_id, &rids, &mut self.adapter);
         self.sync_states();
+        result.map_err(|e| e.to_string())?;
         self.selected_restore_resources.remove(&tx_id);
         self.last_message = Some((
             SeverityTone::Ok,
@@ -563,18 +562,16 @@ impl SimulatedRecoverySandbox {
 
     pub fn restore_all_emergency(&mut self) -> Result<usize, String> {
         self.last_integrity_check = None;
-        let outcomes = self
-            .engine
-            .emergency_recover_all(&mut self.adapter)
-            .map_err(|e| e.to_string())?;
+        let result = self.engine.emergency_recover_all(&mut self.adapter);
         self.sync_states();
-        self.selected_restore_resources.clear();
+        let outcomes = result.map_err(|e| e.to_string())?;
         if let Some(conflict) = outcomes.iter().find(|o| o.conflict_resource.is_some()) {
             return Err(format!(
                 "Transaction #{}: recovery conflict / تعارض في الاسترداد: {:?}",
                 conflict.tx_id, conflict.conflict_resource
             ));
         }
+        self.selected_restore_resources.clear();
         let count = outcomes.len();
         self.last_message = Some((
             SeverityTone::Ok,
@@ -2413,6 +2410,7 @@ fn rehearsal_status(ui: &mut Ui, state: &OptimizerUiState, plan: &Preview, lang:
     } else if feedback_tasks::only_feedback_tasks(&state.selections) {
         match state.feedback_rehearsal() {
             Ok(tasks) => {
+                rtl::small(ui,lang,tr_logical(lang,"Simulation only. The effect of disabling these feedback tasks on this Windows build is unverified.","محاكاة فقط. لم يُتحقق من أثر تعطيل مهمتَي الملاحظات على هذا الإصدار من ويندوز."),Palette::TEXT_MUTED);
                 let label = |enabled: bool| {
                     if enabled {
                         tr_logical(lang, "Enabled", "مفعّلة")
