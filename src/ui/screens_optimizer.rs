@@ -25,11 +25,14 @@ use crate::windows::{
     HardwareInventory, WindowsSystemEvent,
 };
 use crossbeam_channel::Receiver;
-use egui::{Color32, RichText, TextEdit, Ui};
+use egui::{Color32, TextEdit, Ui};
 use pcdx_optimizer::adapters::power_scheme::{self, PowerSchemes};
 use pcdx_optimizer::adapters::{
     capture_preferences::{self, CaptureValue},
     feedback_tasks, has_executable_adapter,
+    nic_simulation::{self, NicPropertyModel},
+    service_simulation::{self, ServiceModel},
+    user_preferences::{self, UserPreferenceModel},
 };
 use pcdx_optimizer::{
     cards,
@@ -234,6 +237,9 @@ pub fn is_simulation_rehearsal_supported(id: &str) -> bool {
         || matches!(id, "power.balanced" | "power.performance")
         || capture_preferences::candidate(id)
         || feedback_tasks::is_candidate(id)
+        || user_preferences::is_candidate(id)
+        || service_simulation::is_candidate(id)
+        || nic_simulation::is_candidate(id)
 }
 
 /// Bilingual execution-support tier badge shown across Tweaks and Dry Run & Review.
@@ -335,6 +341,15 @@ pub fn tweak_card_can_toggle(def: &Definition, observed: &Observation, scan: &Sc
     if capture_preferences::candidate(&def.id) {
         return CaptureValue::from_scan(def, scan).is_ok();
     }
+    if user_preferences::is_candidate(&def.id) {
+        return UserPreferenceModel::from_scan(def, scan).is_ok();
+    }
+    if service_simulation::is_candidate(&def.id) {
+        return ServiceModel::from_scan(def, scan).is_ok();
+    }
+    if nic_simulation::is_candidate(&def.id) {
+        return NicPropertyModel::from_scan(def, scan).is_ok();
+    }
     if matches!(def.id.as_str(), "power.balanced" | "power.performance") {
         let target_guid = if def.id == "power.balanced" {
             power_scheme::BALANCED
@@ -347,7 +362,7 @@ pub fn tweak_card_can_toggle(def: &Definition, observed: &Observation, scan: &Sc
 }
 
 /// Renders an accurate bilingual observed-state summary for Tweaks cards, including
-/// multi-row power schemes and Absent vs DWORD 0 capture preferences.
+/// multi-row power schemes, Absent vs DWORD 0 preferences, services, and Ethernet properties.
 pub fn tweak_card_observed_label(
     def: &Definition,
     observed: &Observation,
@@ -381,6 +396,38 @@ pub fn tweak_card_observed_label(
                 None => tr_logical(lang, "Actual: Absent", "الفعلي: غير موجود").to_owned(),
                 Some(v) => format!("{}: DWORD {v}", tr_logical(lang, "Actual", "الفعلي")),
             };
+        }
+    }
+    if user_preferences::is_candidate(&def.id) {
+        if let Ok(pref) = UserPreferenceModel::from_scan(def, scan) {
+            return format!(
+                "{}: {}",
+                tr_logical(lang, "Actual", "الفعلي"),
+                format_recovery_value(&pref.current_value(), lang)
+            );
+        }
+    }
+    if service_simulation::is_candidate(&def.id) {
+        if let Ok(svc) = ServiceModel::from_scan(def, scan) {
+            let cur = svc.current();
+            let delayed_lbl = if cur.delayed_auto { " (Delayed)" } else { "" };
+            return format!(
+                "{}: {:?}{delayed_lbl} / {:?}",
+                tr_logical(lang, "Actual", "الفعلي"),
+                cur.start_mode,
+                cur.runtime
+            );
+        }
+    }
+    if nic_simulation::is_candidate(&def.id) {
+        if let Ok(nic) = NicPropertyModel::from_scan(def, scan) {
+            let cur = nic.current();
+            return format!(
+                "{}: {}={}",
+                tr_logical(lang, "Actual", "الفعلي"),
+                cur.registry_keyword,
+                cur.registry_value
+            );
         }
     }
     observed_summary_label(observed, lang)
@@ -513,6 +560,9 @@ struct InMemorySimAdapter {
     policy_controlled_values: BTreeSet<ResourceId>,
     power: Option<PowerSchemes>,
     capture: BTreeMap<ResourceId, CaptureValue>,
+    user_prefs: BTreeMap<ResourceId, UserPreferenceModel>,
+    services: BTreeMap<ResourceId, ServiceModel>,
+    nics: BTreeMap<ResourceId, NicPropertyModel>,
 }
 
 impl ResourceAdapter for InMemorySimAdapter {
@@ -529,6 +579,27 @@ impl ResourceAdapter for InMemorySimAdapter {
                 .capture
                 .get(id)
                 .map(CaptureValue::read)
+                .unwrap_or_else(|| AdapterRead::Unsupported(id.as_str().into()));
+        }
+        if user_preferences::is_candidate(id.as_str()) {
+            return self
+                .user_prefs
+                .get(id)
+                .map(UserPreferenceModel::read)
+                .unwrap_or_else(|| AdapterRead::Unsupported(id.as_str().into()));
+        }
+        if service_simulation::is_candidate(id.as_str()) {
+            return self
+                .services
+                .get(id)
+                .map(ServiceModel::read)
+                .unwrap_or_else(|| AdapterRead::Unsupported(id.as_str().into()));
+        }
+        if nic_simulation::is_candidate(id.as_str()) {
+            return self
+                .nics
+                .get(id)
+                .map(NicPropertyModel::read)
                 .unwrap_or_else(|| AdapterRead::Unsupported(id.as_str().into()));
         }
         match self.values.get(id) {
@@ -553,6 +624,27 @@ impl ResourceAdapter for InMemorySimAdapter {
                 .capture
                 .get_mut(id)
                 .ok_or("Missing simulated capture preference")?
+                .apply(desired);
+        }
+        if user_preferences::is_candidate(id.as_str()) {
+            return self
+                .user_prefs
+                .get_mut(id)
+                .ok_or("Missing simulated user preference")?
+                .apply(desired);
+        }
+        if service_simulation::is_candidate(id.as_str()) {
+            return self
+                .services
+                .get_mut(id)
+                .ok_or("Missing simulated service model")?
+                .apply(desired);
+        }
+        if nic_simulation::is_candidate(id.as_str()) {
+            return self
+                .nics
+                .get_mut(id)
+                .ok_or("Missing simulated Ethernet NIC model")?
                 .apply(desired);
         }
         if self.policy_controlled_values.contains(id) {
@@ -687,6 +779,12 @@ impl SimulatedRecoverySandbox {
                 }
                 capture_owner = Some(model.owner());
             }
+            if let Some(model) = self.adapter.user_prefs.get(&change.id) {
+                if capture_owner.is_some_and(|owner| owner != model.owner()) {
+                    return Err("Mixed HKCU owners".into());
+                }
+                capture_owner = Some(model.owner());
+            }
             let AdapterRead::Observed {
                 value,
                 policy_controlled: false,
@@ -814,6 +912,44 @@ impl SimulatedRecoverySandbox {
 
     pub fn has_pending_restore_all(&self) -> bool {
         self.pending_all.is_some()
+    }
+
+    pub fn retry_pending_tx(&mut self, tx_id: u64) -> Result<(), String> {
+        self.last_integrity_check = None;
+        self.pending_all = None;
+        let tx = self
+            .history
+            .iter()
+            .find(|t| t.tx_id == tx_id)
+            .ok_or_else(|| {
+                format!("Transaction #{tx_id} not found / المعاملة #{tx_id} غير موجودة")
+            })?;
+        if tx.state != TransactionState::RollingBack {
+            return Err(format!(
+                "Transaction #{tx_id} is not pending rollback / المعاملة #{tx_id} ليست في حالة استرداد معلق"
+            ));
+        }
+        let rids: Vec<ResourceId> = tx
+            .changes
+            .iter()
+            .map(|(res_id, _, _)| ResourceId::new(res_id).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = self
+            .engine
+            .rollback_transaction(tx_id, &rids, &mut self.adapter);
+        self.sync_states();
+        result.map_err(|e| {
+            let reason = e.to_string();
+            self.recovery_errors.insert(tx_id, reason.clone());
+            reason
+        })?;
+        self.selected_restore_resources.remove(&tx_id);
+        self.last_message = Some((
+            SeverityTone::Ok,
+            format!("Pending rollback retry completed for transaction #{tx_id}."),
+            format!("اكتملت إعادة محاولة الاسترداد المعلّق للمعاملة #{tx_id}."),
+        ));
+        Ok(())
     }
 
     pub fn review_all(&mut self) -> Result<(), String> {
@@ -1067,6 +1203,30 @@ impl OptimizerUiState {
                     .and_then(|def| CaptureValue::from_scan(def, &scan));
                 value.refresh(fresh);
             }
+            for (id, pref) in &mut sandbox.adapter.user_prefs {
+                let fresh = self
+                    .catalog
+                    .get(id.as_str())
+                    .ok_or_else(|| "Unknown user preference".to_string())
+                    .and_then(|def| UserPreferenceModel::from_scan(def, &scan));
+                pref.refresh(fresh);
+            }
+            for (id, svc) in &mut sandbox.adapter.services {
+                let fresh = self
+                    .catalog
+                    .get(id.as_str())
+                    .ok_or_else(|| "Unknown service".to_string())
+                    .and_then(|def| ServiceModel::from_scan(def, &scan));
+                svc.refresh(fresh);
+            }
+            for (id, nic) in &mut sandbox.adapter.nics {
+                let fresh = self
+                    .catalog
+                    .get(id.as_str())
+                    .ok_or_else(|| "Unknown Ethernet NIC property".to_string())
+                    .and_then(|def| NicPropertyModel::from_scan(def, &scan));
+                nic.refresh(fresh);
+            }
             let tracked_ids: Vec<ResourceId> =
                 sandbox.adapter.baseline_values.keys().cloned().collect();
             for id in tracked_ids {
@@ -1154,6 +1314,76 @@ impl OptimizerUiState {
                 .all(|id| capture_preferences::candidate(id))
     }
 
+    fn only_user_preferences(&self) -> bool {
+        !self.selections.is_empty()
+            && self
+                .selections
+                .keys()
+                .all(|id| user_preferences::is_candidate(id))
+    }
+
+    fn user_pref_rehearsal(
+        &self,
+    ) -> Result<Vec<(ResourceId, UserPreferenceModel, Option<Value>)>, String> {
+        let scan = self
+            .scan
+            .as_ref()
+            .ok_or("Inspect Windows first / افحص ويندوز أولاً")?;
+        let mut steps = Vec::new();
+        for (id, desired_enabled) in &self.selections {
+            let def = self.catalog.get(id).ok_or("Unknown preference")?;
+            let raw = UserPreferenceModel::from_scan(def, scan)?;
+            let resource = ResourceId::new(id).map_err(|e| e.to_string())?;
+            let model = self
+                .sim_sandbox
+                .as_ref()
+                .and_then(|s| s.adapter.user_prefs.get(&resource))
+                .cloned()
+                .unwrap_or(raw);
+            model.check_scope()?;
+            let target_val = model.desired_for_toggle(*desired_enabled)?;
+            if model.current_value() != target_val {
+                steps.push((resource, model, target_val));
+            }
+        }
+        if steps.is_empty() {
+            return Err("No user preference changes / لا توجد تغييرات على تفضيلات المستخدم".into());
+        }
+        Ok(steps)
+    }
+
+    fn service_rehearsal(
+        &self,
+    ) -> Result<Vec<(ResourceId, ServiceModel, pcdx_recovery::Change)>, String> {
+        let scan = self
+            .scan
+            .as_ref()
+            .ok_or("Inspect Windows first / افحص ويندوز أولاً")?;
+        let empty = BTreeMap::new();
+        let existing = self
+            .sim_sandbox
+            .as_ref()
+            .map(|s| &s.adapter.services)
+            .unwrap_or(&empty);
+        service_simulation::plan_service_rehearsal(&self.catalog, scan, &self.selections, existing)
+    }
+
+    fn nic_rehearsal(
+        &self,
+    ) -> Result<Vec<(ResourceId, NicPropertyModel, pcdx_recovery::Change)>, String> {
+        let scan = self
+            .scan
+            .as_ref()
+            .ok_or("Inspect Windows first / افحص ويندوز أولاً")?;
+        let empty = BTreeMap::new();
+        let existing = self
+            .sim_sandbox
+            .as_ref()
+            .map(|s| &s.adapter.nics)
+            .unwrap_or(&empty);
+        nic_simulation::plan_nic_rehearsal(&self.catalog, scan, &self.selections, existing)
+    }
+
     fn capture_rehearsal(&self) -> Result<Vec<(ResourceId, CaptureValue, bool)>, String> {
         let scan = self
             .scan
@@ -1204,6 +1434,67 @@ impl OptimizerUiState {
     }
 
     pub fn run_isolated_simulation(&mut self) -> Result<u64, String> {
+        if self.only_user_preferences() {
+            let steps = self.user_pref_rehearsal()?;
+            if self.sim_sandbox.is_none() {
+                self.sim_sandbox = Some(SimulatedRecoverySandbox::create_isolated()?);
+            }
+            let sandbox = self
+                .sim_sandbox
+                .as_mut()
+                .ok_or("Missing simulation store")?;
+            let mut changes = Vec::with_capacity(steps.len());
+            for (id, model, desired) in steps {
+                sandbox.adapter.user_prefs.insert(id.clone(), model);
+                changes.push(pcdx_recovery::Change {
+                    id,
+                    desired,
+                    requires: vec![],
+                });
+            }
+            let digest = pcdx_recovery::crypto::sha256_hex(
+                &serde_json::to_vec(&changes).map_err(|e| e.to_string())?,
+            );
+            return sandbox.record_simulation(changes, digest);
+        }
+        if service_simulation::only_service_candidates(&self.selections) {
+            let steps = self.service_rehearsal()?;
+            if self.sim_sandbox.is_none() {
+                self.sim_sandbox = Some(SimulatedRecoverySandbox::create_isolated()?);
+            }
+            let sandbox = self
+                .sim_sandbox
+                .as_mut()
+                .ok_or("Missing simulation store")?;
+            let mut changes = Vec::with_capacity(steps.len());
+            for (id, model, change) in steps {
+                sandbox.adapter.services.insert(id, model);
+                changes.push(change);
+            }
+            let digest = pcdx_recovery::crypto::sha256_hex(
+                &serde_json::to_vec(&changes).map_err(|e| e.to_string())?,
+            );
+            return sandbox.record_simulation(changes, digest);
+        }
+        if nic_simulation::only_nic_candidates(&self.selections) {
+            let steps = self.nic_rehearsal()?;
+            if self.sim_sandbox.is_none() {
+                self.sim_sandbox = Some(SimulatedRecoverySandbox::create_isolated()?);
+            }
+            let sandbox = self
+                .sim_sandbox
+                .as_mut()
+                .ok_or("Missing simulation store")?;
+            let mut changes = Vec::with_capacity(steps.len());
+            for (id, model, change) in steps {
+                sandbox.adapter.nics.insert(id, model);
+                changes.push(change);
+            }
+            let digest = pcdx_recovery::crypto::sha256_hex(
+                &serde_json::to_vec(&changes).map_err(|e| e.to_string())?,
+            );
+            return sandbox.record_simulation(changes, digest);
+        }
         if self.only_capture_preferences() {
             let steps = self.capture_rehearsal()?;
             if self.sim_sandbox.is_none() {
@@ -1951,6 +2242,27 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                             if !can_toggle {
                                 let why = if capture_preferences::candidate(&def.id) {
                                     CaptureValue::from_scan(def, scan_ref)
+                                        .err()
+                                        .map(|e| localized_bilingual_text(&e, lang).to_owned())
+                                        .unwrap_or_else(|| {
+                                            unavailable_reason_text(&card.observed, lang)
+                                        })
+                                } else if user_preferences::is_candidate(&def.id) {
+                                    UserPreferenceModel::from_scan(def, scan_ref)
+                                        .err()
+                                        .map(|e| localized_bilingual_text(&e, lang).to_owned())
+                                        .unwrap_or_else(|| {
+                                            unavailable_reason_text(&card.observed, lang)
+                                        })
+                                } else if service_simulation::is_candidate(&def.id) {
+                                    ServiceModel::from_scan(def, scan_ref)
+                                        .err()
+                                        .map(|e| localized_bilingual_text(&e, lang).to_owned())
+                                        .unwrap_or_else(|| {
+                                            unavailable_reason_text(&card.observed, lang)
+                                        })
+                                } else if nic_simulation::is_candidate(&def.id) {
+                                    NicPropertyModel::from_scan(def, scan_ref)
                                         .err()
                                         .map(|e| localized_bilingual_text(&e, lang).to_owned())
                                         .unwrap_or_else(|| {
@@ -2778,6 +3090,93 @@ fn rehearsal_status(ui: &mut Ui, state: &OptimizerUiState, plan: &Preview, lang:
                 false
             }
         }
+    } else if state.only_user_preferences() {
+        match state.user_pref_rehearsal() {
+            Ok(steps) => {
+                for (id, model, desired) in steps {
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{} · {} → {}",
+                            id.as_str(),
+                            format_recovery_value(&model.current_value(), lang),
+                            format_recovery_value(&desired, lang)
+                        ),
+                    );
+                }
+                true
+            }
+            Err(reason) => {
+                rtl::label(ui, lang, localized_bilingual_text(&reason, lang));
+                false
+            }
+        }
+    } else if service_simulation::only_service_candidates(&state.selections) {
+        match state.service_rehearsal() {
+            Ok(steps) => {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Simulation only. Captures exact StartMode + DelayedAuto + Runtime snapshot for reversible rollback.",
+                        "محاكاة فقط. تلتقط حالة بدء الخدمة والتشغيل بدقة (بما في ذلك البدء المؤجل) للاستعادة التامة.",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+                for (id, model, change) in steps {
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{} · {} → {}",
+                            id.as_str(),
+                            model.current().to_snapshot_string(),
+                            format_recovery_value(&change.desired, lang)
+                        ),
+                    );
+                }
+                true
+            }
+            Err(reason) => {
+                rtl::label(ui, lang, localized_bilingual_text(&reason, lang));
+                false
+            }
+        }
+    } else if nic_simulation::only_nic_candidates(&state.selections) {
+        match state.nic_rehearsal() {
+            Ok(steps) => {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Simulation only. Physical Ethernet bound by InterfaceGuid & raw RegistryValue; live adapters enforce a 15s link-up watchdog and brief (~1–3s) disconnect notice.",
+                        "محاكاة فقط. مرتبطة بمعرّف محوّل الإيثرنت الفعلي والقيمة الخام؛ يتطلب التطبيق المستقبلي مؤقت استعادة اتصال (15 ثانية) وتحذير انقطاع لحظي.",
+                    ),
+                    Palette::ACCENT_AMBER,
+                );
+                for (id, model, change) in steps {
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{} ({}) · {} → {}",
+                            id.as_str(),
+                            model.current().adapter_name,
+                            model.current().to_snapshot_string(),
+                            format_recovery_value(&change.desired, lang)
+                        ),
+                    );
+                }
+                true
+            }
+            Err(reason) => {
+                rtl::label(ui, lang, localized_bilingual_text(&reason, lang));
+                false
+            }
+        }
     } else if feedback_tasks::only_feedback_tasks(&state.selections) {
         match state.feedback_rehearsal() {
             Ok(tasks) => {
@@ -3190,6 +3589,16 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                     "استعادة نظام ويندوز واسترداد تعديلات PCDX",
                 ),
             );
+            rtl::small(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Live Windows status & UAC-authorized recovery controls (separate from the isolated simulation sandbox below).",
+                    "حالة ويندوز الفعلية وأدوات الاسترداد المفوّضة عبر UAC (منفصلة تماماً عن صندوق المحاكاة المعزول أدناه).",
+                ),
+                Palette::TEXT_MUTED,
+            );
             ui.add_space(6.0);
 
             if let Some(ref host) = state.host_recovery_status {
@@ -3389,6 +3798,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
             let mut do_undo_last = false;
             let mut do_restore_all = false;
             let mut do_restore_selected: Option<u64> = None;
+            let mut do_retry_pending: Option<u64> = None;
 
             rtl::row_wrapped(ui, lang, |ui| {
                 if rtl::button_styled(
@@ -3584,6 +3994,28 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                         ),
                                         Palette::ACCENT_AMBER,
                                     );
+                                    if rtl::button_styled(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Primary,
+                                        tr_logical(
+                                            lang,
+                                            "Retry Pending Rollback (Simulated)",
+                                            "إعادة محاولة الاسترداد المعلّق (محاكاة)",
+                                        ),
+                                        false,
+                                        true,
+                                        Some(tr_logical(
+                                            lang,
+                                            "Retries rollback for this pending transaction after prerequisites return",
+                                            "يعيد محاولة التراجع لهذه المعاملة المعلّقة بعد عودة المتطلبات",
+                                        )),
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        do_retry_pending = Some(tx.tx_id);
+                                    }
                                 }
                                 if let Some(reason) = sandbox.recovery_errors.get(&tx.tx_id) {
                                     rtl::label_colored(
@@ -3601,15 +4033,28 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                                     let mut checked = sel_set.contains(res_id);
                                     let orig_lbl = format_recovery_value(orig, lang);
                                     let desired_lbl = format_recovery_value(desired, lang);
+                                    let display_name = if res_id == power_scheme::RESOURCE {
+                                        tr_logical(lang, "Active Power Plan", "خطة الطاقة النشطة")
+                                    } else if let Some(def) = state.catalog.get(res_id) {
+                                        match lang {
+                                            Language::English => def.name.en.as_str(),
+                                            Language::Arabic => def.name.ar.as_str(),
+                                        }
+                                    } else {
+                                        res_id.as_str()
+                                    };
                                     ui.horizontal(|ui| {
                                         if ui
                                             .add_enabled(
                                                 active,
                                                 egui::Checkbox::new(
                                                     &mut checked,
-                                                    RichText::new(format!(
-                                                        "{res_id} ({orig_lbl} → {desired_lbl})"
-                                                    ))
+                                                    rtl::rich(
+                                                        lang,
+                                                        &format!(
+                                                            "{display_name} [{res_id}] ({orig_lbl} → {desired_lbl})"
+                                                        ),
+                                                    )
                                                     .color(Palette::TEXT_SECONDARY),
                                                 ),
                                             )
@@ -3678,7 +4123,12 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
             }
             if let Some(tx_id) = do_restore_selected {
                 if let Some(ref mut s) = state.sim_sandbox {
-                    state.sim_error=s.restore_selected(tx_id).err();
+                    state.sim_error = s.restore_selected(tx_id).err();
+                }
+            }
+            if let Some(tx_id) = do_retry_pending {
+                if let Some(ref mut s) = state.sim_sandbox {
+                    state.sim_error = s.retry_pending_tx(tx_id).err();
                 }
             }
         });
