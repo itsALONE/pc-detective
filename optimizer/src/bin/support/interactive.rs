@@ -50,12 +50,14 @@ $ErrorActionPreference='Stop'
 $env:PSModulePath=Join-Path $PSHOME 'Modules'
 $base=[Environment]::GetFolderPath('CommonApplicationData')
 if ($base -ne $env:ProgramData){throw 'Unexpected ProgramData path'}
+if(([IO.DirectoryInfo]::new($base).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Redirected ProgramData root'}
 $acl=New-Object System.Security.AccessControl.DirectorySecurity
 $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
 foreach($name in 'PCDetectiveX','HostCanary_VisualAnimation'){
     $base=[IO.Path]::Combine($base,$name)
     $d=[IO.DirectoryInfo]::new($base)
     if(!$d.Exists){$d.Create($acl)}
+    $d.Refresh()
     if(($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Redirected storage path'}
     $a=$d.GetAccessControl()
     if(-not $a.AreAccessRulesProtected){throw 'Unprotected inherited storage ACL'}
@@ -100,13 +102,13 @@ fn execute(args: &[String]) -> Result<String, String> {
         "recovery" => default_host_canary_store_dir().with_file_name("Recovery"),
         _ => return Err("Unknown recovery store".into()),
     };
+    require_clear()?;
     if op == "points" {
         let b = WindowsRestorePointBackend::read_only();
         let info = b.probe_protection().map_err(|e| e.to_string())?;
         let rows = b.list_restore_points().map_err(|e| e.to_string())?;
         return serde_json::to_string_pretty(&(info, rows)).map_err(|e| e.to_string());
     }
-    require_clear()?;
     if op == "point" {
         let mut tag = [0u8; 12];
         pcdx_recovery::crypto::fill_random(&mut tag).map_err(|e| e.to_string())?;

@@ -2285,7 +2285,17 @@ mod win32_security {
         };
 
         let parent_image_sha256 = parent_image_path.as_ref().and_then(|p| {
+            if has_reparse_point_in_ancestors(p) {
+                return None;
+            }
             let f = File::open(p).ok()?;
+            if file_hardlink_count(&f).ok()? > 1 {
+                return None;
+            }
+            let final_p = final_path_for_handle(&f).ok()?;
+            if has_reparse_point_in_ancestors(&final_p) {
+                return None;
+            }
             super::hash_reader_sha256(f, "parent_exe").ok()
         });
 
@@ -2410,7 +2420,25 @@ impl InstallInspector for WindowsInstallInspector {
             }
             let m_path = parent.join(m_name);
             if m_path.exists() {
-                let raw = fs::read(&m_path)
+                #[cfg(windows)]
+                if win32_security::has_reparse_point_in_ancestors(&m_path) {
+                    return Err(format!(
+                        "reparse point detected on worker integrity manifest '{m_name}'"
+                    ));
+                }
+                let mut mf = fs::File::open(&m_path)
+                    .map_err(|e| format!("open manifest {}: {e}", m_path.display()))?;
+                #[cfg(windows)]
+                {
+                    let m_links = win32_security::file_hardlink_count(&mf)?;
+                    if m_links > 1 {
+                        return Err(format!(
+                            "hardlink detected on worker integrity manifest '{m_name}' (nNumberOfLinks={m_links})"
+                        ));
+                    }
+                }
+                let mut raw = Vec::new();
+                mf.read_to_end(&mut raw)
                     .map_err(|e| format!("read manifest {}: {e}", m_path.display()))?;
                 manifest_sha256 = Some(sha256_hex(&raw));
                 if let Ok(parsed) = serde_json::from_slice::<WorkerIntegrityManifest>(&raw) {
@@ -2429,6 +2457,12 @@ impl InstallInspector for WindowsInstallInspector {
             }
             let dep_path = parent.join(&name);
             if dep_path.exists() {
+                #[cfg(windows)]
+                if win32_security::has_reparse_point_in_ancestors(&dep_path) {
+                    return Err(format!(
+                        "reparse point detected on worker dependency '{name}'"
+                    ));
+                }
                 let f = fs::File::open(&dep_path)
                     .map_err(|e| format!("open {}: {e}", dep_path.display()))?;
                 #[cfg(windows)]

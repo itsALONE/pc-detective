@@ -191,11 +191,14 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
 
-            // Strictly gated live execution: requires Elevated Admin + matching user SID + env token + approval phrase + emergency CLI.
+            // Strictly gated live execution: requires protected install boundary + Elevated Admin + interactive session + matching user SID + env token + approval phrase + emergency CLI.
+            let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            pcdx_optimizer::worker::verify_self_install_boundary(&self_exe)
+                .map_err(|e| format!("{} / {}", e.bilingual().en, e.bilingual().ar))?;
             let os_id = WindowsOsIdentityProvider.inspect_current_caller()?;
-            if !os_id.is_elevated {
+            if !os_id.is_elevated || !os_id.is_admin_member || os_id.worker_session_id == 0 {
                 return Err(
-                    "BLOCKED: --execute-approved-host-canary requires an Elevated Administrator session."
+                    "BLOCKED: --execute-approved-host-canary requires an interactive Elevated Administrator session."
                         .into(),
                 );
             }
@@ -207,7 +210,7 @@ fn run() -> Result<(), String> {
             let emergency_path = emergency_cli.ok_or(
                 "BLOCKED: --emergency-cli PATH to pcdx-emergency-recovery.exe is required for Step 10.",
             )?;
-            let expected = std::env::current_exe().map_err(|e|e.to_string())?.with_file_name("pcdx-emergency-recovery.exe");
+            let expected = self_exe.with_file_name("pcdx-emergency-recovery.exe");
             if emergency_path != expected {return Err("Emergency Recovery must be the installed companion executable".into());}
             pcdx_optimizer::worker::verify_recovery_binary(&expected,option_env!("PCDX_EMERGENCY_SHA256").ok_or("Missing Emergency Recovery build pin")?)?;
             if !emergency_path.is_file() {
@@ -217,7 +220,9 @@ fn run() -> Result<(), String> {
                 ));
             }
             let gate = pcdx_optimizer::scan::check_gaming_safety_gate()?;
-            if !gate.clear { return Err(format!("Gaming gate: {:?}", gate.blockers)); }
+            if !gate.clear {
+                return Err(pcdx_recovery::gaming::format_blockers_bilingual(&gate));
+            }
             let gaming_clear = gate.clear;
 
             let mut backend =

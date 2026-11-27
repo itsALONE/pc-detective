@@ -295,7 +295,7 @@ pub fn transaction_state_label(
             SeverityTone::Warn,
         ),
         TransactionState::Committed => (
-            tr_logical(lang, "Committed (Active)", "مُثبّت (نشط)"),
+            tr_logical(lang, "Simulated (Active)", "محاكى (نشط في الصندوق)"),
             SeverityTone::Info,
         ),
         TransactionState::RollingBack => (

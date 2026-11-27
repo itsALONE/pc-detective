@@ -979,7 +979,11 @@ impl RecoveryEngine {
                     detail,
                 })?;
             if !verified {
-                return Err(Error::Invalid("adapter state mismatch after apply"));
+                return Err(Error::Adapter {
+                    resource: c.id.clone(),
+                    operation: "verify / تحقق",
+                    detail: "adapter state mismatch after apply".into(),
+                });
             }
             #[cfg(test)]
             self.inject(EngineFault::AfterApplyWrite)?;
@@ -1118,7 +1122,11 @@ impl RecoveryEngine {
                         detail,
                     })?;
                 if !ok {
-                    return Err(Error::Invalid("adapter state mismatch after restore"));
+                    return Err(Error::Adapter {
+                        resource: s.change.id.clone(),
+                        operation: "verify / تحقق",
+                        detail: "adapter state mismatch after restore".into(),
+                    });
                 }
             }
             self.record(EngineEvent::Undone(tx_id, i))?;
