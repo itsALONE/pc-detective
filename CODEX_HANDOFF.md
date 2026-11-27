@@ -507,3 +507,33 @@ On feat/v7-detective-optimizer the existing empty-selection rollback guard is pr
   - Non-elevated agent shell cannot self-approve Windows UAC (`SPP=ACCESS_DENIED_ADMIN_REQUIRED`; `ready_for_explicit_approval = false`). Zero safety gates bypassed, zero restore points created, zero host writes executed.
   - User can optionally execute the read-only UAC restore-point check (`pc-detective-x.exe --area recovery` -> **"List points as administrator"**) or the authorized `visual.animation` canary via interactive UAC when desired.
 - **Structured Report Saved Outside Git:** `C:\PCDX\phase5c_evidence\PHASE5C_STAGE4_ACCEPTANCE_REPORT.json`.
+
+### 2026-11-27 (+03:00) — Stage 4 Batch D Complete (38 Simulated Candidates) + Recovery Install-Boundary & Operation Report UX (`6a81ca6` — `353/353` Release Tests PASS, 0 Clippy Warnings, Verified 4-EXE Packages, Live DX12 Audit & Idle Perf)
+
+- **Scope & Safety Boundary Preserved:** `GAMING_GATE_CLEAR=True`, zero real Windows writes, zero restore points created, `PHASE3_EXECUTABLE_ALLOWLIST` remains strictly `["visual.animation"]`, zero weakened security protections, `Cargo.lock` untouched (`0` new third-party crates), repository strictly local (`git remote -v` empty), VM `PCDX-WIN11-TEST` (`01_CLEAN_WIN11`) untouched.
+- **Code & UX Improvements Committed (`6a81ca6aaa70b008b4f00497e8692f001d3f9c20`):**
+  1. **Batch D — Remaining 8 Safe Wave 2 Services (`optimizer/src/adapters/service_simulation.rs`):** Expanded service simulation from 10 to **all 18 safe Wave 2 non-core services** by adding `svc.cscservice`, `svc.appvclient`, `svc.ssh-agent`, `svc.tabletinputservice`, and the 4 Xbox capability-gated services (`svc.xblauthmanager`, `svc.xblgamesave`, `svc.xboxgipsvc`, `svc.xboxnetapisvc` — fail-closed blocked whenever Xbox App is present or unverified).
+  2. **Batch D — Optional Windows Feature Simulation (`optimizer/src/adapters/optional_feature.rs`, `optimizer/src/adapters/mod.rs`):** Added read-only detection & isolated simulation for `features.xps` (`Printing-XPSServices-Features`, exact `InstallState=1`/`InstallState=2` snapshot, fail-closed rejection on pending servicing states `3`/`4`/`5`/`6`/`7`, explicit Restart Required disclosure, unit tests). Total simulated candidates across Wave 0–2 now = **38**.
+  3. **Real Recovery UX & Install-Boundary Diagnostics (`src/ui/recovery_controls.rs`):**
+     - Audited the real UAC Recovery boundary (`verify_recovery_binary` in `optimizer/src/worker.rs` strictly enforces a protected admin-owned `C:\Program Files` root + exact pinned SHA-256).
+     - Added a lazy one-shot read-only `check_worker_install_boundary()` status pill in the Recovery GUI (`Protected Worker Verified (UAC Ready)` vs `Portable / Dev Location — Install to Protected Program Files for UAC Actions`) so portable/dev users immediately see why UAC actions fail closed without weakening any security check.
+     - Upgraded the Recovery `Operation Report` to auto-expand (`default_open(true)`) with color-coded `Completed`/`Stopped` badges and a `Clear Report / مسح التقرير` action.
+  4. **Simulation Sandbox Journal Metrics & Integration Test (`src/ui/screens_optimizer.rs`, `tests/v7_stage4_simulation_batches_test.rs`):** Wired `features.xps` across Tweaks/Review/Recovery, added `SimulatedRecoverySandbox::journal_summary_stats()` (`Total TX`, `Active`, `Pending Rollback`, `Restored` bilingual pills), and added `stage4_batch_d_xbox_services_tablet_absent_xps_feature_and_journal_stats`.
+- **Full Verified Test & Lint Results (Rust `1.94.1`, `CARGO_INCREMENTAL=0`, `--locked --offline`, `base_commit = 6a81ca6aaa70b008b4f00497e8692f001d3f9c20`):**
+  - `cargo +1.94.1 fmt --check` (all 3 manifests): **PASS**
+  - `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (all 3 manifests): **PASS (0 warnings)**
+  - `recovery` Release tests: **22 passed, 0 failed, 0 ignored**
+  - `optimizer` Release tests: **48 passed, 0 failed, 0 ignored**
+  - `root` (`pc-detective-x`) Release tests: **283 passed, 0 failed, 2 historical ignored**
+  - **Total verified Release tests:** **353 passed, 0 failed, 2 historical ignored**
+- **Verified Packages (`dist/V7_RECOVERY_20261127T163045362Z` & synced `dist/V7_VM_ACCEPTANCE_PACKAGE`, 7/7 `SHA256SUMS.txt` MATCH):**
+  - `bin/pcdx-emergency-recovery.exe`: `10C0A32C3B13AFA89261D0A632AD2DF3B516EEDE73E28F797C9EB57648BBAAAA`
+  - `bin/pcdx-optimizer.exe`: `C78BB4FA337EEDB1D4F9036D4C621EA56E5A0D1E5D77E4215B83FEBA2FF1FC93`
+  - `bin/pcdx-optimizer-worker.exe`: `C38698F779B5D0385A6A5E0204E8D2E8C6ACA83F2578D98A468B0AE5685D3122`
+  - `bin/pc-detective-x.exe`: `67C1BD485F028812A94EFDD3C5A29C71EF7C3FD5ACDFF6527AD4536CC37E761A`
+- **Live DX12 Visual Audit & Calm Idle Performance (`67C1BD48...`):**
+  - Captured 10 fresh real DX12 PNGs into `C:\PCDX\visual_evidence\v7_phase5b_ui\` (`CAPTURE_MANIFEST.json`, `exe_sha256 = 67C1BD48...`) across `1366x768`, `1920x1080`, `2560x1440` in English LTR & Arabic RTL. Visually inspected `03`, `04`, `08`, `09`, `10`: `XPS document writer` (`Actual: Disabled (InstallState=2)`, `Simulation Rehearsal Only`) and the new `Portable / Dev Location` install-boundary pill render crisply in both EN and AR RTL down to `1366x768` with zero clipping, overlaps, or unshaped Arabic.
+  - Calm idle DX12 performance (`--area recovery`, isolated `PCDX_DATA_DIR`, 8s warmup + `3×5s` samples on 32 logical cores): Avg Normalized CPU **`0.182%`** (`0.253%` / `0.019%` / `0.273%`), Working Set **`151.66–152.28 MB`**, Private Bytes **`182.33–183.22 MB`**, `59` threads, `986` handles.
+- **Host Cleanliness Verified:** `%LOCALAPPDATA%\PCDetectiveX` = `False`, `C:\ProgramData\PCDetectiveX\Recovery` = `False`.
+- **Stage 5 Real Host Canary (`visual.animation` ONLY) Status:** Still **SKIPPED / PENDING USER INTERACTIVE UAC & PROTECTED PROGRAM FILES INSTALL** (`verify_recovery_binary` strictly requires `C:\Program Files\PC Detective X` admin-owned ACLs + interactive UAC approval; never bypassed).
+- **Updated Structured Report Outside Git:** `C:\PCDX\phase5c_evidence\PHASE5C_STAGE4_ACCEPTANCE_REPORT.json`.
