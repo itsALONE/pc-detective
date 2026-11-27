@@ -184,6 +184,49 @@ fn power_rehearsal_restores_custom_scheme_and_preserves_live_gate() {
 }
 
 #[test]
+fn power_rollback_respects_fresh_inventory_and_can_retry_after_original_returns() {
+    use pc_detective_x::ui::screens_optimizer::OptimizerUiState;
+    use pcdx_optimizer::adapters::power_scheme::{BALANCED, PERFORMANCE};
+    let (dir, store) = temp_store("power-rollback-retry");
+    let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
+    let mut scan = sample_scan();
+    let original = scan["power"].rows[0].key.clone();
+    scan.get_mut("power").unwrap().rows.extend([
+        r(BALANCED, "", Some(false)),
+        r(PERFORMANCE, "", Some(false)),
+    ]);
+    ui.apply_scan_result(scan.clone(), "first".into());
+    ui.selections.insert("power.balanced".into(), true);
+    let tx = ui.run_isolated_simulation().unwrap();
+    let mut failed = scan.clone();
+    failed.insert("power".into(), Observation::empty(Status::AccessDenied));
+    ui.apply_scan_result(failed, "denied".into());
+    assert!(ui.sim_sandbox.as_mut().unwrap().undo_last().is_err());
+    // A rescan sees another program select Performance. Undo must preserve it.
+    scan.get_mut("power").unwrap().rows =
+        vec![r(PERFORMANCE, "", Some(true)), r(BALANCED, "", Some(false))];
+    ui.apply_scan_result(scan.clone(), "external".into());
+    assert!(ui.sim_sandbox.as_mut().unwrap().undo_last().is_err());
+    // Expected current state restored, but the OEM destination is no longer installed.
+    scan.get_mut("power").unwrap().rows =
+        vec![r(PERFORMANCE, "", Some(false)), r(BALANCED, "", Some(true))];
+    ui.apply_scan_result(scan.clone(), "missing-original".into());
+    assert!(ui.sim_sandbox.as_mut().unwrap().undo_last().is_err());
+    scan.get_mut("power")
+        .unwrap()
+        .rows
+        .push(r(&original, "", Some(false)));
+    ui.apply_scan_result(scan, "original-returned".into());
+    let sb = ui.sim_sandbox.as_mut().unwrap();
+    assert_eq!(sb.undo_last().unwrap(), tx);
+    assert_eq!(sb.restore_all_emergency().unwrap(), 0);
+    sb.verify_journal().unwrap();
+    drop(ui);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn feedback_tasks_require_exact_idle_registrations_and_support_selective_restore() {
     use pc_detective_x::ui::screens_optimizer::OptimizerUiState;
     let (dir, store) = temp_store("feedback-recovery");

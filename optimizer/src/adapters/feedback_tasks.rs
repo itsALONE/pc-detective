@@ -1,4 +1,4 @@
-//! Simulate changes to the Enabled property of two optional Windows feedback tasks.
+//! Simulate changes to the Enabled property of two Windows feedback-task candidates. Build-specific dependency safety is unverified.
 use crate::{
     catalog::Catalog,
     scan::{gaming_clear, supported, Scan, Status},

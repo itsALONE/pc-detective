@@ -34,6 +34,8 @@ fn valid_guid(id: &str) -> bool {
 pub struct PowerSchemes {
     installed: BTreeSet<String>,
     active: String,
+    observed_active: String,
+    inventory_verified: bool,
 }
 
 impl PowerSchemes {
@@ -55,17 +57,27 @@ impl PowerSchemes {
                 _ => return Err("Ambiguous power plan inventory / تعذر تحديد الخطة النشطة".into()),
             }
         }
+        let active = active.ok_or("Missing active plan / لم تُرصد الخطة النشطة")?;
         Ok(Self {
             installed,
-            active: active.ok_or("Missing active plan / لم تُرصد الخطة النشطة")?,
+            observed_active: active.clone(),
+            inventory_verified: true,
+            active,
         })
     }
 
     pub fn active(&self) -> &str {
         &self.active
     }
-    pub fn same_inventory(&self, other: &Self) -> bool {
-        self.installed == other.installed
+    pub fn refresh(&mut self, scan: &Scan) {
+        let Ok(mut fresh) = Self::from_scan(scan) else {
+            self.inventory_verified = false;
+            return;
+        };
+        if fresh.observed_active == self.observed_active && fresh.installed.contains(&self.active) {
+            fresh.active.clone_from(&self.active);
+        }
+        *self = fresh;
     }
 
     pub fn proposed_change(
@@ -74,6 +86,9 @@ impl PowerSchemes {
         scan: &Scan,
         selected: &Selection,
     ) -> Result<Change, String> {
+        if !self.inventory_verified {
+            return Err("Power inventory unavailable / تعذر التحقق من خطط الطاقة".into());
+        }
         if !power_selection(selected) || !gaming_clear(scan) {
             return Err("Power rehearsal requires an isolated selection and clear gaming scan / تتطلب المحاكاة اختيار خطط الطاقة وحدها واجتياز فحص الألعاب".into());
         }
@@ -109,6 +124,9 @@ impl PowerSchemes {
 }
 impl ResourceAdapter for PowerSchemes {
     fn read(&self, id: &ResourceId) -> AdapterRead {
+        if !self.inventory_verified {
+            return AdapterRead::Error("Power inventory unavailable".into());
+        }
         if id.as_str() != RESOURCE {
             return AdapterRead::Unsupported(id.as_str().into());
         }
@@ -121,7 +139,7 @@ impl ResourceAdapter for PowerSchemes {
         let Some(Value::Text(guid)) = desired else {
             return Err("Expected an installed scheme GUID".into());
         };
-        if id.as_str() != RESOURCE || !self.installed.contains(guid) {
+        if !self.inventory_verified || id.as_str() != RESOURCE || !self.installed.contains(guid) {
             return Err("Unknown resource or missing scheme".into());
         }
         self.active.clone_from(guid);

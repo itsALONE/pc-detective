@@ -739,6 +739,13 @@ impl OptimizerUiState {
 
     /// Apply a completed or test-injected read-only `Scan` without touching Windows.
     pub fn apply_scan_result(&mut self, scan: Scan, timestamp_utc: String) {
+        if let Some(model) = self
+            .sim_sandbox
+            .as_mut()
+            .and_then(|s| s.adapter.power.as_mut())
+        {
+            model.refresh(&scan);
+        }
         self.hardware = Some(detect(&scan));
         self.detective = Some(investigate(&self.catalog, &scan));
         self.scan = Some(scan);
@@ -764,17 +771,14 @@ impl OptimizerUiState {
             .scan
             .as_ref()
             .ok_or("Inspect Windows first / افحص ويندوز أولاً")?;
-        let mut model = PowerSchemes::from_scan(scan)?;
-        if let Some(existing) = self
+        let model = match self
             .sim_sandbox
             .as_ref()
             .and_then(|s| s.adapter.power.as_ref())
         {
-            if !existing.same_inventory(&model) {
-                return Err("Installed plans changed since rehearsal / تغيّرت خطط الطاقة المثبتة منذ المحاكاة".into());
-            }
-            model = existing.clone();
-        }
+            Some(existing) => existing.clone(),
+            None => PowerSchemes::from_scan(scan)?,
+        };
         let change = model.proposed_change(&self.catalog, scan, &self.selections)?;
         Ok((model, change))
     }
