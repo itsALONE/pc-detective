@@ -64,6 +64,18 @@ Probe 'services' { Get-CimInstance Win32_Service | ForEach-Object {
     Row $_.Name "startup=$($_.StartMode); delayed=$($_.DelayedAutoStart); runtime=$($_.State)" $enabled
 } }
 Probe 'tasks' { Get-ScheduledTask | ForEach-Object { Row ($_.TaskPath+$_.TaskName) "enabled=$($_.Settings.Enabled); runtime=$($_.State)" $_.Settings.Enabled } }
+# Query only the Enabled flag and operational state for the two feedback rehearsals.
+# A missing registration is never synthesized or registered.
+foreach ($taskName in 'DmClient','DmClientOnScenarioDownload') {
+    Probe ('task.' + $taskName.ToLowerInvariant()) {
+        $scheduler = New-Object -ComObject 'Schedule.Service'
+        $scheduler.Connect()
+        $folder = $scheduler.GetFolder('\Microsoft\Windows\Feedback\Siuf')
+        $registered = $folder.GetTask($taskName)
+        if ($registered.Enabled -isnot [bool]) { throw 'Task enabled state unavailable' }
+        Row $registered.Path ("TaskState=" + [int]$registered.State) $registered.Enabled
+    }
+}
 Probe 'adapters' { Get-NetAdapterAdvancedProperty -AllProperties | ForEach-Object {
     Row $_.DisplayName "$($_.Name) / $($_.RegistryKeyword) / $($_.RegistryValue -join ',') / $($_.DisplayValue)"
 } }

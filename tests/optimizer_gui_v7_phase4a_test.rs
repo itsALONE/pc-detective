@@ -183,6 +183,68 @@ fn power_rehearsal_restores_custom_scheme_and_preserves_live_gate() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn feedback_tasks_require_exact_idle_registrations_and_support_selective_restore() {
+    use pc_detective_x::ui::screens_optimizer::OptimizerUiState;
+    let (dir, store) = temp_store("feedback-recovery");
+    let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
+    let mut scan = sample_scan();
+    let ids = ["task.dmclient", "task.dmclientonscenariodownload"];
+    for id in ids {
+        scan.insert(
+            id.into(),
+            known(vec![r(&ui.catalog[id].target, "TaskState=3", Some(true))]),
+        );
+        ui.selections.insert(id.into(), false);
+    }
+    for (path, state, enabled) in [
+        ("wrong", "TaskState=3", Some(true)),
+        (&*ui.catalog[ids[0]].target, "TaskState=2", Some(true)),
+        (&*ui.catalog[ids[0]].target, "TaskState=4", Some(true)),
+        (&*ui.catalog[ids[0]].target, "TaskState=3", None),
+    ] {
+        let mut bad = scan.clone();
+        bad.insert(ids[0].into(), known(vec![r(path, state, enabled)]));
+        assert!(pcdx_optimizer::adapters::feedback_tasks::rehearsal(
+            &ui.catalog,
+            &bad,
+            &ui.selections
+        )
+        .is_err());
+    }
+    for status in [Status::Unknown, Status::Unavailable, Status::AccessDenied] {
+        let mut bad = scan.clone();
+        bad.insert(ids[0].into(), Observation::empty(status));
+        assert!(pcdx_optimizer::adapters::feedback_tasks::rehearsal(
+            &ui.catalog,
+            &bad,
+            &ui.selections
+        )
+        .is_err());
+    }
+    let mut busy = scan.clone();
+    busy.get_mut("gaming").unwrap().rows[0].enabled = Some(true);
+    ui.apply_scan_result(busy, "busy".into());
+    assert!(ui.run_isolated_simulation().is_err());
+    assert!(ui.sim_sandbox.is_none());
+    ui.apply_scan_result(scan, "clear".into());
+    assert!(!ui.current_preview().authorized_for_execution);
+    let tx = ui.run_isolated_simulation().unwrap();
+    assert!(ui.run_isolated_simulation().is_err());
+    let sb = ui.sim_sandbox.as_mut().unwrap();
+    sb.selected_restore_resources
+        .entry(tx)
+        .or_default()
+        .insert(ids[0].into());
+    sb.restore_selected(tx).unwrap();
+    assert_ne!(sb.history[0].state, TransactionState::RolledBack);
+    sb.undo_last().unwrap();
+    assert_eq!(sb.history[0].state, TransactionState::RolledBack);
+    drop(ui);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn sample_host_recovery() -> HostRecoveryReadOnlyStatus {
     HostRecoveryReadOnlyStatus {
         checked_at_utc: "2026-11-26T12:50:00Z".into(),

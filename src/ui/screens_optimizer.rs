@@ -26,6 +26,7 @@ use crate::windows::{
 };
 use crossbeam_channel::Receiver;
 use egui::{Color32, RichText, TextEdit, Ui};
+use pcdx_optimizer::adapters::feedback_tasks;
 use pcdx_optimizer::adapters::power_scheme::{self, PowerSchemes};
 use pcdx_optimizer::{
     cards,
@@ -773,7 +774,56 @@ impl OptimizerUiState {
         Ok((model, change))
     }
 
+    fn feedback_rehearsal(&self) -> Result<Vec<feedback_tasks::TaskToggle>, String> {
+        let scan = self
+            .scan
+            .as_ref()
+            .ok_or("Inspect Windows first / افحص ويندوز أولاً")?;
+        let mut toggles = feedback_tasks::rehearsal(&self.catalog, scan, &self.selections)?;
+        for t in &mut toggles {
+            if let Some(Some(Value::Bool(current))) = self
+                .sim_sandbox
+                .as_ref()
+                .and_then(|s| s.adapter.values.get(&t.id))
+            {
+                t.observed = *current;
+            }
+        }
+        toggles.retain(|t| t.observed != t.desired);
+        if toggles.is_empty() {
+            return Err("No task state change / لا يوجد تغيير في حالة المهام".into());
+        }
+        Ok(toggles)
+    }
+
     pub fn run_isolated_simulation(&mut self) -> Result<u64, String> {
+        if feedback_tasks::only_feedback_tasks(&self.selections) {
+            let toggles = self.feedback_rehearsal()?;
+            if self.sim_sandbox.is_none() {
+                self.sim_sandbox = Some(SimulatedRecoverySandbox::create_isolated()?);
+            }
+            let sandbox = self
+                .sim_sandbox
+                .as_mut()
+                .ok_or("Missing simulation store")?;
+            let mut changes = Vec::with_capacity(toggles.len());
+            for task in toggles {
+                sandbox
+                    .adapter
+                    .values
+                    .entry(task.id.clone())
+                    .or_insert(Some(Value::Bool(task.observed)));
+                changes.push(pcdx_recovery::Change {
+                    id: task.id,
+                    desired: Some(Value::Bool(task.desired)),
+                    requires: vec![],
+                });
+            }
+            let digest = pcdx_recovery::crypto::sha256_hex(
+                &serde_json::to_vec(&changes).map_err(|e| e.to_string())?,
+            );
+            return sandbox.record_simulation(changes, digest);
+        }
         if power_scheme::power_selection(&self.selections) {
             let (model, change) = self.power_rehearsal()?;
             let payload =
@@ -2533,6 +2583,11 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                         }
                         true
                     }
+                    Err(reason)=>{rtl::label(ui,lang,&reason);false}
+                }
+            } else if feedback_tasks::only_feedback_tasks(&state.selections) {
+                match state.feedback_rehearsal(){
+                    Ok(tasks)=>{ for task in tasks {rtl::label(ui,lang,&format!("{} · {} → {}",task.id.as_str(),tr_logical(lang,if task.observed {"Enabled"}else{"Disabled"},if task.observed {"مفعلة"}else{"معطلة"}),tr_logical(lang,if task.desired {"Enabled"}else{"Disabled"},if task.desired {"مفعلة"}else{"معطلة"})));} true }
                     Err(reason)=>{rtl::label(ui,lang,&reason);false}
                 }
             }else{plan.dry_run_valid && plan.all_items_eligible};

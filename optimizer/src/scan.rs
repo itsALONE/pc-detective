@@ -95,6 +95,11 @@ pub fn observe(d: &Definition, s: &Scan) -> Observation {
     }
     let group = match d.source {
         Source::Service => "services",
+        Source::Task
+            if crate::adapters::feedback_tasks::is_candidate(&d.id) && s.contains_key(&d.id) =>
+        {
+            &d.id
+        }
         Source::Task => "tasks",
         Source::Adapter => "adapters",
         Source::Fact => &d.target,
