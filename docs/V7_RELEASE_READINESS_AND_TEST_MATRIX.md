@@ -25,7 +25,7 @@
 
 ## 2. Complete Installation, Upgrade, Repair & Uninstall Test Matrix (`INST-01..INST-14`)
 
-> **Status:** Scenarios `S01..S26` in `tests/v7_installer_acl_simulation.ps1` validate script logic, `.iss` invariants (`OpenSCManagerW(0,0)`, `GetCustomSetupExitCode`), `scripts/v7_vm_installer_acceptance.ps1` (`PlanOnly` + bare-metal triple-lock), PresentMon notices, and repo-wide zero-mojibake in isolated simulation. Real Windows execution of `INST-01..INST-14` is **PENDING** post-gaming disposable VM testing.
+> **Status:** Scenarios `S01..S30` in `tests/v7_installer_acl_simulation.ps1` validate script logic, `.iss` invariants (`OpenSCManagerW(0,0)`, `DLLGetLastError` fail-closed driver/SCM/Toolhelp checks, `GetCustomSetupExitCode`, `UpgradeBackupFailedAbort`), interrupted-upgrade crash consistency & pre-upgrade Emergency Recovery preservation, `scripts/v7_vm_installer_acceptance.ps1` (`PlanOnly` + bare-metal triple-lock), PresentMon notices, and repo-wide zero-mojibake in isolated simulation. Real Windows execution of `INST-01..INST-14` is **PENDING** post-gaming disposable VM testing.
 
 | ID | Scenario | Target Environment | Expected Pass Criteria |
 |---|---|---|---|
@@ -88,7 +88,7 @@
 ## 6. Release-Blocking Issues Audit (Honest Pre-GA Checklist)
 
 Before PC DETECTIVE X V7 can be considered **Public GA Ready**, every item below MUST be closed with recorded evidence:
-1. **[BLOCKER — DEFERRED WHILE GAMING]** Execute full post-gaming `cargo +1.94.1 clippy --all-targets -- -D warnings` (`0` warnings) and `cargo +1.94.1 test --release --locked --offline` (**expected `365` passed**, including all `11` tests in `tests/v7_installer_recovery_security_test.rs` and `sanitize_suggested_filename` unit test in `src/windows/file_dialog.rs`).
+1. **[BLOCKER — DEFERRED WHILE GAMING]** Execute full post-gaming `cargo +1.94.1 clippy --all-targets -- -D warnings` (`0` warnings) and `cargo +1.94.1 test --release --locked --offline` (**expected `368` passed**, including all `14` tests in `tests/v7_installer_recovery_security_test.rs` and `sanitize_suggested_filename` unit test in `src/windows/file_dialog.rs`).
 2. **[BLOCKER — DEFERRED WHILE GAMING]** Rebuild all 4 Release EXEs in dependency order and compile `PCDetectiveX-7.0.0-rc1-Setup.exe` via `scripts/package_v7_installer.ps1 -IsccPath C:\PCDX\antigravity_dev_artifacts\scratch\inno_tool\is6\ISCC.exe`.
 3. **[BLOCKER — REQUIRES CLEAN VM]** Execute live Windows 10 `22H2` & Windows 11 `24H2`/`26300` installer matrix (`INST-01..INST-14` via `scripts/v7_vm_installer_acceptance.ps1`) and VM crash/Safe-Mode acceptance (`VM-01..VM-14`).
 4. **[BLOCKER — REQUIRES INTERACTIVE UAC APPROVAL]** Complete live read-only UAC restore-point check + narrowly authorized `visual.animation` host canary with verified restore point.

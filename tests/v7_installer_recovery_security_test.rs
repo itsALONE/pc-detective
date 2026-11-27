@@ -5,7 +5,10 @@
 //! `scripts/v7_harden_install_acl.ps1`, `optimizer/src/worker.rs`,
 //! `optimizer/src/recovery_report.rs`, and `recovery/src/keystore.rs`.
 
-use pc_detective_x::ui::screens_optimizer::format_uac_launch_error;
+use pc_detective_x::{
+    settings::Language,
+    ui::screens_optimizer::{format_uac_launch_error, transaction_state_label},
+};
 use pcdx_optimizer::{
     adapters::{
         nic_simulation::NicPropertyModel,
@@ -630,4 +633,145 @@ fn inspect_protected_journal_detects_missing_store_metadata_as_incomplete() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_install_inspector_rejects_hardlinked_integrity_manifest() {
+    let dir = isolated_temp_dir("hardlink-manifest");
+    let worker_bin = dir.join("pcdx-optimizer-worker.exe");
+    let manifest = dir.join("worker-integrity.manifest.json");
+    let manifest_alias = dir.join("evil-manifest-alias.json");
+    std::fs::write(&worker_bin, b"dummy-worker-bytes").unwrap();
+    std::fs::write(&manifest, b"{}").unwrap();
+    std::fs::hard_link(&manifest, &manifest_alias).unwrap();
+
+    let err = WindowsInstallInspector
+        .inspect(&worker_bin, &[], Some("worker-integrity.manifest.json"))
+        .expect_err("NTFS hardlinked integrity manifest MUST fail closed");
+    assert!(
+        err.to_ascii_lowercase().contains("hardlink"),
+        "expected hardlink rejection for manifest, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovery_engine_emergency_continues_when_newer_tx_fails_restore_verify() {
+    struct VerifyFailAdapter {
+        values: BTreeMap<ResourceId, Option<Value>>,
+        fail_verify_on: Option<ResourceId>,
+    }
+
+    impl ResourceAdapter for VerifyFailAdapter {
+        fn read(&self, id: &ResourceId) -> AdapterRead {
+            AdapterRead::Observed {
+                value: self.values.get(id).cloned().flatten(),
+                policy_controlled: false,
+            }
+        }
+
+        fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+            self.values.insert(id.clone(), desired.clone());
+            Ok(())
+        }
+
+        fn verify(&self, id: &ResourceId, expected: &Option<Value>) -> Result<bool, String> {
+            if self.fail_verify_on.as_ref() == Some(id) {
+                return Ok(false);
+            }
+            Ok(self.values.get(id).cloned().flatten() == *expected)
+        }
+    }
+
+    let dir = isolated_temp_dir("emerg-verify-fail");
+    let key = SecretKey32::from_slice(&[0x44u8; 32]).unwrap();
+    let store_dir = dir.join("store");
+    let mut engine = RecoveryEngine::create(&store_dir, &key).unwrap();
+
+    let anim_id = ResourceId::new("visual.animation").unwrap();
+    let power_id = ResourceId::new("power.scheme").unwrap();
+    let mut adapter = VerifyFailAdapter {
+        values: BTreeMap::from([
+            (anim_id.clone(), Some(Value::Bool(true))),
+            (power_id.clone(), Some(Value::Text("oem-guid".into()))),
+        ]),
+        fail_verify_on: None,
+    };
+
+    let rp1 = RestorePointVerification {
+        verified: true,
+        sequence_number: 2,
+        previous_max_sequence: 1,
+        unique_marker: "PCDX-V7-V1".into(),
+        description: "PC Detective X V7 [PCDX-V7-V1]".into(),
+        created_at_utc: "2026-11-27T21:00:00Z".into(),
+    };
+    let rp2 = RestorePointVerification {
+        verified: true,
+        sequence_number: 3,
+        previous_max_sequence: 2,
+        unique_marker: "PCDX-V7-V2".into(),
+        description: "PC Detective X V7 [PCDX-V7-V2]".into(),
+        created_at_utc: "2026-11-27T21:01:00Z".into(),
+    };
+
+    engine
+        .apply_transaction(
+            "c".repeat(64),
+            "S-1-5-21-100-200-300-1001".into(),
+            None,
+            rp1,
+            vec![Change {
+                id: anim_id.clone(),
+                desired: Some(Value::Bool(false)),
+                requires: vec![],
+            }],
+            &mut adapter,
+        )
+        .unwrap();
+    engine
+        .apply_transaction(
+            "d".repeat(64),
+            "S-1-5-21-100-200-300-1001".into(),
+            None,
+            rp2,
+            vec![Change {
+                id: power_id.clone(),
+                desired: Some(Value::Text("balanced-guid".into())),
+                requires: vec![],
+            }],
+            &mut adapter,
+        )
+        .unwrap();
+
+    // Force post-restore verification mismatch on TX #2; Emergency Recovery MUST still recover TX #1!
+    adapter.fail_verify_on = Some(power_id.clone());
+    let outcomes = engine
+        .emergency_recover_all(&mut adapter)
+        .expect("verify failure on TX #2 must not abort recovery of independent TX #1");
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].tx_id, 2);
+    assert_eq!(outcomes[0].conflict_resource.as_ref(), Some(&power_id));
+    assert_eq!(outcomes[1].tx_id, 1);
+    assert_eq!(outcomes[1].conflict_resource, None);
+    assert_eq!(engine.state(1).unwrap(), TransactionState::RolledBack);
+    assert_eq!(adapter.values.get(&anim_id), Some(&Some(Value::Bool(true))));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn simulated_transaction_state_label_never_misrepresents_simulation_as_real_apply() {
+    let (en_lbl, _) = transaction_state_label(TransactionState::Committed, Language::English);
+    let (ar_lbl, _) = transaction_state_label(TransactionState::Committed, Language::Arabic);
+    assert!(
+        en_lbl.contains("Simulated") && !en_lbl.contains("Committed"),
+        "English simulated tx badge must explicitly state Simulated, got: {en_lbl}"
+    );
+    assert!(
+        ar_lbl.contains("محاكى"),
+        "Arabic simulated tx badge must explicitly state simulated, got: {ar_lbl}"
+    );
 }

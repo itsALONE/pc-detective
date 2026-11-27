@@ -3,8 +3,8 @@
     PC DETECTIVE X V7 — Offline Gaming-Safe Installer, ACL & Recovery Preservation Regression Suite.
 
 .DESCRIPTION
-    Validates 26 end-to-end installer, Program Files ACL, reparse-point, hardlink, cross-pin,
-    upgrade/rollback, VM harness, mojibake, and recovery-store preservation scenarios inside an isolated temp directory with:
+    Validates 30 end-to-end installer, crash-consistency, fail-closed gaming gate, Program Files ACL,
+    reparse-point, hardlink, cross-pin, upgrade/rollback, VM harness, mojibake, and recovery preservation scenarios inside an isolated temp directory with:
       - ZERO Cargo builds or Rust compilations
       - ZERO Inno Setup (ISCC.exe) executions
       - ZERO Program Files or ProgramData writes
@@ -458,6 +458,105 @@ try {
             if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -lt 200) {
                 throw "Missing or empty third-party license/notice file: $lic"
             }
+        }
+    }
+
+    Invoke-Scenario 'S27' 'Interrupted-upgrade crash consistency: re-running BackupBeforeUpgrade preserves original good backup instead of overwriting with broken binaries' {
+        $crashInst = Join-Path $tmpRoot 'crash_upg_install'
+        $crashScripts = Join-Path $crashInst 'scripts'
+        $crashBkp = Join-Path $tmpRoot 'crash_upg_backup'
+        New-Item -ItemType Directory -Path $crashScripts -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $crashInst 'pc-detective-x.exe'), 'ORIGINAL-GOOD-MAIN')
+        [IO.File]::WriteAllText((Join-Path $crashInst 'pcdx-optimizer.exe'), 'ORIGINAL-GOOD-OPT')
+        [IO.File]::WriteAllText((Join-Path $crashInst 'pcdx-optimizer-worker.exe'), 'ORIGINAL-GOOD-WORKER')
+        [IO.File]::WriteAllText((Join-Path $crashInst 'pcdx-emergency-recovery.exe'), 'ORIGINAL-GOOD-EMERG')
+        [IO.File]::WriteAllText((Join-Path $crashScripts 'v7_harden_install_acl.ps1'), '# stub')
+
+        # Step 1: First backup snapshots working V7 install
+        $b1 = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'BackupBeforeUpgrade', '-InstallDir', $crashInst, '-RecoveryRoot', (Join-Path $tmpRoot 'crash_rec_empty'), '-UpgradeBackupDir', $crashBkp, '-AllowNonProgramFilesForTest')
+        if ($b1.ExitCode -ne 0) { throw "Initial backup failed: $($b1.Output)" }
+
+        # Step 2: Simulate power-cut / crash halfway through file replacement
+        [IO.File]::WriteAllText((Join-Path $crashInst 'pc-detective-x.exe'), 'HALF-REPLACED-CORRUPT')
+        [IO.File]::WriteAllText((Join-Path $crashInst 'pcdx-optimizer-worker.exe'), 'MISMATCHED-WORKER')
+
+        # Step 3: Re-running BackupBeforeUpgrade MUST preserve the original good backup untouched!
+        $b2 = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'BackupBeforeUpgrade', '-InstallDir', $crashInst, '-RecoveryRoot', (Join-Path $tmpRoot 'crash_rec_empty'), '-UpgradeBackupDir', $crashBkp, '-AllowNonProgramFilesForTest')
+        if ($b2.ExitCode -ne 0) { throw "Retry backup failed: $($b2.Output)" }
+        $b2Json = $b2.Output | ConvertFrom-Json
+        if ($b2Json.preserved_existing_backup -ne $true) {
+            throw 'BackupBeforeUpgrade overwrote intact pre-upgrade backup instead of preserving it!'
+        }
+
+        # Step 4: Rollback restores ORIGINAL-GOOD binaries atomically
+        $rst = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'RestoreUpgradeBackup', '-InstallDir', $crashInst, '-UpgradeBackupDir', $crashBkp, '-AllowNonProgramFilesForTest')
+        if ($rst.ExitCode -ne 0) { throw "Atomic restore failed: $($rst.Output)" }
+        if ((Get-Content -LiteralPath (Join-Path $crashInst 'pc-detective-x.exe') -Raw) -ne 'ORIGINAL-GOOD-MAIN' -or
+            (Get-Content -LiteralPath (Join-Path $crashInst 'pcdx-optimizer-worker.exe') -Raw) -ne 'ORIGINAL-GOOD-WORKER') {
+            throw 'Original working installation was NOT restored after interrupted upgrade!'
+        }
+    }
+
+    Invoke-Scenario 'S28' 'BackupBeforeUpgrade preserves standalone Emergency Recovery CLI outside Program Files when recovery journal exists' {
+        $emInst = Join-Path $tmpRoot 'emerg_pre_install'
+        $emRecRoot = Join-Path $tmpRoot 'emerg_pre_rec'
+        $emRecSub = Join-Path $emRecRoot 'Recovery'
+        $emBkp = Join-Path $tmpRoot 'emerg_pre_bkp'
+        New-Item -ItemType Directory -Path $emInst, $emRecSub -Force | Out-Null
+        $emergSrc = Join-Path $emInst 'pcdx-emergency-recovery.exe'
+        [IO.File]::WriteAllText((Join-Path $emInst 'pc-detective-x.exe'), 'main-v7')
+        [IO.File]::WriteAllText($emergSrc, 'verified-emergency-cli-for-upgrade')
+        $expectedSha = (Get-FileHash -LiteralPath $emergSrc -Algorithm SHA256).Hash.ToUpperInvariant()
+        [IO.File]::WriteAllText((Join-Path $emRecSub 'recovery-journal.v2'), 'journal-entry')
+
+        $b = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'BackupBeforeUpgrade', '-InstallDir', $emInst, '-RecoveryRoot', $emRecRoot, '-UpgradeBackupDir', $emBkp, '-AllowNonProgramFilesForTest')
+        if ($b.ExitCode -ne 0) { throw "Pre-upgrade backup with recovery failed: $($b.Output)" }
+        $bJson = $b.Output | ConvertFrom-Json
+        $preservedCli = Join-Path $emRecRoot 'EmergencyRecovery\pcdx-emergency-recovery.exe'
+        if (-not $bJson.emergency_cli_preserved -or (-not (Test-Path -LiteralPath $preservedCli -PathType Leaf))) {
+            throw 'BackupBeforeUpgrade did not preserve standalone Emergency Recovery CLI!'
+        }
+        if ((Get-FileHash -LiteralPath $preservedCli -Algorithm SHA256).Hash.ToUpperInvariant() -ne $expectedSha) {
+            throw 'Preserved Emergency Recovery CLI SHA-256 mismatch!'
+        }
+    }
+
+    Invoke-Scenario 'S29' 'PCDetectiveX_V7.iss fails closed on Win32 SCM/Service/Toolhelp errors & aborts upgrade if backup fails on complete install' {
+        $txt = Get-Content -LiteralPath $IssV7 -Raw
+        foreach ($pat in @(
+            'PCDX_ERROR_SERVICE_DOES_NOT_EXIST\s*=\s*1060',
+            'DLLGetLastError',
+            'if\s+LastErr\s*<>\s*PCDX_ERROR_SERVICE_DOES_NOT_EXIST\s+then',
+            'if\s+not\s+QueryServiceStatus\(hSvc,\s*St\)\s+then\s+Result\s*:=\s*True',
+            'if\s+hScm\s*=\s*0\s+then\s+begin\s+Result\s*:=\s*True;',
+            'if\s+Snap\s*=\s*THandle\(PCDX_INVALID_HANDLE\)\s+then\s+begin[\s\S]*?Result\s*:=\s*True;',
+            'if\s+not\s+Process32FirstW\(Snap,\s*PE\)\s+then\s+begin\s+Result\s*:=\s*True;',
+            'HasCompleteExistingV7Install',
+            'UpgradeBackupFailedAbort'
+        )) {
+            if ($txt -notmatch $pat) {
+                throw "Missing fail-closed installer invariant: $pat"
+            }
+        }
+    }
+
+    Invoke-Scenario 'S30' 'HardenAndVerify fails closed if game_safety.ps1 is missing & CleanupUpgradeBackup removes leftover .staging dir' {
+        $isolatedScriptDir = Join-Path $tmpRoot 'isolated_missing_gs'
+        New-Item -ItemType Directory -Path $isolatedScriptDir -Force | Out-Null
+        $copiedHarden = Join-Path $isolatedScriptDir 'v7_harden_install_acl.ps1'
+        Copy-Item -LiteralPath $HardenPs1 -Destination $copiedHarden -Force
+        $missRes = Invoke-ChildPs @('-File', $copiedHarden, '-Mode', 'HardenAndVerify', '-InstallDir', (Join-Path $tmpRoot 'unhardened_install'), '-AllowNonProgramFilesForTest')
+        if ($missRes.ExitCode -eq 0 -or ($missRes.Output -notmatch 'Missing required gaming safety gate script')) {
+            throw "HardenAndVerify did not fail closed on missing game_safety.ps1: $($missRes.Output)"
+        }
+
+        $staleBkp = Join-Path $tmpRoot 'stale_bkp'
+        $staleStage = $staleBkp + '.staging'
+        New-Item -ItemType Directory -Path $staleBkp, $staleStage -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $staleStage 'partial.tmp'), 'partial')
+        $cleanRes = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'CleanupUpgradeBackup', '-InstallDir', (Join-Path $tmpRoot 'unhardened_install'), '-UpgradeBackupDir', $staleBkp, '-AllowNonProgramFilesForTest')
+        if ($cleanRes.ExitCode -ne 0 -or (Test-Path -LiteralPath $staleBkp) -or (Test-Path -LiteralPath $staleStage)) {
+            throw "CleanupUpgradeBackup failed to clean both backup and .staging dirs: $($cleanRes.Output)"
         }
     }
 } finally {
