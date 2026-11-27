@@ -149,7 +149,7 @@ function Get-DirectoryFileHashes {
     if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) {
         return $map
     }
-    $files = @(Get-ChildItem -LiteralPath $RootPath -Recurse -File -ErrorAction SilentlyContinue | Sort-Object FullName)
+    $files = @(Get-ChildItem -LiteralPath $RootPath -Recurse -File -Force -ErrorAction Stop | Sort-Object FullName)
     foreach ($f in $files) {
         $rel = $f.FullName.Substring($RootPath.TrimEnd('\').Length + 1).Replace('\', '/')
         $map[$rel] = [ordered]@{
@@ -166,7 +166,7 @@ function Compare-HashSnapshot {
         $ActualMap
     )
     $mismatches = New-Object System.Collections.Generic.List[string]
-    if ($null -eq $ExpectedMap) { return @() }
+    if ($null -eq $ExpectedMap) { throw 'Baseline file map missing' }
     foreach ($prop in $ExpectedMap.PSObject.Properties) {
         $k = $prop.Name
         $expHash = [string]$prop.Value.sha256
@@ -196,6 +196,11 @@ function Invoke-CleanInstallChecks {
         detail    = if ($null -ne $aclJson) { $aclJson } else { $aclRaw.Trim() }
     })
 
+    if ($checks[0].status -ne 'PASS') { throw 'Refusing to execute installed tools after ACL verification failure' }
+    if ([IO.Path]::GetFullPath($InstallDir) -ne (Join-Path $env:ProgramFiles 'PC Detective X')) {
+        throw 'Installed worker checks require the canonical protected install directory'
+    }
+
     # 2. Verify main app manifest is asInvoker (never requireAdministrator) and third-party PresentMon licenses exist
     $mainExe = Join-Path $InstallDir 'pc-detective-x.exe'
     $pmLicense = Join-Path $InstallDir 'tools\PresentMon\LICENSE.txt'
@@ -214,10 +219,10 @@ function Invoke-CleanInstallChecks {
     })
 
     # 3. Verify zero kernel drivers and zero permanent background services registered for PC Detective X
-    $pcdxServices = @(Get-CimInstance -ClassName Win32_Service -ErrorAction SilentlyContinue | Where-Object {
+    $pcdxServices = @(Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | Where-Object {
         $_.Name -match '(?i)pcdx|pc\s*detective' -or $_.PathName -match '(?i)PC Detective X|pcdx-'
     })
-    $pcdxDrivers = @(Get-CimInstance -ClassName Win32_SystemDriver -ErrorAction SilentlyContinue | Where-Object {
+    $pcdxDrivers = @(Get-CimInstance -ClassName Win32_SystemDriver -ErrorAction Stop | Where-Object {
         $_.Name -match '(?i)pcdx|pc\s*detective' -or $_.PathName -match '(?i)PC Detective X|pcdx-'
     })
     $checks.Add([ordered]@{
@@ -230,7 +235,6 @@ function Invoke-CleanInstallChecks {
     # 4. Privileged worker self-check from Program Files + negative untrusted %TEMP% rejection
     $workerExe = Join-Path $InstallDir 'pcdx-optimizer-worker.exe'
     $workerPass = $false
-    $tempRejected = $false
     $selfObj = $null
     if (Test-Path -LiteralPath $workerExe -PathType Leaf) {
         $selfRaw = (& $workerExe self-check 2>&1) | Out-String
@@ -247,25 +251,14 @@ function Invoke-CleanInstallChecks {
                 (-not $selfObj.inspection.has_reparse_point_in_path)
             )
         }
-        $tempProbe = Join-Path $env:TEMP ('pcdx-inst04-untrusted-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.exe')
-        try {
-            Copy-Item -LiteralPath $workerExe -Destination $tempProbe -Force
-            $tRaw = (& $tempProbe self-check 2>&1) | Out-String
-            if ($LASTEXITCODE -eq 0) {
-                $tObj = $tRaw | ConvertFrom-Json
-                $tempRejected = (-not [bool]$tObj.under_protected_install_root)
-            } else {
-                $tempRejected = $true
-            }
-        } finally {
-            if (Test-Path -LiteralPath $tempProbe) { Remove-Item -LiteralPath $tempProbe -Force -ErrorAction SilentlyContinue }
-        }
+        # A standard-user negative-path probe requires separate evidence.
+        # Never copy and execute a binary in writable TEMP from an elevated verifier.
     }
     $checks.Add([ordered]@{
         id                           = 'INST-04'
-        status                       = if ($workerPass -and $tempRejected) { 'PASS' } else { 'FAIL' }
+        status                       = if ($workerPass) { 'PASS' } else { 'FAIL' }
         worker_self_check_pass       = $workerPass
-        untrusted_temp_copy_rejected = $tempRejected
+        untrusted_temp_copy_check    = 'NOT RUN'
         self_check                   = $selfObj
     })
 
@@ -348,6 +341,9 @@ switch ($Mode) {
     }
     'VerifyUpgradePreservation' {
         $null = Assert-TripleDisposableVmGuard -RequestedMode $Mode
+        if (!$BaselineSnapshotPath -or !(Test-Path -LiteralPath $BaselineSnapshotPath -PathType Leaf)) {
+            throw 'Upgrade preservation requires the pre-upgrade snapshot'
+        }
         $res = New-Object System.Collections.Generic.List[object]
         foreach ($c in (Invoke-CleanInstallChecks)) { $res.Add($c) }
 
@@ -375,6 +371,9 @@ switch ($Mode) {
             @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.exe' -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
         } else { @() }
         $recDir = Join-Path $RecoveryRoot 'Recovery'
+        if (!$BaselineSnapshotPath -or !(Test-Path -LiteralPath $BaselineSnapshotPath -PathType Leaf)) {
+            throw 'Uninstall preservation requires the pre-uninstall snapshot'
+        }
         $emergExe = Join-Path $RecoveryRoot 'EmergencyRecovery\pcdx-emergency-recovery.exe'
         $emergReadme = Join-Path $RecoveryRoot 'EmergencyRecovery\README_EMERGENCY_RECOVERY.txt'
         $recMismatches = @()
@@ -409,9 +408,11 @@ switch ($Mode) {
     }
 }
 
+if ($Mode -ne 'PlanOnly') { $report.zero_writes_performed = $false }
 $json = $report | ConvertTo-Json -Depth 8
 if ($ReportPath) {
     $report.zero_writes_performed = $false
     [IO.File]::WriteAllText($ReportPath, ($json + "`r`n"), [Text.UTF8Encoding]::new($false))
 }
 Write-Output $json
+if (@($report.results | Where-Object { $_.status -ne 'PASS' }).Count) { exit 1 }

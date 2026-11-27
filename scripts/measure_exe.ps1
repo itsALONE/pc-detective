@@ -7,14 +7,17 @@ param(
     [int]$DurationSec = 300,
     [int]$IntervalSec = 5,
     [string]$Exe = "$PSScriptRoot\..\target\x86_64-pc-windows-msvc\release\pc-detective-x.exe",
-    [string]$Label = 'run',
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Label = 'run',
     [string]$EnvName = '',
     [string]$EnvValue = '',
+    [string]$EvidenceDir,
+    [switch]$RecoveryQa,
     [switch]$Minimize
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path $Exe).Path
-$dataDir = Join-Path (Resolve-Path "$PSScriptRoot\..").Path "bench\data\$Label"; if (Test-Path $dataDir) { Remove-Item -Recurse -Force $dataDir }
+if (!$EvidenceDir) { $EvidenceDir = Join-Path $PSScriptRoot '../bench' }
+$dataDir = Join-Path $EvidenceDir "data\$Label"; if (Test-Path $dataDir) { throw "Measurement label already exists: $Label" }
 New-Item -ItemType Directory -Force $dataDir | Out-Null
 $settings = [ordered]@{
     mode = $Mode; language = 'English'; custom_intervals = $null; retention_hours = 48
@@ -27,7 +30,9 @@ $settings = [ordered]@{
 [Environment]::SetEnvironmentVariable('PCDX_DATA_DIR', $dataDir, 'Process')
 if ($EnvName) { [Environment]::SetEnvironmentVariable($EnvName, $EnvValue, 'Process') }
 $ncpu = [Environment]::ProcessorCount
-$p = Start-Process -FilePath $exe -PassThru
+$launch = @{FilePath=$exe; PassThru=$true}
+if ($RecoveryQa) { $launch.ArgumentList=@('--area','recovery'); $env:WGPU_BACKEND='dx12' }
+$p = Start-Process @launch
 try {
     $t0 = Get-Date
     Start-Sleep -Seconds 3
@@ -67,7 +72,10 @@ try {
         Priv_Max = ($rows.PrivateMB | Measure-Object -Maximum).Maximum
         Handles_First = $rows[0].Handles; Handles_Last = $rows[-1].Handles
     }
-    $outDir = Join-Path $PSScriptRoot '..\bench'; New-Item -ItemType Directory -Force $outDir | Out-Null
+    if ($RecoveryQa) {
+        if (!$p.CloseMainWindow() -or !$p.WaitForExit(5000) -or $p.ExitCode -ne 0) { throw 'GUI failed clean shutdown' }
+    }
+    $outDir = $EvidenceDir; New-Item -ItemType Directory -Force $outDir | Out-Null
     $rows | Export-Csv (Join-Path $outDir "$Label.csv") -NoTypeInformation
     $summary | ConvertTo-Json | Set-Content (Join-Path $outDir "$Label.summary.json")
     $summary | Format-List | Out-String

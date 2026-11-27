@@ -119,7 +119,7 @@ if ($success) {
     $bitmap.Save($OutputPath, [System.Drawing.Imaging.ImageFormat]::Png)
     Write-Host "Window capture succeeded: $OutputPath ($width x $height) HWND=$hwnd Title='$chosenTitle'"
 } else {
-    Write-Host "PrintWindow returned false for HWND=$hwnd (session display limitations)"
+    throw "PrintWindow failed for HWND=$hwnd; no new capture was produced"
 }
 
 $graphics.Dispose()

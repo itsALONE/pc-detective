@@ -21,6 +21,7 @@ param(
     [string]$PackageDir = '',
     [string]$OutDir = '',
     [string]$IsccPath = '',
+    [string]$InstallerOutputDir = '',
     [string]$ReleaseVersion = '7.0.0-rc1',
     [switch]$ValidateOnly
 )
@@ -178,7 +179,7 @@ if ($activeGames.Count -gt 0) {
 }
 
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $RepoRoot 'dist\PCDetectiveX_V7_INSTALLER_STAGE'
+    $OutDir = Join-Path $RepoRoot ('dist\PCDetectiveX_V7_INSTALLER_STAGE_' + [guid]::NewGuid().ToString('N'))
 }
 $normOut = ([IO.Path]::GetFullPath($OutDir)).TrimEnd('\').ToLowerInvariant()
 if ($normOut -like '*pcdetectivex_v6158*' -or
@@ -189,7 +190,7 @@ if ($normOut -like '*pcdetectivex_v6158*' -or
 }
 
 if (Test-Path -LiteralPath $OutDir) {
-    Remove-Item -LiteralPath $OutDir -Recurse -Force
+    throw "Stage directory already exists. Choose a fresh -OutDir to preserve its contents: $OutDir"
 }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutDir 'scripts') -Force | Out-Null
@@ -224,6 +225,8 @@ $fileMap = [ordered]@{}
 foreach ($f in $allFiles) {
     $rel = $f.FullName.Substring($OutDir.Length + 1).Replace('\', '/')
     $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($hashes.Contains($rel) -and $hashes[$rel] -ne $h) { throw "Staged executable digest mismatch: $rel" }
+    if ($rel -eq 'scripts/v7_harden_install_acl.ps1' -and $h -ne $hardenHash) { throw 'Staged hardening script digest mismatch' }
     $sumLines.Add("$h  $rel")
     $fileMap[$rel] = [ordered]@{ size_bytes = [int64]$f.Length; sha256 = $h }
 }
@@ -259,15 +262,17 @@ if (-not [string]::IsNullOrWhiteSpace($IsccPath)) {
     if (-not (Test-Path -LiteralPath $IsccPath -PathType Leaf)) {
         throw "ISCC.exe not found at '$IsccPath'."
     }
+    $compilerInputs = "$OutDir.inno"
+    $null = New-Item -ItemType Directory -Path $compilerInputs
+    if (!$InstallerOutputDir) { $InstallerOutputDir = Join-Path $RepoRoot 'dist/installer_output' }
     foreach ($bomFile in @($IssPath, $InfoEn, $InfoAr)) {
-        $rawBytes = [IO.File]::ReadAllBytes($bomFile)
-        if ($rawBytes.Length -lt 3 -or $rawBytes[0] -ne 0xEF -or $rawBytes[1] -ne 0xBB -or $rawBytes[2] -ne 0xBF) {
-            $txt = [Text.Encoding]::UTF8.GetString($rawBytes)
-            [IO.File]::WriteAllText($bomFile, $txt, [Text.UTF8Encoding]::new($true))
-        }
+        $copy = Join-Path $compilerInputs (Split-Path $bomFile -Leaf)
+        [IO.File]::WriteAllText($copy,[IO.File]::ReadAllText($bomFile),[Text.UTF8Encoding]::new($true))
     }
+    $IssPath = Join-Path $compilerInputs (Split-Path $IssPath -Leaf)
 
     & $IsccPath `
+        "/O$InstallerOutputDir" `
         "/DMyAppVersion=$ReleaseVersion" `
         "/DMyVersionInfoVersion=$VersionInfoVersion" `
         "/DStageDir=$OutDir" `
@@ -281,7 +286,7 @@ if (-not [string]::IsNullOrWhiteSpace($IsccPath)) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE."
     }
 
-    $setupExe = Join-Path $RepoRoot "dist\installer_output\PCDetectiveX-$ReleaseVersion-Setup.exe"
+    $setupExe = Join-Path $InstallerOutputDir "PCDetectiveX-$ReleaseVersion-Setup.exe"
     if (-not (Test-Path -LiteralPath $setupExe -PathType Leaf)) {
         throw "Expected V7 Setup.exe not produced at '$setupExe'."
     }

@@ -12,8 +12,17 @@ function Assert-Idle {
 function Invoke-CargoStep([string[]]$Arguments, [string]$Name) {
     Assert-Idle
     $log = Join-Path $evidence "$Name.log"
-    & cargo +1.94.1 @Arguments > $log
-    if ($LASTEXITCODE) { throw "$Name failed ($LASTEXITCODE). See $log and compiler diagnostics." }
+    $started = [DateTime]::UtcNow.ToString('o')
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & cargo +1.94.1 @Arguments *> $log
+        $ok = $?
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previous }
+    [ordered]@{file='cargo';arguments=(@('+1.94.1') + $Arguments);started=$started;ended=[DateTime]::UtcNow.ToString('o');exit_code=$code;log=$log} |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$log.json" -Encoding UTF8
+    if (!$ok -or $code -ne 0) { throw "$Name failed ($LASTEXITCODE). See $log and compiler diagnostics." }
     Write-Host "PASS $Name"
     return $log
 }

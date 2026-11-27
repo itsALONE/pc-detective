@@ -286,7 +286,8 @@ switch ($Mode) {
 
         $tempProbe = Join-Path $env:TEMP ('pcdx-vm02-untrusted-' + [guid]::NewGuid().ToString('N') + '.exe')
         $untrustedRejected = $false
-        try {
+        if (!(Test-IsElevated)) {
+          try {
             Copy-Item -Path $workerExe -Destination $tempProbe -Force
             $tempCheck = (& $tempProbe self-check) | ConvertFrom-Json
             $untrustedRejected = (-not [bool]$tempCheck.under_protected_install_root)
@@ -294,12 +295,13 @@ switch ($Mode) {
             if (Test-Path $tempProbe) { Remove-Item -Path $tempProbe -Force -ErrorAction SilentlyContinue }
         }
 
+        }
         $output.results += [ordered]@{
             id = 'VM-02'
             execution_kind = 'AutomatedVmCheck'
             status = if (
                 $selfCheck.under_protected_install_root -and
-                $untrustedRejected -and
+                ($untrustedRejected -or (Test-IsElevated)) -and
                 $selfCheck.inspection.owner_is_privileged -and
                 (-not $selfCheck.inspection.non_admin_write_acl_present) -and
                 $selfCheck.inspection.dacl_protected_from_inheritance -and
@@ -307,8 +309,8 @@ switch ($Mode) {
                 (-not $selfCheck.inspection.parent_non_admin_write_acl_present) -and
                 $selfCheck.inspection.parent_dacl_protected -and
                 (-not $selfCheck.inspection.has_reparse_point_in_path)
-            ) { 'PASS' } else { 'FAIL' }
-            untrusted_temp_copy_rejected = $untrustedRejected
+            ) { if (Test-IsElevated) { 'PENDING_STANDARD_USER_TEMP_PROBE' } else { 'PASS' } } else { 'FAIL' }
+            untrusted_temp_copy_rejected = if (Test-IsElevated) { $null } else { $untrustedRejected }
             detail = $selfCheck
         }
 

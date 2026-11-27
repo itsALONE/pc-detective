@@ -75,6 +75,7 @@ New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 $results = @()
 
 foreach ($item in $matrix) {
+    if (@(Find-ActiveGamesOrAntiCheat).Count) { throw 'Gaming gate active before capture' }
     $isoDir = Join-Path $env:TEMP ('pcdx_vis_' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $isoDir -Force | Out-Null
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -82,6 +83,7 @@ foreach ($item in $matrix) {
     $psi.Arguments = $item.args
     $psi.WorkingDirectory = Split-Path -Parent $ScriptDir
     $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['WGPU_BACKEND'] = 'dx12'
     $psi.EnvironmentVariables['PCDX_DATA_DIR'] = $isoDir
     if ($item.ContainsKey('env')) {
         foreach ($k in $item.env.Keys) {
@@ -99,6 +101,9 @@ foreach ($item in $matrix) {
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $outPng -PathType Leaf)) {
             throw "Capture failed for $($item.name)"
         }
+        $startup = Join-Path $isoDir 'logs/pcdx_startup.log'
+        $backend = Select-String -LiteralPath $startup -Pattern 'Graphics renderer initialized: backend=Dx12' | Select-Object -Last 1
+        if (!$backend) { throw "Missing active DX12 renderer evidence: $($item.name)" }
         $sha = (Get-FileHash -Path $outPng -Algorithm SHA256).Hash
         $results += [ordered]@{
             file = $outPng
@@ -107,6 +112,7 @@ foreach ($item in $matrix) {
             description = $item.desc
             size_bytes = (Get-Item $outPng).Length
             sha256 = $sha
+            renderer = $backend.Line.Trim()
             kind = 'REAL_DX12_APP_CAPTURE'
         }
     } finally {
