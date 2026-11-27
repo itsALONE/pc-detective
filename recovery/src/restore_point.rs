@@ -267,6 +267,13 @@ impl WindowsRestorePointBackend {
         }
     }
 
+    /// Called by the confirmed, elevated interactive recovery command.
+    pub fn for_confirmed_restore_point() -> Self {
+        Self {
+            allow_live_creation: true,
+        }
+    }
+
     /// Explicitly opt in to live Windows `Checkpoint-Computer` execution (disposable VM only).
     pub fn with_explicit_vm_live_creation() -> Self {
         Self {
@@ -318,6 +325,8 @@ impl RestorePointBackend for WindowsRestorePointBackend {
         // - Returns `AccessDenied` honestly when a non-admin caller cannot read `SPP\Clients`.
         let script = r#"
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $sysDrive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
 $reg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
 $pol = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore' -ErrorAction SilentlyContinue
@@ -433,6 +442,8 @@ $avail = if ($null -eq $vss -or $vssDisabled) {
         let ps = Self::powershell_path()?;
         let script = r#"
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 try {
     $pts = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop | ForEach-Object {
         [ordered]@{
@@ -446,10 +457,10 @@ try {
     ConvertTo-Json -InputObject $pts -Compress
 } catch {
     if ($_.Exception.Message -match '(?i)Access (is )?denied|0x80041003|PermissionDenied') {
-        Write-Error 'ACCESS_DENIED'
+        [Console]::Error.WriteLine('ACCESS_DENIED')
         exit 5
     }
-    Write-Error $_.Exception.Message
+    [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
 }
 "#;
@@ -516,7 +527,7 @@ try {
         }
         let ps = Self::powershell_path()?;
         let script = format!(
-            "$ErrorActionPreference='Stop'; \
+            "$ErrorActionPreference='Stop'; $env:PSModulePath = Join-Path $PSHOME 'Modules'; \
              try {{ Checkpoint-Computer -Description '{description}' -RestorePointType 'MODIFY_SETTINGS' -WarningVariable w -ErrorAction Stop; \
              if ($w -and (($w -join ' ') -match '(?i)frequency|24 hours|1440|skipped')) {{ exit 1440 }} }} \
              catch {{ if ($_.Exception.Message -match '(?i)Access (is )?denied|Administrator') {{ exit 5 }} \

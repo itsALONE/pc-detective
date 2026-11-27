@@ -1,0 +1,280 @@
+use super::*;
+use pcdx_optimizer::{
+    host_acceptance::preflight_host_canary_read_only, worker::verify_recovery_binary,
+};
+
+const ACTIONS: &[(&str, &str, &str)] = &[
+    (
+        "windows",
+        "Open Windows System Restore",
+        "فتح استعادة النظام في ويندوز",
+    ),
+    (
+        "points",
+        "List points as administrator",
+        "عرض نقاط الاستعادة بصلاحية المسؤول",
+    ),
+    (
+        "point",
+        "Create verified restore point",
+        "إنشاء نقطة استعادة والتحقق منها",
+    ),
+    (
+        "history",
+        "Inspect protected journal",
+        "عرض المعاملات في السجل المحمي",
+    ),
+    ("last", "Undo last optimization", "التراجع عن آخر تحسين"),
+    (
+        "selected",
+        "Restore selected tweak",
+        "استعادة التعديل المحدد",
+    ),
+    ("all", "Restore all PCDX tweaks", "استعادة جميع تعديلات PCDX"),
+    (
+        "preflight",
+        "Inspect visual.animation preflight",
+        "فحص متطلبات اختبار حركة النوافذ",
+    ),
+    (
+        "canary",
+        "Run visual.animation acceptance",
+        "تنفيذ اختبار استرداد حركة النوافذ",
+    ),
+];
+
+#[derive(Default)]
+pub(super) struct Controls {
+    confirm: Option<&'static str>,
+    job: Option<Receiver<Result<String, String>>>,
+    report: Option<String>,
+    canary_store: bool,
+    tx: u64,
+    preflight_seen: bool,
+}
+
+impl Controls {
+    pub(super) fn render(&mut self, ui: &mut Ui, lang: Language) {
+        if let Some(rx) = &self.job {
+            match rx.try_recv() {
+                Ok(result) => {
+                    if let Ok(detail) = &result {
+                        if let Ok(pre) = serde_json::from_str::<serde_json::Value>(detail) {
+                            self.preflight_seen = pre["gaming_safety_gate"]["clear"] == true
+                                && pre["visual_animation_observed"].is_boolean()
+                                && pre["visual_animation_policy_controlled"] == false;
+                        }
+                    }
+                    self.report = Some(result.unwrap_or_else(|e| {
+                        format!("{}: {e}", tr_logical(lang, "Stopped", "توقفت العملية"))
+                    }));
+                    self.job = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => ui
+                    .ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200)),
+                Err(_) => {
+                    self.report = Some("Recovery task interrupted / انقطع عمل الاسترداد".into());
+                    self.job = None;
+                }
+            }
+        }
+        let busy = self.job.is_some();
+        ui.add_enabled_ui(!busy && self.confirm.is_none(), |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                ui.selectable_value(&mut self.canary_store, false, "PCDX Recovery");
+                ui.selectable_value(&mut self.canary_store, true, "visual.animation (Canary)");
+                ui.label(tr_logical(
+                    lang,
+                    "Selected resource: visual.animation · Transaction #",
+                    "التعديل المحدد: حركة النوافذ · رقم المعاملة",
+                ));
+                ui.add(egui::DragValue::new(&mut self.tx).range(1..=u64::MAX));
+            });
+            rtl::row_wrapped(ui, lang, |ui| {
+                for &(op, en, ar) in ACTIONS {
+                    let enabled = op != "canary" || self.preflight_seen;
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, en, ar),
+                        false,
+                        enabled,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        if matches!(op, "windows" | "preflight") {
+                            self.start(op);
+                        } else {
+                            self.confirm = Some(op);
+                        }
+                    }
+                }
+            });
+        });
+        if let Some(op) = self.confirm {
+            let (_, en, ar) = ACTIONS
+                .iter()
+                .find(|a| a.0 == op)
+                .expect("fixed recovery action");
+            rtl::small(
+                ui,
+                lang,
+                &format!(
+                    "{} — {}",
+                    tr_logical(lang, en, ar),
+                    tr_logical(
+                        lang,
+                        "Continue with Windows administrator approval?",
+                        "هل تريد المتابعة بتفويض مسؤول ويندوز؟"
+                    )
+                ),
+                Palette::ACCENT_AMBER,
+            );
+            if op == "canary" {
+                rtl::small(ui,lang,tr_logical(lang,"Creates a restore point, changes window animation and tests undo, conflict and independent recovery.","ينشئ نقطة استعادة ويغيّر حركة النوافذ ويختبر التراجع والتعارض والاسترداد المستقل."),Palette::ACCENT_AMBER);
+            }
+            rtl::row_wrapped(ui, lang, |ui| {
+                if ui.button(tr_logical(lang, "Confirm", "تأكيد")).clicked() {
+                    self.confirm = None;
+                    self.start(op);
+                }
+                if ui.button(tr_logical(lang, "Cancel", "إلغاء")).clicked() {
+                    self.confirm = None;
+                }
+            });
+        }
+        if let Some(report) = &self.report {
+            ui.collapsing(
+                tr_logical(lang, "Operation report", "تقرير العملية"),
+                |ui| {
+                    ui.label(report);
+                },
+            );
+        }
+    }
+
+    fn start(&mut self, op: &'static str) {
+        if op == "preflight" {
+            self.preflight_seen = false;
+        }
+        let (sender, rx) = crossbeam_channel::bounded(1);
+        let store = if self.canary_store || op == "canary" {
+            "canary"
+        } else {
+            "recovery"
+        };
+        let tx = self.tx;
+        match std::thread::Builder::new()
+            .name("pcdx-recovery-action".into())
+            .spawn(move || {
+                let _ = sender.send(run_action(op, store, tx));
+            }) {
+            Ok(_) => {
+                self.job = Some(rx);
+                self.report = None;
+            }
+            Err(e) => self.report = Some(e.to_string()),
+        }
+    }
+}
+
+fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
+    if op == "preflight" {
+        let dir = PathBuf::from(r"C:\ProgramData\PCDetectiveX\HostCanary_VisualAnimation");
+        return serde_json::to_string_pretty(&preflight_host_canary_read_only(&dir)?)
+            .map_err(|e| e.to_string());
+    }
+    if op == "windows" {
+        pcdx_recovery::gaming::require_clear()?;
+        use windows::{
+            core::{w, PCWSTR},
+            Win32::{
+                System::SystemInformation::GetSystemDirectoryW,
+                UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            },
+        };
+        let mut sysdir = [0u16; 512];
+        let n = unsafe { GetSystemDirectoryW(Some(&mut sysdir)) } as usize;
+        if n == 0 || n >= sysdir.len() {
+            return Err("Windows system directory unavailable".into());
+        }
+        let path: Vec<_> = sysdir[..n]
+            .iter()
+            .copied()
+            .chain("\\rstrui.exe\0".encode_utf16())
+            .collect();
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(path.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return Err(format!(
+                "Windows System Restore launch failed ({})",
+                result.0 as isize
+            ));
+        }
+        return Ok("Windows System Restore opened / تم فتح استعادة النظام".into());
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("pcdx-optimizer-worker.exe");
+    verify_recovery_binary(
+        &exe,
+        option_env!("PCDX_WORKER_SHA256")
+            .ok_or("Release worker hash missing / بصمة العامل مفقودة")?,
+    )?;
+    let sid = crate::windows::native_helper_ipc::query_process_user_sid_string(std::process::id())?;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
+        UI::Shell::{
+            ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        },
+    };
+    let path: Vec<_> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let report = pcdx_optimizer::recovery_report::ReportBuffer::create()?;
+    let args: Vec<_> = format!("recovery-ui {op} {sid} {store} {tx} {}", report.token())
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(path.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).map_err(|e| format!("UAC: {e}"))?;
+        let waited = WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1;
+        let status = GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess).map_err(|e| e.to_string())?;
+        status.map_err(|e| e.to_string())?;
+        if code != 0 {
+            return Err(report
+                .read()
+                .unwrap_or_else(|e| format!("Worker exit {code}: {e}")));
+        }
+        if waited.0 != 0 {
+            return Err(format!("Recovery worker / عامل الاسترداد ({code})"));
+        }
+    }
+    report.read()
+}

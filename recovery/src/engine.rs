@@ -946,7 +946,11 @@ impl RecoveryEngine {
                 AdapterRead::Observed {
                     value,
                     policy_controlled: false,
-                } => value != s.original,
+                } if value == s.change.desired
+                    || (phase != StepPhase::Applied && value == s.original) =>
+                {
+                    value != s.original
+                }
                 _ => return Err(Error::Conflict(s.change.id.clone())),
             };
             if needs_restore {

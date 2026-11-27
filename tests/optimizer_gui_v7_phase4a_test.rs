@@ -134,6 +134,7 @@ fn sample_scan() -> Scan {
 fn sample_host_recovery() -> HostRecoveryReadOnlyStatus {
     HostRecoveryReadOnlyStatus {
         checked_at_utc: "2026-11-26T12:50:00Z".into(),
+        restore_points: Ok(vec![]),
         protection: Ok(SystemProtectionInfo {
             availability: SystemRestoreAvailability::Available,
             system_drive: "C:".into(),

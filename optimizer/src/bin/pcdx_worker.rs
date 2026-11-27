@@ -38,10 +38,14 @@ fn default_host_canary_store_dir() -> PathBuf {
     base.join("PCDetectiveX").join("HostCanary_VisualAnimation")
 }
 
+#[path = "support/interactive.rs"]
+mod interactive;
+
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
     match cmd.as_str() {
+        "recovery-ui" => interactive::dispatch(args.collect()),
         "help" => {
             println!(
                 "pcdx-optimizer-worker (protocol v{WORKER_PROTOCOL_VERSION}) — short-lived privileged worker (no service, no driver)\n\
@@ -203,15 +207,18 @@ fn run() -> Result<(), String> {
             let emergency_path = emergency_cli.ok_or(
                 "BLOCKED: --emergency-cli PATH to pcdx-emergency-recovery.exe is required for Step 10.",
             )?;
+            let expected = std::env::current_exe().map_err(|e|e.to_string())?.with_file_name("pcdx-emergency-recovery.exe");
+            if emergency_path != expected {return Err("Emergency Recovery must be the installed companion executable".into());}
+            pcdx_optimizer::worker::verify_recovery_binary(&expected,option_env!("PCDX_EMERGENCY_SHA256").ok_or("Missing Emergency Recovery build pin")?)?;
             if !emergency_path.is_file() {
                 return Err(format!(
                     "BLOCKED: emergency CLI not found at '{}'",
                     emergency_path.display()
                 ));
             }
-            let gaming_clear = pcdx_optimizer::scan::inspect()
-                .map(|s| pcdx_optimizer::scan::gaming_clear(&s))
-                .unwrap_or(false);
+            let gate = pcdx_optimizer::scan::check_gaming_safety_gate()?;
+            if !gate.clear { return Err(format!("Gaming gate: {:?}", gate.blockers)); }
+            let gaming_clear = gate.clear;
 
             let mut backend =
                 Win32VisualAnimationBackend::with_explicit_host_canary_write(

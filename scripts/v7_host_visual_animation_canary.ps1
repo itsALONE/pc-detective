@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     PC DETECTIVE X V7.0 — Phase 5B Narrowly Scoped Host Canary Runner (`visual.animation` ONLY).
 
@@ -12,6 +12,7 @@
       4. Authoritative System Protection check (`HKLM:\...\SPP\Clients` + `VSS`/`swprv` + Policy `DisableSR`).
          STOPS immediately if System Protection is not already enabled — NEVER auto-enables System Protection
          and NEVER modifies `SystemRestorePointCreationFrequency`.
+      The integrated Recovery tab now owns the following steps after separate confirmation:
       5. Initializes isolated ACL-hardened `%ProgramData%\PCDetectiveX\HostCanary_VisualAnimation`
          (`SE_DACL_PROTECTED`, admin-only, zero reparse points) ONLY after all preflight gates pass.
       6. Executes ONLY `visual.animation` (apply, independent verify, Undo Last Optimization, external-change
@@ -126,7 +127,7 @@ if ($Mode -eq 'DryRun') {
 }
 
 # --- STRICT FAIL-CLOSED PREFLIGHT GATES BEFORE ANY WRITE ---
-if ($activeGames.Count -gt 0) {
+if (-not $preflight.gaming_safety_gate.clear -or $activeGames.Count -gt 0) {
     $report.status = 'BLOCKED_GAMING_ACTIVE'
     $report.failure_reason = "Active game/anti-cheat detected: $($activeGames -join ', '). Zero writes performed."
     Save-Report $report
@@ -178,64 +179,10 @@ if ($preflight.system_protection.availability -ne 'Available' -or $preflight.sys
     exit 2
 }
 
-# Initialize clean isolated canary store with SE_DACL_PROTECTED + Admin/SYSTEM-only ACLs (ONLY after all gates pass!)
-if (Test-Path -LiteralPath $StoreDir) {
-    $archiveName = 'HostCanary_VisualAnimation_prev_' + (Get-Date -Format 'yyyyMMdd_HHmmss')
-    Rename-Item -LiteralPath $StoreDir -NewName $archiveName -Force
-}
-New-Item -ItemType Directory -Path $StoreDir -Force | Out-Null
-& icacls.exe $StoreDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    $report.status = 'BLOCKED_ACL_SETUP_FAILED'
-    $report.failure_reason = "Failed to apply protected admin-only ACLs on $StoreDir (icacls exit=$LASTEXITCODE)."
-    Save-Report $report
-    throw $report.failure_reason
-}
-
-# Execute ONLY the approved visual.animation canary (apply, verify, undo, conflict, independent CLI recovery!)
-$prevEnv = $env:PCDX_HOST_CANARY_VISUAL_ANIMATION
-try {
-    $env:PCDX_HOST_CANARY_VISUAL_ANIMATION = 'YES_SINGLE_LOW_RISK_TEST'
-    $execOut = (& $WorkerExe host-canary-visual-animation `
-        --execute-approved-host-canary `
-        --approval-phrase 'APPROVE-HOST-VISUAL-ANIMATION-ONLY' `
-        --store-dir $StoreDir `
-        --emergency-cli $EmergencyExe 2>&1)
-    $execRc = $LASTEXITCODE
-} finally {
-    if ($null -eq $prevEnv) {
-        Remove-Item Env:PCDX_HOST_CANARY_VISUAL_ANIMATION -ErrorAction SilentlyContinue
-    } else {
-        $env:PCDX_HOST_CANARY_VISUAL_ANIMATION = $prevEnv
-    }
-}
-
-$execText = ($execOut | ForEach-Object { "$_" }) -join "`n"
-$report.canary_executed = $true
-
-# Always capture independent post-run observation to guarantee honesty on restoration state!
-$postRaw = (& $WorkerExe host-canary-visual-animation --dry-run --store-dir $StoreDir) -join "`n"
-$report['post_run_observation'] = try { $postRaw | ConvertFrom-Json } catch { $postRaw }
-
-if ($execRc -ne 0) {
-    $report.status = 'FAIL_CHECK_RECOVERY_STATE'
-    $report.failure_reason = $execText
-    Save-Report $report
-    Write-Host "CANARY FAILED (Exit=$execRc). Full evidence saved to: $ReportPath" -ForegroundColor Red
-    throw $execText
-}
-
-$report.execution_result = try { $execText | ConvertFrom-Json } catch { $execText }
-$origVal = $preflight.visual_animation_observed
-$finalVal = $report.post_run_observation.visual_animation_observed
-if ($finalVal -ne $origVal) {
-    $report.status = 'INCOMPLETE_RECOVERY_MISMATCH'
-    $report.failure_reason = "Original visual.animation=$origVal, post-run observed=$finalVal!"
-    Save-Report $report
-    throw $report.failure_reason
-}
-
-$report.status = 'PASS'
+# A portable build is for read-only use. Interactive writes use the pinned worker
+# launched by the Recovery tab from a protected installation. Preserve old journals.
+$report.status = 'USE_INTEGRATED_RECOVERY'
+$report.failure_reason = 'Open Recovery > Run visual.animation acceptance in the protected installation. Existing journals were preserved.'
 Save-Report $report
-Write-Host "PASS: Controlled visual.animation host canary completed cleanly (orig=$origVal -> toggled=$(-not $origVal) -> restored=$finalVal)." -ForegroundColor Green
-Write-Host "Full verified report saved to: $ReportPath" -ForegroundColor Cyan
+Write-Output $report.failure_reason
+exit 2

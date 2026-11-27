@@ -108,7 +108,11 @@ impl ResourceAdapter for StandaloneVisualAnimationRollbackAdapter {
             match win32_anim::get() {
                 Ok(v) => AdapterRead::Observed {
                     value: Some(Value::Bool(v)),
-                    policy_controlled: false,
+                    policy_controlled:
+                        match pcdx_recovery::animation_policy::animation_policy_controlled() {
+                            Ok(v) => v,
+                            Err(e) => return AdapterRead::Error(e),
+                        },
                 },
                 Err(e) => AdapterRead::Error(e),
             }
@@ -138,6 +142,10 @@ impl ResourceAdapter for StandaloneVisualAnimationRollbackAdapter {
         };
         #[cfg(windows)]
         {
+            pcdx_recovery::gaming::require_clear()?;
+            if pcdx_recovery::animation_policy::animation_policy_controlled()? {
+                return Err("Animation is policy-controlled".into());
+            }
             win32_anim::set(*target)
         }
         #[cfg(not(windows))]
@@ -192,6 +200,25 @@ fn host_canary_rollback_visual_animation(
     let acl = WindowsStorageAclChecker;
     let mut engine =
         RecoveryEngine::open_with_keystore(dir, &dpapi, &acl).map_err(|e| format!("{e:?}"))?;
+    pcdx_recovery::gaming::require_clear()?;
+    let sid = &engine
+        .metadata(tx_id)
+        .map_err(|e| e.to_string())?
+        .target_user_sid;
+    let identity = std::process::Command::new(r"C:\Windows\System32\whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !identity.status.success()
+        || String::from_utf8_lossy(&identity.stdout)
+            .trim()
+            .rsplit(',')
+            .next()
+            .map(|v| v.trim_matches('"'))
+            != Some(sid.as_str())
+    {
+        return Err("Recovery target user does not match the interactive identity".into());
+    }
     let mut adapter = StandaloneVisualAnimationRollbackAdapter { allow_write: true };
     engine
         .rollback_transaction(tx_id, &[], &mut adapter)
@@ -352,7 +379,7 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(
-                "Simulation error / خطأ في المحاكاة — {e}\nstatus DIR | rollback DIR TX [RESOURCE ...] | inspect-v2 DIR | probe-system-protection | verify-v2-dpapi DIR --confirm-vm-dpapi | host-canary-rollback DIR TX --confirm-host-canary-visual-animation"
+                "Recovery error / خطأ في الاسترداد — {e}\nstatus DIR | rollback DIR TX [RESOURCE ...] | inspect-v2 DIR | probe-system-protection | verify-v2-dpapi DIR --confirm-vm-dpapi | host-canary-rollback DIR TX --confirm-host-canary-visual-animation"
             );
             std::process::ExitCode::FAILURE
         }

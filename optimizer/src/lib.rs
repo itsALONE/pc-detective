@@ -5,6 +5,8 @@ pub mod diagnostics;
 pub mod hardware;
 pub mod host_acceptance;
 pub mod profiles;
+#[cfg(windows)]
+pub mod recovery_report;
 pub mod scan;
 pub mod worker;
 

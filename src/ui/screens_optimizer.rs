@@ -50,6 +50,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[path = "recovery_controls.rs"]
+mod recovery_controls;
 static SIM_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Read-only live diagnostic references passed from `PcDetectiveApp` to Optimizer sub-views
@@ -305,6 +307,7 @@ fn finding_kind_label(kind: FindingKind, lang: Language) -> (&'static str, Sever
 pub struct HostRecoveryReadOnlyStatus {
     pub checked_at_utc: String,
     pub protection: Result<SystemProtectionInfo, String>,
+    pub restore_points: Result<Vec<pcdx_recovery::restore_point::RestorePointRecord>, String>,
     pub programdata_dir_exists: bool,
     pub key_file_exists: bool,
     pub journal_file_exists: bool,
@@ -319,6 +322,7 @@ impl HostRecoveryReadOnlyStatus {
         Self {
             checked_at_utc: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             protection,
+            restore_points: backend.list_restore_points().map_err(|e| e.to_string()),
             programdata_dir_exists: dir.exists(),
             key_file_exists: dir.join("recovery-key.v1.dpapi").exists(),
             journal_file_exists: dir.join("recovery-journal.v2").exists(),
@@ -550,6 +554,7 @@ pub struct OptimizerUiState {
     pending_scan_rx: Option<Receiver<Result<(Scan, String), String>>>,
     pub scan_requested_once: bool,
 
+    live_recovery: recovery_controls::Controls,
     pub host_recovery_status: Option<HostRecoveryReadOnlyStatus>,
     pending_recovery_rx: Option<Receiver<HostRecoveryReadOnlyStatus>>,
     pub recovery_probe_requested_once: bool,
@@ -599,6 +604,7 @@ impl OptimizerUiState {
             detective: None,
             pending_scan_rx: None,
             scan_requested_once: false,
+            live_recovery: Default::default(),
             host_recovery_status: None,
             pending_recovery_rx: None,
             recovery_probe_requested_once: false,
@@ -879,8 +885,8 @@ pub fn render_recovery_sidebar(
             lang,
             tr_logical(
                 lang,
-                "Read-only host status + isolated simulation rollback sandbox.",
-                "حالة الجهاز للقراءة فقط مع صندوق محاكاة معزول للاسترداد.",
+                "Windows restore points and protected PCDX transactions.",
+                "نقاط استعادة ويندوز ومعاملات PCDX المحمية.",
             ),
             Palette::TEXT_MUTED,
         );
@@ -2525,9 +2531,6 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
         state.trigger_async_recovery_probe();
     }
 
-    render_simulation_safety_banner(ui, lang);
-    ui.add_space(8.0);
-
     // 1. Read-Only Real Windows Recovery Foundation Status
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
@@ -2536,13 +2539,18 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                 lang,
                 tr_logical(
                     lang,
-                    "Recovery Availability & Integrity Foundation (Read-Only)",
-                    "جاهزية الاسترداد وسلامة السجل (للقراءة فقط)",
+                    "Windows System Restore and PCDX Recovery",
+                    "استعادة نظام ويندوز واسترداد تعديلات PCDX",
                 ),
             );
             ui.add_space(6.0);
 
             if let Some(ref host) = state.host_recovery_status {
+                match &host.restore_points {
+                    Ok(points) if points.is_empty() => { rtl::small(ui,lang,tr_logical(lang,"No Windows restore points found","لم يعثر ويندوز على نقاط استعادة"),Palette::TEXT_MUTED); }
+                    Ok(points) => for p in points.iter().rev() { ui.label(format!("#{}   {}   {}",p.sequence_number,p.creation_time,p.description)); },
+                    Err(e) => { rtl::small(ui,lang,&format!("{} — {e}",tr_logical(lang,"Restore point listing unavailable","تعذر عرض نقاط الاستعادة")),Palette::ACCENT_AMBER); }
+                }
                 rtl::row_wrapped(ui, lang, |ui| {
                     match &host.protection {
                         Ok(info) => {
@@ -2591,7 +2599,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                             if host.key_file_exists {
                                 "Present"
                             } else {
-                                "Not Initialized"
+                                "Not observed"
                             }
                         ),
                     );
@@ -2608,7 +2616,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                             if host.journal_file_exists && host.seal_file_exists {
                                 "Present"
                             } else {
-                                "None on Host"
+                                "Not observed"
                             }
                         ),
                     );
@@ -2638,30 +2646,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
 
             ui.add_space(8.0);
 
-            // Real Windows Recovery Controls — EXPLICITLY DISABLED outside disposable VM!
-            rtl::row_wrapped(ui, lang, |ui| {
-                let disabled_tip = tr_logical(
-                    lang,
-                    "Real Windows recovery controls remain disabled outside the approved disposable Windows VM",
-                    "أدوات الاسترداد الحقيقي على ويندوز معطّلة خارج الجهاز الافتراضي المعتمد",
-                );
-                for (en, ar) in [
-                    ("Undo Last Optimization (Real Host — Disabled)", "التراجع عن آخر تحسين (الجهاز الحقيقي — معطّل)"),
-                    ("Restore Selected (Real Host — Disabled)", "استعادة المحدد (الجهاز الحقيقي — معطّل)"),
-                    ("Restore All (Real Host — Disabled)", "استعادة الكل (الجهاز الحقيقي — معطّل)"),
-                ] {
-                    let _ = rtl::button_styled(
-                        ui,
-                        lang,
-                        ButtonVariant::Secondary,
-                        tr_logical(lang, en, ar),
-                        false,
-                        false,
-                        None,
-                        Some(disabled_tip),
-                    );
-                }
-            });
+            state.live_recovery.render(ui, lang);
         });
     });
 

@@ -18,9 +18,12 @@
 //!   - External modification conflict detection (refuses silent overwrite)
 //!   - Independent Emergency Recovery without the GUI.
 
-use crate::adapters::{
-    VisualAnimationAdapter, VisualAnimationBackend, VisualAnimationReading,
-    Win32VisualAnimationBackend, VISUAL_ANIMATION_ID,
+use crate::{
+    adapters::{
+        VisualAnimationAdapter, VisualAnimationBackend, VisualAnimationReading,
+        Win32VisualAnimationBackend, VISUAL_ANIMATION_ID,
+    },
+    scan::{check_gaming_safety_gate, GamingSafetyGateReport},
 };
 use pcdx_recovery::{
     crypto::sha256_hex,
@@ -43,6 +46,7 @@ pub struct HostCanaryPreflightReport {
     pub mode: &'static str,
     pub resource_id: &'static str,
     pub zero_writes_performed: bool,
+    pub gaming_safety_gate: GamingSafetyGateReport,
     pub visual_animation_observed: Option<bool>,
     pub visual_animation_policy_controlled: bool,
     pub visual_animation_read_detail: String,
@@ -81,6 +85,7 @@ pub struct HostCanaryExecutionReport {
 pub fn preflight_host_canary_read_only(
     store_dir: &Path,
 ) -> Result<HostCanaryPreflightReport, String> {
+    let gaming_gate = check_gaming_safety_gate()?;
     let anim = Win32VisualAnimationBackend::read_only().read_animation();
     let (observed, policy_ctrl, anim_detail) = match anim {
         VisualAnimationReading::Observed {
@@ -115,6 +120,23 @@ pub fn preflight_host_canary_read_only(
     };
 
     let mut notes = Vec::new();
+    if !gaming_gate.clear {
+        if let Some(ref err) = gaming_gate.error {
+            notes.push(format!("Blocked: Gaming safety gate probe error: {err}"));
+        } else {
+            let items: Vec<&str> = gaming_gate
+                .blockers
+                .iter()
+                .map(|b| b.raw.as_str())
+                .collect();
+            notes.push(format!(
+                "Blocked: Active game/anti-cheat detected ({}) at {} via {}.",
+                items.join(", "),
+                gaming_gate.timestamp_utc,
+                gaming_gate.detection_source
+            ));
+        }
+    }
     if observed.is_none() {
         notes.push("Could not observe visual.animation via SystemParametersInfoW.".into());
     }
@@ -131,11 +153,16 @@ pub fn preflight_host_canary_read_only(
         notes.push("Isolated canary recovery directory not yet initialized with admin-only protected ACLs (expected prior to approval).".into());
     }
 
-    let ready = observed.is_some() && !policy_ctrl;
+    let ready = gaming_gate.clear
+        && observed.is_some()
+        && !policy_ctrl
+        && sys_prot.protection_enabled == Some(true)
+        && acl_ok;
     Ok(HostCanaryPreflightReport {
         mode: "host-canary-visual-animation-preflight",
         resource_id: VISUAL_ANIMATION_ID,
         zero_writes_performed: true,
+        gaming_safety_gate: gaming_gate,
         visual_animation_observed: observed,
         visual_animation_policy_controlled: policy_ctrl,
         visual_animation_read_detail: anim_detail,
@@ -289,7 +316,6 @@ where
         } if enabled == toggled
     );
     if !tx1_verified_toggled {
-        let _ = backend.write_animation(orig);
         return Err(
             "Step 6 failed: independent read did not observe toggled visual.animation state."
                 .into(),
@@ -299,12 +325,10 @@ where
     // Steps 7 & 8: Undo Last Optimization (NO new restore point) + Exact restoration check.
     {
         let mut adapter = VisualAnimationAdapter::new(BackendBorrow(backend));
-        let undone_tx = engine.undo_last_optimization(&mut adapter).map_err(|e| {
-            let _ = adapter.backend_mut().0.write_animation(orig);
-            format!("Step 7 (Undo Last Optimization) failed: {e}")
-        })?;
+        let undone_tx = engine
+            .undo_last_optimization(&mut adapter)
+            .map_err(|e| format!("Step 7 (Undo Last Optimization) failed: {e}"))?;
         if undone_tx != tx1_id {
-            let _ = backend.write_animation(orig);
             return Err(format!(
                 "Step 7 mismatch: expected undo of TX{tx1_id}, got TX{undone_tx}"
             ));
@@ -318,7 +342,6 @@ where
         } if enabled == orig
     );
     if !tx1_verified_restored {
-        let _ = backend.write_animation(orig);
         return Err(
             "Step 8 failed: Undo Last Optimization did not restore exact original state.".into(),
         );
@@ -336,10 +359,7 @@ where
                 vec![make_change(toggled)],
                 &mut adapter,
             )
-            .map_err(|e| {
-                let _ = adapter.backend_mut().0.write_animation(orig);
-                format!("Step 9 (TX2 apply) failed: {e}")
-            })?
+            .map_err(|e| format!("Step 9 (TX2 apply) failed: {e}"))?
     };
 
     // Simulate/apply external change outside RecoveryEngine back to `orig` so engine observes conflict!
@@ -350,14 +370,12 @@ where
         match engine.rollback_transaction(tx2_id, &[], &mut adapter) {
             Err(Error::Conflict(conf_rid)) => (true, Some(conf_rid.as_str().to_string())),
             Ok(()) => {
-                let _ = adapter.backend_mut().0.write_animation(orig);
                 return Err(
                     "Step 9 FAILED: RecoveryEngine silently overwrote externally modified state instead of flagging Conflict!"
                         .into(),
                 );
             }
             Err(other) => {
-                let _ = adapter.backend_mut().0.write_animation(orig);
                 return Err(format!("Step 9 unexpected rollback error: {other}"));
             }
         }
@@ -371,7 +389,7 @@ where
             policy_controlled: false
         } if enabled == orig
     ) {
-        backend.write_animation(orig)?;
+        return Err("External animation change; inspect the recovery journal.".into());
     }
 
     // Step 10: Independent Emergency Recovery WITHOUT GUI (TX3: orig -> toggled, then separate CLI/engine rollback).
@@ -386,21 +404,14 @@ where
                 vec![make_change(toggled)],
                 &mut adapter,
             )
-            .map_err(|e| {
-                let _ = adapter.backend_mut().0.write_animation(orig);
-                format!("Step 10 (TX3 apply) failed: {e}")
-            })?
+            .map_err(|e| format!("Step 10 (TX3 apply) failed: {e}"))?
     };
     // Release lock handle on `engine` before independent Emergency Recovery opens the same store!
     drop(engine);
 
-    let emergency_state =
-        independent_emergency_rollback(store_dir, tx3_id, backend).map_err(|e| {
-            let _ = backend.write_animation(orig);
-            format!("Step 10 (Independent Emergency Recovery) failed: {e}")
-        })?;
+    let emergency_state = independent_emergency_rollback(store_dir, tx3_id, backend)
+        .map_err(|e| format!("Step 10 (Independent Emergency Recovery) failed: {e}"))?;
     if emergency_state != TransactionState::RolledBack {
-        let _ = backend.write_animation(orig);
         return Err(format!(
             "Step 10 failed: expected TX{tx3_id} state RolledBack, got {emergency_state:?}"
         ));
@@ -413,12 +424,10 @@ where
             policy_controlled: false,
         } => enabled,
         other => {
-            let _ = backend.write_animation(orig);
             return Err(format!("Final verification read failed: {other:?}"));
         }
     };
     if final_observed != orig {
-        let _ = backend.write_animation(orig);
         return Err(format!(
             "Final verification mismatch: expected original={orig}, observed={final_observed}"
         ));

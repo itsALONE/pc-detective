@@ -1,7 +1,10 @@
 //! Recovery protocol for an explicitly initialized, file-backed simulator
 //! plus Phase 3 authenticated Windows safety & recovery infrastructure.
+#[cfg(windows)]
+pub mod animation_policy;
 pub mod crypto;
 pub mod engine;
+pub mod gaming;
 pub mod keystore;
 mod log;
 pub mod restore_point;

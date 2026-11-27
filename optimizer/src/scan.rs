@@ -44,6 +44,11 @@ pub type Scan = BTreeMap<String, Observation>;
 pub fn gaming_clear(s: &Scan) -> bool {
     s.get("gaming").and_then(Observation::toggle) == Some(false)
 }
+
+pub use pcdx_recovery::gaming::{
+    check_gaming_safety_gate, parse_gaming_safety_gate_json, GamingBlockerEntry,
+    GamingSafetyGateReport,
+};
 pub fn supported(d: &Definition, s: &Scan) -> bool {
     s.get("os").is_some_and(|os| {
         os.toggle() == Some(true)

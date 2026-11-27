@@ -1,0 +1,109 @@
+use serde::{Deserialize, Serialize};
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamingBlockerEntry {
+    pub kind: String,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamingSafetyGateReport {
+    pub clear: bool,
+    pub timestamp_utc: String,
+    pub detection_source: String,
+    pub caller_is_elevated: bool,
+    pub blockers: Vec<GamingBlockerEntry>,
+    pub error: Option<String>,
+}
+
+/// Parses JSON emitted by `check_gaming_safety_gate()` into a structured, fail-closed report.
+pub fn parse_gaming_safety_gate_json(raw: &str) -> Result<GamingSafetyGateReport, String> {
+    #[derive(Deserialize)]
+    struct RawGate {
+        timestamp_utc: String,
+        caller_is_elevated: bool,
+        hits: Vec<String>,
+    }
+    let parsed: RawGate = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Invalid gaming safety gate JSON: {e}"))?;
+    if parsed.timestamp_utc.trim().is_empty()
+        || parsed
+            .hits
+            .iter()
+            .any(|h| !(h.starts_with("Process:") || h.starts_with("Driver:")))
+    {
+        return Err("Incomplete gaming gate evidence".into());
+    }
+    let blockers: Vec<GamingBlockerEntry> = parsed
+        .hits
+        .into_iter()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| {
+            let kind = h
+                .split_once(':')
+                .map(|(k, _)| k.to_string())
+                .unwrap_or_else(|| "Unknown".to_string());
+            GamingBlockerEntry { kind, raw: h }
+        })
+        .collect();
+    Ok(GamingSafetyGateReport {
+        clear: blockers.is_empty(),
+        timestamp_utc: parsed.timestamp_utc,
+        detection_source: "scripts/game_safety.ps1::Find-ActiveGamesOrAntiCheat".to_string(),
+        caller_is_elevated: parsed.caller_is_elevated,
+        blockers,
+        error: None,
+    })
+}
+
+/// Authoritative, elevation-safe, read-only Gaming & Anti-Cheat Safety Gate check.
+///
+/// Uses the EXACT same bundled `scripts/game_safety.ps1::Find-ActiveGamesOrAntiCheat` source
+/// as the host launcher, WITHOUT invoking `inspect.ps1`'s standard-user-only catalog guard.
+/// Always fails closed on probe error and reports exact blocking processes/drivers with timestamp.
+pub fn check_gaming_safety_gate() -> Result<GamingSafetyGateReport, String> {
+    let shell =
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows is required")?)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = concat!(
+        "$env:PSModulePath = Join-Path $PSHOME 'Modules'\n$ErrorActionPreference='Stop'\n",
+        include_str!("../../scripts/game_safety.ps1"),
+        "\n",
+        "$ErrorActionPreference = 'Stop'\n",
+        "$hits = @(Find-ActiveGamesOrAntiCheat | ForEach-Object { \"$_\" })\n",
+        "$out = [ordered]@{\n",
+        "    timestamp_utc = (Get-Date).ToUniversalTime().ToString('o')\n",
+        "    caller_is_elevated = [bool](Test-IsElevated)\n",
+        "    hits = $hits\n",
+        "}\n",
+        "$out | ConvertTo-Json -Compress -Depth 4\n"
+    );
+    let out = Command::new(shell)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to invoke gaming safety gate check: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "Gaming safety gate probe failed (exit={:?}): {stderr}",
+            out.status.code()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_gaming_safety_gate_json(&stdout)
+}
+pub fn require_clear() -> Result<(), String> {
+    let gate = check_gaming_safety_gate()?;
+    if gate.clear {
+        Ok(())
+    } else {
+        Err(format!("Gaming gate / بوابة الألعاب: {:?}", gate.blockers))
+    }
+}

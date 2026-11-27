@@ -290,12 +290,6 @@ mod win32_ffi {
     const SPIF_UPDATEINIFILE: u32 = 0x0001;
     const SPIF_SENDCHANGE: u32 = 0x0002;
 
-    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
-    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as isize;
-    const KEY_READ: u32 = 0x0002_0019;
-    const REG_DWORD: u32 = 4;
-    const ERROR_SUCCESS: i32 = 0;
-
     #[repr(C)]
     struct AnimationInfo {
         cb_size: u32,
@@ -315,70 +309,6 @@ mod win32_ffi {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetLastError() -> u32;
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(
-            hkey: isize,
-            sub_key: *const u16,
-            ul_options: u32,
-            sam_desired: u32,
-            phk_result: *mut isize,
-        ) -> i32;
-        fn RegQueryValueExW(
-            hkey: isize,
-            value_name: *const u16,
-            reserved: *mut u32,
-            value_type: *mut u32,
-            data: *mut u8,
-            data_len: *mut u32,
-        ) -> i32;
-        fn RegCloseKey(hkey: isize) -> i32;
-    }
-
-    fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn read_policy_dword(root: isize, subkey: &str, value_name: &str) -> Option<u32> {
-        let subkey_w = wide_z(subkey);
-        let value_w = wide_z(value_name);
-        let mut hkey: isize = 0;
-        let open_rc = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if open_rc != ERROR_SUCCESS || hkey == 0 {
-            return None;
-        }
-        let mut val_type: u32 = 0;
-        let mut buf = [0u8; 4];
-        let mut len: u32 = 4;
-        let query_rc = unsafe {
-            RegQueryValueExW(
-                hkey,
-                value_w.as_ptr(),
-                std::ptr::null_mut(),
-                &mut val_type,
-                buf.as_mut_ptr(),
-                &mut len,
-            )
-        };
-        unsafe {
-            RegCloseKey(hkey);
-        }
-        if query_rc == ERROR_SUCCESS && val_type == REG_DWORD && len == 4 {
-            Some(u32::from_le_bytes(buf))
-        } else {
-            None
-        }
-    }
-
-    fn is_animation_policy_controlled() -> bool {
-        const EXPLORER_POLICIES: &str =
-            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
-        const VALUE_NAME: &str = "TurnOffSPIAnimations";
-        let hklm = read_policy_dword(HKEY_LOCAL_MACHINE, EXPLORER_POLICIES, VALUE_NAME);
-        let hkcu = read_policy_dword(HKEY_CURRENT_USER, EXPLORER_POLICIES, VALUE_NAME);
-        matches!(hklm, Some(v) if v != 0) || matches!(hkcu, Some(v) if v != 0)
     }
 
     pub fn read_win32_animation() -> VisualAnimationReading {
@@ -408,12 +338,17 @@ mod win32_ffi {
         }
         VisualAnimationReading::Observed {
             enabled: info.i_min_animate != 0,
-            policy_controlled: is_animation_policy_controlled(),
+            policy_controlled: match pcdx_recovery::animation_policy::animation_policy_controlled()
+            {
+                Ok(v) => v,
+                Err(e) => return VisualAnimationReading::Error(e),
+            },
         }
     }
 
     pub fn write_win32_animation(enabled: bool) -> Result<(), String> {
-        if is_animation_policy_controlled() {
+        pcdx_recovery::gaming::require_clear()?;
+        if pcdx_recovery::animation_policy::animation_policy_controlled()? {
             return Err(
                 "Windows Group Policy TurnOffSPIAnimations controls window animations".into(),
             );

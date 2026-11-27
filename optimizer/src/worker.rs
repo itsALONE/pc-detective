@@ -720,6 +720,23 @@ fn is_under_root(exe_norm: &str, root: &Path) -> bool {
     exe_norm.starts_with(&prefix) && exe_norm.len() > prefix.len()
 }
 
+pub fn verify_recovery_binary(path: &Path, pin: &str) -> Result<(), String> {
+    let policy = InstallIntegrityPolicy {
+        allowed_install_roots: InstallIntegrityPolicy::default_protected_roots(),
+        expected_worker_sha256: pin.into(),
+        expected_dependencies_sha256: BTreeMap::new(),
+        expected_manifest_name: None,
+        expected_manifest_sha256: None,
+        require_admin_only_acl: true,
+        require_dacl_protected: true,
+        require_parent_dir_hardened: true,
+        forbid_reparse_points: true,
+    };
+    validate_install_integrity(path, &policy, &WindowsInstallInspector)
+        .map(|_| ())
+        .map_err(|e| format!("{} / {}", e.bilingual().en, e.bilingual().ar))
+}
+
 pub fn validate_install_integrity(
     exe_path: &Path,
     policy: &InstallIntegrityPolicy,
