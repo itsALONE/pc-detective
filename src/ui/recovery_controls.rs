@@ -52,6 +52,8 @@ pub(super) struct Controls {
     confirm: Option<&'static str>,
     job: Option<Receiver<Result<OperationReport, String>>>,
     report: Option<String>,
+    report_ok: Option<bool>,
+    worker_boundary: Option<Result<(), String>>,
     canary_store: bool,
     tx: u64,
     preflight_seen: bool,
@@ -63,6 +65,8 @@ impl Default for Controls {
             confirm: None,
             job: None,
             report: None,
+            report_ok: None,
+            worker_boundary: None,
             canary_store: false,
             tx: 1,
             preflight_seen: false,
@@ -70,30 +74,81 @@ impl Default for Controls {
     }
 }
 
+fn check_worker_install_boundary() -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("pcdx-optimizer-worker.exe");
+    let pin = option_env!("PCDX_WORKER_SHA256")
+        .ok_or("Release worker hash missing / بصمة العامل مفقودة")?;
+    verify_recovery_binary(&exe, pin)
+}
+
 impl Controls {
     pub(super) fn render(&mut self, ui: &mut Ui, lang: Language) {
+        let boundary = self
+            .worker_boundary
+            .get_or_insert_with(check_worker_install_boundary);
+        rtl::row_wrapped(ui, lang, |ui| match boundary {
+            Ok(()) => {
+                rtl::pill(
+                    ui,
+                    lang,
+                    SeverityTone::Ok,
+                    tr_logical(
+                        lang,
+                        "Protected Worker Verified (UAC Ready)",
+                        "العامل المحمي موثّق (جاهز لـ UAC)",
+                    ),
+                );
+            }
+            Err(reason) => {
+                rtl::pill(
+                    ui,
+                    lang,
+                    SeverityTone::Warn,
+                    tr_logical(
+                        lang,
+                        "Portable / Dev Location — Install to Protected Program Files for UAC Actions",
+                        "تشغيل محمول/تطويري — يلزم التثبيت في Program Files المحمي لأوامر UAC",
+                    ),
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    localized_bilingual_text(reason, lang),
+                    Palette::TEXT_MUTED,
+                );
+            }
+        });
+        ui.add_space(4.0);
+
         if let Some(rx) = &self.job {
             match rx.try_recv() {
                 Ok(result) => {
-                    self.report = Some(match result {
+                    match result {
                         Ok(report) => {
                             if let Some(ready) = report.canary_preflight {
                                 self.preflight_seen = ready;
                             }
-                            report.detail
+                            self.report_ok = Some(true);
+                            self.report = Some(report.detail);
                         }
-                        Err(e) => format!(
-                            "{}: {}",
-                            tr_logical(lang, "Stopped", "توقفت العملية"),
-                            localized_bilingual_text(&e, lang)
-                        ),
-                    });
+                        Err(e) => {
+                            self.report_ok = Some(false);
+                            self.report = Some(format!(
+                                "{}: {}",
+                                tr_logical(lang, "Stopped", "توقفت العملية"),
+                                localized_bilingual_text(&e, lang)
+                            ));
+                        }
+                    }
                     self.job = None;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => ui
                     .ctx()
                     .request_repaint_after(std::time::Duration::from_millis(200)),
                 Err(_) => {
+                    self.report_ok = Some(false);
                     self.report = Some("Recovery task interrupted / انقطع عمل الاسترداد".into());
                     self.job = None;
                 }
@@ -231,14 +286,65 @@ impl Controls {
                 }
             });
         }
+        let mut clear_report = false;
         if let Some(report) = &self.report {
             let formatted = localized_multiline_bilingual_text(report, lang);
-            ui.collapsing(
-                tr_logical(lang, "Operation report", "تقرير العملية"),
-                |ui| {
-                    rtl::label(ui, lang, &formatted);
-                },
-            );
+            let tone = match self.report_ok {
+                Some(true) => SeverityTone::Ok,
+                Some(false) => SeverityTone::Critical,
+                None => SeverityTone::Neutral,
+            };
+            ui.add_space(6.0);
+            subcard_frame(true).show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            tone,
+                            match self.report_ok {
+                                Some(true) => tr_logical(
+                                    lang,
+                                    "Operation Report — Completed",
+                                    "تقرير العملية — اكتملت",
+                                ),
+                                Some(false) => tr_logical(
+                                    lang,
+                                    "Operation Report — Stopped",
+                                    "تقرير العملية — توقفت",
+                                ),
+                                None => tr_logical(lang, "Operation Report", "تقرير العملية"),
+                            },
+                        );
+                        if rtl::button_styled(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Clear Report", "مسح التقرير"),
+                            false,
+                            true,
+                            None,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            clear_report = true;
+                        }
+                    });
+                    egui::CollapsingHeader::new(rtl::rich(
+                        lang,
+                        tr_logical(lang, "Details", "التفاصيل"),
+                    ))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        rtl::label(ui, lang, &formatted);
+                    });
+                });
+            });
+        }
+        if clear_report {
+            self.report = None;
+            self.report_ok = None;
         }
     }
 
@@ -261,8 +367,12 @@ impl Controls {
             Ok(_) => {
                 self.job = Some(rx);
                 self.report = None;
+                self.report_ok = None;
             }
-            Err(e) => self.report = Some(e.to_string()),
+            Err(e) => {
+                self.report_ok = Some(false);
+                self.report = Some(e.to_string());
+            }
         }
     }
 }

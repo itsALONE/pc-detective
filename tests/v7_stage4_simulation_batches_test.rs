@@ -509,3 +509,141 @@ fn stage4_batch_c_tasks_and_ethernet_nics_and_gui_retry_render() {
     drop(ui);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn stage4_batch_d_xbox_services_tablet_absent_xps_feature_and_journal_stats() {
+    let dir = temp_dir("batch-d");
+    let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
+    let mut scan = stage4_scan(&ui);
+    scan.insert("xbox".into(), known(vec![r("Xbox app", "2410.1", None)]));
+    scan.get_mut("services").unwrap().rows.extend([
+        r(
+            "CscService",
+            "startup=Manual; delayed=False; runtime=Stopped",
+            Some(true),
+        ),
+        r(
+            "AppVClient",
+            "startup=Manual; delayed=False; runtime=Stopped",
+            Some(true),
+        ),
+        r(
+            "ssh-agent",
+            "startup=Manual; delayed=False; runtime=Stopped",
+            Some(true),
+        ),
+        r(
+            "XblAuthManager",
+            "startup=Manual; delayed=False; runtime=Stopped",
+            Some(true),
+        ),
+        r(
+            "XblGameSave",
+            "startup=Manual; delayed=False; runtime=Stopped",
+            Some(true),
+        ),
+        r(
+            "XboxGipSvc",
+            "startup=Manual; delayed=False; runtime=Stopped",
+            Some(true),
+        ),
+        r(
+            "XboxNetApiSvc",
+            "startup=Manual; delayed=False; runtime=Stopped",
+            Some(true),
+        ),
+    ]);
+    scan.insert(
+        "xps".into(),
+        known(vec![r(
+            "Printing-XPSServices-Features",
+            "InstallState=1",
+            Some(true),
+        )]),
+    );
+    ui.apply_scan_result(scan.clone(), "t0".into());
+
+    // 1. All 4 Xbox services MUST be blocked when Xbox app is present; TabletInputService absent -> blocked!
+    for id in [
+        "svc.xblauthmanager",
+        "svc.xblgamesave",
+        "svc.xboxgipsvc",
+        "svc.xboxnetapisvc",
+        "svc.tabletinputservice",
+    ] {
+        assert!(is_simulation_rehearsal_supported(id));
+        let def = &ui.catalog[id];
+        assert!(
+            !tweak_card_can_toggle(def, &observe(def, &scan), &scan),
+            "expected '{id}' to be gated"
+        );
+    }
+
+    // 2. When Xbox app is absent, all 4 Xbox services become toggleable & simulatable!
+    let mut no_xbox = scan.clone();
+    no_xbox.insert("xbox".into(), known(vec![]));
+    ui.apply_scan_result(no_xbox.clone(), "t1-no-xbox".into());
+    for id in [
+        "svc.xblauthmanager",
+        "svc.xblgamesave",
+        "svc.xboxgipsvc",
+        "svc.xboxnetapisvc",
+        "svc.cscservice",
+        "svc.appvclient",
+        "svc.ssh-agent",
+    ] {
+        let def = &ui.catalog[id];
+        assert!(tweak_card_can_toggle(
+            def,
+            &observe(def, &no_xbox),
+            &no_xbox
+        ));
+    }
+
+    ui.selections.insert("svc.cscservice".into(), false);
+    ui.selections.insert("svc.xblauthmanager".into(), false);
+    let tx_svc = ui.run_isolated_simulation().unwrap();
+
+    // 3. Optional feature `features.xps` simulation & exact rollback
+    assert!(is_simulation_rehearsal_supported("features.xps"));
+    let xps_def = &ui.catalog["features.xps"];
+    assert!(tweak_card_can_toggle(
+        xps_def,
+        &observe(xps_def, &no_xbox),
+        &no_xbox
+    ));
+    assert_eq!(
+        tweak_card_observed_label(
+            xps_def,
+            &observe(xps_def, &no_xbox),
+            &no_xbox,
+            Language::English
+        ),
+        "Actual: Enabled (InstallState=1)"
+    );
+    ui.selections.clear();
+    ui.selections.insert("features.xps".into(), false);
+    let tx_xps = ui.run_isolated_simulation().unwrap();
+    assert_eq!(
+        ui.sim_sandbox.as_ref().unwrap().history[1].changes[0],
+        (
+            "features.xps".into(),
+            Some(Value::Text("InstallState=1".into())),
+            Some(Value::Text("InstallState=2".into()))
+        )
+    );
+
+    // 4. Verify journal_summary_stats across Active -> Restored transitions
+    {
+        let sb = ui.sim_sandbox.as_mut().unwrap();
+        assert_eq!(sb.journal_summary_stats(), (2, 2, 0));
+        assert_eq!(sb.undo_last().unwrap(), tx_xps);
+        assert_eq!(sb.journal_summary_stats(), (2, 1, 0));
+        assert_eq!(sb.undo_last().unwrap(), tx_svc);
+        assert_eq!(sb.journal_summary_stats(), (2, 0, 0));
+        sb.verify_journal().unwrap();
+    }
+
+    drop(ui);
+    let _ = std::fs::remove_dir_all(dir);
+}

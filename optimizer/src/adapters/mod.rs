@@ -8,6 +8,7 @@
 pub mod capture_preferences;
 pub mod feedback_tasks;
 pub mod nic_simulation;
+pub mod optional_feature;
 pub mod power_scheme;
 pub mod service_simulation;
 pub mod user_preferences;

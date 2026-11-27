@@ -31,6 +31,7 @@ use pcdx_optimizer::adapters::{
     capture_preferences::{self, CaptureValue},
     feedback_tasks, has_executable_adapter,
     nic_simulation::{self, NicPropertyModel},
+    optional_feature::{self, OptionalFeatureModel},
     service_simulation::{self, ServiceModel},
     user_preferences::{self, UserPreferenceModel},
 };
@@ -240,6 +241,7 @@ pub fn is_simulation_rehearsal_supported(id: &str) -> bool {
         || user_preferences::is_candidate(id)
         || service_simulation::is_candidate(id)
         || nic_simulation::is_candidate(id)
+        || optional_feature::is_candidate(id)
 }
 
 /// Bilingual execution-support tier badge shown across Tweaks and Dry Run & Review.
@@ -350,6 +352,9 @@ pub fn tweak_card_can_toggle(def: &Definition, observed: &Observation, scan: &Sc
     if nic_simulation::is_candidate(&def.id) {
         return NicPropertyModel::from_scan(def, scan).is_ok();
     }
+    if optional_feature::is_candidate(&def.id) {
+        return OptionalFeatureModel::from_scan(def, scan).is_ok();
+    }
     if matches!(def.id.as_str(), "power.balanced" | "power.performance") {
         let target_guid = if def.id == "power.balanced" {
             power_scheme::BALANCED
@@ -428,6 +433,16 @@ pub fn tweak_card_observed_label(
                 cur.registry_keyword,
                 cur.registry_value
             );
+        }
+    }
+    if optional_feature::is_candidate(&def.id) {
+        if let Ok(feat) = OptionalFeatureModel::from_scan(def, scan) {
+            let state_lbl = if feat.current_enabled() {
+                tr_logical(lang, "Enabled (InstallState=1)", "مفعّل (InstallState=1)")
+            } else {
+                tr_logical(lang, "Disabled (InstallState=2)", "معطّل (InstallState=2)")
+            };
+            return format!("{}: {state_lbl}", tr_logical(lang, "Actual", "الفعلي"));
         }
     }
     observed_summary_label(observed, lang)
@@ -563,6 +578,7 @@ struct InMemorySimAdapter {
     user_prefs: BTreeMap<ResourceId, UserPreferenceModel>,
     services: BTreeMap<ResourceId, ServiceModel>,
     nics: BTreeMap<ResourceId, NicPropertyModel>,
+    optional_features: BTreeMap<ResourceId, OptionalFeatureModel>,
 }
 
 impl ResourceAdapter for InMemorySimAdapter {
@@ -600,6 +616,13 @@ impl ResourceAdapter for InMemorySimAdapter {
                 .nics
                 .get(id)
                 .map(NicPropertyModel::read)
+                .unwrap_or_else(|| AdapterRead::Unsupported(id.as_str().into()));
+        }
+        if optional_feature::is_candidate(id.as_str()) {
+            return self
+                .optional_features
+                .get(id)
+                .map(OptionalFeatureModel::read)
                 .unwrap_or_else(|| AdapterRead::Unsupported(id.as_str().into()));
         }
         match self.values.get(id) {
@@ -645,6 +668,13 @@ impl ResourceAdapter for InMemorySimAdapter {
                 .nics
                 .get_mut(id)
                 .ok_or("Missing simulated Ethernet NIC model")?
+                .apply(desired);
+        }
+        if optional_feature::is_candidate(id.as_str()) {
+            return self
+                .optional_features
+                .get_mut(id)
+                .ok_or("Missing simulated optional feature model")?
                 .apply(desired);
         }
         if self.policy_controlled_values.contains(id) {
@@ -912,6 +942,22 @@ impl SimulatedRecoverySandbox {
 
     pub fn has_pending_restore_all(&self) -> bool {
         self.pending_all.is_some()
+    }
+
+    /// Returns `(total_tx, active_tx, pending_rollback_tx)` for Recovery status reporting.
+    pub fn journal_summary_stats(&self) -> (usize, usize, usize) {
+        let total = self.history.len();
+        let active = self
+            .history
+            .iter()
+            .filter(|t| t.state != TransactionState::RolledBack)
+            .count();
+        let pending = self
+            .history
+            .iter()
+            .filter(|t| t.state == TransactionState::RollingBack)
+            .count();
+        (total, active, pending)
     }
 
     pub fn retry_pending_tx(&mut self, tx_id: u64) -> Result<(), String> {
@@ -1227,6 +1273,14 @@ impl OptimizerUiState {
                     .and_then(|def| NicPropertyModel::from_scan(def, &scan));
                 nic.refresh(fresh);
             }
+            for (id, feat) in &mut sandbox.adapter.optional_features {
+                let fresh = self
+                    .catalog
+                    .get(id.as_str())
+                    .ok_or_else(|| "Unknown optional feature".to_string())
+                    .and_then(|def| OptionalFeatureModel::from_scan(def, &scan));
+                feat.refresh(fresh);
+            }
             let tracked_ids: Vec<ResourceId> =
                 sandbox.adapter.baseline_values.keys().cloned().collect();
             for id in tracked_ids {
@@ -1384,6 +1438,27 @@ impl OptimizerUiState {
         nic_simulation::plan_nic_rehearsal(&self.catalog, scan, &self.selections, existing)
     }
 
+    fn optional_feature_rehearsal(
+        &self,
+    ) -> Result<Vec<(ResourceId, OptionalFeatureModel, pcdx_recovery::Change)>, String> {
+        let scan = self
+            .scan
+            .as_ref()
+            .ok_or("Inspect Windows first / افحص ويندوز أولاً")?;
+        let empty = BTreeMap::new();
+        let existing = self
+            .sim_sandbox
+            .as_ref()
+            .map(|s| &s.adapter.optional_features)
+            .unwrap_or(&empty);
+        optional_feature::plan_optional_feature_rehearsal(
+            &self.catalog,
+            scan,
+            &self.selections,
+            existing,
+        )
+    }
+
     fn capture_rehearsal(&self) -> Result<Vec<(ResourceId, CaptureValue, bool)>, String> {
         let scan = self
             .scan
@@ -1488,6 +1563,25 @@ impl OptimizerUiState {
             let mut changes = Vec::with_capacity(steps.len());
             for (id, model, change) in steps {
                 sandbox.adapter.nics.insert(id, model);
+                changes.push(change);
+            }
+            let digest = pcdx_recovery::crypto::sha256_hex(
+                &serde_json::to_vec(&changes).map_err(|e| e.to_string())?,
+            );
+            return sandbox.record_simulation(changes, digest);
+        }
+        if optional_feature::only_optional_features(&self.selections) {
+            let steps = self.optional_feature_rehearsal()?;
+            if self.sim_sandbox.is_none() {
+                self.sim_sandbox = Some(SimulatedRecoverySandbox::create_isolated()?);
+            }
+            let sandbox = self
+                .sim_sandbox
+                .as_mut()
+                .ok_or("Missing simulation store")?;
+            let mut changes = Vec::with_capacity(steps.len());
+            for (id, model, change) in steps {
+                sandbox.adapter.optional_features.insert(id, model);
                 changes.push(change);
             }
             let digest = pcdx_recovery::crypto::sha256_hex(
@@ -2263,6 +2357,13 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                                         })
                                 } else if nic_simulation::is_candidate(&def.id) {
                                     NicPropertyModel::from_scan(def, scan_ref)
+                                        .err()
+                                        .map(|e| localized_bilingual_text(&e, lang).to_owned())
+                                        .unwrap_or_else(|| {
+                                            unavailable_reason_text(&card.observed, lang)
+                                        })
+                                } else if optional_feature::is_candidate(&def.id) {
+                                    OptionalFeatureModel::from_scan(def, scan_ref)
                                         .err()
                                         .map(|e| localized_bilingual_text(&e, lang).to_owned())
                                         .unwrap_or_else(|| {
@@ -3177,6 +3278,38 @@ fn rehearsal_status(ui: &mut Ui, state: &OptimizerUiState, plan: &Preview, lang:
                 false
             }
         }
+    } else if optional_feature::only_optional_features(&state.selections) {
+        match state.optional_feature_rehearsal() {
+            Ok(steps) => {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Simulation only. Optional Windows features require administrator privileges and a system restart when applied live; zero FPS gain expected.",
+                        "محاكاة فقط. تتطلب ميزات ويندوز الاختيارية صلاحيات المسؤول وإعادة تشغيل النظام عند التطبيق الفعلي؛ ولا يتوقع منها زيادة في الإطارات.",
+                    ),
+                    Palette::ACCENT_AMBER,
+                );
+                for (id, model, change) in steps {
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{} · {} → {}",
+                            id.as_str(),
+                            model.current_snapshot_string(),
+                            format_recovery_value(&change.desired, lang)
+                        ),
+                    );
+                }
+                true
+            }
+            Err(reason) => {
+                rtl::label(ui, lang, localized_bilingual_text(&reason, lang));
+                false
+            }
+        }
     } else if feedback_tasks::only_feedback_tasks(&state.selections) {
         match state.feedback_rehearsal() {
             Ok(tasks) => {
@@ -3787,6 +3920,49 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                 ),
                 Palette::ACCENT_CYAN,
             );
+            if let Some(ref sb) = state.sim_sandbox {
+                let (total, active, pending) = sb.journal_summary_stats();
+                let restored = total.saturating_sub(active);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Neutral,
+                        &format!("{}: {total}", tr_logical(lang, "Total TX", "إجمالي المعاملات")),
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        if active > 0 {
+                            SeverityTone::Info
+                        } else {
+                            SeverityTone::Neutral
+                        },
+                        &format!("{}: {active}", tr_logical(lang, "Active", "نشطة")),
+                    );
+                    if pending > 0 {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            &format!(
+                                "{}: {pending}",
+                                tr_logical(lang, "Pending Rollback", "استرداد معلّق")
+                            ),
+                        );
+                    }
+                    rtl::pill(
+                        ui,
+                        lang,
+                        if restored > 0 {
+                            SeverityTone::Ok
+                        } else {
+                            SeverityTone::Neutral
+                        },
+                        &format!("{}: {restored}", tr_logical(lang, "Restored", "مستعادة")),
+                    );
+                });
+            }
             ui.add_space(6.0);
 
             let has_active_sim = state.sim_sandbox.as_ref().is_some_and(|s| {

@@ -1,4 +1,4 @@
-//! In-memory simulation adapter for 10 safe, non-core Wave 2 Windows services (Group E).
+//! In-memory simulation adapter for all 18 safe, non-core Wave 2 Windows services (Group E).
 //!
 //! Safety invariants:
 //! - Strictly read-only detection & isolated in-memory simulation; NO SCM writer is linked here.
@@ -6,8 +6,9 @@
 //! - Preserves exact prior `StartMode` (`Auto`/`Manual`/`Disabled`) + `DelayedAutoStart` flag +
 //!   `Runtime` (`Running`/`Stopped`) as a typed snapshot string so rollback restores exact state.
 //! - Enforces capability safety gates: blocks `svc.spooler` when printers are detected or unverified,
-//!   and blocks Bluetooth services (`svc.bthserv`, `svc.btagservice`, `svc.bthavctpsvc`) when
-//!   Bluetooth hardware is detected or unverified.
+//!   blocks Bluetooth services (`svc.bthserv`, `svc.btagservice`, `svc.bthavctpsvc`) when Bluetooth
+//!   hardware is detected or unverified, and blocks Xbox services (`svc.xblauthmanager`,
+//!   `svc.xblgamesave`, `svc.xboxgipsvc`, `svc.xboxnetapisvc`) when Xbox App is detected or unverified.
 //! - Enforces parent-child dependency ordering (`svc.btagservice` / `svc.bthavctpsvc` -> `svc.bthserv`).
 
 use crate::{
@@ -25,10 +26,18 @@ pub const CANDIDATE_IDS: &[&str] = &[
     "svc.wmpnetworksvc",
     "svc.ssdpsrv",
     "svc.tzautoupdate",
+    "svc.cscservice",
+    "svc.appvclient",
+    "svc.ssh-agent",
+    "svc.tabletinputservice",
     "svc.spooler",
     "svc.bthserv",
     "svc.btagservice",
     "svc.bthavctpsvc",
+    "svc.xblauthmanager",
+    "svc.xblgamesave",
+    "svc.xboxgipsvc",
+    "svc.xboxnetapisvc",
 ];
 
 pub fn is_candidate(id: &str) -> bool {
@@ -160,6 +169,15 @@ fn check_capability_gate(def: &Definition, scan: &Scan) -> Result<(), String> {
         ),
         ("bluetooth", None) => Err(
             "Bluetooth inventory unverified — disabling Bluetooth service is blocked / تعذر التحقق من البلوتوث — تعطيل الخدمة محجوب"
+                .into(),
+        ),
+        ("xbox", Some(o)) if o.rows.is_empty() => Ok(()),
+        ("xbox", Some(_)) => Err(
+            "Xbox app detected — disabling Xbox services is blocked (breaks Xbox App, Game Pass, or controllers) / تم رصد تطبيق إكس بوكس — تعطيل خدمات إكس بوكس محجوب"
+                .into(),
+        ),
+        ("xbox", None) => Err(
+            "Xbox inventory unverified — disabling Xbox services is blocked / تعذر التحقق من تطبيق إكس بوكس — تعطيل خدمات إكس بوكس محجوب"
                 .into(),
         ),
         _ => Ok(()),
