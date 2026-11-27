@@ -232,8 +232,100 @@ try {
         }
         $workerRs = Get-Content -LiteralPath (Join-Path $RepoRoot 'optimizer\src\worker.rs') -Raw
         $interactiveRs = Get-Content -LiteralPath (Join-Path $RepoRoot 'optimizer\src\bin\support\interactive.rs') -Raw
-        if ($workerRs -notmatch 'verify_self_install_boundary' -or $interactiveRs -notmatch '0x500D0156' -or $interactiveRs -notmatch 'AreAccessRulesProtected') {
-            throw 'Worker / interactive.rs ACL hardening invariants missing!'
+        if ($workerRs -notmatch 'verify_self_install_boundary' -or $workerRs -notmatch 'file_hardlink_count' -or $interactiveRs -notmatch '0x500D0156' -or $interactiveRs -notmatch 'AreAccessRulesProtected') {
+            throw 'Worker / interactive.rs ACL & hardlink hardening invariants missing!'
+        }
+    }
+
+    Invoke-Scenario 'S13' 'v7_harden_install_acl.ps1 detects NTFS hardlinked worker binary (NumberOfLinks > 1) and fails closed' {
+        $hlDir = Join-Path $tmpRoot 'hardlink_install'
+        New-Item -ItemType Directory -Path $hlDir -Force | Out-Null
+        foreach ($b in @('pc-detective-x.exe', 'pcdx-optimizer.exe', 'pcdx-optimizer-worker.exe', 'pcdx-emergency-recovery.exe')) {
+            [IO.File]::WriteAllText((Join-Path $hlDir $b), "hl-$b")
+        }
+        $aliasPath = Join-Path $tmpRoot 'evil_worker_alias.exe'
+        $null = New-Item -ItemType HardLink -Path $aliasPath -Value (Join-Path $hlDir 'pcdx-optimizer-worker.exe')
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'VerifyOnly', '-InstallDir', $hlDir, '-RecoveryRoot', (Join-Path $tmpRoot 'rec_hl'), '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -eq 0) { throw 'Hardlinked worker binary was not rejected' }
+        if ($r.Output -notmatch 'hardlink detected') { throw "Unexpected hardlink error: $($r.Output)" }
+    }
+
+    Invoke-Scenario 'S14' 'PreserveEmergencyForUninstall copies verified pcdx-emergency-recovery.exe & README when recovery store exists' {
+        $srcDir = Join-Path $tmpRoot 'pres_install'
+        $recRoot = Join-Path $tmpRoot 'pres_rec'
+        $recSub = Join-Path $recRoot 'Recovery'
+        New-Item -ItemType Directory -Path $srcDir, $recSub -Force | Out-Null
+        $emergSrc = Join-Path $srcDir 'pcdx-emergency-recovery.exe'
+        [IO.File]::WriteAllText($emergSrc, 'standalone-emergency-binary-payload')
+        $emergHash = (Get-FileHash -LiteralPath $emergSrc -Algorithm SHA256).Hash.ToUpperInvariant()
+        [IO.File]::WriteAllText((Join-Path $recSub 'recovery-journal.v2'), 'journal-bytes')
+        [IO.File]::WriteAllText((Join-Path $recSub 'recovery-key.v1.dpapi'), 'dpapi-bytes')
+        [IO.File]::WriteAllText((Join-Path $recSub 'recovery-head.v2.seal'), 'seal-bytes')
+
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'PreserveEmergencyForUninstall', '-InstallDir', $srcDir, '-RecoveryRoot', $recRoot, '-ExpectedEmergencySha256', $emergHash, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -ne 0) { throw "PreserveEmergencyForUninstall failed ($($r.ExitCode)): $($r.Output)" }
+        $json = $r.Output | ConvertFrom-Json
+        if (-not $json.preserved -or $json.destination_sha256 -ne $emergHash) {
+            throw 'Preserved emergency binary hash or status invalid'
+        }
+        if (-not (Test-Path -LiteralPath $json.destination_exe -PathType Leaf) -or -not (Test-Path -LiteralPath $json.readme_path -PathType Leaf)) {
+            throw 'Preserved emergency binary or README missing'
+        }
+        if ((Get-Content -LiteralPath (Join-Path $recSub 'recovery-journal.v2') -Raw) -ne 'journal-bytes') {
+            throw 'Existing recovery-journal.v2 was modified!'
+        }
+    }
+
+    Invoke-Scenario 'S15' 'PreserveEmergencyForUninstall skips cleanly (zero writes) when no recovery store exists' {
+        $srcDir = Join-Path $tmpRoot 'pres_install'
+        $cleanRec = Join-Path $tmpRoot 'clean_no_rec'
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'PreserveEmergencyForUninstall', '-InstallDir', $srcDir, '-RecoveryRoot', $cleanRec, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -ne 0) { throw "Clean uninstall skip failed ($($r.ExitCode)): $($r.Output)" }
+        $json = $r.Output | ConvertFrom-Json
+        if ($json.preserved -ne $false -or $json.zero_writes_performed -ne $true -or (Test-Path -LiteralPath (Join-Path $cleanRec 'EmergencyRecovery'))) {
+            throw 'Clean uninstall unexpectedly wrote EmergencyRecovery files'
+        }
+    }
+
+    Invoke-Scenario 'S16' 'PreserveEmergencyForUninstall fails closed on tampered emergency binary SHA-256 without copying' {
+        $srcDir = Join-Path $tmpRoot 'pres_install'
+        $recRoot = Join-Path $tmpRoot 'pres_rec_badhash'
+        $recSub = Join-Path $recRoot 'Recovery'
+        New-Item -ItemType Directory -Path $recSub -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $recSub 'recovery-journal.v2'), 'journal-bytes')
+        $badPin = 'F' * 64
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'PreserveEmergencyForUninstall', '-InstallDir', $srcDir, '-RecoveryRoot', $recRoot, '-ExpectedEmergencySha256', $badPin, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -eq 0) { throw 'Tampered emergency binary pin was accepted' }
+        if ($r.Output -notmatch 'SHA-256 mismatch' -or (Test-Path -LiteralPath (Join-Path $recRoot 'EmergencyRecovery\pcdx-emergency-recovery.exe'))) {
+            throw "Unexpected tampered preservation behavior: $($r.Output)"
+        }
+    }
+
+    Invoke-Scenario 'S17' 'PreserveEmergencyForUninstall rejects NTFS hardlinked emergency binary' {
+        $hlEmergDir = Join-Path $tmpRoot 'hl_emerg_install'
+        $recRoot = Join-Path $tmpRoot 'pres_rec_hl'
+        $recSub = Join-Path $recRoot 'Recovery'
+        New-Item -ItemType Directory -Path $hlEmergDir, $recSub -Force | Out-Null
+        $emergFile = Join-Path $hlEmergDir 'pcdx-emergency-recovery.exe'
+        [IO.File]::WriteAllText($emergFile, 'hl-emerg-bytes')
+        $null = New-Item -ItemType HardLink -Path (Join-Path $tmpRoot 'hl_emerg_alias.exe') -Value $emergFile
+        [IO.File]::WriteAllText((Join-Path $recSub 'recovery-journal.v2'), 'journal-bytes')
+        $r = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'PreserveEmergencyForUninstall', '-InstallDir', $hlEmergDir, '-RecoveryRoot', $recRoot, '-AllowNonProgramFilesForTest')
+        if ($r.ExitCode -eq 0) { throw 'Hardlinked emergency binary was accepted' }
+        if ($r.Output -notmatch 'hardlink detected') { throw "Unexpected hardlink error: $($r.Output)" }
+    }
+
+    Invoke-Scenario 'S18' 'PCDetectiveX_V7.iss enforces partial-install quarantine, gated launch, kernel anti-cheat driver check & uninstall preservation abort' {
+        $txt = Get-Content -LiteralPath $IssV7 -Raw
+        foreach ($pat in @(
+            'Check:\s*IsPostInstallVerified',
+            'QuarantineUnverifiedWorker',
+            'IsAnyAntiCheatDriverRunning',
+            'EasyAntiCheat_EOSSys',
+            'PreserveEmergencyRecoveryBeforeUninstall',
+            'UninstallPreserveFailed'
+        )) {
+            if ($txt -notmatch $pat) { throw "Missing safety pattern in PCDetectiveX_V7.iss: $pat" }
         }
     }
 } finally {

@@ -21,7 +21,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('VerifyOnly', 'HardenAndVerify', 'CheckUninstallSafety')]
+    [ValidateSet('VerifyOnly', 'HardenAndVerify', 'CheckUninstallSafety', 'PreserveEmergencyForUninstall')]
     [string]$Mode = 'VerifyOnly',
 
     [string]$InstallDir = 'C:\Program Files\PC Detective X',
@@ -75,6 +75,90 @@ function Test-IsAdministrator {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     $pr = New-Object Security.Principal.WindowsPrincipal($id)
     return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+if (-not ('PcdxWin32HardLinkProbe' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class PcdxWin32HardLinkProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION {
+        public uint FileAttributes;
+        public FILETIME CreationTime;
+        public FILETIME LastAccessTime;
+        public FILETIME LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION info);
+
+    public static uint GetLinkCount(string path) {
+        using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(fs.SafeFileHandle, out info)) {
+                throw new InvalidOperationException("GetFileInformationByHandle failed: " + Marshal.GetLastWin32Error());
+            }
+            return info.NumberOfLinks;
+        }
+    }
+}
+'@
+}
+
+function Get-FileHardLinkCount {
+    param([Parameter(Mandatory)][string]$FilePath)
+    return [uint32][PcdxWin32HardLinkProbe]::GetLinkCount($FilePath)
+}
+
+function Assert-NoHardlink {
+    param([Parameter(Mandatory)][string]$FilePath)
+    $links = Get-FileHardLinkCount -FilePath $FilePath
+    if ($links -gt 1) {
+        throw "SECURITY ABORT: NTFS hardlink detected on '$FilePath' (NumberOfLinks=$links)."
+    }
+}
+
+function Write-HardenedAuditJson {
+    param(
+        [Parameter(Mandatory)][string]$TargetAuditDir,
+        [Parameter(Mandatory)][string]$FileName,
+        [Parameter(Mandatory)][string]$JsonContent
+    )
+    $normAudit = Assert-SafeAbsolutePath -PathValue $TargetAuditDir -Label 'AuditDir'
+    if (Test-HasReparsePointInAncestors -TargetPath $normAudit) {
+        throw "SECURITY ABORT: Reparse point detected in AuditDir '$normAudit'."
+    }
+    if (-not (Test-Path -LiteralPath $normAudit -PathType Container)) {
+        $sd = New-Object System.Security.AccessControl.DirectorySecurity
+        $sd.SetSecurityDescriptorSddlForm($script:RECOVERY_HARDENED_SDDL)
+        [void][IO.Directory]::CreateDirectory($normAudit, $sd)
+    } else {
+        $auditCheck = Get-PathAclAudit -TargetPath $normAudit -RequireAdminOnlyNoUsers
+        if (-not $auditCheck.compliant) {
+            throw "SECURITY ABORT: Existing AuditDir '$normAudit' failed hardened admin-only ACL verification ($($auditCheck.reasons -join '; '))."
+        }
+    }
+    $outFile = Join-Path $normAudit $FileName
+    if (Test-Path -LiteralPath $outFile) {
+        if (Test-HasReparsePointInAncestors -TargetPath $outFile) {
+            throw "SECURITY ABORT: Audit file '$outFile' is a reparse point."
+        }
+        Assert-NoHardlink -FilePath $outFile
+    }
+    [IO.File]::WriteAllText($outFile, $JsonContent, [Text.UTF8Encoding]::new($false))
 }
 
 function Assert-SafeAbsolutePath {
@@ -239,6 +323,7 @@ function Verify-PinnedBinaryHashes {
         if (Test-HasReparsePointInAncestors -TargetPath $filePath) {
             throw "SECURITY ABORT: Reparse point detected on binary '$filePath'."
         }
+        Assert-NoHardlink -FilePath $filePath
         $actual = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToUpperInvariant()
         if (-not [string]::IsNullOrEmpty($expected)) {
             if ($expected -notmatch '^[0-9A-F]{64}$') {
@@ -293,6 +378,105 @@ if ($Mode -eq 'CheckUninstallSafety') {
 
 $normInstall = Assert-SafeAbsolutePath -PathValue $InstallDir -Label 'InstallDir'
 Assert-ProtectedInstallRoot -NormInstallDir $normInstall
+
+if ($Mode -eq 'PreserveEmergencyForUninstall') {
+    $safety = Invoke-UninstallSafetyCheck -NormRecoveryRoot $normRecovery
+    if (-not $safety.warning_required) {
+        $skipOut = [ordered]@{
+            mode                  = 'PreserveEmergencyForUninstall'
+            preserved             = $false
+            reason                = 'No authenticated recovery store detected; clean uninstall allowed.'
+            zero_writes_performed = $true
+        }
+        Write-Output ($skipOut | ConvertTo-Json -Depth 5)
+        exit 0
+    }
+    if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
+        throw 'SECURITY ABORT: PreserveEmergencyForUninstall requires Administrator privileges.'
+    }
+    if (Test-HasReparsePointInAncestors -TargetPath $normInstall) {
+        throw "SECURITY ABORT: Reparse point detected in install path '$normInstall'."
+    }
+    if (Test-HasReparsePointInAncestors -TargetPath $normRecovery) {
+        throw "SECURITY ABORT: Reparse point detected in recovery root '$normRecovery'."
+    }
+    $srcEmergency = Join-Path $normInstall 'pcdx-emergency-recovery.exe'
+    if (-not (Test-Path -LiteralPath $srcEmergency -PathType Leaf)) {
+        throw "RECOVERY ABORT: Standalone emergency recovery binary missing at '$srcEmergency'."
+    }
+    if (Test-HasReparsePointInAncestors -TargetPath $srcEmergency) {
+        throw "SECURITY ABORT: Reparse point detected on '$srcEmergency'."
+    }
+    Assert-NoHardlink -FilePath $srcEmergency
+    $srcHash = (Get-FileHash -LiteralPath $srcEmergency -Algorithm SHA256).Hash.ToUpperInvariant()
+    $expEmerg = $ExpectedEmergencySha256.Trim().ToUpperInvariant()
+    if (-not [string]::IsNullOrEmpty($expEmerg)) {
+        if ($expEmerg -notmatch '^[0-9A-F]{64}$' -or $srcHash -ne $expEmerg) {
+            throw "INTEGRITY ABORT: pcdx-emergency-recovery.exe SHA-256 mismatch before preservation (actual=$srcHash expected=$expEmerg)."
+        }
+    }
+
+    $emergDir = Join-Path $normRecovery 'EmergencyRecovery'
+    if (Test-HasReparsePointInAncestors -TargetPath $emergDir) {
+        throw "SECURITY ABORT: Reparse point detected in EmergencyRecovery destination '$emergDir'."
+    }
+    if (-not (Test-Path -LiteralPath $emergDir -PathType Container)) {
+        if ($AllowNonProgramFilesForTest) {
+            New-Item -ItemType Directory -Path $emergDir -Force | Out-Null
+        } else {
+            $sd = New-Object System.Security.AccessControl.DirectorySecurity
+            $sd.SetSecurityDescriptorSddlForm($script:INSTALL_HARDENED_SDDL)
+            [void][IO.Directory]::CreateDirectory($emergDir, $sd)
+        }
+    }
+    $dstEmergency = Join-Path $emergDir 'pcdx-emergency-recovery.exe'
+    if (Test-Path -LiteralPath $dstEmergency) {
+        if (Test-HasReparsePointInAncestors -TargetPath $dstEmergency) {
+            throw "SECURITY ABORT: Reparse point detected at '$dstEmergency'."
+        }
+        Assert-NoHardlink -FilePath $dstEmergency
+    }
+    Copy-Item -LiteralPath $srcEmergency -Destination $dstEmergency -Force
+    $dstHash = (Get-FileHash -LiteralPath $dstEmergency -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($dstHash -ne $srcHash) {
+        throw "INTEGRITY ABORT: Preserved emergency recovery copy hash mismatch ($dstHash != $srcHash)."
+    }
+
+    $readmeText = @(
+        'PC DETECTIVE X V7 — PRESERVED STANDALONE EMERGENCY RECOVERY',
+        '===========================================================',
+        'Authenticated recovery records were detected during uninstall and preserved untouched.',
+        '',
+        'Emergency Recovery CLI : pcdx-emergency-recovery.exe',
+        "Verified SHA-256       : $dstHash",
+        "Recovery Store Root    : $normRecovery",
+        '',
+        'Read-only inspection (no restore point required):',
+        "  pcdx-emergency-recovery.exe inspect-v2 `"$normRecovery\Recovery`"",
+        '  pcdx-emergency-recovery.exe probe-system-protection',
+        '',
+        'تم حفظ أداة الاسترداد الطارئ المستقلة ومخزن الاسترداد الموثّق بالكامل دون حذف أثناء الإزالة.'
+    ) -join "`r`n"
+    $readmePath = Join-Path $emergDir 'README_EMERGENCY_RECOVERY.txt'
+    [IO.File]::WriteAllText($readmePath, $readmeText, [Text.UTF8Encoding]::new($false))
+
+    if (-not $AllowNonProgramFilesForTest) {
+        Set-HardenedSddlOnPath -TargetPath $emergDir -Sddl $script:INSTALL_HARDENED_SDDL -IsDirectory
+        Set-HardenedSddlOnPath -TargetPath $dstEmergency -Sddl $script:INSTALL_HARDENED_SDDL
+        Set-HardenedSddlOnPath -TargetPath $readmePath -Sddl $script:INSTALL_HARDENED_SDDL
+    }
+
+    $presOut = [ordered]@{
+        mode                = 'PreserveEmergencyForUninstall'
+        preserved           = $true
+        destination_exe     = $dstEmergency
+        destination_sha256  = $dstHash
+        readme_path         = $readmePath
+        recovery_store_safe = $true
+    }
+    Write-Output ($presOut | ConvertTo-Json -Depth 5)
+    exit 0
+}
 
 if ($Mode -eq 'HardenAndVerify') {
     if (-not $SkipGamingGateForTest) {
@@ -372,8 +556,7 @@ if ($Mode -eq 'HardenAndVerify') {
     }
     $json = $report | ConvertTo-Json -Depth 6
     if (-not [string]::IsNullOrWhiteSpace($AuditDir)) {
-        New-Item -ItemType Directory -Path $AuditDir -Force | Out-Null
-        [IO.File]::WriteAllText((Join-Path $AuditDir 'v7_install_acl_audit.json'), $json, [Text.UTF8Encoding]::new($false))
+        Write-HardenedAuditJson -TargetAuditDir $AuditDir -FileName 'v7_install_acl_audit.json' -JsonContent $json
     }
     Write-Output $json
     if ($failed.Count -gt 0) {

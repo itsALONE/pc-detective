@@ -63,15 +63,23 @@ $requiredIssPatterns = @(
     @{ Name = 'DefaultDirName Program Files'; Pattern = 'DefaultDirName\s*=\s*\{commonpf64\}\\\{#MyAppName\}' },
     @{ Name = 'CloseApplications=no'; Pattern = 'CloseApplications\s*=\s*no' },
     @{ Name = 'Standard-user postinstall launch'; Pattern = 'Flags:.*runasoriginaluser' },
-    @{ Name = 'Gaming safety gate'; Pattern = 'IsAnyGameOrAntiCheatRunning' },
+    @{ Name = 'Gated postinstall launch check'; Pattern = 'Check:\s*IsPostInstallVerified' },
+    @{ Name = 'Gaming safety gate (process + driver)'; Pattern = 'IsAnyAntiCheatDriverRunning' },
     @{ Name = 'Reparse-point protection'; Pattern = 'HasReparsePointInInstallChain' },
+    @{ Name = 'Partial-install worker quarantine'; Pattern = 'QuarantineUnverifiedWorker' },
     @{ Name = 'Post-install ACL hardening'; Pattern = 'v7_harden_install_acl\.ps1' },
     @{ Name = 'Recovery-preserving uninstall check'; Pattern = 'HasAuthenticatedRecoveryStore' },
+    @{ Name = 'Emergency Recovery preservation on uninstall'; Pattern = 'PreserveEmergencyForUninstall' },
     @{ Name = 'Compile-time binary SHA-256 pins'; Pattern = 'ExpectedWorkerExeSha256' }
 )
 foreach ($chk in $requiredIssPatterns) {
     if ($issText -notmatch $chk.Pattern) {
         throw "SECURITY ABORT: installer/PCDetectiveX_V7.iss failed directive check '$($chk.Name)'."
+    }
+}
+foreach ($docRel in @('docs\V7_ARCHITECTURE_AR.md', 'docs\V7_INSTALLER_AND_SECURITY_AUDIT.md')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $docRel) -PathType Leaf)) {
+        throw "PACKAGING ABORT: Required documentation file missing: '$docRel'."
     }
 }
 

@@ -101,10 +101,11 @@ english.AppRunningAbortMsg=Operation cancelled safely because PC DETECTIVE X is 
 english.ReparsePointAbort=SECURITY ABORT: A symbolic link or directory junction was detected in the installation path. Setup stopped safely to protect the privileged worker security boundary.
 english.UpgradeNotice=An existing PC DETECTIVE X V7 installation was detected and will be cleanly upgraded/repaired.%n%nYour user settings (%LOCALAPPDATA%\PCDetectiveX) and authenticated Recovery store (C:\ProgramData\PCDetectiveX\Recovery) will be strictly preserved untouched.
 english.LegacyV6Notice=A legacy per-user PC DETECTIVE X v6.x folder was detected in %LOCALAPPDATA%\Programs\PC DETECTIVE X.%n%nV7 installs into protected C:\Program Files\PC Detective X for hardened UAC Recovery verification. Your telemetry and settings in %LOCALAPPDATA%\PCDetectiveX will be preserved automatically.
-english.PostInstallHashMismatch=SECURITY ABORT: Post-install SHA-256 integrity verification failed on one of the installed V7 executables or the ACL hardening script. Do not run privileged Recovery actions until a verified installation completes.
-english.PostInstallAclFailed=SECURITY WARNING: Post-install Program Files ACL hardening did not complete cleanly. Privileged UAC Recovery actions will remain fail-closed until verified administrator ACLs are restored by re-running Setup (Repair).
-english.UninstallGameActiveBlock=SAFE PAUSE: An active game or anti-cheat process is currently running. Uninstall stopped safely without modifying your system. Close all games first and try again.
-english.UninstallRecoveryWarning=RECOVERY DATA DETECTED:%n%nAuthenticated PC DETECTIVE X Recovery data exists in C:\ProgramData\PCDetectiveX\Recovery (or HostCanary_VisualAnimation).%n%n• Uninstalling removes the application binaries from Program Files, but will PRESERVE C:\ProgramData\PCDetectiveX\Recovery and %LOCALAPPDATA%\PCDetectiveX untouched.%n• If you still have active tweaks applied, click NO to cancel uninstall and roll them back inside PC DETECTIVE X first.%n%nContinue uninstalling PC DETECTIVE X V7 binaries while keeping your Recovery store preserved?
+english.PostInstallHashMismatch=SECURITY ABORT: Post-install SHA-256 integrity verification failed on one of the installed V7 executables or the ACL hardening script. Unverified privileged binaries have been quarantined/removed safely. Do not run privileged Recovery actions until a verified installation completes.
+english.PostInstallAclFailed=SECURITY WARNING: Post-install Program Files ACL hardening did not complete cleanly. The unhardened worker binary has been quarantined safely so privileged UAC Recovery actions remain fail-closed until Setup (Repair) completes cleanly.
+english.UninstallGameActiveBlock=SAFE PAUSE: An active game or anti-cheat process or kernel driver is currently running. Uninstall stopped safely without modifying your system. Close all games first and try again.
+english.UninstallRecoveryWarning=RECOVERY DATA DETECTED:%n%nAuthenticated PC DETECTIVE X Recovery data exists in C:\ProgramData\PCDetectiveX\Recovery (or HostCanary_VisualAnimation).%n%n• Uninstalling removes the main application from Program Files, while PRESERVING C:\ProgramData\PCDetectiveX\Recovery, %LOCALAPPDATA%\PCDetectiveX, AND a verified standalone copy of pcdx-emergency-recovery.exe inside C:\ProgramData\PCDetectiveX\EmergencyRecovery.%n• If you still have active tweaks applied, click NO to cancel uninstall and roll them back inside PC DETECTIVE X first.%n%nContinue uninstalling while preserving your Recovery store and Emergency Recovery CLI?
+english.UninstallPreserveFailed=SAFETY ABORT: Could not verify and preserve standalone pcdx-emergency-recovery.exe while authenticated recovery data exists. Uninstall was aborted safely so Emergency Recovery remains accessible.
 
 ; --- Arabic ---
 arabic.ShortcutsGroup=الاختصارات:
@@ -117,10 +118,11 @@ arabic.AppRunningAbortMsg=تم إلغاء العملية بأمان لأن PC DE
 arabic.ReparsePointAbort=إيقاف أمني: تم اكتشاف رابط رمزي أو نقطة إعادة تحليل (Junction) في مسار التثبيت. توقف المثبّت بأمان لحماية حدود أمان العامل المصعّد.
 arabic.UpgradeNotice=تم رصد تثبيت قائم لـ PC DETECTIVE X V7 وسيتم تنفيذ ترقية أو إصلاح نظيف.%n%nستبقى إعداداتك في %LOCALAPPDATA%\PCDetectiveX ومخزن الاسترداد الموثّق في C:\ProgramData\PCDetectiveX\Recovery محفوظة بالكامل دون أي مساس.
 arabic.LegacyV6Notice=تم رصد مجلد قديم لإصدار PC DETECTIVE X v6.x داخل %LOCALAPPDATA%\Programs\PC DETECTIVE X.%n%nيُثبّت الإصدار V7 داخل المجلد المحمي C:\Program Files\PC Detective X للتحقق الصارم من صلاحيات الاسترداد، وستبقى بياناتك وإعداداتك في %LOCALAPPDATA%\PCDetectiveX محفوظة تلقائياً.
-arabic.PostInstallHashMismatch=إيقاف أمني: فشل التحقق من بصمة SHA-256 بعد التثبيت لأحد ملفات V7 التنفيذية أو سكربت تحصين ACL. لا تشغّل أوامر الاسترداد المصعّدة حتى يكتمل تثبيت موثّق.
-arabic.PostInstallAclFailed=تنبيه أمني: لم يكتمل تحصين صلاحيات ACL لمجلد Program Files بنجاح. ستبقى أوامر الاسترداد المصعّدة محجوبة تلقائياً (Fail-Closed) حتى إعادة تشغيل المثبّت (وضع الإصلاح).
-arabic.UninstallGameActiveBlock=توقف آمن: توجد لعبة أو نظام مكافحة غش نشط حالياً. توقفت الإزالة بأمان دون أي تعديل على النظام. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
-arabic.UninstallRecoveryWarning=تم رصد بيانات استرداد محمية:%n%nتوجد بيانات استرداد موثّقة لـ PC DETECTIVE X داخل C:\ProgramData\PCDetectiveX\Recovery (أو مجلد اختبار حركة النوافذ).%n%n• ستزيل عملية الإزالة ملفات البرنامج من Program Files فقط، وستحفظ C:\ProgramData\PCDetectiveX\Recovery و%LOCALAPPDATA%\PCDetectiveX بالكامل دون حذف.%n• إذا كانت لديك تعديلات نشطة لم تتراجع عنها بعد، اختر «لا» لإلغاء الإزالة والتراجع عنها من داخل التطبيق أولاً.%n%nهل تريد المتابعة بإزالة ملفات PC DETECTIVE X V7 مع الإبقاء على مخزن الاسترداد محفوظاً؟
+arabic.PostInstallHashMismatch=إيقاف أمني: فشل التحقق من بصمة SHA-256 بعد التثبيت لأحد ملفات V7 التنفيذية أو سكربت تحصين ACL. تم عزل/حذف ملف العامل غير الموثّق بأمان. لا تشغّل أوامر الاسترداد المصعّدة حتى يكتمل تثبيت موثّق.
+arabic.PostInstallAclFailed=تنبيه أمني: لم يكتمل تحصين صلاحيات ACL لمجلد Program Files بنجاح. تم عزل ملف العامل غير المحصّن بأمان وستبقى أوامر الاسترداد المصعّدة محجوبة تلقائياً حتى إعادة تشغيل المثبّت (وضع الإصلاح).
+arabic.UninstallGameActiveBlock=توقف آمن: توجد لعبة أو نظام أو تعريف مكافحة غش نشط حالياً. توقفت الإزالة بأمان دون أي تعديل على النظام. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
+arabic.UninstallRecoveryWarning=تم رصد بيانات استرداد محمية:%n%nتوجد بيانات استرداد موثّقة لـ PC DETECTIVE X داخل C:\ProgramData\PCDetectiveX\Recovery (أو مجلد اختبار حركة النوافذ).%n%n• ستزيل عملية الإزالة ملفات التطبيق الرئيسي من Program Files فقط، مع حفظ C:\ProgramData\PCDetectiveX\Recovery و%LOCALAPPDATA%\PCDetectiveX ونسخة مستقلة موثّقة من pcdx-emergency-recovery.exe داخل C:\ProgramData\PCDetectiveX\EmergencyRecovery.%n• إذا كانت لديك تعديلات نشطة لم تتراجع عنها بعد، اختر «لا» لإلغاء الإزالة والتراجع عنها من داخل التطبيق أولاً.%n%nهل تريد المتابعة مع حفظ مخزن الاسترداد وأداة الاسترداد الطارئ المستقلة؟
+arabic.UninstallPreserveFailed=إيقاف أمان: تعذّر توثيق وحفظ نسخة مستقلة من pcdx-emergency-recovery.exe أثناء وجود بيانات استرداد موثّقة. تم إلغاء الإزالة بأمان لضمان بقاء الاسترداد الطارئ متاحاً.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"
@@ -147,7 +149,7 @@ Name: "{autodesktop}\{#MyAppDisplayName}"; Filename: "{app}\{#MyAppExeName}"; Wo
 Name: "{autodesktop}\{#MyAppDisplayName} — Recovery"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--area recovery"; WorkingDir: "{app}"; Tasks: recoveryshortcut
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAppDesc}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAppDesc}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: IsPostInstallVerified
 
 [Code]
 const
@@ -159,8 +161,22 @@ const
   PCDX_INVALID_HANDLE = -1;
   PCDX_TH32CS_SNAPPROCESS = $00000002;
   PCDX_MAX_PATH = 260;
+  PCDX_SC_MANAGER_CONNECT = $0001;
+  PCDX_SERVICE_QUERY_STATUS = $0004;
+  PCDX_SERVICE_START_PENDING = $00000002;
+  PCDX_SERVICE_RUNNING = $00000004;
 
 type
+  TServiceStatus = record
+    dwServiceType: DWORD;
+    dwCurrentState: DWORD;
+    dwControlsAccepted: DWORD;
+    dwWin32ExitCode: DWORD;
+    dwServiceSpecificExitCode: DWORD;
+    dwCheckPoint: DWORD;
+    dwWaitHint: DWORD;
+  end;
+
   TProcessEntry32W = record
     dwSize: DWORD;
     cntUsage: DWORD;
@@ -203,6 +219,23 @@ function Process32FirstW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
 
 function Process32NextW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
   external 'Process32NextW@kernel32.dll stdcall';
+
+function OpenSCManagerW(lpMachineName, lpDatabaseName: string; dwDesiredAccess: DWORD): THandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+
+function OpenServiceW(hSCManager: THandle; lpServiceName: string; dwDesiredAccess: DWORD): THandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+
+function QueryServiceStatus(hService: THandle; var lpServiceStatus: TServiceStatus): BOOL;
+  external 'QueryServiceStatus@advapi32.dll stdcall';
+
+function CloseServiceHandle(hSCObject: THandle): BOOL;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
+
+function IsPostInstallVerified: Boolean;
+begin
+  Result := PostInstallVerified;
+end;
 
 function SafeQuotedArg(const Value: string): string;
 var
@@ -258,6 +291,48 @@ begin
     (LowerName = 'cyberpunk2077.exe');
 end;
 
+function IsKernelDriverRunning(hScm: THandle; const ServiceName: string): Boolean;
+var
+  hSvc: THandle;
+  St: TServiceStatus;
+begin
+  Result := False;
+  hSvc := OpenServiceW(hScm, ServiceName, PCDX_SERVICE_QUERY_STATUS);
+  if hSvc = 0 then
+    Exit;
+  try
+    if QueryServiceStatus(hSvc, St) then
+    begin
+      if (St.dwCurrentState = PCDX_SERVICE_RUNNING) or (St.dwCurrentState = PCDX_SERVICE_START_PENDING) then
+        Result := True;
+    end;
+  finally
+    CloseServiceHandle(hSvc);
+  end;
+end;
+
+function IsAnyAntiCheatDriverRunning: Boolean;
+var
+  hScm: THandle;
+begin
+  Result := False;
+  hScm := OpenSCManagerW('', '', PCDX_SC_MANAGER_CONNECT);
+  if hScm = 0 then
+    Exit;
+  try
+    Result :=
+      IsKernelDriverRunning(hScm, 'EasyAntiCheat_EOSSys') or
+      IsKernelDriverRunning(hScm, 'EasyAntiCheat') or
+      IsKernelDriverRunning(hScm, 'vgk') or
+      IsKernelDriverRunning(hScm, 'BEDaisy') or
+      IsKernelDriverRunning(hScm, 'FACEIT') or
+      IsKernelDriverRunning(hScm, 'Randgrid') or
+      IsKernelDriverRunning(hScm, 'EAAntiCheat');
+  finally
+    CloseServiceHandle(hScm);
+  end;
+end;
+
 function IsAnyGameOrAntiCheatRunning: Boolean;
 var
   Snap: THandle;
@@ -265,6 +340,11 @@ var
   ExeLower: string;
 begin
   Result := False;
+  if IsAnyAntiCheatDriverRunning then
+  begin
+    Result := True;
+    Exit;
+  end;
   Snap := CreateToolhelp32Snapshot(PCDX_TH32CS_SNAPPROCESS, 0);
   if Snap = THandle(PCDX_INVALID_HANDLE) then
     Exit;
@@ -421,6 +501,20 @@ begin
   end;
 end;
 
+procedure QuarantineUnverifiedWorker(const AppDir: string; const CleanFreshInstall: Boolean);
+begin
+  { Never leave an unverified or unhardened privileged worker executable inside Program Files. }
+  { Strictly NEVER touch C:\ProgramData\PCDetectiveX or %LOCALAPPDATA%\PCDetectiveX. }
+  DeleteFile(AddBackslash(AppDir) + '{#MyWorkerExeName}');
+  if CleanFreshInstall then
+  begin
+    DeleteFile(AddBackslash(AppDir) + '{#MyAppExeName}');
+    DeleteFile(AddBackslash(AppDir) + '{#MyOptimizerExeName}');
+    if not HasAuthenticatedRecoveryStore() then
+      DeleteFile(AddBackslash(AppDir) + '{#MyEmergencyExeName}');
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppDir, MainExe, OptExe, WorkerExe, EmergExe, HardenPs1, PsExe, AuditDir, PsParams: string;
@@ -447,6 +541,7 @@ begin
      (Uppercase(GetSHA256OfFile(HardenPs1)) <> '{#ExpectedHardenScriptSha256}') then
   begin
     PostInstallVerified := False;
+    QuarantineUnverifiedWorker(AppDir, not IsUpgradeOrRepair);
     if not WizardSilent then
       MsgBox(ExpandConstant('{cm:PostInstallHashMismatch}'), mbCriticalError, MB_OK);
     Exit;
@@ -469,9 +564,36 @@ begin
   else
   begin
     PostInstallVerified := False;
+    QuarantineUnverifiedWorker(AppDir, False);
     if not WizardSilent then
       MsgBox(ExpandConstant('{cm:PostInstallAclFailed}'), mbError, MB_OK);
   end;
+end;
+
+function PreserveEmergencyRecoveryBeforeUninstall(const AppDir: string): Boolean;
+var
+  HardenPs1, EmergExe, PsExe, PsParams: string;
+  ResultCode: Integer;
+begin
+  Result := False;
+  HardenPs1 := AddBackslash(AppDir) + 'scripts\v7_harden_install_acl.ps1';
+  EmergExe := AddBackslash(AppDir) + '{#MyEmergencyExeName}';
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+
+  if (not FileExists(PsExe)) or (not FileExists(HardenPs1)) or (not FileExists(EmergExe)) then
+    Exit;
+  if Uppercase(GetSHA256OfFile(HardenPs1)) <> '{#ExpectedHardenScriptSha256}' then
+    Exit;
+  if Uppercase(GetSHA256OfFile(EmergExe)) <> '{#ExpectedEmergencyExeSha256}' then
+    Exit;
+
+  PsParams :=
+    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(HardenPs1) +
+    ' -Mode PreserveEmergencyForUninstall' +
+    ' -InstallDir ' + SafeQuotedArg(AppDir) +
+    ' -ExpectedEmergencySha256 {#ExpectedEmergencyExeSha256}';
+
+  Result := Exec(PsExe, PsParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
 function InitializeUninstall(): Boolean;
@@ -503,10 +625,22 @@ begin
     end;
   end;
 
-  if HasAuthenticatedRecoveryStore() and (not UninstallSilent) then
+  if HasAuthenticatedRecoveryStore() then
   begin
-    if MsgBox(ExpandConstant('{cm:UninstallRecoveryWarning}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+    if not UninstallSilent then
     begin
+      if MsgBox(ExpandConstant('{cm:UninstallRecoveryWarning}'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+
+    { Fail closed if standalone pcdx-emergency-recovery.exe cannot be verified & preserved first. }
+    if not PreserveEmergencyRecoveryBeforeUninstall(AppDir) then
+    begin
+      if not UninstallSilent then
+        MsgBox(ExpandConstant('{cm:UninstallPreserveFailed}'), mbCriticalError, MB_OK);
       Result := False;
       Exit;
     end;
