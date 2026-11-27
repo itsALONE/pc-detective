@@ -312,6 +312,8 @@ fn phase4a_search_filters_selection_persistence_protected_blocking_and_simulatio
     let sb = opt.sim_sandbox.as_mut().unwrap();
     assert!(sb.verify_authenticated_reopen());
     assert_eq!(sb.history[0].state, TransactionState::Committed);
+    assert!(sb.restore_selected(tx1).is_err());
+    assert_eq!(sb.history[0].state, TransactionState::Committed);
     assert_eq!(sb.undo_last().unwrap(), 1);
     assert_eq!(sb.history[0].state, TransactionState::RolledBack);
 

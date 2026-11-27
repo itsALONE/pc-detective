@@ -47,12 +47,10 @@ use pcdx_recovery::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[path = "recovery_controls.rs"]
 mod recovery_controls;
-static SIM_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Read-only live diagnostic references passed from `PcDetectiveApp` to Optimizer sub-views
 /// (zero per-frame cloning, zero writes).
@@ -381,12 +379,12 @@ impl Drop for SimulatedRecoverySandbox {
 
 impl SimulatedRecoverySandbox {
     fn create_isolated() -> Result<Self, String> {
-        let serial = SIM_SERIAL.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("pcdx-v7-gui-sim-{}-{serial}", std::process::id()));
-        if dir.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
+        let mut nonce = [0u8; 16];
+        pcdx_recovery::crypto::fill_random(&mut nonce).map_err(|e| e.to_string())?;
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-v7-gui-sim-{}",
+            pcdx_recovery::crypto::sha256_hex(&nonce)
+        ));
         let key = SecretKey32::generate().map_err(|e| e.to_string())?;
         let engine = RecoveryEngine::create(&dir, &key).map_err(|e| e.to_string())?;
         Ok(Self {
@@ -493,6 +491,9 @@ impl SimulatedRecoverySandbox {
             .get(&tx_id)
             .cloned()
             .unwrap_or_default();
+        if names.is_empty() {
+            return Err("Select at least one resource / اختر تعديلاً واحداً على الأقل".into());
+        }
         let rids: Vec<ResourceId> = names
             .iter()
             .map(|n| ResourceId::new(n).map_err(|e| e.to_string()))
@@ -517,6 +518,12 @@ impl SimulatedRecoverySandbox {
             .map_err(|e| e.to_string())?;
         self.sync_states();
         self.selected_restore_resources.clear();
+        if let Some(conflict) = outcomes.iter().find(|o| o.conflict_resource.is_some()) {
+            return Err(format!(
+                "Transaction #{}: recovery conflict / تعارض في الاسترداد: {:?}",
+                conflict.tx_id, conflict.conflict_resource
+            ));
+        }
         let count = outcomes.len();
         self.last_message = Some((
             SeverityTone::Ok,
