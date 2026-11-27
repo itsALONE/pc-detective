@@ -1,4 +1,4 @@
-//! PC DETECTIVE X V7 â€” Installer, Program Files ACL & Recovery Security Boundary Regression Suite.
+//! PC DETECTIVE X V7 — Installer, Program Files ACL & Recovery Security Boundary Regression Suite.
 //!
 //! Purely isolated tests (zero host Windows writes, zero UAC, zero Program Files mutations)
 //! validating the security contract between `installer/PCDetectiveX_V7.iss`,
@@ -15,6 +15,7 @@ use pcdx_optimizer::{
         },
     },
     catalog::catalog,
+    host_acceptance::{inspect_protected_journal, ProtectedJournalStatus},
     scan::{Observation, Reading, Scan, Status},
     worker::{
         authorize_os_caller, seal_request_envelope, validate_install_integrity,
@@ -28,6 +29,7 @@ use pcdx_optimizer::{
 use pcdx_recovery::{
     crypto::SecretKey32,
     engine::{AdapterRead, RecoveryEngine, ResourceAdapter},
+    gaming::{format_blockers_bilingual, parse_gaming_safety_gate_json},
     keystore::{KeyStore, KeyStoreError, MockDpapiProvider, MockStorageAclChecker, KEY_FILE_NAME},
     restore_point::{
         create_verified_restore_point, RestorePointBackend, RestorePointError, RestorePointRecord,
@@ -281,18 +283,18 @@ fn recovery_report_buffer_handles_normal_and_oversized_bilingual_payloads_safely
     let mut writer = ReportBuffer::open(reader.token()).expect("open writable mapping");
 
     // Normal bilingual payload round-trips verbatim.
-    let msg = "Verified restore point / ØªÙ… Ø§Ù„ØªØ­Ù‚Ù‚ Ù…Ù† Ù†Ù‚Ø·Ø© Ø§Ù„Ø§Ø³ØªØ¹Ø§Ø¯Ø©";
+    let msg = "Verified restore point / تم التحقق من نقطة الاستعادة";
     writer.write(msg).expect("write normal payload");
     assert_eq!(reader.read().expect("read normal payload"), msg);
 
     // Oversized UTF-8 Arabic payload truncates gracefully on valid UTF-8 boundary instead of failing.
-    let huge_arabic = "Ù†Ù‚Ø·Ø© Ø§Ø³ØªØ¹Ø§Ø¯Ø© Ù…ÙˆØ«Ù‘Ù‚Ø© - ".repeat(20_000);
+    let huge_arabic = "نقطة استعادة موثّقة - ".repeat(20_000);
     assert!(huge_arabic.len() > 262_140);
     writer
         .write(&huge_arabic)
         .expect("oversized report must truncate gracefully rather than erroring");
     let truncated = reader.read().expect("read truncated bilingual payload");
-    assert!(truncated.ends_with("...[truncated / ØªÙ… Ø§Ø®ØªØµØ§Ø± Ø§Ù„ØªÙ‚Ø±ÙŠØ±]"));
+    assert!(truncated.ends_with("...[truncated / تم اختصار التقرير]"));
     assert!(truncated.len() <= 262_140);
 }
 
@@ -301,14 +303,14 @@ fn uac_cancellation_reports_clear_bilingual_zero_changes_message() {
     let hresult_cancel = format_uac_launch_error(-2_147_023_673, "The operation was canceled");
     assert!(hresult_cancel.contains("UAC) was cancelled"));
     assert!(hresult_cancel.contains("zero system changes"));
-    assert!(hresult_cancel.contains("Ù„Ù… ÙŠØªÙ… Ø¥Ø¬Ø±Ø§Ø¡ Ø£ÙŠ ØªØºÙŠÙŠØ±"));
+    assert!(hresult_cancel.contains("لم يتم إجراء أي تغيير"));
 
     let win32_cancel = format_uac_launch_error(1223, "ERROR_CANCELLED");
     assert_eq!(hresult_cancel, win32_cancel);
 
     let other_err = format_uac_launch_error(5, "Access is denied");
     assert!(other_err.contains("Access is denied"));
-    assert!(other_err.contains("ÙØ´Ù„ Ø·Ù„Ø¨ ØªÙÙˆÙŠØ¶ Ø§Ù„Ù…Ø³Ø¤ÙˆÙ„"));
+    assert!(other_err.contains("فشل طلب تفويض المسؤول"));
 }
 
 #[cfg(windows)]
@@ -584,4 +586,48 @@ fn optimizer_adapters_reject_lolbin_startup_nic_delimiter_injection_and_reverse_
         "enabling dependent Bluetooth service while parent bthserv is disabled must fail",
     );
     assert!(err.contains("svc.bthserv"));
+}
+
+#[test]
+fn gaming_safety_gate_formats_blockers_bilingual_without_debug_leak() {
+    let raw_json = r#"{"timestamp_utc":"2026-11-27T21:00:00Z","caller_is_elevated":false,"hits":["Process:ROB RUN(PID 4242)","Driver:EasyAntiCheat_EOSSys"]}"#;
+    let report = parse_gaming_safety_gate_json(raw_json).expect("valid gaming gate JSON");
+    assert!(!report.clear);
+    assert_eq!(report.blockers.len(), 2);
+
+    let msg = format_blockers_bilingual(&report);
+    assert!(msg.contains("Process:ROB RUN(PID 4242)"));
+    assert!(msg.contains("Driver:EasyAntiCheat_EOSSys"));
+    assert!(msg.contains("تم رصد لعبة أو نظام مكافحة غش نشط"));
+    assert!(!msg.contains("GamingBlockerEntry"));
+}
+
+#[test]
+fn inspect_protected_journal_detects_missing_store_metadata_as_incomplete() {
+    let dir = isolated_temp_dir("missing-store-meta");
+    let dpapi = MockDpapiProvider::for_machine(b"v7-meta-check-machine");
+    let acl = MockStorageAclChecker::admin_only_protected();
+
+    let engine =
+        RecoveryEngine::create_with_keystore(&dir, &dpapi, &acl).expect("create protected store");
+    drop(engine);
+
+    let meta_path = dir.join("recovery-store.v2.meta");
+    assert!(meta_path.exists());
+    std::fs::remove_file(&meta_path).unwrap();
+
+    let report = inspect_protected_journal(&dir, &dpapi, &acl)
+        .expect("missing store metadata should return IncompleteStore cleanly");
+    assert_eq!(report.status, ProtectedJournalStatus::IncompleteStore);
+    assert!(!report.store_meta_exists);
+    assert!(report.key_file_exists);
+    assert!(report.journal_file_exists);
+    assert!(report.seal_file_exists);
+    assert!(!report.integrity_verified);
+    assert!(
+        !meta_path.exists(),
+        "read-only inspection must never recreate missing metadata"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

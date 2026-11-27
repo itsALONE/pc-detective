@@ -7,7 +7,7 @@
 ## Distinction: Already Verified (Simulated/Static) vs Pending Real Windows Validation
 
 - **Already Verified While Gaming (Zero Builds / Zero Installs / Zero Windows Writes):**
-  - `tests\v7_installer_acl_simulation.ps1` (**22/22 PASS**): AST checks, `.iss` security directives, cross-binary SHA-256 pinning, path-traversal/UNC rejection, unhardened ACL detection, real NTFS directory junction & hardlink rejection, Emergency Recovery preservation on uninstall (and clean skip when empty), atomic pre-upgrade backup (`BackupBeforeUpgrade`), broken-upgrade atomic restore (`RestoreUpgradeBackup`), tampered-backup fail-closed rejection, upgrade-backup cleanup, semantic V7 version gating, non-admin fail-closed refusal, distinct V7 AppId, and `0x1200A9 & 0x500D0156 == 0`.
+  - `tests\v7_installer_acl_simulation.ps1` (**26/26 PASS**): AST checks across all V7 installer/packaging/VM scripts, `.iss` security directives, `OpenSCManagerW(0, 0)` NULL-pointer kernel anti-cheat driver fix, `GetCustomSetupExitCode` non-zero exit code on post-install failure, cross-binary SHA-256 pinning, path-traversal/UNC rejection, unhardened ACL detection, real NTFS directory junction & hardlink rejection, Emergency Recovery preservation on uninstall (and clean skip when empty), atomic pre-upgrade backup (`BackupBeforeUpgrade`), broken-upgrade atomic restore (`RestoreUpgradeBackup`), tampered-backup fail-closed rejection, upgrade-backup cleanup, semantic V7 version gating, non-admin fail-closed refusal, distinct V7 AppId, `0x1200A9 & 0x500D0156 == 0`, `v7_vm_installer_acceptance.ps1` `-Mode PlanOnly` & physical-host triple-lock refusal, PresentMon MIT notices, and repo-wide zero-mojibake UTF-8 audit.
   - `5/5` existing read-only probes (`capture_preference`, `user_preferences`, `feedback_task`, `read_only`, `vm_scripts_guard`) + `cargo +1.94.1 fmt --check` (all 3 crates).
 - **Pending Real Compilation, Execution & Windows Tests (Strictly Post-Gaming):**
   - Everything in Stages 1–6 below has **NOT** been executed yet.
@@ -26,12 +26,12 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\PCDX\pc-detective-x\scripts\v7_phase5c_functional_acceptance.ps1
 ```
 Verifies:
-1. All `6/6` lightweight probes (including `22/22` `tests\v7_installer_acl_simulation.ps1`).
+1. All `6/6` lightweight probes (including `26/26` `tests\v7_installer_acl_simulation.ps1`).
 2. `cargo +1.94.1 fmt -- --check` + `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (`0` warnings) across `recovery`, `optimizer`, and root `pc-detective-x`.
-3. Full Release tests (**expected `362` passed, `0` failed, `2` historical ignored**):
-   - `recovery`: `22` passed (hardened ACE-type/ancestor-reparse checks, `Error::Adapter` preservation in apply/rollback, resilient `emergency_recover_all`, UTC timestamp & `swprv` probe validation, missing-dir `inspect-v2` handling)
-   - `optimizer`: `48` passed (`verify_self_install_boundary`, NTFS hardlink rejection, `interactive.rs` ACL & PS5.1 fix, UTF-8 safe `ReportBuffer` truncation, LOLBin startup filter, reverse Bluetooth dependency check, NIC snapshot delimiter guard)
-   - `root`: `292` passed (including **`9/9`** in `tests/v7_installer_recovery_security_test.rs`: Program Files ACL contract, UAC/HMAC key separation, KeyStore preservation, `ReportBuffer` truncation, bilingual UAC cancellation, live `WindowsInstallInspector` NTFS hardlink test, partial-failure `emergency_recover_all`, restore-point timestamp validation, and adapter hardening checks)
+3. Full Release tests (**expected `365` passed, `0` failed, `2` historical ignored**):
+   - `recovery`: `22` passed (hardened ACE-type/ancestor-reparse checks, `Error::Adapter` preservation in apply/rollback, resilient `emergency_recover_all`, UTC timestamp & `swprv` probe validation, `ERROR_PATH_NOT_FOUND` policy-registry fix, clean bilingual `format_blockers_bilingual`, missing-dir `inspect-v2` handling)
+   - `optimizer`: `48` passed (`verify_self_install_boundary`, NTFS hardlink rejection, `interactive.rs` ACL & PS5.1 fix, UTF-8 safe `ReportBuffer` truncation, `inspect_protected_journal` `recovery-store.v2.meta` completeness check + full bilingual errors, LOLBin startup filter, reverse Bluetooth dependency check, NIC snapshot delimiter guard)
+   - `root`: `295` passed (including **`11/11`** in `tests/v7_installer_recovery_security_test.rs` + `sanitize_suggested_filename` Windows reserved device name unit test in `src/windows/file_dialog.rs`, plus `recovery_controls.rs` multiline bilingual error / empty-buffer fixes and `screens_optimizer_benchmark.rs` localized capture quality & FPS cap validation)
 4. Dependency-ordered 4-EXE rebuild (`pcdx-emergency-recovery.exe` -> `pcdx-optimizer.exe` & `pcdx-optimizer-worker.exe` -> `pc-detective-x.exe`), fresh verified `dist/V7_RECOVERY_<stamp>`, synced `dist/V7_VM_ACCEPTANCE_PACKAGE`, and 10 live DX12 PNG screenshots (`1366x768`, `1920x1080`, `2560x1440` EN+AR).
 
 ---
@@ -56,7 +56,18 @@ Verifies:
 ---
 
 ## Stage 5 — Real Windows Installer Lifecycle Tests (Disposable VM First, Then Approved Host)
-Execute on a clean disposable Windows 10/11 VM (`PCDX-WIN11-TEST` clone/snapshot — NEVER overwrite `01_CLEAN_WIN11`) BEFORE host installation:
+Execute on a clean disposable Windows 10 (`22H2`) & Windows 11 (`24H2`/`26300`) VM (`PCDX-WIN11-TEST` clone/snapshot — NEVER overwrite `01_CLEAN_WIN11`) BEFORE host installation using the triple-locked harness `scripts\v7_vm_installer_acceptance.ps1`:
+```powershell
+# Inside approved disposable Windows 10/11 VM ONLY:
+$env:PCDX_DISPOSABLE_VM_APPROVED = 'YES_DISPOSABLE_VM_ONLY'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_installer_acceptance.ps1 -Mode RunSilentInstallAndVerify -ConfirmDisposableVm -InstallerPath .\PCDetectiveX-7.0.0-rc1-Setup.exe -ReportPath .\inst_clean_report.json
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_installer_acceptance.ps1 -Mode CaptureDataSnapshot -ConfirmDisposableVm -ReportPath .\inst_pre_upgrade_snapshot.json
+# After upgrade/repair:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_installer_acceptance.ps1 -Mode VerifyUpgradePreservation -ConfirmDisposableVm -BaselineSnapshotPath .\inst_pre_upgrade_snapshot.json -ReportPath .\inst_upgrade_report.json
+# After uninstall (with active recovery journal):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_installer_acceptance.ps1 -Mode VerifyUninstallPreservation -ConfirmDisposableVm -BaselineSnapshotPath .\inst_pre_upgrade_snapshot.json -ReportPath .\inst_uninstall_report.json
+```
+Checklist (`INST-01..INST-14`):
 1. **Fresh Install (`PCDetectiveX-7.0.0-rc1-Setup.exe`):**
    - Confirm install target locked to `C:\Program Files\PC Detective X`.
    - Confirm `scripts\v7_harden_install_acl.ps1 -Mode VerifyOnly` returns `ExitCode=0`, `all_compliant=true` (`SE_DACL_PROTECTED=true`, Owner=Administrators, zero non-admin write ACEs, zero hardlinks/reparse points).

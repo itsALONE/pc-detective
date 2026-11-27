@@ -3,8 +3,8 @@
     PC DETECTIVE X V7 — Offline Gaming-Safe Installer, ACL & Recovery Preservation Regression Suite.
 
 .DESCRIPTION
-    Validates 12 end-to-end installer, Program Files ACL, reparse-point, cross-pin, and
-    recovery-store preservation scenarios inside an isolated temp directory with:
+    Validates 26 end-to-end installer, Program Files ACL, reparse-point, hardlink, cross-pin,
+    upgrade/rollback, VM harness, mojibake, and recovery-store preservation scenarios inside an isolated temp directory with:
       - ZERO Cargo builds or Rust compilations
       - ZERO Inno Setup (ISCC.exe) executions
       - ZERO Program Files or ProgramData writes
@@ -391,6 +391,74 @@ try {
         if ($badVer.ExitCode -eq 0) { throw 'package_v7_installer accepted preserved v6 version' }
         $badVer2 = Invoke-ChildPs @('-File', $PkgPs1, '-ValidateOnly', '-ReleaseVersion', 'invalid-ver')
         if ($badVer2.ExitCode -eq 0) { throw 'package_v7_installer accepted non-semantic V7 version' }
+    }
+
+    Invoke-Scenario 'S23' 'PCDetectiveX_V7.iss passes NULL (0, 0) to OpenSCManagerW via DWORD_PTR and exposes GetCustomSetupExitCode' {
+        $txt = Get-Content -LiteralPath $IssV7 -Raw
+        if ($txt -match "OpenSCManagerW\s*\(\s*''") {
+            throw 'OpenSCManagerW still passes empty string instead of NULL (0, 0)!'
+        }
+        if ($txt -notmatch 'function\s+OpenSCManagerW\s*\(\s*lpMachineName\s*,\s*lpDatabaseName\s*:\s*DWORD_PTR') {
+            throw 'OpenSCManagerW declaration must use DWORD_PTR for NULL pointer arguments'
+        }
+        if ($txt -notmatch 'OpenSCManagerW\s*\(\s*0\s*,\s*0\s*,\s*PCDX_SC_MANAGER_CONNECT\s*\)') {
+            throw 'OpenSCManagerW must be invoked with (0, 0, PCDX_SC_MANAGER_CONNECT)'
+        }
+        if ($txt -notmatch 'function\s+GetCustomSetupExitCode\s*:\s*Integer') {
+            throw 'GetCustomSetupExitCode missing for non-zero silent exit on post-install failure'
+        }
+    }
+
+    Invoke-Scenario 'S24' 'v7_vm_installer_acceptance.ps1 passes AST, PlanOnly lists INST-01..INST-14 read-only & rejects ReportPath' {
+        $vmInstScript = Join-Path $RepoRoot 'scripts\v7_vm_installer_acceptance.ps1'
+        if (-not (Test-Path -LiteralPath $vmInstScript -PathType Leaf)) {
+            throw 'Missing scripts/v7_vm_installer_acceptance.ps1'
+        }
+        $tokens = $null; $errs = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($vmInstScript, [ref]$tokens, [ref]$errs)
+        if (@($errs).Count -gt 0) { throw 'AST parse error in v7_vm_installer_acceptance.ps1' }
+
+        $planRes = Invoke-ChildPs @('-File', $vmInstScript, '-Mode', 'PlanOnly')
+        if ($planRes.ExitCode -ne 0) { throw "PlanOnly failed ($($planRes.ExitCode)): $($planRes.Output)" }
+        $planJson = $planRes.Output | ConvertFrom-Json
+        if ($planJson.zero_writes_performed -ne $true -or @($planJson.scenarios).Count -ne 14) {
+            throw "Expected zero_writes_performed=true and 14 scenarios, got $($planJson.zero_writes_performed) / $(@($planJson.scenarios).Count)"
+        }
+        $badReport = Invoke-ChildPs @('-File', $vmInstScript, '-Mode', 'PlanOnly', '-ReportPath', (Join-Path $tmpRoot 'forbidden.json'))
+        if ($badReport.ExitCode -eq 0 -or (Test-Path -LiteralPath (Join-Path $tmpRoot 'forbidden.json'))) {
+            throw 'PlanOnly mode must refuse -ReportPath to guarantee zero disk writes'
+        }
+    }
+
+    Invoke-Scenario 'S25' 'v7_vm_installer_acceptance.ps1 refuses live execution on physical host (triple-lock fail-closed)' {
+        $vmInstScript = Join-Path $RepoRoot 'scripts\v7_vm_installer_acceptance.ps1'
+        $liveRes = Invoke-ChildPs @('-File', $vmInstScript, '-Mode', 'VerifyCleanInstall', '-ConfirmDisposableVm')
+        if ($liveRes.ExitCode -eq 0) {
+            throw 'Live mode unexpectedly succeeded without disposable VM approval + VM detection'
+        }
+        if ($liveRes.Output -notmatch 'BLOCKED') {
+            throw "Expected BLOCKED message, got: $($liveRes.Output)"
+        }
+    }
+
+    Invoke-Scenario 'S26' 'Zero UTF-8 mojibake across all V7 source/test/installer files & PresentMon license notices intact' {
+        $pat = '\u00D8[\u00A7-\u00BF]|\u00D9[\u0080-\u00BF]|\u00E2\u20AC[\u2013\u2014\u2018\u2019\u201C\u201D\u2022]'
+        $scanDirs = @('src', 'optimizer', 'recovery', 'tests', 'installer', 'scripts') | ForEach-Object { Join-Path $RepoRoot $_ }
+        $files = Get-ChildItem -Path $scanDirs -Recurse -File -Include *.rs,*.ps1,*.iss,*.txt
+        $bad = New-Object System.Collections.Generic.List[string]
+        foreach ($f in $files) {
+            $txt = [IO.File]::ReadAllText($f.FullName, [Text.UTF8Encoding]::new($false))
+            if ([regex]::IsMatch($txt, $pat)) { $bad.Add($f.FullName) }
+        }
+        if ($bad.Count -gt 0) {
+            throw "UTF-8 mojibake detected in: $($bad -join ', ')"
+        }
+        foreach ($lic in @('tools\PresentMon\LICENSE.txt', 'tools\PresentMon\THIRD_PARTY_NOTICES.txt')) {
+            $p = Join-Path $RepoRoot $lic
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -lt 200) {
+                throw "Missing or empty third-party license/notice file: $lic"
+            }
+        }
     }
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
