@@ -107,6 +107,9 @@ public static class PcdxWin32HardLinkProbe {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION info);
 
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
     public static uint GetLinkCount(string path) {
         using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
             BY_HANDLE_FILE_INFORMATION info;
@@ -114,6 +117,14 @@ public static class PcdxWin32HardLinkProbe {
                 throw new InvalidOperationException("GetFileInformationByHandle failed: " + Marshal.GetLastWin32Error());
             }
             return info.NumberOfLinks;
+        }
+    }
+
+    public static void AtomicReplaceFile(string sourcePath, string destinationPath) {
+        const uint MOVEFILE_REPLACE_EXISTING = 0x1;
+        const uint MOVEFILE_WRITE_THROUGH = 0x8;
+        if (!MoveFileExW(sourcePath, destinationPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw new InvalidOperationException("MoveFileExW atomic replace failed: win32=" + Marshal.GetLastWin32Error());
         }
     }
 }
@@ -391,6 +402,163 @@ $script:UPGRADE_BACKUP_FILES = @(
     'scripts\v7_harden_install_acl.ps1'
 )
 
+function Test-ValidUpgradeBackup {
+    param([Parameter(Mandatory)][string]$BackupPath)
+    if (-not (Test-Path -LiteralPath $BackupPath -PathType Container)) { return $false }
+    if (Test-HasReparsePointInAncestors -TargetPath $BackupPath) { return $false }
+    $manifestPath = Join-Path $BackupPath 'backup_manifest.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { return $false }
+    try {
+        Assert-NoHardlink -FilePath $manifestPath
+        $manifest = (Get-Content -LiteralPath $manifestPath -Raw) | ConvertFrom-Json
+        $count = 0
+        foreach ($prop in $manifest.files_sha256.PSObject.Properties) {
+            $rel = $prop.Name
+            if ($rel -notin $script:UPGRADE_BACKUP_FILES) { return $false }
+            $expHash = ([string]$prop.Value).ToUpperInvariant()
+            $bFile = Join-Path $BackupPath $rel
+            if (-not (Test-Path -LiteralPath $bFile -PathType Leaf)) { return $false }
+            if (Test-HasReparsePointInAncestors -TargetPath $bFile) { return $false }
+            Assert-NoHardlink -FilePath $bFile
+            $actHash = (Get-FileHash -LiteralPath $bFile -Algorithm SHA256).Hash.ToUpperInvariant()
+            if ($actHash -ne $expHash) { return $false }
+            $count++
+        }
+        return ($count -gt 0)
+    } catch {
+        return $false
+    }
+}
+
+function Copy-FileAtomicVerified {
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$DestinationPath,
+        [Parameter(Mandatory)][string]$ExpectedSha256,
+        [switch]$ApplyInstallAcl
+    )
+    $dstParent = Split-Path -Parent $DestinationPath
+    if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
+        New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+    }
+    $tmpPath = $DestinationPath + '.pcdx_restore_tmp'
+    if (Test-Path -LiteralPath $tmpPath) {
+        Remove-Item -LiteralPath $tmpPath -Force
+    }
+    try {
+        Copy-Item -LiteralPath $SourcePath -Destination $tmpPath -Force
+        $verifyHash = (Get-FileHash -LiteralPath $tmpPath -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($verifyHash -ne $ExpectedSha256) {
+            throw "RESTORE ABORT: Staged file hash mismatch for '$DestinationPath' ($verifyHash != $ExpectedSha256)."
+        }
+        if ($ApplyInstallAcl) {
+            Set-HardenedSddlOnPath -TargetPath $tmpPath -Sddl $script:INSTALL_HARDENED_SDDL
+        }
+        [PcdxWin32HardLinkProbe]::AtomicReplaceFile($tmpPath, $DestinationPath)
+    } catch {
+        if (Test-Path -LiteralPath $tmpPath) {
+            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
+function Copy-VerifiedEmergencyCliIfRecoveryExists {
+    param(
+        [Parameter(Mandatory)][string]$SourceInstallDir,
+        [Parameter(Mandatory)][string]$TargetRecoveryRoot,
+        [string]$ExpectedSha256 = ''
+    )
+    $safety = Invoke-UninstallSafetyCheck -NormRecoveryRoot $TargetRecoveryRoot
+    if (-not $safety.warning_required) {
+        return [ordered]@{
+            preserved             = $false
+            reason                = 'No authenticated recovery store detected.'
+            zero_writes_performed = $true
+        }
+    }
+    if (Test-HasReparsePointInAncestors -TargetPath $SourceInstallDir) {
+        throw "SECURITY ABORT: Reparse point detected in install path '$SourceInstallDir'."
+    }
+    if (Test-HasReparsePointInAncestors -TargetPath $TargetRecoveryRoot) {
+        throw "SECURITY ABORT: Reparse point detected in recovery root '$TargetRecoveryRoot'."
+    }
+    $srcEmergency = Join-Path $SourceInstallDir 'pcdx-emergency-recovery.exe'
+    if (-not (Test-Path -LiteralPath $srcEmergency -PathType Leaf)) {
+        throw "RECOVERY ABORT: Standalone emergency recovery binary missing at '$srcEmergency'."
+    }
+    if (Test-HasReparsePointInAncestors -TargetPath $srcEmergency) {
+        throw "SECURITY ABORT: Reparse point detected on '$srcEmergency'."
+    }
+    Assert-NoHardlink -FilePath $srcEmergency
+    $srcHash = (Get-FileHash -LiteralPath $srcEmergency -Algorithm SHA256).Hash.ToUpperInvariant()
+    $expEmerg = $ExpectedSha256.Trim().ToUpperInvariant()
+    if (-not [string]::IsNullOrEmpty($expEmerg)) {
+        if ($expEmerg -notmatch '^[0-9A-F]{64}$' -or $srcHash -ne $expEmerg) {
+            throw "INTEGRITY ABORT: pcdx-emergency-recovery.exe SHA-256 mismatch before preservation (actual=$srcHash expected=$expEmerg)."
+        }
+    }
+
+    $emergDir = Join-Path $TargetRecoveryRoot 'EmergencyRecovery'
+    if (Test-HasReparsePointInAncestors -TargetPath $emergDir) {
+        throw "SECURITY ABORT: Reparse point detected in EmergencyRecovery destination '$emergDir'."
+    }
+    if (-not (Test-Path -LiteralPath $emergDir -PathType Container)) {
+        if ($AllowNonProgramFilesForTest) {
+            New-Item -ItemType Directory -Path $emergDir -Force | Out-Null
+        } else {
+            $sd = New-Object System.Security.AccessControl.DirectorySecurity
+            $sd.SetSecurityDescriptorSddlForm($script:INSTALL_HARDENED_SDDL)
+            [void][IO.Directory]::CreateDirectory($emergDir, $sd)
+        }
+    }
+    $dstEmergency = Join-Path $emergDir 'pcdx-emergency-recovery.exe'
+    if (Test-Path -LiteralPath $dstEmergency) {
+        if (Test-HasReparsePointInAncestors -TargetPath $dstEmergency) {
+            throw "SECURITY ABORT: Reparse point detected at '$dstEmergency'."
+        }
+        Assert-NoHardlink -FilePath $dstEmergency
+    }
+    Copy-FileAtomicVerified -SourcePath $srcEmergency -DestinationPath $dstEmergency -ExpectedSha256 $srcHash -ApplyInstallAcl:(-not $AllowNonProgramFilesForTest)
+    $dstHash = (Get-FileHash -LiteralPath $dstEmergency -Algorithm SHA256).Hash.ToUpperInvariant()
+    if ($dstHash -ne $srcHash) {
+        throw "INTEGRITY ABORT: Preserved emergency recovery copy hash mismatch ($dstHash != $srcHash)."
+    }
+
+    $readmeText = @(
+        'PC DETECTIVE X V7 — PRESERVED STANDALONE EMERGENCY RECOVERY',
+        '===========================================================',
+        'Authenticated recovery records were detected and preserved untouched.',
+        '',
+        'Emergency Recovery CLI : pcdx-emergency-recovery.exe',
+        "Verified SHA-256       : $dstHash",
+        "Recovery Store Root    : $TargetRecoveryRoot",
+        '',
+        'Read-only inspection (no restore point required):',
+        "  pcdx-emergency-recovery.exe inspect-v2 `"$TargetRecoveryRoot\Recovery`"",
+        '  pcdx-emergency-recovery.exe probe-system-protection',
+        '',
+        'تم حفظ أداة الاسترداد الطارئ المستقلة ومخزن الاسترداد الموثّق بالكامل دون حذف.'
+    ) -join "`r`n"
+    $readmePath = Join-Path $emergDir 'README_EMERGENCY_RECOVERY.txt'
+    [IO.File]::WriteAllText($readmePath, $readmeText, [Text.UTF8Encoding]::new($false))
+
+    if (-not $AllowNonProgramFilesForTest) {
+        Set-HardenedSddlOnPath -TargetPath $emergDir -Sddl $script:INSTALL_HARDENED_SDDL -IsDirectory
+        Set-HardenedSddlOnPath -TargetPath $dstEmergency -Sddl $script:INSTALL_HARDENED_SDDL
+        Set-HardenedSddlOnPath -TargetPath $readmePath -Sddl $script:INSTALL_HARDENED_SDDL
+    }
+
+    return [ordered]@{
+        preserved             = $true
+        destination_exe       = $dstEmergency
+        destination_sha256    = $dstHash
+        readme_path           = $readmePath
+        recovery_store_safe   = $true
+        zero_writes_performed = $false
+    }
+}
+
 if ($Mode -eq 'BackupBeforeUpgrade') {
     if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
         throw 'SECURITY ABORT: BackupBeforeUpgrade requires Administrator privileges.'
@@ -402,18 +570,45 @@ if ($Mode -eq 'BackupBeforeUpgrade') {
     if (Test-HasReparsePointInAncestors -TargetPath $normBackup) {
         throw "SECURITY ABORT: Reparse point detected in upgrade backup path '$normBackup'."
     }
+
+    # Crash-consistency invariant: if an earlier upgrade crashed mid-replacement, NEVER overwrite
+    # the intact verified backup of the previously working V7 installation!
+    if (Test-ValidUpgradeBackup -BackupPath $normBackup) {
+        $existingManifest = (Get-Content -LiteralPath (Join-Path $normBackup 'backup_manifest.json') -Raw) | ConvertFrom-Json
+        $existingCount = @($existingManifest.files_sha256.PSObject.Properties).Count
+        $outPreserved = [ordered]@{
+            mode                      = 'BackupBeforeUpgrade'
+            backup_dir                = $normBackup
+            files_count               = $existingCount
+            preserved_existing_backup = $true
+            verified                  = $true
+        }
+        Write-Output ($outPreserved | ConvertTo-Json -Depth 5)
+        exit 0
+    }
+
     if (-not (Test-Path -LiteralPath $normInstall -PathType Container)) {
         throw "BACKUP ABORT: Existing install directory not found: '$normInstall'."
     }
-    if (Test-Path -LiteralPath $normBackup) {
-        Remove-Item -LiteralPath $normBackup -Recurse -Force
+
+    # Also ensure standalone Emergency Recovery is preserved outside Program Files BEFORE file replacement
+    # whenever authenticated recovery data exists.
+    $emergBackup = Copy-VerifiedEmergencyCliIfRecoveryExists -SourceInstallDir $normInstall -TargetRecoveryRoot $normRecovery
+
+    # Two-phase staging so a crash mid-backup never creates a partial backup_manifest.json.
+    $stagingDir = $normBackup + '.staging'
+    if (Test-Path -LiteralPath $stagingDir) {
+        if (Test-HasReparsePointInAncestors -TargetPath $stagingDir) {
+            throw "SECURITY ABORT: Reparse point detected in staging backup path '$stagingDir'."
+        }
+        Remove-Item -LiteralPath $stagingDir -Recurse -Force
     }
     if ($AllowNonProgramFilesForTest) {
-        New-Item -ItemType Directory -Path $normBackup -Force | Out-Null
+        New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
     } else {
         $sd = New-Object System.Security.AccessControl.DirectorySecurity
         $sd.SetSecurityDescriptorSddlForm($script:RECOVERY_HARDENED_SDDL)
-        [void][IO.Directory]::CreateDirectory($normBackup, $sd)
+        [void][IO.Directory]::CreateDirectory($stagingDir, $sd)
     }
 
     $manifestFiles = [ordered]@{}
@@ -426,7 +621,7 @@ if ($Mode -eq 'BackupBeforeUpgrade') {
             throw "SECURITY ABORT: Reparse point detected on existing file '$src'."
         }
         Assert-NoHardlink -FilePath $src
-        $dst = Join-Path $normBackup $rel
+        $dst = Join-Path $stagingDir $rel
         $dstParent = Split-Path -Parent $dst
         if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
             New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
@@ -440,23 +635,30 @@ if ($Mode -eq 'BackupBeforeUpgrade') {
         $manifestFiles[$rel] = $srcHash
     }
     if ($manifestFiles.Count -eq 0) {
+        Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
         throw 'BACKUP ABORT: No existing V7 binaries found to back up.'
     }
     $manifest = [ordered]@{
-        version        = 1
-        created_utc    = [DateTime]::UtcNow.ToString('o')
-        install_dir    = $normInstall
-        files_sha256   = $manifestFiles
+        version      = 1
+        created_utc  = [DateTime]::UtcNow.ToString('o')
+        install_dir  = $normInstall
+        files_sha256 = $manifestFiles
     }
-    [IO.File]::WriteAllText((Join-Path $normBackup 'backup_manifest.json'), ($manifest | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $stagingDir 'backup_manifest.json'), ($manifest | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
     if (-not $AllowNonProgramFilesForTest) {
-        Set-HardenedSddlOnPath -TargetPath $normBackup -Sddl $script:RECOVERY_HARDENED_SDDL -IsDirectory
+        Set-HardenedSddlOnPath -TargetPath $stagingDir -Sddl $script:RECOVERY_HARDENED_SDDL -IsDirectory
     }
+    if (Test-Path -LiteralPath $normBackup) {
+        Remove-Item -LiteralPath $normBackup -Recurse -Force
+    }
+    [IO.Directory]::Move($stagingDir, $normBackup)
     $outBackup = [ordered]@{
-        mode         = 'BackupBeforeUpgrade'
-        backup_dir   = $normBackup
-        files_count  = $manifestFiles.Count
-        verified     = $true
+        mode                      = 'BackupBeforeUpgrade'
+        backup_dir                = $normBackup
+        files_count               = $manifestFiles.Count
+        preserved_existing_backup = $false
+        emergency_cli_preserved   = [bool]$emergBackup.preserved
+        verified                  = $true
     }
     Write-Output ($outBackup | ConvertTo-Json -Depth 5)
     exit 0
@@ -510,18 +712,7 @@ if ($Mode -eq 'RestoreUpgradeBackup') {
         $expHash = ([string]$prop.Value).ToUpperInvariant()
         $src = Join-Path $normBackup $rel
         $dst = Join-Path $normInstall $rel
-        $dstParent = Split-Path -Parent $dst
-        if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
-            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
-        }
-        Copy-Item -LiteralPath $src -Destination $dst -Force
-        $verifyHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToUpperInvariant()
-        if ($verifyHash -ne $expHash) {
-            throw "RESTORE ABORT: Restored file '$rel' hash verification failed."
-        }
-        if (-not $AllowNonProgramFilesForTest) {
-            Set-HardenedSddlOnPath -TargetPath $dst -Sddl $script:INSTALL_HARDENED_SDDL
-        }
+        Copy-FileAtomicVerified -SourcePath $src -DestinationPath $dst -ExpectedSha256 $expHash -ApplyInstallAcl:(-not $AllowNonProgramFilesForTest)
         $restored.Add($rel)
     }
     if (-not $AllowNonProgramFilesForTest) {
@@ -539,12 +730,17 @@ if ($Mode -eq 'RestoreUpgradeBackup') {
 }
 
 if ($Mode -eq 'CleanupUpgradeBackup') {
+    if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
+        throw 'SECURITY ABORT: CleanupUpgradeBackup requires Administrator privileges.'
+    }
     $normBackup = Assert-SafeAbsolutePath -PathValue $UpgradeBackupDir -Label 'UpgradeBackupDir'
-    if (Test-Path -LiteralPath $normBackup) {
-        if (Test-HasReparsePointInAncestors -TargetPath $normBackup) {
-            throw "SECURITY ABORT: Refusing to clean up reparse-point path '$normBackup'."
+    foreach ($dirToClean in @($normBackup, ($normBackup + '.staging'))) {
+        if (Test-Path -LiteralPath $dirToClean) {
+            if (Test-HasReparsePointInAncestors -TargetPath $dirToClean) {
+                throw "SECURITY ABORT: Refusing to clean up reparse-point path '$dirToClean'."
+            }
+            Remove-Item -LiteralPath $dirToClean -Recurse -Force
         }
-        Remove-Item -LiteralPath $normBackup -Recurse -Force
     }
     $outClean = [ordered]@{
         mode       = 'CleanupUpgradeBackup'
@@ -570,84 +766,13 @@ if ($Mode -eq 'PreserveEmergencyForUninstall') {
     if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
         throw 'SECURITY ABORT: PreserveEmergencyForUninstall requires Administrator privileges.'
     }
-    if (Test-HasReparsePointInAncestors -TargetPath $normInstall) {
-        throw "SECURITY ABORT: Reparse point detected in install path '$normInstall'."
-    }
-    if (Test-HasReparsePointInAncestors -TargetPath $normRecovery) {
-        throw "SECURITY ABORT: Reparse point detected in recovery root '$normRecovery'."
-    }
-    $srcEmergency = Join-Path $normInstall 'pcdx-emergency-recovery.exe'
-    if (-not (Test-Path -LiteralPath $srcEmergency -PathType Leaf)) {
-        throw "RECOVERY ABORT: Standalone emergency recovery binary missing at '$srcEmergency'."
-    }
-    if (Test-HasReparsePointInAncestors -TargetPath $srcEmergency) {
-        throw "SECURITY ABORT: Reparse point detected on '$srcEmergency'."
-    }
-    Assert-NoHardlink -FilePath $srcEmergency
-    $srcHash = (Get-FileHash -LiteralPath $srcEmergency -Algorithm SHA256).Hash.ToUpperInvariant()
-    $expEmerg = $ExpectedEmergencySha256.Trim().ToUpperInvariant()
-    if (-not [string]::IsNullOrEmpty($expEmerg)) {
-        if ($expEmerg -notmatch '^[0-9A-F]{64}$' -or $srcHash -ne $expEmerg) {
-            throw "INTEGRITY ABORT: pcdx-emergency-recovery.exe SHA-256 mismatch before preservation (actual=$srcHash expected=$expEmerg)."
-        }
-    }
-
-    $emergDir = Join-Path $normRecovery 'EmergencyRecovery'
-    if (Test-HasReparsePointInAncestors -TargetPath $emergDir) {
-        throw "SECURITY ABORT: Reparse point detected in EmergencyRecovery destination '$emergDir'."
-    }
-    if (-not (Test-Path -LiteralPath $emergDir -PathType Container)) {
-        if ($AllowNonProgramFilesForTest) {
-            New-Item -ItemType Directory -Path $emergDir -Force | Out-Null
-        } else {
-            $sd = New-Object System.Security.AccessControl.DirectorySecurity
-            $sd.SetSecurityDescriptorSddlForm($script:INSTALL_HARDENED_SDDL)
-            [void][IO.Directory]::CreateDirectory($emergDir, $sd)
-        }
-    }
-    $dstEmergency = Join-Path $emergDir 'pcdx-emergency-recovery.exe'
-    if (Test-Path -LiteralPath $dstEmergency) {
-        if (Test-HasReparsePointInAncestors -TargetPath $dstEmergency) {
-            throw "SECURITY ABORT: Reparse point detected at '$dstEmergency'."
-        }
-        Assert-NoHardlink -FilePath $dstEmergency
-    }
-    Copy-Item -LiteralPath $srcEmergency -Destination $dstEmergency -Force
-    $dstHash = (Get-FileHash -LiteralPath $dstEmergency -Algorithm SHA256).Hash.ToUpperInvariant()
-    if ($dstHash -ne $srcHash) {
-        throw "INTEGRITY ABORT: Preserved emergency recovery copy hash mismatch ($dstHash != $srcHash)."
-    }
-
-    $readmeText = @(
-        'PC DETECTIVE X V7 — PRESERVED STANDALONE EMERGENCY RECOVERY',
-        '===========================================================',
-        'Authenticated recovery records were detected during uninstall and preserved untouched.',
-        '',
-        'Emergency Recovery CLI : pcdx-emergency-recovery.exe',
-        "Verified SHA-256       : $dstHash",
-        "Recovery Store Root    : $normRecovery",
-        '',
-        'Read-only inspection (no restore point required):',
-        "  pcdx-emergency-recovery.exe inspect-v2 `"$normRecovery\Recovery`"",
-        '  pcdx-emergency-recovery.exe probe-system-protection',
-        '',
-        'تم حفظ أداة الاسترداد الطارئ المستقلة ومخزن الاسترداد الموثّق بالكامل دون حذف أثناء الإزالة.'
-    ) -join "`r`n"
-    $readmePath = Join-Path $emergDir 'README_EMERGENCY_RECOVERY.txt'
-    [IO.File]::WriteAllText($readmePath, $readmeText, [Text.UTF8Encoding]::new($false))
-
-    if (-not $AllowNonProgramFilesForTest) {
-        Set-HardenedSddlOnPath -TargetPath $emergDir -Sddl $script:INSTALL_HARDENED_SDDL -IsDirectory
-        Set-HardenedSddlOnPath -TargetPath $dstEmergency -Sddl $script:INSTALL_HARDENED_SDDL
-        Set-HardenedSddlOnPath -TargetPath $readmePath -Sddl $script:INSTALL_HARDENED_SDDL
-    }
-
+    $copyRes = Copy-VerifiedEmergencyCliIfRecoveryExists -SourceInstallDir $normInstall -TargetRecoveryRoot $normRecovery -ExpectedSha256 $ExpectedEmergencySha256
     $presOut = [ordered]@{
         mode                = 'PreserveEmergencyForUninstall'
-        preserved           = $true
-        destination_exe     = $dstEmergency
-        destination_sha256  = $dstHash
-        readme_path         = $readmePath
+        preserved           = $copyRes.preserved
+        destination_exe     = $copyRes.destination_exe
+        destination_sha256  = $copyRes.destination_sha256
+        readme_path         = $copyRes.readme_path
         recovery_store_safe = $true
     }
     Write-Output ($presOut | ConvertTo-Json -Depth 5)
@@ -657,12 +782,13 @@ if ($Mode -eq 'PreserveEmergencyForUninstall') {
 if ($Mode -eq 'HardenAndVerify') {
     if (-not $SkipGamingGateForTest) {
         $gameSafety = Join-Path $PSScriptRoot 'game_safety.ps1'
-        if (Test-Path -LiteralPath $gameSafety -PathType Leaf) {
-            . $gameSafety
-            $hits = @(Find-ActiveGamesOrAntiCheat)
-            if ($hits.Count -gt 0) {
-                throw "BLOCKED (GAMING SAFETY GATE): Active game/anti-cheat detected ($($hits -join ', '))."
-            }
+        if (-not (Test-Path -LiteralPath $gameSafety -PathType Leaf)) {
+            throw "SECURITY ABORT: Missing required gaming safety gate script '$gameSafety'."
+        }
+        . $gameSafety
+        $hits = @(Find-ActiveGamesOrAntiCheat)
+        if ($hits.Count -gt 0) {
+            throw "BLOCKED (GAMING SAFETY GATE): Active game/anti-cheat detected ($($hits -join ', '))."
         }
     }
     if (-not (Test-IsAdministrator)) {

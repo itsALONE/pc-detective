@@ -1,4 +1,4 @@
-Add-Type -AssemblyName System.ServiceProcess -ErrorAction SilentlyContinue
+Add-Type -AssemblyName System.ServiceProcess -ErrorAction Stop
 
 function Test-IsElevated {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()

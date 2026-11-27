@@ -107,6 +107,7 @@ english.LegacyV6Notice=A legacy per-user PC DETECTIVE X v6.x folder was detected
 english.PostInstallHashMismatch=SECURITY ABORT: Post-install SHA-256 integrity verification failed on one of the installed V7 executables or the ACL hardening script. Unverified privileged binaries have been quarantined/removed safely. Do not run privileged Recovery actions until a verified installation completes.
 english.PostInstallAclFailed=SECURITY WARNING: Post-install Program Files ACL hardening did not complete cleanly. The unhardened worker binary has been quarantined safely so privileged UAC Recovery actions remain fail-closed until Setup (Repair) completes cleanly.
 english.UpgradeRestoredNotice=SAFE ROLLBACK COMPLETE: Post-install integrity or ACL verification failed during the upgrade, so Setup automatically restored your previously working PC DETECTIVE X V7 installation and re-verified its protected Program Files ACLs.%n%nYour settings (%LOCALAPPDATA%\PCDetectiveX) and Recovery store (C:\ProgramData\PCDetectiveX\Recovery) remain 100% intact.
+english.UpgradeBackupFailedAbort=SAFETY ABORT: Setup could not create a verified pre-upgrade backup of your working PC DETECTIVE X V7 installation before replacing files.%n%nTo protect your existing working installation, Setup stopped safely without modifying Program Files or Recovery data. Check free disk space and permissions, then retry.
 english.UninstallGameActiveBlock=SAFE PAUSE: An active game or anti-cheat process or kernel driver is currently running. Uninstall stopped safely without modifying your system. Close all games first and try again.
 english.UninstallRecoveryWarning=RECOVERY DATA DETECTED:%n%nAuthenticated PC DETECTIVE X Recovery data exists in C:\ProgramData\PCDetectiveX\Recovery (or HostCanary_VisualAnimation).%n%n• Uninstalling removes the main application from Program Files, while PRESERVING C:\ProgramData\PCDetectiveX\Recovery, %LOCALAPPDATA%\PCDetectiveX, AND a verified standalone copy of pcdx-emergency-recovery.exe inside C:\ProgramData\PCDetectiveX\EmergencyRecovery.%n• If you still have active tweaks applied, click NO to cancel uninstall and roll them back inside PC DETECTIVE X first.%n%nContinue uninstalling while preserving your Recovery store and Emergency Recovery CLI?
 english.UninstallPreserveFailed=SAFETY ABORT: Could not verify and preserve standalone pcdx-emergency-recovery.exe while authenticated recovery data exists. Uninstall was aborted safely so Emergency Recovery remains accessible.
@@ -125,6 +126,7 @@ arabic.LegacyV6Notice=تم رصد مجلد قديم لإصدار PC DETECTIVE X 
 arabic.PostInstallHashMismatch=إيقاف أمني: فشل التحقق من بصمة SHA-256 بعد التثبيت لأحد ملفات V7 التنفيذية أو سكربت تحصين ACL. تم عزل/حذف ملف العامل غير الموثّق بأمان. لا تشغّل أوامر الاسترداد المصعّدة حتى يكتمل تثبيت موثّق.
 arabic.PostInstallAclFailed=تنبيه أمني: لم يكتمل تحصين صلاحيات ACL لمجلد Program Files بنجاح. تم عزل ملف العامل غير المحصّن بأمان وستبقى أوامر الاسترداد المصعّدة محجوبة تلقائياً حتى إعادة تشغيل المثبّت (وضع الإصلاح).
 arabic.UpgradeRestoredNotice=اكتمل التراجع الآمن: فشل التحقق من السلامة أو صلاحيات ACL أثناء الترقية، فقام المثبّت تلقائياً باستعادة نسختك السابقة العاملة من PC DETECTIVE X V7 وإعادة توثيق صلاحيات Program Files.%n%nتبقى إعداداتك في %LOCALAPPDATA%\PCDetectiveX ومخزن الاسترداد في C:\ProgramData\PCDetectiveX\Recovery سليمة 100%.
+arabic.UpgradeBackupFailedAbort=إيقاف أمان: تعذّر إنشاء نسخة احتياطية موثّقة من تثبيت PC DETECTIVE X V7 العامل حالياً قبل استبدال الملفات.%n%nلحماية تثبيتك العامل، توقف المثبّت بأمان دون تعديل Program Files أو بيانات الاسترداد. تحقق من مساحة القرص والصلاحيات ثم أعد المحاولة.
 arabic.UninstallGameActiveBlock=توقف آمن: توجد لعبة أو نظام أو تعريف مكافحة غش نشط حالياً. توقفت الإزالة بأمان دون أي تعديل على النظام. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
 arabic.UninstallRecoveryWarning=تم رصد بيانات استرداد محمية:%n%nتوجد بيانات استرداد موثّقة لـ PC DETECTIVE X داخل C:\ProgramData\PCDetectiveX\Recovery (أو مجلد اختبار حركة النوافذ).%n%n• ستزيل عملية الإزالة ملفات التطبيق الرئيسي من Program Files فقط، مع حفظ C:\ProgramData\PCDetectiveX\Recovery و%LOCALAPPDATA%\PCDetectiveX ونسخة مستقلة موثّقة من pcdx-emergency-recovery.exe داخل C:\ProgramData\PCDetectiveX\EmergencyRecovery.%n• إذا كانت لديك تعديلات نشطة لم تتراجع عنها بعد، اختر «لا» لإلغاء الإزالة والتراجع عنها من داخل التطبيق أولاً.%n%nهل تريد المتابعة مع حفظ مخزن الاسترداد وأداة الاسترداد الطارئ المستقلة؟
 arabic.UninstallPreserveFailed=إيقاف أمان: تعذّر توثيق وحفظ نسخة مستقلة من pcdx-emergency-recovery.exe أثناء وجود بيانات استرداد موثّقة. تم إلغاء الإزالة بأمان لضمان بقاء الاسترداد الطارئ متاحاً.
@@ -172,6 +174,7 @@ const
   PCDX_SERVICE_QUERY_STATUS = $0004;
   PCDX_SERVICE_START_PENDING = $00000002;
   PCDX_SERVICE_RUNNING = $00000004;
+  PCDX_ERROR_SERVICE_DOES_NOT_EXIST = 1060;
 
 type
   TServiceStatus = record
@@ -304,17 +307,24 @@ function IsKernelDriverRunning(hScm: THandle; const ServiceName: string): Boolea
 var
   hSvc: THandle;
   St: TServiceStatus;
+  LastErr: Longint;
 begin
   Result := False;
   hSvc := OpenServiceW(hScm, ServiceName, PCDX_SERVICE_QUERY_STATUS);
   if hSvc = 0 then
+  begin
+    LastErr := DLLGetLastError;
+    { Fail CLOSED on ERROR_ACCESS_DENIED (5) or any error other than ERROR_SERVICE_DOES_NOT_EXIST (1060):
+      protected PPL anti-cheat services frequently return ACCESS_DENIED when present/running. }
+    if LastErr <> PCDX_ERROR_SERVICE_DOES_NOT_EXIST then
+      Result := True;
     Exit;
+  end;
   try
-    if QueryServiceStatus(hSvc, St) then
-    begin
-      if (St.dwCurrentState = PCDX_SERVICE_RUNNING) or (St.dwCurrentState = PCDX_SERVICE_START_PENDING) then
-        Result := True;
-    end;
+    if not QueryServiceStatus(hSvc, St) then
+      Result := True
+    else if (St.dwCurrentState = PCDX_SERVICE_RUNNING) or (St.dwCurrentState = PCDX_SERVICE_START_PENDING) then
+      Result := True;
   finally
     CloseServiceHandle(hSvc);
   end;
@@ -325,10 +335,13 @@ var
   hScm: THandle;
 begin
   Result := False;
-  { Pass NULL (0, 0) for local machine and SERVICES_ACTIVE_DATABASE; passing '' in Pascal Script passes L"" and fails SCM open. }
+  { Pass NULL (0, 0) for local machine and SERVICES_ACTIVE_DATABASE; fail CLOSED if SCM cannot be opened. }
   hScm := OpenSCManagerW(0, 0, PCDX_SC_MANAGER_CONNECT);
   if hScm = 0 then
+  begin
+    Result := True;
     Exit;
+  end;
   try
     Result :=
       IsKernelDriverRunning(hScm, 'EasyAntiCheat_EOSSys') or
@@ -357,20 +370,26 @@ begin
   end;
   Snap := CreateToolhelp32Snapshot(PCDX_TH32CS_SNAPPROCESS, 0);
   if Snap = THandle(PCDX_INVALID_HANDLE) then
+  begin
+    { Fail CLOSED when process enumeration cannot be verified. }
+    Result := True;
     Exit;
+  end;
   try
     PE.dwSize := SizeOf(PE);
-    if Process32FirstW(Snap, PE) then
+    if not Process32FirstW(Snap, PE) then
     begin
-      repeat
-        ExeLower := WideCharArrayToLowerStr(PE.szExeFile);
-        if IsBlockedGameOrAntiCheatName(ExeLower) then
-        begin
-          Result := True;
-          Break;
-        end;
-      until not Process32NextW(Snap, PE);
+      Result := True;
+      Exit;
     end;
+    repeat
+      ExeLower := WideCharArrayToLowerStr(PE.szExeFile);
+      if IsBlockedGameOrAntiCheatName(ExeLower) then
+      begin
+        Result := True;
+        Break;
+      end;
+    until not Process32NextW(Snap, PE);
   finally
     CloseHandle(Snap);
   end;
@@ -481,21 +500,40 @@ begin
   end;
 end;
 
+function HasCompleteExistingV7Install(const TargetDir: string): Boolean;
+begin
+  Result :=
+    FileExists(AddBackslash(TargetDir) + '{#MyAppExeName}') and
+    FileExists(AddBackslash(TargetDir) + '{#MyOptimizerExeName}') and
+    FileExists(AddBackslash(TargetDir) + '{#MyWorkerExeName}') and
+    FileExists(AddBackslash(TargetDir) + '{#MyEmergencyExeName}') and
+    FileExists(AddBackslash(TargetDir) + 'scripts\v7_harden_install_acl.ps1');
+end;
+
 function BackupExistingInstallBeforeUpgrade(const TargetDir: string): Boolean;
 var
-  ExistingHardenPs1, PsExe, BackupDir, PsParams: string;
+  ExistingHardenPs1, BackupHardenPs1, ScriptToRun, PsExe, BackupDir, RecoveryRoot, PsParams: string;
   ResultCode: Integer;
 begin
   Result := False;
   ExistingHardenPs1 := AddBackslash(TargetDir) + 'scripts\v7_harden_install_acl.ps1';
-  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   BackupDir := ExpandConstant('{commonappdata}\PCDetectiveX_UpgradeBackup');
-  if (not FileExists(PsExe)) or (not FileExists(ExistingHardenPs1)) then
+  BackupHardenPs1 := AddBackslash(BackupDir) + 'scripts\v7_harden_install_acl.ps1';
+  RecoveryRoot := ExpandConstant('{commonappdata}\PCDetectiveX');
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PsExe) then
+    Exit;
+  if FileExists(ExistingHardenPs1) then
+    ScriptToRun := ExistingHardenPs1
+  else if FileExists(BackupHardenPs1) then
+    ScriptToRun := BackupHardenPs1
+  else
     Exit;
   PsParams :=
-    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(ExistingHardenPs1) +
+    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(ScriptToRun) +
     ' -Mode BackupBeforeUpgrade' +
     ' -InstallDir ' + SafeQuotedArg(TargetDir) +
+    ' -RecoveryRoot ' + SafeQuotedArg(RecoveryRoot) +
     ' -UpgradeBackupDir ' + SafeQuotedArg(BackupDir);
   Result := Exec(PsExe, PsParams, TargetDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
@@ -571,7 +609,15 @@ begin
   end;
 
   if IsUpgradeOrRepair then
+  begin
     UpgradeBackupCreated := BackupExistingInstallBeforeUpgrade(TargetDir);
+    { Never overwrite a previously complete working V7 installation without a verified pre-upgrade backup. }
+    if (not UpgradeBackupCreated) and HasCompleteExistingV7Install(TargetDir) then
+    begin
+      Result := ExpandConstant('{cm:UpgradeBackupFailedAbort}');
+      Exit;
+    end;
+  end;
 end;
 
 procedure QuarantineUnverifiedWorker(const AppDir: string; const CleanFreshInstall: Boolean);
