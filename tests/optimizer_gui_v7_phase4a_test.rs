@@ -296,6 +296,71 @@ fn feedback_tasks_require_exact_idle_registrations_and_support_selective_restore
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn capture_rehearsal_preserves_absence_custom_dword_and_external_changes() {
+    use pc_detective_x::ui::screens_optimizer::OptimizerUiState;
+    use pcdx_recovery::Value;
+    let (dir, store) = temp_store("capture-dword");
+    let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
+    let mut scan = sample_scan();
+    let a = "reg.appcaptureenabled";
+    let b = "reg.gamedvr-enabled";
+    let target = ui.catalog[b].target.clone();
+    scan.insert(a.into(), known(vec![])); // Parent key was read, value is absent.
+    scan.insert(b.into(), known(vec![r(&target, "DWord -1", None)]));
+    ui.selections.insert(a.into(), true);
+    ui.selections.insert(b.into(), false);
+    ui.apply_scan_result(scan.clone(), "policy".into());
+    assert!(ui.run_isolated_simulation().is_err());
+    assert!(ui.sim_sandbox.is_none());
+    scan.insert("reg.allowgamedvr".into(), known(vec![]));
+    for bad in [
+        Observation::empty(Status::Unavailable),
+        Observation::empty(Status::AccessDenied),
+        known(vec![r(&target, "String 1", None)]),
+        known(vec![r(&target, "DWord 1", Some(false))]),
+    ] {
+        let mut fixture = scan.clone();
+        fixture.insert(b.into(), bad);
+        ui.apply_scan_result(fixture, "unqualified".into());
+        assert!(ui.run_isolated_simulation().is_err());
+        assert!(ui.sim_sandbox.is_none());
+    }
+    ui.apply_scan_result(scan.clone(), "qualified".into());
+    assert!(!ui.current_preview().authorized_for_execution);
+    let tx = ui.run_isolated_simulation().unwrap();
+    assert!(ui.run_isolated_simulation().is_err());
+    let sb = ui.sim_sandbox.as_mut().unwrap();
+    let expected = vec![
+        (a.to_string(), None, Some(Value::Integer(1))),
+        (
+            b.to_string(),
+            Some(Value::Integer(4294967295)),
+            Some(Value::Integer(0)),
+        ),
+    ];
+    assert_eq!(sb.history[0].changes, expected);
+    sb.selected_restore_resources
+        .entry(tx)
+        .or_default()
+        .insert(a.into());
+    sb.restore_selected(tx).unwrap();
+    scan.insert(b.into(), known(vec![r(&target, "DWord 17", None)]));
+    ui.apply_scan_result(scan.clone(), "external".into());
+    assert!(ui.sim_sandbox.as_mut().unwrap().undo_last().is_err());
+    scan.insert(b.into(), known(vec![r(&target, "DWord 0", Some(false))]));
+    ui.apply_scan_result(scan, "retry".into());
+    assert_eq!(ui.sim_sandbox.as_mut().unwrap().undo_last().unwrap(), tx);
+    let next = ui.run_isolated_simulation().unwrap();
+    let sb = ui.sim_sandbox.as_mut().unwrap();
+    assert_eq!(sb.history[1].changes, expected);
+    assert_eq!(sb.undo_last().unwrap(), next);
+    assert_eq!(sb.restore_all_emergency().unwrap(), 0);
+    drop(ui);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn sample_host_recovery() -> HostRecoveryReadOnlyStatus {
     HostRecoveryReadOnlyStatus {
         checked_at_utc: "2026-11-26T12:50:00Z".into(),

@@ -32,7 +32,14 @@ function Probe($name, [scriptblock]$read) {
 }
 function Read-Value($target, $binary) {
     $path,$name = $target.Split('|',2)
-    $key = Get-Item -LiteralPath $path
+    try {
+        $key = Get-Item -LiteralPath $path -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        # An absent policy key proves no value at this path. A missing user key is not
+        # a writable value snapshot: do not imply that recovery may recreate its parent.
+        if ($target -eq 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR') { return }
+        throw
+    }
     if ($key.GetValueNames() -contains $name) {
         $v = $key.GetValue($name)
         $enabled = $null

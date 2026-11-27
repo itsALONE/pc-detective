@@ -26,8 +26,11 @@ use crate::windows::{
 };
 use crossbeam_channel::Receiver;
 use egui::{Color32, RichText, TextEdit, Ui};
-use pcdx_optimizer::adapters::feedback_tasks;
 use pcdx_optimizer::adapters::power_scheme::{self, PowerSchemes};
+use pcdx_optimizer::adapters::{
+    capture_preferences::{self, CaptureValue},
+    feedback_tasks,
+};
 use pcdx_optimizer::{
     cards,
     catalog::{catalog, Catalog, Category, Class, Definition, Scope},
@@ -337,6 +340,7 @@ impl HostRecoveryReadOnlyStatus {
 struct InMemorySimAdapter {
     values: BTreeMap<ResourceId, Option<Value>>,
     power: Option<PowerSchemes>,
+    capture: BTreeMap<ResourceId, CaptureValue>,
 }
 
 impl ResourceAdapter for InMemorySimAdapter {
@@ -347,6 +351,13 @@ impl ResourceAdapter for InMemorySimAdapter {
                 .as_ref()
                 .map(|p| p.read(id))
                 .unwrap_or_else(|| AdapterRead::Unsupported("Power inventory unavailable".into()));
+        }
+        if capture_preferences::candidate(id.as_str()) {
+            return self
+                .capture
+                .get(id)
+                .map(CaptureValue::read)
+                .unwrap_or_else(|| AdapterRead::Unsupported(id.as_str().into()));
         }
         AdapterRead::Observed {
             value: self.values.get(id).cloned().flatten(),
@@ -361,6 +372,13 @@ impl ResourceAdapter for InMemorySimAdapter {
                 .as_mut()
                 .ok_or("Power inventory unavailable")?
                 .apply(id, desired);
+        }
+        if capture_preferences::candidate(id.as_str()) {
+            return self
+                .capture
+                .get_mut(id)
+                .ok_or("Missing simulated capture preference")?
+                .apply(desired);
         }
         self.values.insert(id.clone(), desired.clone());
         Ok(())
@@ -746,6 +764,16 @@ impl OptimizerUiState {
         {
             model.refresh(&scan);
         }
+        if let Some(sandbox) = self.sim_sandbox.as_mut() {
+            for (id, value) in &mut sandbox.adapter.capture {
+                let fresh = self
+                    .catalog
+                    .get(id.as_str())
+                    .ok_or_else(|| "Unknown capture preference".to_string())
+                    .and_then(|def| CaptureValue::from_scan(def, &scan));
+                value.refresh(fresh);
+            }
+        }
         self.hardware = Some(detect(&scan));
         self.detective = Some(investigate(&self.catalog, &scan));
         self.scan = Some(scan);
@@ -783,6 +811,40 @@ impl OptimizerUiState {
         Ok((model, change))
     }
 
+    fn only_capture_preferences(&self) -> bool {
+        !self.selections.is_empty()
+            && self
+                .selections
+                .keys()
+                .all(|id| capture_preferences::candidate(id))
+    }
+
+    fn capture_rehearsal(&self) -> Result<Vec<(ResourceId, CaptureValue, bool)>, String> {
+        let scan = self
+            .scan
+            .as_ref()
+            .ok_or("Inspect Windows first / افحص ويندوز أولاً")?;
+        let mut steps = Vec::new();
+        for (id, desired) in &self.selections {
+            let def = self.catalog.get(id).ok_or("Unknown preference")?;
+            let raw = CaptureValue::from_scan(def, scan)?;
+            let resource = ResourceId::new(id).map_err(|e| e.to_string())?;
+            let model = self
+                .sim_sandbox
+                .as_ref()
+                .and_then(|s| s.adapter.capture.get(&resource))
+                .cloned()
+                .unwrap_or(raw);
+            if model.current() != Some(u32::from(*desired)) {
+                steps.push((resource, model, *desired));
+            }
+        }
+        if steps.is_empty() {
+            return Err("No capture preference changes / لا توجد تغييرات على تفضيلات التسجيل".into());
+        }
+        Ok(steps)
+    }
+
     fn feedback_rehearsal(&self) -> Result<Vec<feedback_tasks::TaskToggle>, String> {
         let scan = self
             .scan
@@ -806,6 +868,29 @@ impl OptimizerUiState {
     }
 
     pub fn run_isolated_simulation(&mut self) -> Result<u64, String> {
+        if self.only_capture_preferences() {
+            let steps = self.capture_rehearsal()?;
+            if self.sim_sandbox.is_none() {
+                self.sim_sandbox = Some(SimulatedRecoverySandbox::create_isolated()?);
+            }
+            let sandbox = self
+                .sim_sandbox
+                .as_mut()
+                .ok_or("Missing simulation store")?;
+            let mut changes = Vec::with_capacity(steps.len());
+            for (id, model, desired) in steps {
+                sandbox.adapter.capture.insert(id.clone(), model);
+                changes.push(pcdx_recovery::Change {
+                    id,
+                    desired: Some(Value::Integer(i64::from(desired))),
+                    requires: vec![],
+                });
+            }
+            let digest = pcdx_recovery::crypto::sha256_hex(
+                &serde_json::to_vec(&changes).map_err(|e| e.to_string())?,
+            );
+            return sandbox.record_simulation(changes, digest);
+        }
         if feedback_tasks::only_feedback_tasks(&self.selections) {
             let toggles = self.feedback_rehearsal()?;
             if self.sim_sandbox.is_none() {
@@ -1514,8 +1599,9 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                             );
                         }
                         Class::Eligible | Class::Conditional => {
-                            let can_toggle = card.observed.status == Status::Known
-                                && card.observed.toggle().is_some();
+                            let can_toggle = if capture_preferences::candidate(&def.id){
+                                CaptureValue::from_scan(def,scan_ref).is_ok()
+                            }else{card.observed.status == Status::Known && card.observed.toggle().is_some()};
                             if !can_toggle {
                                 let why = unavailable_reason_text(&card.observed, lang);
                                 rtl::pill(ui, lang, SeverityTone::Warn, &why);
@@ -2290,6 +2376,32 @@ fn rehearsal_status(ui: &mut Ui, state: &OptimizerUiState, plan: &Preview, lang:
                         "تبديل خطة الطاقة في المحاكاة",
                     );
                     rtl::label(ui, lang, &format!("{label}: {} → {target}", model.active()));
+                }
+                true
+            }
+            Err(reason) => {
+                rtl::label(ui, lang, &reason);
+                false
+            }
+        }
+    } else if state.only_capture_preferences() {
+        match state.capture_rehearsal() {
+            Ok(steps) => {
+                for (id, model, desired) in steps {
+                    let original = model
+                        .current()
+                        .map(|v| format!("DWORD {v}"))
+                        .unwrap_or_else(|| tr_logical(lang, "Absent", "غير موجودة").into());
+                    rtl::label(
+                        ui,
+                        lang,
+                        &format!(
+                            "{} · {} → DWORD {}",
+                            id.as_str(),
+                            original,
+                            u32::from(desired)
+                        ),
+                    );
                 }
                 true
             }

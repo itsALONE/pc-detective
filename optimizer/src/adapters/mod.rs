@@ -5,6 +5,7 @@
 //! API. All other catalog resources remain fail-closed until dedicated, verified adapters
 //! are implemented and validated inside a disposable Windows VM in future phases.
 
+pub mod capture_preferences;
 pub mod feedback_tasks;
 pub mod power_scheme;
 pub mod visual_animation;
