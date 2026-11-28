@@ -340,6 +340,9 @@ switch ($Mode) {
                 }
 
                 # VM-05: Immediate second restore point MUST be throttled/detected without bypassing Windows cooldown!
+                # NEVER mark unrelated WMI/COM/access errors as cooldown PASS!
+                $freqProp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -Name 'SystemRestorePointCreationFrequency' -ErrorAction SilentlyContinue
+                $freqUnmodified = ($null -eq $freqProp)
                 $txTag2 = 'VM05_' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
                 $desc2 = "PC Detective X V7 [PCDX-V7-$txTag2]"
                 $warn2 = @()
@@ -347,21 +350,50 @@ switch ($Mode) {
                     Checkpoint-Computer -Description $desc2 -RestorePointType 'MODIFY_SETTINGS' -WarningVariable warn2 -ErrorAction Stop
                     $afterPts2 = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop)
                     $matched2 = @($afterPts2 | Where-Object { $_.SequenceNumber -gt $vm04Seq -and $_.Description -like "*PCDX-V7-$txTag2*" })
-                    $cooldownDetected = ($matched2.Count -eq 0)
+                    $afterMax2 = if ($afterPts2.Count -gt 0) { ($afterPts2 | Measure-Object -Property SequenceNumber -Maximum).Maximum } else { 0 }
+                    $warnText = (@($warn2 | ForEach-Object { "$_" }) -join ' | ')
+                    $hasCooldownWarning = ($warnText -match '(?i)1440|frequency|already been created|cooldown|within the past')
+                    $cooldownDetected = ($matched2.Count -eq 0 -and $afterMax2 -eq $vm04Seq -and $freqUnmodified -and ($hasCooldownWarning -or $afterPts2.Count -eq $afterPts.Count))
                     $output.results += [ordered]@{
                         id = 'VM-05'
                         execution_kind = 'AutomatedVmCheck'
-                        status = if ($cooldownDetected) { 'PASS_COOLDOWN_DETECTED_FAIL_CLOSED' } else { 'UNEXPECTED_SECOND_POINT_CREATED' }
+                        status = if ($cooldownDetected) { 'PASS_COOLDOWN_DETECTED_FAIL_CLOSED' } elseif (-not $freqUnmodified) { 'FAIL_FREQUENCY_POLICY_MODIFIED' } else { 'UNEXPECTED_SECOND_POINT_CREATED' }
                         previous_sequence = $vm04Seq
+                        after_max_sequence = $afterMax2
                         second_matched_count = $matched2.Count
+                        frequency_policy_unmodified = $freqUnmodified
+                        cooldown_warning_observed = $hasCooldownWarning
                         warnings = @($warn2 | ForEach-Object { "$_" })
                     }
                 } catch {
+                    $errMsg = $_.Exception.Message
+                    $isExplicitCooldownError = ($errMsg -match '(?i)1440|frequency|already been created|cooldown|within the past')
+                    $wmiStillHealthy = $false
+                    $afterMax2 = -1
+                    try {
+                        $probePts = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop)
+                        $afterMax2 = if ($probePts.Count -gt 0) { ($probePts | Measure-Object -Property SequenceNumber -Maximum).Maximum } else { 0 }
+                        $wmiStillHealthy = ($afterMax2 -eq $vm04Seq)
+                    } catch {
+                        $wmiStillHealthy = $false
+                    }
+                    $vssSvc = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction SilentlyContinue
+                    $vssHealthy = ($null -ne $vssSvc -and $vssSvc.StartMode -ne 'Disabled')
                     $output.results += [ordered]@{
                         id = 'VM-05'
                         execution_kind = 'AutomatedVmCheck'
-                        status = 'PASS_COOLDOWN_ERROR_FAIL_CLOSED'
-                        error = $_.Exception.Message
+                        status = if ($isExplicitCooldownError -and $wmiStillHealthy -and $vssHealthy -and $freqUnmodified) {
+                            'PASS_COOLDOWN_ERROR_FAIL_CLOSED'
+                        } else {
+                            'FAIL_UNRELATED_WMI_OR_SYSTEM_ERROR'
+                        }
+                        previous_sequence = $vm04Seq
+                        after_max_sequence = $afterMax2
+                        wmi_still_healthy = $wmiStillHealthy
+                        vss_healthy = $vssHealthy
+                        frequency_policy_unmodified = $freqUnmodified
+                        explicit_cooldown_error = $isExplicitCooldownError
+                        error = $errMsg
                     }
                 }
             } catch {
@@ -418,18 +450,27 @@ switch ($Mode) {
             @(Get-ChildItem -Path $RecoveryDir -File | Select-Object Name, Length, LastWriteTimeUtc)
         } else { @() }
         $emergencyExe = Join-Path $InstallDir 'pcdx-emergency-recovery.exe'
-        $hasKey = Test-Path (Join-Path $RecoveryDir 'recovery-key.v1.dpapi')
-        $cliRes = Invoke-EmergencyCliCheck -EmergencyExe $emergencyExe -TargetRecoveryDir $RecoveryDir -RunDpapiVerify:$hasKey
+        $hasKey = Test-Path -LiteralPath (Join-Path $RecoveryDir 'recovery-key.v1.dpapi') -PathType Leaf
+        $hasJournal = Test-Path -LiteralPath (Join-Path $RecoveryDir 'recovery-journal.v2') -PathType Leaf
+        $hasSeal = Test-Path -LiteralPath (Join-Path $RecoveryDir 'recovery-head.v2.seal') -PathType Leaf
+        $hasMeta = Test-Path -LiteralPath (Join-Path $RecoveryDir 'recovery-store.v2.meta') -PathType Leaf
+        $allRequiredStoreFiles = ($hasKey -and $hasJournal -and $hasSeal -and $hasMeta)
+        $cliRes = Invoke-EmergencyCliCheck -EmergencyExe $emergencyExe -TargetRecoveryDir $RecoveryDir -RunDpapiVerify:$allRequiredStoreFiles
+        $dpapiOk = ($allRequiredStoreFiles -and $cliRes.dpapi_exit_code -eq 0 -and $null -ne $cliRes.dpapi -and $cliRes.dpapi.PSObject.Properties['dpapi_unseal_ok'] -and [bool]$cliRes.dpapi.dpapi_unseal_ok)
         $output.results += [ordered]@{
             id = 'VM-12'
             execution_kind = 'HypervisorManualTrigger'
-            status = if ($files.Count -gt 0 -and $cliRes.available -and $cliRes.inspect_exit_code -eq 0 -and ((-not $hasKey) -or $cliRes.dpapi_exit_code -eq 0)) {
+            status = if ($allRequiredStoreFiles -and $cliRes.available -and $cliRes.inspect_exit_code -eq 0 -and $dpapiOk) {
                 'PASS_POST_POWER_CUT_VERIFIED'
-            } elseif ($files.Count -eq 0) {
-                'NO_RECOVERY_DATA'
+            } elseif (-not $allRequiredStoreFiles) {
+                'FAIL_MISSING_REQUIRED_KEY_OR_JOURNAL'
             } else {
                 'FAIL_OR_REQUIRES_ADMIN_INSPECT'
             }
+            key_file_present = [bool]$hasKey
+            journal_v2_present = [bool]$hasJournal
+            head_seal_v2_present = [bool]$hasSeal
+            store_meta_present = [bool]$hasMeta
             recovery_files = $files
             emergency_cli = $cliRes
         }
@@ -439,21 +480,31 @@ switch ($Mode) {
         $output.zero_writes_performed = $true
         $inSafeMode = ($null -ne $env:SAFEBOOT_OPTION -and $env:SAFEBOOT_OPTION -ne '')
         $emergencyExe = Join-Path $InstallDir 'pcdx-emergency-recovery.exe'
-        $hasKey = Test-Path (Join-Path $RecoveryDir 'recovery-key.v1.dpapi')
-        $cliRes = Invoke-EmergencyCliCheck -EmergencyExe $emergencyExe -TargetRecoveryDir $RecoveryDir -RunDpapiVerify:($inSafeMode -and $hasKey)
+        $hasKey = Test-Path -LiteralPath (Join-Path $RecoveryDir 'recovery-key.v1.dpapi') -PathType Leaf
+        $hasJournal = Test-Path -LiteralPath (Join-Path $RecoveryDir 'recovery-journal.v2') -PathType Leaf
+        $hasSeal = Test-Path -LiteralPath (Join-Path $RecoveryDir 'recovery-head.v2.seal') -PathType Leaf
+        $hasMeta = Test-Path -LiteralPath (Join-Path $RecoveryDir 'recovery-store.v2.meta') -PathType Leaf
+        $allRequiredStoreFiles = ($hasKey -and $hasJournal -and $hasSeal -and $hasMeta)
+        $cliRes = Invoke-EmergencyCliCheck -EmergencyExe $emergencyExe -TargetRecoveryDir $RecoveryDir -RunDpapiVerify:($inSafeMode -and $allRequiredStoreFiles)
+        $dpapiOk = ($allRequiredStoreFiles -and $cliRes.dpapi_exit_code -eq 0 -and $null -ne $cliRes.dpapi -and $cliRes.dpapi.PSObject.Properties['dpapi_unseal_ok'] -and [bool]$cliRes.dpapi.dpapi_unseal_ok)
         $output.results += [ordered]@{
             id = 'VM-13'
             execution_kind = 'RebootSafeModeGuided'
-            status = if ($inSafeMode -and $cliRes.available -and $cliRes.inspect_exit_code -eq 0 -and ((-not $hasKey) -or $cliRes.dpapi_exit_code -eq 0)) {
+            status = if ($inSafeMode -and $allRequiredStoreFiles -and $cliRes.available -and $cliRes.inspect_exit_code -eq 0 -and $dpapiOk) {
                 'PASS_SAFE_MODE_DPAPI_VERIFIED'
             } elseif (-not $inSafeMode) {
                 'NOT_IN_SAFE_MODE'
+            } elseif (-not $allRequiredStoreFiles) {
+                'FAIL_MISSING_REQUIRED_KEY_OR_JOURNAL'
             } else {
                 'FAIL_SAFE_MODE_VERIFY'
             }
             safeboot_option = if ($inSafeMode) { [string]$env:SAFEBOOT_OPTION } else { 'Normal' }
             recovery_dir_accessible = [bool](Test-Path $RecoveryDir)
             key_file_present = [bool]$hasKey
+            journal_v2_present = [bool]$hasJournal
+            head_seal_v2_present = [bool]$hasSeal
+            store_meta_present = [bool]$hasMeta
             emergency_cli = $cliRes
         }
     }
@@ -472,17 +523,21 @@ switch ($Mode) {
                 }
             })
         } else { @() }
+        $preservedNames = @($preservedFiles | ForEach-Object { $_.name })
+        $requiredNames = @('recovery-key.v1.dpapi', 'recovery-journal.v2', 'recovery-head.v2.seal', 'recovery-store.v2.meta')
+        $missingRequired = @($requiredNames | Where-Object { $_ -notin $preservedNames })
         $output.results += [ordered]@{
             id = 'VM-14'
             execution_kind = 'AutomatedVmCheck'
-            status = if ($remainingBins.Count -eq 0 -and (Test-Path $RecoveryDir) -and $preservedFiles.Count -gt 0) {
+            status = if ($remainingBins.Count -eq 0 -and (Test-Path $RecoveryDir) -and $missingRequired.Count -eq 0) {
                 'PASS_RECOVERY_PRESERVED_AFTER_UNINSTALL'
             } elseif ($remainingBins.Count -gt 0) {
                 'PENDING_UNINSTALL_BINARIES_STILL_PRESENT'
             } else {
-                'FAIL_RECOVERY_MISSING_OR_EMPTY'
+                'FAIL_RECOVERY_MISSING_OR_INCOMPLETE'
             }
             remaining_install_binaries = $remainingBins
+            missing_required_recovery_files = $missingRequired
             preserved_recovery_files = $preservedFiles
         }
     }
