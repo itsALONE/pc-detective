@@ -618,6 +618,24 @@ try {
         if ($diag1Text -notmatch 'START mode=HardenAndVerify' -or $diag1Text -notmatch '\[op=harden-gaming-gate\] ERROR' -or $diag1Text -notmatch 'Missing required gaming safety gate script') {
             throw "Diagnostic log missing exact failure stage/exception: $diag1Text"
         }
+        if (-not [string]::IsNullOrWhiteSpace($env:USERNAME) -and $diag1Text -match ([regex]::Escape("\Users\$($env:USERNAME)\"))) {
+            throw "Diagnostic log leaked raw Windows username path: $diag1Text"
+        }
+
+        # 1b. Verify diagnostic log refuses reparse-point target directory (junction safety)
+        $diagJuncReal = Join-Path $simTmp 'diag_junc_real'
+        $diagJuncLink = Join-Path $simTmp 'diag_junc_link'
+        New-Item -ItemType Directory -Path $diagJuncReal -Force | Out-Null
+        $null = New-Item -ItemType Junction -Path $diagJuncLink -Target $diagJuncReal
+        try {
+            $juncDiagFile = Join-Path $diagJuncLink 'refused.log'
+            $null = Invoke-ChildPs @('-File', $simHelper, '-Mode', 'HardenAndVerify', '-InstallDir', (Join-Path $tmpRoot 'unhardened_install'), '-DiagnosticLogPath', $juncDiagFile, '-AllowNonProgramFilesForTest')
+            if (Test-Path -LiteralPath (Join-Path $diagJuncReal 'refused.log')) {
+                throw 'Diagnostic log unexpectedly wrote through a directory junction!'
+            }
+        } finally {
+            if (Test-Path -LiteralPath $diagJuncLink) { [IO.Directory]::Delete($diagJuncLink, $false) }
+        }
 
         # 2. Place game_safety.ps1 beside pcdx_setup_helper.ps1 (matching the fixed installer) -> MUST resolve dependency cleanly!
         Copy-Item -LiteralPath (Join-Path $RepoRoot 'scripts\game_safety.ps1') -Destination (Join-Path $simTmp 'game_safety.ps1') -Force
@@ -656,6 +674,7 @@ try {
             "ExtractTemporaryFile\('game_safety\.ps1'\)",
             "Uppercase\(GetSHA256OfFile\(GameSafetyTmp\)\)\s*<>\s*'\{#ExpectedGameSafetySha256\}'",
             'procedure\s+LogHelperDiagnostics',
+            'IsPathReparsePoint\(DiagLogPath\)',
             '-DiagnosticLogPath',
             'PCDX:helper-exec stage=',
             'PCDX:worker-removed-fail-closed=True'

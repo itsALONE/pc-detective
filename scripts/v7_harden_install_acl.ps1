@@ -305,6 +305,48 @@ function Get-PathAclAudit {
     }
 }
 
+function Format-HelperDiagText {
+    param([AllowEmptyString()][string]$Text)
+    if ($null -eq $Text) { return '' }
+    $s = ($Text -replace '[\r\n]+', ' ').Trim()
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $s = $s -ireplace [regex]::Escape($env:USERPROFILE), '%USERPROFILE%'
+    }
+    $s = $s -replace '(?i)(?<=[A-Za-z]:\\Users\\)[^\\]+', '<user>'
+    $s = $s -replace '(?is)(?:\b(?:password|passwd|token|secret|api[_-]?key|authorization|credential)\b["'']?\s*[:=]|\bbearer\s+).*', '[REDACTED]'
+    if ($s.Length -gt 512) {
+        $s = $s.Substring(0, 512) + '...[truncated]'
+    }
+    return $s
+}
+
+function Test-TrustedDiagParentDir {
+    param([Parameter(Mandatory)][string]$DirPath)
+    if ($AllowNonProgramFilesForTest) {
+        return $true
+    }
+    $curSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $allowedSids = @($script:PRIVILEGED_SIDS) + @($curSid)
+    $acl = Get-Acl -LiteralPath $DirPath
+    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -notin $allowedSids) {
+        return $false
+    }
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        $sid = $rule.IdentityReference.Value
+        if ($sid -in $allowedSids) {
+            continue
+        }
+        if (([int]$rule.FileSystemRights -band $script:WRITE_MASK) -ne 0) {
+            return $false
+        }
+    }
+    return $true
+}
+
 function Write-HelperDiag {
     param([Parameter(Mandatory)][string]$Message)
     if ([string]::IsNullOrWhiteSpace($DiagnosticLogPath)) {
@@ -319,11 +361,18 @@ function Write-HelperDiag {
         if ([string]::IsNullOrWhiteSpace($diagParent) -or (-not (Test-Path -LiteralPath $diagParent -PathType Container))) {
             return
         }
+        if (-not (Test-TrustedDiagParentDir -DirPath $diagParent)) {
+            return
+        }
         if (Test-Path -LiteralPath $normDiag) {
             Assert-NoHardlink -FilePath $normDiag
+            if ((Get-Item -LiteralPath $normDiag -Force).Length -ge 65536) {
+                return
+            }
         }
         $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-        $line = "[$ts] [op=$($script:CurrentOp)] $Message" + [Environment]::NewLine
+        $safeMsg = Format-HelperDiagText -Text $Message
+        $line = "[$ts] [op=$($script:CurrentOp)] $safeMsg" + [Environment]::NewLine
         [IO.File]::AppendAllText($normDiag, $line, [Text.UTF8Encoding]::new($false))
     } catch {
         # Never mask the primary operation result because of diagnostic log I/O.
@@ -982,7 +1031,8 @@ exit 0
     $errLine = if ($null -ne $_.InvocationInfo) { $_.InvocationInfo.ScriptLineNumber } else { 0 }
     $errType = if ($null -ne $_.Exception) { $_.Exception.GetType().FullName } else { 'UnknownException' }
     $errMsg  = if ($null -ne $_.Exception) { $_.Exception.Message } else { [string]$_ }
-    Write-HelperDiag ("ERROR type=$errType line=$errLine message=$errMsg")
-    [Console]::Error.WriteLine("PCDX_HELPER_ERROR mode=$Mode op=$($script:CurrentOp) line=$errLine type=$errType message=$errMsg")
+    $safeErrMsg = Format-HelperDiagText -Text $errMsg
+    Write-HelperDiag ("ERROR type=$errType line=$errLine message=$safeErrMsg")
+    [Console]::Error.WriteLine("PCDX_HELPER_ERROR mode=$Mode op=$($script:CurrentOp) line=$errLine type=$errType message=$safeErrMsg")
     throw
 }

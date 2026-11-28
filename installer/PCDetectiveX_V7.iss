@@ -552,15 +552,22 @@ begin
   Log('PCDX:helper-exec stage=' + StageName + ' exec-ok=' + ExecStr + ' exit-code=' + IntToStr(ResultCode));
   if FileExists(DiagLogPath) then
   begin
-    if LoadStringsFromFile(DiagLogPath, Lines) then
+    if IsPathReparsePoint(DiagLogPath) then
     begin
-      MaxLines := GetArrayLength(Lines);
-      if MaxLines > 40 then
-        MaxLines := 40;
-      for I := 0 to MaxLines - 1 do
-        Log('PCDX:helper-diag[' + StageName + ']: ' + Lines[I]);
+      Log('PCDX:helper-diag[' + StageName + ']: refused diagnostic log reparse point');
+    end
+    else
+    begin
+      if LoadStringsFromFile(DiagLogPath, Lines) then
+      begin
+        MaxLines := GetArrayLength(Lines);
+        if MaxLines > 40 then
+          MaxLines := 40;
+        for I := 0 to MaxLines - 1 do
+          Log('PCDX:helper-diag[' + StageName + ']: ' + Lines[I]);
+      end;
+      DeleteFile(DiagLogPath);
     end;
-    DeleteFile(DiagLogPath);
   end
   else if (not ExecOk) or (ResultCode <> 0) then
   begin
