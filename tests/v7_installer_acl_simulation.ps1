@@ -598,11 +598,17 @@ try {
         if ($rawHv -match '(?i)(Set-ItemProperty|New-ItemProperty|reg(\.exe)?\s+add)[^\r\n]*SystemRestorePointCreationFrequency') {
             throw 'SAFETY VIOLATION: v7_run_hyperv_vm_acceptance.ps1 must NEVER modify SystemRestorePointCreationFrequency!'
         }
-        # Verify every embedded PowerShell here-string inside v7_run_hyperv_vm_acceptance.ps1 AST-parses cleanly!
+        # Verify every embedded PowerShell here-string AST-parses cleanly AND embedded C# compiles cleanly!
         $hereBlocks = [regex]::Matches($rawHv, "@'\r?\n([\s\S]*?)\r?\n'@")
         foreach ($mb in $hereBlocks) {
             $body = $mb.Groups[1].Value
-            if ($body -notmatch '^@echo off') {
+            if ($body -match '^@echo off') {
+                continue
+            } elseif ($body -match 'public static class PcdxGuestBatchLogon') {
+                if (-not ('PcdxGuestBatchLogon' -as [type])) {
+                    Add-Type -TypeDefinition $body -ErrorAction Stop
+                }
+            } else {
                 $et = $null; $ee = $null
                 [void][System.Management.Automation.Language.Parser]::ParseInput($body, [ref]$et, [ref]$ee)
                 if (@($ee).Count -gt 0) { throw "Embedded PS AST error: $($ee | ForEach-Object { $_.Message })" }
