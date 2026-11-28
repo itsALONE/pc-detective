@@ -50,7 +50,46 @@ Mount `dist\PCDX_V7_GUEST_ACCEPTANCE.iso` as the DVD drive of your fresh `PCDX-Q
 
 ---
 
+## 2.5 Exact Minimum Hyper-V Manager Steps for a Fresh Disposable Guest
+
+Keep `PCDX-WIN11-TEST` and `01_CLEAN_WIN11` **completely untouched**.
+
+1. Generate a fresh 32-hex Run ID (lowercase), e.g. `New-Guid` without dashes, and choose VM name:
+   - Windows 11: `PCDX-QA11-<32hex>` (guest hostname: `PCDX-QA11`)
+   - Windows 10 22H2: `PCDX-QA10-<32hex>` (guest hostname: `PCDX-QA10`)
+2. In **Hyper-V Manager -> New -> Virtual Machine**:
+   - **Generation:** `Generation 2` (Win11 & Win10 x64 UEFI)
+   - **Memory:** `8192 MB` (disable Dynamic Memory for stable timing)
+   - **Networking:** **Not Connected** (strict offline isolation — `0` connected NICs!)
+   - **Virtual Hard Disk:** New `80 GB` dynamically expanding VHDX under `C:\PCDX\VMs\Disposable\<VMName>\`
+   - **Installation Options:** Install OS from verified ISO (`C:\PCDX\ISO\Windows11_Client_x64_en-us_26300_9457.iso` or `C:\PCDX\ISO\Windows10_22H2_x64.iso.iso`)
+3. **VM Settings BEFORE First Boot:**
+   - **Processor:** `4`–`8` virtual processors
+   - **Security:** Enable **Secure Boot** (`Microsoft Windows`) and **Enable Trusted Platform Module (TPM)** (required for Win11)
+   - **Checkpoints:** Disable **Automatic Checkpoints** (use manual checkpoints only)
+   - **Integration Services:** Keep **Data Exchange** enabled (provides `VirtualMachineName` to `v7_guest_identity.ps1`); keep **Guest Services** disabled; in VMConnect use **Basic Session** (never share host drives, printers, or clipboard).
+4. **Offline Windows Setup (OOBE — Minimum Steps, Zero Personal Accounts):**
+   - Boot from ISO -> select **Windows 11 Pro** (or **Windows 10 Pro**), English (US), x64.
+   - Because the NIC is disconnected, use offline local setup (on Win11 OOBE press `Shift+F10` and run `oobe\bypassnro` if prompted for network).
+   - **CRITICAL:** Name the very first local account **`pcdx_admin`** directly during OOBE (avoids creating any extra/foreign account or profile!).
+5. **One-Time 4-Line Guest Prep (Elevated PowerShell as `pcdx_admin`):**
+   ```powershell
+   Rename-Computer -NewName 'PCDX-QA11' -Force   # Use 'PCDX-QA10' for Windows 10
+   New-LocalUser -Name 'pcdx_user' -Password (Read-Host 'Password for pcdx_user' -AsSecureString) -PasswordNeverExpires
+   Add-LocalGroupMember -Group 'Users' -Member 'pcdx_user'
+   Enable-ComputerRestore -Drive 'C:\'
+   Restart-Computer -Force
+   ```
+6. After reboot, sign in once as `pcdx_user` (creates its clean profile folder `C:\Users\pcdx_user\AppData\Local`), sign out, then in **Hyper-V Manager -> VM Settings -> DVD Drive**, swap the Windows OS ISO for `C:\PCDX\pc-detective-x\dist\PCDX_V7_GUEST_ACCEPTANCE.iso` (`PCDX_GUEST_QA`).
+
+---
+
 ## 3. Complete 28-Scenario Guest Execution Sequence (`INST-01..14`, `VM-01..14`)
+
+> **Important Ordering Rules:**
+> - Always run **safe checks before destructive checks**.
+> - Always run **`SecurityNegatives` (`VM-06`) BEFORE `LiveRecovery` / `RestorePoints`**, because Windows `Disable-ComputerRestore -Drive 'C:\'` deletes existing System Restore points.
+> - **`LiveRecovery` automatically verifies `VM-04` (new unique-marked restore point) AND `VM-05` (natural 24-hour cooldown fail-closed without modifying `SystemRestorePointCreationFrequency`)** right after `VM-07..09` and `VM-11`, avoiding any 24-hour cooldown deadlock! You only need standalone `RestorePoints` if testing restore points without `LiveRecovery`.
 
 Assume the mounted read-only DVD is `D:\` (`PCDX_GUEST_QA`). Replace `D:` with the guest's actual optical drive letter.
 

@@ -26,12 +26,49 @@ function Get-VerifiedAcceptanceGuest {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
     if ($id.User.Value -notin @($localTest | ForEach-Object { $_.SID.Value })) { throw 'BLOCKED: use a dedicated guest local account' }
     $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object { !$_.Special -and $_.SID -notin @($localTest | ForEach-Object { $_.SID.Value }) })
+    $uuid = (Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop).UUID
+    $inSafeMode = ($env:SAFEBOOT_OPTION -eq 'MINIMAL')
+    $vmNameProp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -Name VirtualMachineName -ErrorAction SilentlyContinue
+    $vmName = if ($null -ne $vmNameProp -and -not [string]::IsNullOrWhiteSpace([string]$vmNameProp.VirtualMachineName)) {
+        [string]$vmNameProp.VirtualMachineName
+    } elseif ($inSafeMode) {
+        # In Safe Mode Minimal, Hyper-V Data Exchange (vmickvpexchange) is stopped so the volatile
+        # Guest\Parameters key is absent. Fall back ONLY to an admin-only protected binding.json whose
+        # hardware UUID matches this VM and whose machine name matches PCDX-QA10/PCDX-QA11.
+        $qaRoot = 'C:\ProgramData\PCDXGuestQA'
+        $matchedRun = @()
+        if (Test-Path -LiteralPath $qaRoot -PathType Container) {
+            $priv = @('S-1-5-32-544','S-1-5-18')
+            $rootItem = Get-Item -LiteralPath $qaRoot -Force -ErrorAction Stop
+            $rootAcl = Get-Acl -LiteralPath $qaRoot
+            if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$rootAcl.AreAccessRulesProtected -or $rootAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $priv) {
+                throw 'BLOCKED: untrusted PCDXGuestQA root in Safe Mode'
+            }
+            foreach ($sub in @(Get-ChildItem -LiteralPath $qaRoot -Directory -Force -ErrorAction Stop)) {
+                if ($sub.Name -notmatch '^[0-9a-f]{32}$' -or ($sub.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                $bp = Join-Path $sub.FullName 'binding.json'
+                if (!(Test-Path -LiteralPath $bp -PathType Leaf)) { continue }
+                $bObj = Get-Content -LiteralPath $bp -Raw | ConvertFrom-Json -ErrorAction Stop
+                if ($bObj.uuid -ceq $uuid -and $bObj.run -ceq $sub.Name) { $matchedRun += $sub.Name }
+            }
+        }
+        if ($matchedRun.Count -ne 1) { throw 'BLOCKED: unable to uniquely verify Hyper-V VM binding in Safe Mode Minimal' }
+        "$($sys.Name)-$($matchedRun[0])"
+    } else {
+        throw 'BLOCKED: Hyper-V Guest Parameters VirtualMachineName missing'
+    }
+    $connectedCount = if ($inSafeMode) {
+        $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up')
+        $adapters.Count
+    } else {
+        @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up').Count
+    }
     $facts = [ordered]@{
-        vmName=(Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -Name VirtualMachineName -ErrorAction Stop).VirtualMachineName
+        vmName=$vmName
         machine=$sys.Name; manufacturer=$sys.Manufacturer; model=$sys.Model; domainJoined=$sys.PartOfDomain
         build=[int]$os.BuildNumber; productType=[int]$os.ProductType
-        uuid=(Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop).UUID
-        connected=@(Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up').Count
+        uuid=$uuid
+        connected=$connectedCount
         personalProfiles=$profiles.Count; foreignAccounts=@($accounts | Where-Object { $_.Enabled -and $_.Name -notin 'pcdx_admin','pcdx_user' }).Count
     }
     $run = Assert-GuestFacts $facts

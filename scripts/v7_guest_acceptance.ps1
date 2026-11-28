@@ -110,7 +110,7 @@ function Read-JsonCommand($exe,[string[]]$options) {
     ($data -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
 }
 function Verify-Payload {
-    $acl=Read-JsonCommand $sysPs @('-NoProfile','-File',"$PSScriptRoot\v7_harden_install_acl.ps1",'-Mode','VerifyOnly','-InstallDir',$installed)
+    $acl=Read-JsonCommand $sysPs @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\v7_harden_install_acl.ps1",'-Mode','VerifyOnly','-InstallDir',$installed)
     if ($acl.all_compliant -ne $true) {throw 'Installed ACL verification failed'}
     foreach($p in $manifest.installed.PSObject.Properties) {
         if ((Get-FileHash -LiteralPath (Join-Path $installed $p.Name)).Hash -ne $p.Value) {throw "Installed file differs: $($p.Name)"}

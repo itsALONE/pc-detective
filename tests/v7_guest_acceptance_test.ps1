@@ -282,4 +282,18 @@ if (-not $mediaPlan.zero_writes_performed -or $mediaPlan.requires_elevation -or 
     throw "Unexpected media packager PlanOnly output: $($mediaPlan | ConvertTo-Json -Compress)"
 }
 
+# 7. Static guard against live guest execution blockers (Restricted ExecutionPolicy, detective schema, Safe Mode identity)
+$accRaw = Get-Content -LiteralPath (Join-Path $RepoRoot 'scripts\v7_guest_acceptance.ps1') -Raw
+$stgRaw = Get-Content -LiteralPath (Join-Path $RepoRoot 'scripts\v7_guest_stages.ps1') -Raw
+$idRaw = Get-Content -LiteralPath (Join-Path $RepoRoot 'scripts\v7_guest_identity.ps1') -Raw
+if ($accRaw -match "'-NoProfile',\s*'-File'" -or $stgRaw -match "'-NoProfile',\s*'-File'" -or $stgRaw -match '-NoProfile\s+-File') {
+    throw 'Child PowerShell invocation missing -ExecutionPolicy Bypass (would fail on clean Restricted guest)'
+}
+if ($stgRaw -match '\$scan\.definitions\b' -or $stgRaw -notmatch '\$scan\.total_definitions\s*-ne\s*145') {
+    throw 'Standard stage must validate $scan.total_definitions (DetectiveReport schema)'
+}
+if ($idRaw -notmatch "SAFEBOOT_OPTION\s*-eq\s*'MINIMAL'") {
+    throw 'v7_guest_identity.ps1 missing Safe Mode Minimal binding fallback for VM-13'
+}
+
 Write-Output 'PASS guest acceptance regressions'

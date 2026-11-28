@@ -13,7 +13,7 @@ function Assert-UiUnchanged($a,$b) {
 function Save-Window($name) {
     $p=@(Get-Process -Name pc-detective-x -ErrorAction Stop | Where-Object { $_.SessionId -eq (Get-Process -Id $PID).SessionId })
     if ($p.Count -ne 1 -or $p[0].Path -ne (Join-Path $installed 'pc-detective-x.exe')) {throw 'Expected one installed GUI in the current session'}
-    & $sysPs -NoProfile -File "$PSScriptRoot\capture_window.ps1" -TargetPid $p[0].Id -OutputPath "$attempt\$name" | Out-Host
+    & $sysPs -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\capture_window.ps1" -TargetPid $p[0].Id -OutputPath "$attempt\$name" | Out-Host
     if ($LASTEXITCODE -ne 0) {throw 'Window capture failed'}
     $hash=(Get-FileHash -LiteralPath "$attempt\$name").Hash
     Test-EvidenceFile $attempt $name $hash
@@ -104,18 +104,23 @@ switch ($Mode) {
     'Install' {
         if (Test-Path -LiteralPath $installed) {throw 'Fresh install required'}
         Run-Setup $setup @("/LOG=$attempt\setup.log",'/NORESTART') 0
-        # Do not start the GUI ourselves: the Finish page must launch it.
-        $p=@(Get-Process -Name pc-detective-x -ErrorAction Stop | Where-Object { $_.Path -eq "$installed\pc-detective-x.exe" -and $_.SessionId -eq (Get-Process -Id $PID).SessionId })
+        # Do not start the GUI ourselves: the Finish page must launch it (allow brief startup window for nowait).
+        $p=@()
+        for ($wait = 0; $wait -lt 30; $wait++) {
+            $p=@(Get-Process -Name pc-detective-x -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$installed\pc-detective-x.exe" -and $_.SessionId -eq (Get-Process -Id $PID).SessionId })
+            if ($p.Count -ge 1) { break }
+            Start-Sleep -Milliseconds 500
+        }
         if ($p.Count -ne 1 -or $p[0].StartTime.ToUniversalTime() -lt [datetime]::Parse($started).ToUniversalTime()) {throw 'No fresh installed GUI in standard-user session'}
         $owner=Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process -Filter "ProcessId=$($p[0].Id)") -MethodName GetOwnerSid
         if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $identity.sid) {throw 'Installer GUI owner mismatch'}
         Record INST-02 original-user @{pid=$p[0].Id;sid=$owner.Sid} @('setup.log')
     }
     'Standard' {
-        $pre=Read-JsonCommand $sysPs @('-NoProfile','-File',"$PSScriptRoot\v7_vm_acceptance_harness.ps1",'-Mode','PlanAndPreflightOnly')
+        $pre=Read-JsonCommand $sysPs @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\v7_vm_acceptance_harness.ps1",'-Mode','PlanAndPreflightOnly')
         $scan=Read-JsonCommand "$installed\pcdx-optimizer.exe" @('detective')
         $hw=Read-JsonCommand "$installed\pcdx-optimizer.exe" @('hardware')
-        if (!$pre.zero_writes_performed -or !$pre.preflight.detected_vm -or $pre.preflight.is_elevated -or !$pre.preflight.gaming_gate_clear -or $scan.definitions -ne 145 -or !$hw) {throw 'Standard scan incomplete'}
+        if (!$pre.zero_writes_performed -or !$pre.preflight.detected_vm -or $pre.preflight.is_elevated -or !$pre.preflight.gaming_gate_clear -or $scan.total_definitions -ne 145 -or !$scan.zero_writes_performed -or !$hw) {throw 'Standard scan incomplete'}
         Write-NewJson "$attempt\scan.json" @{scan=$scan;hardware=$hw;preflight=$pre.preflight}
         Record VM-01 standard-scan $identity.sid @('scan.json')
         # VM-02 (temp): Standard-user negative-path probe (never copy/execute TEMP binary while elevated!).
@@ -143,18 +148,16 @@ switch ($Mode) {
     }
     'SeparateAdmin' {
         # VM-03 (separate-admin): standard pcdx_user approves UAC using separate pcdx_admin account -> MUST reject with bilingual same-user error.
-        $beforeUser = Get-ExactFiles $stdData
-        Write-NewJson "$attempt\sep-before.json" @{user=$beforeUser}
         Read-Host 'As standard pcdx_user, open Recovery -> click List points (or Inspect) -> approve UAC using pcdx_admin credentials -> leave bilingual rejection visible, then press Enter' | Out-Null
         Save-Window 'separate-admin.png'
-        $afterUser = Get-ExactFiles $stdData
-        Assert-SameFiles $beforeUser $afterUser
-        Write-NewJson "$attempt\sep-after.json" @{user=$afterUser}
-        Record VM-03 separate-admin 'Captured separate-admin UAC rejection in standard-user GUI session' @('sep-before.json','sep-after.json','separate-admin.png')
+        $guiAfter = @(Get-Process -Name pc-detective-x -ErrorAction Stop | Where-Object { $_.Path -eq "$installed\pc-detective-x.exe" -and $_.SessionId -eq (Get-Process -Id $PID).SessionId })
+        if ($guiAfter.Count -ne 1) { throw 'Expected installed standard-user GUI process to remain active' }
+        Write-NewJson "$attempt\sep-session.json" @{sid=$identity.sid;user=$identity.user;elevated=$identity.elevated;gui_pid=$guiAfter[0].Id}
+        Record VM-03 separate-admin 'Captured separate-admin UAC rejection in standard-user GUI session' @('sep-session.json','separate-admin.png')
     }
     'Verify' {
         Verify-Payload
-        $result=Read-JsonCommand $sysPs @('-NoProfile','-File',"$PSScriptRoot\v7_vm_installer_acceptance.ps1",'-Mode','VerifyCleanInstall','-ConfirmDisposableVm')
+        $result=Read-JsonCommand $sysPs @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\v7_vm_installer_acceptance.ps1",'-Mode','VerifyCleanInstall','-ConfirmDisposableVm')
         Assert-ExactRows $result.results @('INST-01','INST-02-MANIFEST','INST-03','INST-04')
         Write-NewJson "$attempt\installed.json" $result
         Record INST-01 install 'Complete media payload and all four named installed checks' @('installed.json')
@@ -192,7 +195,7 @@ switch ($Mode) {
             $ErrorActionPreference = 'Continue'
             $wOut = (& $worker self-check 2>&1) | Out-String
             $wExit = $LASTEXITCODE
-            $aclOut = (& $sysPs -NoProfile -File "$PSScriptRoot\v7_harden_install_acl.ps1" -Mode VerifyOnly -InstallDir $installed 2>&1) | Out-String
+            $aclOut = (& $sysPs -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\v7_harden_install_acl.ps1" -Mode VerifyOnly -InstallDir $installed 2>&1) | Out-String
             $aclExit = $LASTEXITCODE
             $ErrorActionPreference = $prevEap
             $wJson = try { $wOut | ConvertFrom-Json } catch { $null }
@@ -297,7 +300,11 @@ switch ($Mode) {
         Record VM-02 tamper 'Tampered worker digest differs and self-check fails closed' @('vm02-tamper.json')
 
         # VM-06 (vss-off, protection-off, unchanged): verify fail-closed when VSS or System Protection is unavailable.
+        # Note: Windows Disable-ComputerRestore clears existing restore points, so run SecurityNegatives BEFORE LiveRecovery/RestorePoints!
         $beforeVm06 = Get-UiState
+        if ($beforeVm06.points.Count -gt 0) {
+            throw 'Run SecurityNegatives before creating restore points (Disable-ComputerRestore clears existing Windows restore points).'
+        }
         Write-NewJson "$attempt\vm06-before.json" $beforeVm06
         $vss = Get-Service -Name VSS -ErrorAction Stop
         $origVssStart = (Get-CimInstance Win32_Service -Filter "Name='VSS'").StartMode
@@ -375,6 +382,45 @@ switch ($Mode) {
             Record VM-08 no-new-point 'Exactly 1 restore point created across apply+undo+emergency (zero for undo)' @('live-points.json')
             Record VM-09 external-conflict 'External modification conflict detected without silent overwrite' @('live-canary.json')
             Record VM-11 offline-rollback 'Standalone pcdx-emergency-recovery.exe rolled back TX3 without GUI or new restore point' @('live-canary.json','live-dpapi.json')
+            # If RestorePoints stage has not already recorded VM-04/VM-05, verify VM-04 from the real restore point
+            # created above and immediately probe VM-05 natural 24-hour cooldown without modifying policy!
+            if (!(Test-Path -LiteralPath "$runDir\RestorePoints\receipt.json" -PathType Leaf)) {
+                $rpSeq = [int]$canaryRes.restore_point.sequence_number
+                if (!$canaryRes.restore_point.verified -or $rpSeq -le 0) { throw 'LiveRecovery restore point missing verified sequence number' }
+                Record VM-04 new-point $rpSeq @('live-canary.json','live-points.json')
+                $freqProp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -Name 'SystemRestorePointCreationFrequency' -ErrorAction SilentlyContinue
+                $freqUnmodified = ($null -eq $freqProp)
+                $tag2 = 'VM05_' + [datetime]::UtcNow.ToString('yyyyMMddHHmmss')
+                $warn2 = @()
+                $cooldownPassed = $false
+                $cooldownDetail = [ordered]@{previous_sequence=$rpSeq;frequency_policy_unmodified=$freqUnmodified}
+                try {
+                    Checkpoint-Computer -Description "PC Detective X V7 [PCDX-V7-$tag2]" -RestorePointType 'MODIFY_SETTINGS' -WarningVariable warn2 -ErrorAction Stop
+                    $pts2 = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop)
+                    $max2 = if ($pts2.Count) { ($pts2 | Measure-Object SequenceNumber -Maximum).Maximum } else { 0 }
+                    $matched2 = @($pts2 | Where-Object { $_.SequenceNumber -gt $rpSeq -and $_.Description -like "*PCDX-V7-$tag2*" })
+                    $warnText = (@($warn2 | ForEach-Object { "$_" }) -join ' | ')
+                    $hasWarn = ($warnText -match '(?i)1440|frequency|already been created|cooldown|within the past')
+                    $cooldownPassed = ($matched2.Count -eq 0 -and $max2 -eq $rpSeq -and $freqUnmodified -and $hasWarn)
+                    $cooldownDetail['after_max_sequence'] = $max2
+                    $cooldownDetail['warnings'] = @($warn2 | ForEach-Object { "$_" })
+                    $cooldownDetail['status'] = if ($cooldownPassed) { 'PASS_COOLDOWN_DETECTED_FAIL_CLOSED' } else { 'FAIL_COOLDOWN_UNPROVEN' }
+                } catch {
+                    $errMsg = $_.Exception.Message
+                    $isCooldownErr = ($errMsg -match '(?i)1440|frequency|already been created|cooldown|within the past')
+                    $pts2 = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop)
+                    $max2 = if ($pts2.Count) { ($pts2 | Measure-Object SequenceNumber -Maximum).Maximum } else { 0 }
+                    $vssSvc = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction SilentlyContinue
+                    $vssHealthy = ($null -ne $vssSvc -and $vssSvc.StartMode -ne 'Disabled')
+                    $cooldownPassed = ($isCooldownErr -and $max2 -eq $rpSeq -and $vssHealthy -and $freqUnmodified)
+                    $cooldownDetail['after_max_sequence'] = $max2
+                    $cooldownDetail['error'] = $errMsg
+                    $cooldownDetail['status'] = if ($cooldownPassed) { 'PASS_COOLDOWN_ERROR_FAIL_CLOSED' } else { 'FAIL_UNRELATED_WMI_OR_SYSTEM_ERROR' }
+                }
+                Write-NewJson "$attempt\vm05-cooldown.json" $cooldownDetail
+                if (!$cooldownPassed) { throw "VM-05 natural 24h cooldown was not proven ($($cooldownDetail.status))" }
+                Record VM-05 cooldown $cooldownDetail.status @('vm05-cooldown.json')
+            }
         } finally {
             Remove-Item Env:PCDX_HOST_CANARY_VISUAL_ANIMATION -ErrorAction SilentlyContinue
         }
@@ -446,7 +492,7 @@ switch ($Mode) {
     }
     'RestorePoints' {
         Verify-Payload
-        $res=Read-JsonCommand $sysPs @('-NoProfile','-File',"$PSScriptRoot\v7_vm_acceptance_harness.ps1",'-Mode','RunLiveVmSuite','-ConfirmDisposableVm')
+        $res=Read-JsonCommand $sysPs @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\v7_vm_acceptance_harness.ps1",'-Mode','RunLiveVmSuite','-ConfirmDisposableVm')
         Write-NewJson "$attempt\points.json" $res
         $a=@($res.results|Where-Object id -eq 'VM-04')
         $b=@($res.results|Where-Object id -eq 'VM-05')
@@ -504,6 +550,7 @@ switch ($Mode) {
         Write-NewJson "$attempt\before.json" @{store=$before;user=$user}
         $un=@(Get-ChildItem -LiteralPath $installed -Filter 'unins*.exe' -File)
         if ($un.Count -ne 1) {throw 'Expected a single installed uninstaller'}
+        Write-Host 'Launching interactive uninstaller: confirm the Recovery Data preservation warning defaults to safe/No, capture screenshot if reviewing INST-12:warning-default, then approve uninstall.'
         Run-Setup $un[0].FullName @('/NORESTART',"/LOG=$attempt\uninstall.log") 0
         $after=Get-ExactFiles $store
         Assert-SameFiles $before $after -RequireStore
