@@ -1,0 +1,169 @@
+# PC DETECTIVE X V7 — Guest-Side Disposable VM Acceptance Runbook
+
+## 1. Architecture & Trust Boundary (Zero Privileged Host Staging)
+
+Privileged host-side VM orchestration (`scripts/v7_run_hyperv_vm_acceptance.ps1` and `scripts/v7_stage_protected_vm_acceptance_bundle.ps1`) is **permanently retired**. No administrator-elevated script runs on the physical Windows host to drive Hyper-V or execute repository files.
+
+Instead, Windows 10 / Windows 11 acceptance runs strictly **inside a fresh disposable Hyper-V guest** from a **read-only optical disc / ISO (`PCDX_GUEST_QA`)** assembled by a **standard-user** host command:
+
+1. **Physical host stays 100% clean and standard-user only:**
+   - Never installs PC Detective X V7 on the host.
+   - Never modifies host ACLs, accounts, Defender, VBS/HVCI, Secure Boot, or System Restore policy.
+   - Never modifies, starts, exports, renames, or deletes `PCDX-WIN11-TEST` or protected checkpoint `01_CLEAN_WIN11`.
+2. **Fresh disposable guest from official Windows 10 (build `19045`) / Windows 11 (build `>= 26100`) media in Hyper-V Manager:**
+   - Hyper-V VM name MUST match `^PCDX-QA(10|11)-([0-9a-f]{32})$` (unique 32-hex run ID per run).
+   - Guest Windows computer name MUST be `PCDX-QA10` (Win10) or `PCDX-QA11` (Win11).
+   - Network adapter: **Disconnected** (`0` connected NICs), workgroup only (`PartOfDomain = false`).
+   - Local accounts ONLY: exactly two enabled local accounts:
+     - `pcdx_admin` (member of `Administrators` `S-1-5-32-544`)
+     - `pcdx_user` (standard non-admin user)
+   - Zero personal profiles, zero foreign enabled accounts, zero games or anti-cheat software.
+   - System Protection enabled on `C:` (never alter `SystemRestorePointCreationFrequency`).
+3. **Read-only acceptance medium (`PCDX_GUEST_QA`):**
+   - Built on the host as a **standard user** via `scripts/v7_prepare_guest_acceptance_media.ps1 -Mode BuildMedia` from a verified Schema-2 Host QA `report.json` (`scripts/v7_release_qa.ps1 -Mode VerifyHostOnly`).
+   - Contains `media.json` (SHA-256 of every script, payload, and every expected installed file), `scripts/`, `payload/setup.exe`, `payload/setup-v6.exe` (for `INST-08`), and isolated test-only `payload/recovery-tests.exe` (for `VM-10` and `VM-12`, never installed onto the target OS).
+   - Mounted as a **read-only DVD drive** (`DriveType=CDRom`, `VolumeLabel='PCDX_GUEST_QA'`) in Hyper-V Manager.
+
+---
+
+## 2. Standard-User Host Preparation (Zero UAC)
+
+Run from a **standard-user** PowerShell console after Host QA (`scripts/v7_release_qa.ps1 -Mode Host -GamingEnded`) succeeds:
+
+```powershell
+# 1. Build test-only recovery-tests.exe (never installed into Program Files)
+cargo +1.94.1 test --release --locked --offline --manifest-path recovery/Cargo.toml --lib --no-run
+
+# 2. Build the read-only guest acceptance directory + mountable ISO (PCDX_GUEST_QA)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/v7_prepare_guest_acceptance_media.ps1 `
+    -Mode BuildMedia `
+    -HostReport "<path-to-verified-host-report.json>" `
+    -EvidenceRevision "<40-hex-commit-sha>" `
+    -RecoveryTestExePath "<path-to-recovery-tests.exe>"
+```
+
+Output:
+- `dist\V7_GUEST_ACCEPTANCE_MEDIA\` (`media.json`, `scripts/`, `payload/`)
+- `dist\PCDX_V7_GUEST_ACCEPTANCE.iso` (`PCDX_GUEST_QA`) + `.sha256`
+
+Mount `dist\PCDX_V7_GUEST_ACCEPTANCE.iso` as the DVD drive of your fresh `PCDX-QA11-<32hex>` (or `PCDX-QA10-<32hex>`) VM in Hyper-V Manager.
+
+---
+
+## 3. Complete 28-Scenario Guest Execution Sequence (`INST-01..14`, `VM-01..14`)
+
+Assume the mounted read-only DVD is `D:\` (`PCDX_GUEST_QA`). Replace `D:` with the guest's actual optical drive letter.
+
+### Step A — Clean Baseline Binding & Checkpoint (Elevated `pcdx_admin`)
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Prepare -ConfirmDisposableGuest
+```
+Take a clean Hyper-V Manager checkpoint named `00_PREPARED_CLEAN` before running any destructive or pre-install test.
+
+### Step B — Pre-Install Negative & Legacy Checks (From `00_PREPARED_CLEAN`)
+1. **Reparse-point & Install Gaming Gate (`INST-04`, `INST-03:install-gate`)** — Elevated `pcdx_admin`:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Gates -ConfirmDisposableGuest
+   ```
+2. **Partial-Install Worker Quarantine (`INST-11`)** — Elevated `pcdx_admin` (then revert to `00_PREPARED_CLEAN` and copy out `C:\ProgramData\PCDXGuestQA\<run>\PartialInstall` if combining into one run, or run in order after copying receipts):
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode PartialInstall -ConfirmDisposableGuest
+   ```
+3. **Legacy v6.17 Coexistence (`INST-08`)** — Standard `pcdx_user` (on clean checkpoint; capture screenshot of `LegacyV6Notice`):
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode LegacyInstall -ConfirmDisposableGuest
+   ```
+   *(Revert to `00_PREPARED_CLEAN` for the primary clean V7 install flow, preserving `Gates`/`PartialInstall`/`LegacyInstall` receipts separately or merging after verification.)*
+
+### Step C — Clean V7 Install & Standard-User Verification (`INST-01`, `INST-02`, `VM-01`, `VM-02`, `VM-03`)
+1. **Interactive Clean Install (`INST-02:original-user`)** — Standard `pcdx_user` (approve UAC as `pcdx_admin`, let Finish page launch GUI):
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Install -ConfirmDisposableGuest
+   ```
+2. **Standard-User Scan, `%TEMP%` Worker Reject & GUI Worker Pill (`VM-01`, `VM-02:temp`, `INST-02:green-pill`)** — Standard `pcdx_user`:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Standard -ConfirmDisposableGuest
+   ```
+3. **Separate-Admin UAC Rejection (`VM-03:separate-admin`)** — Standard `pcdx_user`:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode SeparateAdmin -ConfirmDisposableGuest
+   ```
+4. **Installed Payload, Hardened ACLs & Zero Services/Drivers (`INST-01`, `VM-02:protected`)** — Elevated `pcdx_admin`:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Verify -ConfirmDisposableGuest
+   ```
+Take an installed Hyper-V Manager checkpoint named `01_INSTALLED_CLEAN`.
+
+### Step D — GUI UAC Flows, Negative Security Probes & Restore Points (`INST-03..07`, `INST-14`, `VM-02..06`)
+1. **GUI UAC Cancel & Read-Only Points/History (`INST-06`, `INST-07`, `VM-03:cancel`)** — Elevated `pcdx_admin` (with GUI opened in normal `pcdx_admin` desktop shell):
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Gui -ConfirmDisposableGuest
+   ```
+2. **Hardlink, Running-App Block, Uninstall Gate, Isolated Store Negatives & VSS/SP Off (`INST-05`, `INST-14`, `INST-03:uninstall-gate`, `VM-02:junction/acl/tamper`, `VM-06`)** — Elevated `pcdx_admin`:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode SecurityNegatives -ConfirmDisposableGuest
+   ```
+3. **Windows Restore Point & Natural 24h Cooldown (`VM-04`, `VM-05`)** — Elevated `pcdx_admin` (NEVER modifies `SystemRestorePointCreationFrequency`):
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode RestorePoints -ConfirmDisposableGuest
+   ```
+
+### Step E — Controlled Live Recovery, Relogin, Faults, Power-Cut & Safe Mode (`VM-03`, `VM-07..13`)
+1. **Live Controlled `visual.animation` Apply, Undo, Conflict & Offline Emergency Rollback (`VM-03:same-user`, `VM-07:apply`, `VM-08`, `VM-09`, `VM-11`)** — Elevated `pcdx_admin` (after cooldown window or on fresh `01_INSTALLED_CLEAN` checkpoint):
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode LiveRecovery -ConfirmDisposableGuest
+   ```
+   Sign out and sign back in as `pcdx_admin`, then run:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Relogin -ConfirmDisposableGuest
+   ```
+2. **Authenticated Process-Kill Interruption & Negative Journal/Key Proofs (`VM-10`)** — Elevated `pcdx_admin`:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Faults -ConfirmDisposableGuest
+   ```
+3. **Deterministic Durability-Boundary Hard Power Cut (`VM-12`)** — Elevated `pcdx_admin`:
+   - Arm boundary inside guest:
+     ```powershell
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode ArmPower -ConfirmDisposableGuest
+     ```
+   - When `BOUNDARY READY` appears, click **Turn Off** on THIS disposable guest in Hyper-V Manager (record hypervisor window + VM name), boot back up, then run:
+     ```powershell
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode ResumePower -ConfirmDisposableGuest
+     ```
+4. **Safe Mode Minimal Recovery & Clean Return to Normal Mode (`VM-13`)** — Elevated `pcdx_admin`:
+   - Enable one-time Safe Mode (`bcdedit /set {current} safeboot minimal`), reboot into Safe Mode Minimal, then run:
+     ```powershell
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode SafeMode -ConfirmDisposableGuest
+     ```
+   - `SafeMode` verifies DPAPI/HMAC recovery read-only (zero writes), removes `safeboot` via `bcdedit /deletevalue {current} safeboot`, and verifies `bcdedit /enum {current}` no longer lists `safeboot`.
+   - Reboot into Normal Mode and run:
+     ```powershell
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode PostSafeMode -ConfirmDisposableGuest
+     ```
+
+### Step F — Upgrade, Repair, Automatic Rollback & Uninstall Preservation (`INST-09`, `INST-10`, `INST-12`, `INST-13`, `VM-14`)
+1. **Real Post-Install Failure & Automatic Upgrade Rollback (`INST-10`)** — Elevated `pcdx_admin`:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode InstallerRollback -ConfirmDisposableGuest
+   ```
+2. **In-Place Upgrade & Repair Preservation (`INST-09`)** — Elevated `pcdx_admin` (with populated `C:\ProgramData\PCDetectiveX\Recovery`):
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Upgrade -ConfirmDisposableGuest
+   ```
+3. **Recovery-Preserving Uninstall & Standalone Post-Uninstall CLI (`INST-12`, `VM-14`)** — Elevated `pcdx_admin`:
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Uninstall -ConfirmDisposableGuest
+   ```
+4. **Zero-Recovery Clean Uninstall (`INST-13`)** — Elevated `pcdx_admin` (on `01_INSTALLED_CLEAN` checkpoint where no recovery store exists):
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode CleanUninstall -ConfirmDisposableGuest
+   ```
+
+### Step G — Strict Honest Review (`Review`)
+After independent human review of visual/interactive evidence screenshots (`worker.png`, `cancel.png`, `points.png`, `history.png`, etc., recorded in `C:\ProgramData\PCDXGuestQA\<run>\manual-observations.json`), run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Review -ConfirmDisposableGuest
+```
+
+`v7_guest_review.ps1` verifies every receipt's `run`/`uuid`/`media` binding and every attachment's SHA-256 + PNG dimensions, and reports the exact honest status (`PASS`, `FAIL`, `PARTIAL`, `BLOCKED`, `NOT RUN`) across all 28 scenarios without ever inflating partial evidence to `PASS`.

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     PC DETECTIVE X V7 — Disposable Windows 10/11 VM Installer Acceptance Harness (INST-01..INST-14).
 
@@ -104,6 +104,8 @@ function Assert-TripleDisposableVmGuard {
     if ($activeGames.Count -gt 0) {
         throw "BLOCKED (GAMING SAFETY GATE): Active game/anti-cheat detected ($($activeGames -join ', '))."
     }
+    . (Join-Path $PSScriptRoot 'v7_guest_identity.ps1')
+    $null = Get-VerifiedAcceptanceGuest
     return $vm
 }
 
@@ -175,6 +177,9 @@ function Compare-HashSnapshot {
         } elseif ($ActualMap[$k].sha256 -ne $expHash) {
             $mismatches.Add("CHANGED: $k (expected $expHash, got $($ActualMap[$k].sha256))")
         }
+    }
+    foreach ($k in $ActualMap.Keys) {
+        if ($null -eq $ExpectedMap.PSObject.Properties[$k]) { $mismatches.Add("ADDED: $k") }
     }
     return $mismatches.ToArray()
 }

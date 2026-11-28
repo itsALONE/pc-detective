@@ -1,8 +1,9 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('PlanOnly','Safe','Host','VM','Summary')][string]$Mode = 'PlanOnly',
+    [ValidateSet('PlanOnly','Safe','Host','VM','Summary','VerifyHostOnly')][string]$Mode = 'PlanOnly',
     [switch]$GamingEnded, [switch]$ConfirmDisposableVm,
     [ValidateSet('Win10','Win11')][string]$Guest,
+    [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$EvidenceRevision,
     [string]$HostReport, [string]$Win10Report, [string]$Win11Report,
     [string]$InstallerPath, [string]$InstallerSha256,
     [string]$IsccPath = 'C:\PCDX\antigravity_dev_artifacts\scratch\inno_tool\is6\ISCC.exe'
@@ -279,7 +280,7 @@ function Assert-Receipt($stage,$run,$reportPath,[int]$commands) {
         $index++
     }
 }
-Add-Step host_evidence 'Summary' @() {
+function Confirm-HostEvidence {
     $hostRun=Read-Json $HostReport
     if ($hostRun.complete -isnot [bool] -or !$hostRun.complete -or $hostRun.schema -ne 2 -or $hostRun.mode -ne 'Host' -or $hostRun.revision -ne $revision) { throw 'Host report identity mismatch' }
     foreach ($id in 'preflight','static','offline_probes','simulations','rust_package','installer','captures','idle') {
@@ -309,6 +310,15 @@ Add-Step host_evidence 'Summary' @() {
     $row.binary_hashes=$ctx.hashes
     $row.artifact_sha256=$ctx.sha
     $row.evidence+=(Resolve-Path -LiteralPath $HostReport).Path
+}
+Add-Step host_evidence 'Summary' @() { Confirm-HostEvidence }
+if ($Mode -eq 'VerifyHostOnly') {
+    if (!$HostReport -or !$EvidenceRevision) { throw 'Supply the independently recorded Host report and revision' }
+    $revision=$EvidenceRevision
+    $row=$rows.host_evidence
+    Confirm-HostEvidence
+    [ordered]@{revision=$revision;binary_hashes=$ctx.hashes;installer_sha256=$ctx.sha;counts=$row.counts} | ConvertTo-Json -Depth 5
+    return
 }
 foreach ($target in 'Win10','Win11') {
     Add-Step "evidence_$target" 'Summary' @('host_evidence') {

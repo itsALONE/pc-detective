@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     PC DETECTIVE X V7.0 (Phase 5A) — Reproducible Disposable Windows 10 / Windows 11 VM Acceptance Harness.
 
@@ -90,6 +90,8 @@ function Assert-TripleDisposableVmLock {
     if ($activeGames.Count -gt 0) {
         throw "BLOCKED: Gaming safety gate detected active game/anti-cheat: $($activeGames -join ', ')"
     }
+    . (Join-Path $PSScriptRoot 'v7_guest_identity.ps1')
+    $null = Get-VerifiedAcceptanceGuest
     return $vmCheck
 }
 
@@ -353,7 +355,7 @@ switch ($Mode) {
                     $afterMax2 = if ($afterPts2.Count -gt 0) { ($afterPts2 | Measure-Object -Property SequenceNumber -Maximum).Maximum } else { 0 }
                     $warnText = (@($warn2 | ForEach-Object { "$_" }) -join ' | ')
                     $hasCooldownWarning = ($warnText -match '(?i)1440|frequency|already been created|cooldown|within the past')
-                    $cooldownDetected = ($matched2.Count -eq 0 -and $afterMax2 -eq $vm04Seq -and $freqUnmodified -and ($hasCooldownWarning -or $afterPts2.Count -eq $afterPts.Count))
+                    $cooldownDetected = ($matched2.Count -eq 0 -and $afterMax2 -eq $vm04Seq -and $freqUnmodified -and $hasCooldownWarning)
                     $output.results += [ordered]@{
                         id = 'VM-05'
                         execution_kind = 'AutomatedVmCheck'
