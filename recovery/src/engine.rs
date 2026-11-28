@@ -29,6 +29,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(all(test, windows))]
+mod guest_fault;
+
 const LIMIT: u64 = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 256 * 1024;
 const ENGINE_JOURNAL: &str = "recovery-journal.v2";
@@ -253,19 +256,21 @@ impl AuthenticatedLog {
         domain: &'static str,
         seal_name: &str,
         key: SecretKey32,
+        mode: OpenMode,
     ) -> Result<(Self, Vec<T>)> {
         let seal_path = dir.join(seal_name);
         // Clean up any abandoned temporary seal file left by a crash before atomic replacement.
         let tmp_seal = seal_path.with_extension("seal.tmp");
-        match fs::remove_file(&tmp_seal) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if mode == OpenMode::Recover {
+            match fs::remove_file(&tmp_seal) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-
         let mut file = OpenOptions::new()
             .read(true)
-            .append(true)
+            .append(mode == OpenMode::Recover)
             .open(dir.join(domain))?;
         let mut entries = Vec::new();
         let head = read_authenticated_frames(&mut file, &store_id, domain, &key, |event| {
@@ -287,6 +292,11 @@ impl AuthenticatedLog {
             // (already verified above) AND chains directly onto `seal.latest_mac`.
             if !constant_time_eq(head.parent.as_bytes(), seal.latest_mac.as_bytes()) {
                 return Err(Error::Integrity(ENGINE_SEAL));
+            }
+            if mode == OpenMode::Inspect {
+                return Err(Error::Invalid(
+                    "authenticated journal has a pending seal update; recovery required",
+                ));
             }
             write_seal(&seal_path, &store_id, domain, sequence, &previous_mac, &key)?;
             healed_lagging_seal = true;
@@ -645,6 +655,12 @@ pub struct RestoreAllScope {
     pub transactions: Vec<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Inspect,
+    Recover,
+}
+
 pub struct RecoveryEngine {
     _lock: File,
     journal: AuthenticatedLog,
@@ -652,6 +668,8 @@ pub struct RecoveryEngine {
     poisoned: bool,
     #[cfg(test)]
     fault: Option<EngineFault>,
+    #[cfg(all(test, windows))]
+    boundary: Option<guest_fault::Boundary>,
 }
 
 #[cfg(test)]
@@ -687,13 +705,32 @@ impl RecoveryEngine {
         dpapi: &dyn DpapiProvider,
         acl: &dyn StorageAclChecker,
     ) -> std::result::Result<Self, KeyStoreError> {
+        Self::open_store(dir, dpapi, acl, OpenMode::Recover)
+    }
+
+    /// Inspect a sealed journal without reconciling a frame or deleting a pending seal.
+    pub fn inspect_with_keystore(
+        dir: &Path,
+        dpapi: &dyn DpapiProvider,
+        acl: &dyn StorageAclChecker,
+    ) -> std::result::Result<impl std::ops::Deref<Target = Self>, KeyStoreError> {
+        Self::open_store(dir, dpapi, acl, OpenMode::Inspect).map(Box::new)
+    }
+
+    fn open_store(
+        dir: &Path,
+        dpapi: &dyn DpapiProvider,
+        acl: &dyn StorageAclChecker,
+        mode: OpenMode,
+    ) -> std::result::Result<Self, KeyStoreError> {
         let loaded = KeyStore::load_existing(dir, dpapi, acl)?;
-        let engine = Self::open(dir, &loaded.key).map_err(|e| {
-            KeyStoreError::CorruptedKeyRecord(crate::restore_point::BilingualError::new(
-                format!("Authenticated recovery store verification failed: {e}"),
-                format!("فشل التحقق من سلامة مخزن الاسترداد الموثّق: {e}"),
-            ))
-        })?;
+        let engine =
+            Self::open_locked(dir, &loaded.key, mode, Some(&loaded.store_id)).map_err(|e| {
+                KeyStoreError::CorruptedKeyRecord(crate::restore_point::BilingualError::new(
+                    format!("Authenticated recovery store verification failed: {e}"),
+                    format!("فشل التحقق من سلامة مخزن الاسترداد الموثّق: {e}"),
+                ))
+            })?;
         if engine.store_id() != loaded.store_id {
             return Err(KeyStoreError::KeyFingerprintMismatch(
                 crate::restore_point::BilingualError::new(
@@ -727,6 +764,15 @@ impl RecoveryEngine {
     }
 
     pub fn open(dir: &Path, master_key: &SecretKey32) -> Result<Self> {
+        Self::open_locked(dir, master_key, OpenMode::Recover, None)
+    }
+
+    fn open_locked(
+        dir: &Path,
+        master_key: &SecretKey32,
+        mode: OpenMode,
+        expected_id: Option<&str>,
+    ) -> Result<Self> {
         let mut lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -742,6 +788,9 @@ impl RecoveryEngine {
             return Err(Error::Invalid("not an authenticated recovery directory"));
         }
         let store_id = read_store_meta(dir)?;
+        if expected_id.is_some_and(|id| id != store_id) {
+            return Err(Error::Integrity(ENGINE_META));
+        }
         let journal_key = master_key.derive_subkey(JOURNAL_SUBKEY_DOMAIN);
         let (journal, events) = AuthenticatedLog::open::<EngineEvent>(
             dir,
@@ -749,6 +798,7 @@ impl RecoveryEngine {
             ENGINE_JOURNAL,
             ENGINE_SEAL,
             journal_key,
+            mode,
         )?;
         let mut history = EngineHistory::new();
         for ev in events {
@@ -761,6 +811,8 @@ impl RecoveryEngine {
             poisoned: false,
             #[cfg(test)]
             fault: None,
+            #[cfg(all(test, windows))]
+            boundary: None,
         })
     }
 
@@ -819,6 +871,10 @@ impl RecoveryEngine {
         let (next_seq, mac) = self.journal.append_frame(&ev)?;
         #[cfg(test)]
         self.inject(EngineFault::BeforeSealUpdate)?;
+        #[cfg(all(test, windows))]
+        if let Some(boundary) = &self.boundary {
+            boundary.wait_after_sync(&ev)?;
+        }
         self.journal.commit_seal(next_seq, mac)?;
         apply_event(&mut self.history, ev)?;
         self.poisoned = false;
@@ -1405,7 +1461,7 @@ mod phase3_tests {
         }
     }
 
-    fn valid_rp(seq: u32) -> RestorePointVerification {
+    pub(super) fn valid_rp(seq: u32) -> RestorePointVerification {
         RestorePointVerification {
             verified: true,
             sequence_number: seq,
@@ -1416,7 +1472,7 @@ mod phase3_tests {
         }
     }
 
-    fn digest_hex() -> String {
+    pub(super) fn digest_hex() -> String {
         crate::crypto::sha256_hex(b"approved-plan-fixture")
     }
 
@@ -1646,6 +1702,14 @@ mod phase3_tests {
             )
             .is_err());
         drop(engine);
+
+        let seal_path = dir.0.join(ENGINE_SEAL);
+        let temp = seal_path.with_extension("seal.tmp");
+        let original_seal = fs::read(&seal_path).unwrap();
+        fs::write(&temp, b"pending").unwrap();
+        assert!(RecoveryEngine::open_locked(&dir.0, &key, OpenMode::Inspect, None).is_err());
+        assert_eq!(fs::read(&seal_path).unwrap(), original_seal);
+        assert_eq!(fs::read(&temp).unwrap(), b"pending");
 
         // Reopen MUST reconcile the single authenticated unsealed frame cleanly (NOT brick recovery!).
         let mut reopened = RecoveryEngine::open(&dir.0, &key).unwrap();

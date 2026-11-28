@@ -587,7 +587,7 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
         });
     }
 
-    let engine = RecoveryEngine::open_with_keystore(store_dir, dpapi, acl).map_err(|e| {
+    let engine = RecoveryEngine::inspect_with_keystore(store_dir, dpapi, acl).map_err(|e| {
         format!("Protected journal open failed ({e:?}) / تعذر فتح سجل الاسترداد المحمي")
     })?;
     engine.verify_journal().map_err(|e| {

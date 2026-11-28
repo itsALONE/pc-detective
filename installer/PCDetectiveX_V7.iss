@@ -1,4 +1,4 @@
-; PC DETECTIVE X V7 — Unified Bilingual All-in-One Windows Setup (Inno Setup 6)
+﻿; PC DETECTIVE X V7 — Unified Bilingual All-in-One Windows Setup (Inno Setup 6)
 ;
 ; Architecture, Security, Upgrade, Repair & Uninstall Guarantees:
 ;   1. Installs into protected C:\Program Files\PC Detective X (DisableDirPage=yes,
@@ -143,6 +143,7 @@ Source: "{#StageDir}\pcdx-emergency-recovery.exe"; DestDir: "{app}"; Flags: igno
 Source: "{#StageDir}\RELEASE_MANIFEST.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\scripts\v7_harden_install_acl.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
+Source: "{#StageDir}\scripts\v7_harden_install_acl.ps1"; DestDir: "{tmp}"; DestName: "pcdx_setup_helper.ps1"; Flags: dontcopy
 Source: "{#StageDir}\scripts\game_safety.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "{#StageDir}\tools\PresentMon\*"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion recursesubdirs
 Source: "{#StageDir}\docs\V7_ARCHITECTURE_AR.md"; DestDir: "{app}\docs"; Flags: ignoreversion
@@ -476,6 +477,7 @@ begin
   UpgradeBackupCreated := False;
   if IsAnyGameOrAntiCheatRunning then
   begin
+    Log('PCDX:gaming-gate');
     if not WizardSilent then
       MsgBox(ExpandConstant('{cm:GameActiveBlock}'), mbInformation, MB_OK);
     Result := False;
@@ -510,32 +512,31 @@ begin
     FileExists(AddBackslash(TargetDir) + 'scripts\v7_harden_install_acl.ps1');
 end;
 
+function VerifiedSetupHelper(): string;
+begin
+  Result := ExpandConstant('{tmp}\pcdx_setup_helper.ps1');
+  if not FileExists(Result) then
+    ExtractTemporaryFile('pcdx_setup_helper.ps1');
+  if Uppercase(GetSHA256OfFile(Result)) <> '{#ExpectedHardenScriptSha256}' then
+    RaiseException('Embedded setup helper integrity failure');
+end;
+
 function BackupExistingInstallBeforeUpgrade(const TargetDir: string): Boolean;
 var
-  ExistingHardenPs1, BackupHardenPs1, ScriptToRun, PsExe, BackupDir, RecoveryRoot, PsParams: string;
+  ScriptToRun, PsExe, BackupDir, RecoveryRoot, PsParams: string;
   ResultCode: Integer;
 begin
-  Result := False;
-  ExistingHardenPs1 := AddBackslash(TargetDir) + 'scripts\v7_harden_install_acl.ps1';
+  ScriptToRun := VerifiedSetupHelper();
   BackupDir := ExpandConstant('{commonappdata}\PCDetectiveX_UpgradeBackup');
-  BackupHardenPs1 := AddBackslash(BackupDir) + 'scripts\v7_harden_install_acl.ps1';
   RecoveryRoot := ExpandConstant('{commonappdata}\PCDetectiveX');
   PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-  if not FileExists(PsExe) then
-    Exit;
-  if FileExists(ExistingHardenPs1) then
-    ScriptToRun := ExistingHardenPs1
-  else if FileExists(BackupHardenPs1) then
-    ScriptToRun := BackupHardenPs1
-  else
-    Exit;
   PsParams :=
     '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(ScriptToRun) +
     ' -Mode BackupBeforeUpgrade' +
     ' -InstallDir ' + SafeQuotedArg(TargetDir) +
     ' -RecoveryRoot ' + SafeQuotedArg(RecoveryRoot) +
     ' -UpgradeBackupDir ' + SafeQuotedArg(BackupDir);
-  Result := Exec(PsExe, PsParams, TargetDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  Result := Exec(PsExe, PsParams, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
 function RestorePreviousInstallAfterFailure(const AppDir: string): Boolean;
@@ -545,7 +546,7 @@ var
 begin
   Result := False;
   BackupDir := ExpandConstant('{commonappdata}\PCDetectiveX_UpgradeBackup');
-  BackupHardenPs1 := AddBackslash(BackupDir) + 'scripts\v7_harden_install_acl.ps1';
+  BackupHardenPs1 := VerifiedSetupHelper();
   PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   if (not FileExists(PsExe)) or (not FileExists(BackupHardenPs1)) then
     Exit;
@@ -554,7 +555,8 @@ begin
     ' -Mode RestoreUpgradeBackup' +
     ' -InstallDir ' + SafeQuotedArg(AppDir) +
     ' -UpgradeBackupDir ' + SafeQuotedArg(BackupDir);
-  Result := Exec(PsExe, PsParams, BackupDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  Result := Exec(PsExe, PsParams, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  if Result then Log('PCDX:automatic-upgrade-restore-complete');
 end;
 
 procedure CleanupUpgradeBackup(const AppDir: string);
@@ -562,7 +564,7 @@ var
   HardenPs1, PsExe, BackupDir, PsParams: string;
   ResultCode: Integer;
 begin
-  HardenPs1 := AddBackslash(AppDir) + 'scripts\v7_harden_install_acl.ps1';
+  HardenPs1 := VerifiedSetupHelper();
   PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   BackupDir := ExpandConstant('{commonappdata}\PCDetectiveX_UpgradeBackup');
   if (not FileExists(PsExe)) or (not FileExists(HardenPs1)) then
@@ -584,12 +586,14 @@ begin
 
   if IsAnyGameOrAntiCheatRunning then
   begin
+    Log('PCDX:gaming-gate');
     Result := ExpandConstant('{cm:GameActiveBlock}');
     Exit;
   end;
 
   if HasReparsePointInInstallChain(TargetDir) then
   begin
+    Log('PCDX:reparse-path');
     Result := ExpandConstant('{cm:ReparsePointAbort}');
     Exit;
   end;
@@ -651,6 +655,8 @@ begin
   PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
   AuditDir := ExpandConstant('{commonappdata}\PCDetectiveX_Audit');
 
+  if FileExists(AddBackslash(AppDir) + 'RELEASE_MANIFEST.json') then
+    Log('PCDX:installed-manifest-sha256=' + Uppercase(GetSHA256OfFile(AddBackslash(AppDir) + 'RELEASE_MANIFEST.json')));
   if (not FileExists(PsExe)) or (not FileExists(MainExe)) or (not FileExists(OptExe)) or
      (not FileExists(WorkerExe)) or (not FileExists(EmergExe)) or (not FileExists(HardenPs1)) or
      (Uppercase(GetSHA256OfFile(MainExe)) <> '{#ExpectedMainExeSha256}') or
@@ -661,6 +667,7 @@ begin
   begin
     PostInstallVerified := False;
     PostInstallFailed := True;
+    Log('PCDX:postinstall-hash-failure');
     if UpgradeBackupCreated and RestorePreviousInstallAfterFailure(AppDir) then
     begin
       if not WizardSilent then
@@ -676,7 +683,7 @@ begin
   end;
 
   PsParams :=
-    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(HardenPs1) +
+    '-NoProfile -ExecutionPolicy Bypass -File ' + SafeQuotedArg(VerifiedSetupHelper()) +
     ' -Mode HardenAndVerify' +
     ' -InstallDir ' + SafeQuotedArg(AppDir) +
     ' -ExpectedMainSha256 {#ExpectedMainExeSha256}' +
@@ -696,6 +703,7 @@ begin
   begin
     PostInstallVerified := False;
     PostInstallFailed := True;
+    Log('PCDX:postinstall-hardening-failure');
     if UpgradeBackupCreated and RestorePreviousInstallAfterFailure(AppDir) then
     begin
       if not WizardSilent then
@@ -752,6 +760,7 @@ begin
 
   if IsAnyGameOrAntiCheatRunning then
   begin
+    Log('PCDX:gaming-gate');
     if not UninstallSilent then
       MsgBox(ExpandConstant('{cm:UninstallGameActiveBlock}'), mbInformation, MB_OK);
     Result := False;
