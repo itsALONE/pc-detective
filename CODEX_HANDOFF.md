@@ -822,3 +822,35 @@ On feat/v7-detective-optimizer the existing empty-selection rollback guard is pr
     - Mountable read-only ISO `dist\PCDX_V7_GUEST_ACCEPTANCE.iso` (`PCDX_GUEST_QA`): **`0C9BDEF3E7434E54C01FE5910295661A1F0743550427C2B0296CA75CD8C5778E`**.
 - **Host & Protected VM Cleanliness Verified:** `C:\Program Files\PC Detective X=False`, `C:\ProgramData\PCDetectiveX\Recovery=False`, `C:\ProgramData\PCDetectiveX_UpgradeBackup=False`, `%LOCALAPPDATA%\PCDetectiveX=False`, `PCDX-WIN11-TEST` & `01_CLEAN_WIN11` untouched, zero host UAC/ACL/account changes, zero Git pushes.
 - **Exact Next Step (Not Yet Executed — Requires User Action in Hyper-V Manager):** Create a fresh disposable Windows 11 (`PCDX-QA11-<32hex>`) and Windows 10 `22H2` (`PCDX-QA10-<32hex>`) guest from official Microsoft media in Hyper-V Manager (keeping `PCDX-WIN11-TEST` & `01_CLEAN_WIN11` untouched), mount `dist\PCDX_V7_GUEST_ACCEPTANCE.iso` (`PCDX_GUEST_QA`), and execute the guest-side sequence in `docs/V7_GUEST_ACCEPTANCE.md` through `-Mode Review`.
+
+---
+
+### 2026-11-28 (+03:00) — Antigravity — Real Win11 VM (`PCDX-QA11`) Installer Failure Diagnosis, Root-Cause Fix, Diagnostic Logging & Regression Tests (Rebuild Deferred by Active Gaming Gate)
+- **Disposable VM Evidence Source:** `PCDX-QA11-115487a2cfb9cc2d80eeb726a937e80b` (Windows 11 Pro `26300.9457`, PowerShell `5.1.26100.9444`, `Prepare` PASS, `Gates` PASS `ExitCode=0`, `Install` launched from `pcdx_user` with separate `pcdx_admin` UAC elevation FAILED with `PCDX:postinstall-hardening-failure` & `ExitCode=1`; failed VM state preserved untouched alongside clean checkpoint `00_PREPARED_CLEAN`; original `PCDX-WIN11-TEST` & `01_CLEAN_WIN11` untouched).
+- **100% Proven Root Cause:**
+  - `installer/PCDetectiveX_V7.iss` extracted `v7_harden_install_acl.ps1` alone into `{tmp}\pcdx_setup_helper.ps1` (`Flags: dontcopy`) without extracting `game_safety.ps1` into `{tmp}`.
+  - Inside `scripts/v7_harden_install_acl.ps1` (`HardenAndVerify` entry, BEFORE `Test-IsAdministrator`, ACL hardening, `ProgramData\PCDetectiveX`, and `PCDetectiveX_Audit` creation), `$gameSafety = Join-Path $PSScriptRoot 'game_safety.ps1'` resolved to `{tmp}\game_safety.ps1`, did not exist, and threw `SECURITY ABORT: Missing required gaming safety gate script '...\game_safety.ps1'` (~2.25s after extraction -> `ExitCode=1`).
+  - **Worker Removal Finding:** `QuarantineUnverifiedWorker(AppDir, False)` intentionally **deletes** `pcdx-optimizer-worker.exe` (`DeleteFile`) rather than renaming it to `.quarantined` (matching guest evidence `WorkerPresent=False, WorkerQuarantined=False`), which also exposed a mismatch in `scripts/v7_guest_stages.ps1` `PartialInstall` (`INST-11`) that previously asserted `Test-Path "$worker.quarantined"`.
+- **Verified Fixes Implemented (Zero Security Weakening):**
+  1. `installer/PCDetectiveX_V7.iss` + `scripts/package_v7_installer.ps1`:
+     - Embedded `scripts\game_safety.ps1` into `{tmp}` (`Flags: dontcopy`) alongside `pcdx_setup_helper.ps1`, added mandatory compile-time `/DExpectedGameSafetySha256=<sha256>` pin (`762E1532942A386F1F382B95E6EF78A273C540DE3F61D4929E080C8636B2C84D`), and enforced SHA-256 verification of BOTH `{tmp}\pcdx_setup_helper.ps1` (`BA877A0F20AB9ACC10A8F40F395DFDBB3373F64E8CA30919EF1C9200415149FC`) and `{tmp}\game_safety.ps1` inside `VerifiedSetupHelper()` (plus `{app}\scripts\game_safety.ps1` in `CurStepChanged`).
+     - Added `LogHelperDiagnostics` + `-DiagnosticLogPath` capture across `HardenAndVerify`, `BackupBeforeUpgrade`, `RestoreUpgradeBackup`, `CleanupUpgradeBackup`, and `PreserveEmergencyForUninstall` so Inno `setup.log` always records `PCDX:helper-exec stage=... exec-ok=... exit-code=...` and structured `PCDX:helper-diag[...]` lines (exact failing operation, exception type/message, and line number).
+     - Logged explicit `PCDX:worker-removed-fail-closed=True/False` inside `QuarantineUnverifiedWorker` and corrected EN/AR `PostInstallAclFailed` wording to accurately state safe removal (`removed safely` / `تم حذف`).
+  2. `scripts/v7_harden_install_acl.ps1`:
+     - Added `-DiagnosticLogPath` (safe absolute, no-reparse, no-hardlink) + per-stage `$script:CurrentOp` tracking + top-level `try/catch` emitting `PCDX_HELPER_ERROR` on stderr and structured `[op=...] ERROR` to the diagnostic log while preserving original exit code `1` and exception text.
+     - Added clean leaf-file SDDL `$script:INSTALL_FILE_HARDENED_SDDL = 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'` (exact same principals and zero non-admin write bits, omitting container `OICI` flags on leaf files).
+  3. `scripts/v7_guest_stages.ps1`:
+     - Aligned `PartialInstall` (`INST-11`) to verify fail-closed worker deletion (`PCDX:worker-removed-fail-closed=True`, `!workerPresent`, no `.quarantined`, `guiRunning=0`).
+  4. `tests/v7_installer_acl_simulation.ps1` (`S34`) + `tests/v7_guest_acceptance_test.ps1`:
+     - Added behavioral reproduction of missing `{tmp}\game_safety.ps1`, verified resolution when present, verified structured diagnostic log capture, and verified compile/ISS/worker-removal contracts.
+- **Gaming-Safe Verification Results (100% PASS, Zero ISCC/Cargo/Host Writes):**
+  - `tests/v7_installer_acl_simulation.ps1`: **`35/35 PASS`** (`S01..S34, S38`).
+  - `tests/v7_guest_acceptance_test.ps1`: **PASS**.
+  - `optimizer/tests/vm_scripts_guard.ps1`: **PASS**.
+  - `optimizer/tests/vm_guest_setup_regression.ps1`: **`10/10 PASS` (`T01..T10`)**.
+  - `tests/v7_release_qa_test.ps1`: **`30/30 PASS`**.
+  - `scripts/package_v7_installer.ps1 -ValidateOnly`: **PASS** (`cross_pin_verified=true`, `iss_security_checks=PASS`, `ast_checks=PASS`).
+  - `scripts/v7_release_qa.ps1 -Mode Safe` (run `640fa3ca7a3d4cfbb070e2e7763d939b`): **PASS** (`static` `9/9`, `offline_probes` `3/3`).
+- **Strictly Deferred by Active Gaming Safety Gate (`ROB RUN` PID `10644` + `EasyAntiCheat_EOS` PID `30136` + `EasyAntiCheat_EOSSys` Running):**
+  - Rebuilding `PCDetectiveX-7.0.0-rc1-Setup.exe` via Inno Setup 6.7.3 (`v7_release_qa.ps1 -Mode Host -GamingEnded`) and regenerating `dist\PCDX_V7_GUEST_ACCEPTANCE_R3.iso` via `scripts/v7_prepare_guest_acceptance_media.ps1 -Mode BuildMedia` are **DEFERRED** until the user closes `ROB RUN` / `EasyAntiCheat`.
+  - **Clean Retest Reminder for `00_PREPARED_CLEAN`:** When `R3` ISO is built and mounted after restoring `00_PREPARED_CLEAN`, remove the pre-existing `R2` `C:\ProgramData\PCDXGuestQA\115487a2cfb9cc2d80eeb726a937e80b` binding dir inside the guest, re-run `Prepare` once against `R3` (so `binding.json` binds to `R3`'s `media.json` hash), save `00_PREPARED_CLEAN_R3`, then run `Gates` -> `Install`.

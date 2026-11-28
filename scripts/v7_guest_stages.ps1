@@ -69,12 +69,13 @@ switch ($Mode) {
             Run-Setup $setup @('/VERYSILENT','/NORESTART',"/LOG=$attempt\partial.log") 1
             $pLog = [IO.File]::ReadAllText("$attempt\partial.log")
             $workerPresent = Test-Path -LiteralPath $worker
-            $quarantined = Test-Path -LiteralPath "$worker.quarantined"
+            $legacyQuarantineFile = Test-Path -LiteralPath "$worker.quarantined"
+            $removedMarker = ($pLog.IndexOf('PCDX:worker-removed-fail-closed=True') -ge 0)
             $guiRunning = @(Get-Process -Name pc-detective-x -ErrorAction SilentlyContinue).Count
-            if ($pLog.IndexOf('PCDX:postinstall-hardening-failure') -lt 0 -or $workerPresent -or !$quarantined -or $guiRunning -ne 0) {
-                throw "INST-11 quarantine proof incomplete (worker=$workerPresent, quarantined=$quarantined, gui=$guiRunning)"
+            if ($pLog.IndexOf('PCDX:postinstall-hardening-failure') -lt 0 -or !$removedMarker -or $workerPresent -or $legacyQuarantineFile -or $guiRunning -ne 0) {
+                throw "INST-11 fail-closed worker removal proof incomplete (worker=$workerPresent, legacyQuarantine=$legacyQuarantineFile, marker=$removedMarker, gui=$guiRunning)"
             }
-            Record INST-11 quarantine @{exit=1;worker_present=$false;quarantined=$true;gui_launched=$false} @('partial.log')
+            Record INST-11 quarantine @{exit=1;worker_present=$false;worker_removed_fail_closed=$true;gui_launched=$false} @('partial.log')
             Write-Host 'INST-11 quarantine verified. Revert to the clean checkpoint in Hyper-V Manager before proceeding.'
         } finally {
             $lock.Dispose()

@@ -37,6 +37,8 @@ param(
 
     [string]$AuditDir = '',
 
+    [string]$DiagnosticLogPath = '',
+
     [switch]$AllowNonProgramFilesForTest,
     [switch]$SkipGamingGateForTest
 )
@@ -63,8 +65,13 @@ $script:PRIVILEGED_SIDS = @(
 # Note: (0x1200a9 -band 0x500D0156) == 0 -> zero non-admin write bits!
 $script:INSTALL_HARDENED_SDDL = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
 
+# Leaf file SDDL (same exact principals and masks without container OICI flags):
+$script:INSTALL_FILE_HARDENED_SDDL = 'O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
+
 # Recovery storage SDDL: Admin + SYSTEM ONLY (zero non-admin access)
 $script:RECOVERY_HARDENED_SDDL = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+
+$script:CurrentOp = 'init'
 
 $script:V7_BINARIES = @(
     'pc-detective-x.exe',
@@ -298,6 +305,31 @@ function Get-PathAclAudit {
     }
 }
 
+function Write-HelperDiag {
+    param([Parameter(Mandatory)][string]$Message)
+    if ([string]::IsNullOrWhiteSpace($DiagnosticLogPath)) {
+        return
+    }
+    try {
+        $normDiag = Assert-SafeAbsolutePath -PathValue $DiagnosticLogPath -Label 'DiagnosticLogPath'
+        if (Test-HasReparsePointInAncestors -TargetPath $normDiag) {
+            return
+        }
+        $diagParent = Split-Path -Parent $normDiag
+        if ([string]::IsNullOrWhiteSpace($diagParent) -or (-not (Test-Path -LiteralPath $diagParent -PathType Container))) {
+            return
+        }
+        if (Test-Path -LiteralPath $normDiag) {
+            Assert-NoHardlink -FilePath $normDiag
+        }
+        $ts = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        $line = "[$ts] [op=$($script:CurrentOp)] $Message" + [Environment]::NewLine
+        [IO.File]::AppendAllText($normDiag, $line, [Text.UTF8Encoding]::new($false))
+    } catch {
+        # Never mask the primary operation result because of diagnostic log I/O.
+    }
+}
+
 function Set-HardenedSddlOnPath {
     param(
         [Parameter(Mandatory)][string]$TargetPath,
@@ -312,8 +344,9 @@ function Set-HardenedSddlOnPath {
         $sd.SetSecurityDescriptorSddlForm($Sddl)
         [IO.Directory]::SetAccessControl($TargetPath, $sd)
     } else {
+        $effectiveSddl = if ($Sddl -eq $script:INSTALL_HARDENED_SDDL) { $script:INSTALL_FILE_HARDENED_SDDL } else { $Sddl }
         $sd = New-Object System.Security.AccessControl.FileSecurity
-        $sd.SetSecurityDescriptorSddlForm($Sddl)
+        $sd.SetSecurityDescriptorSddlForm($effectiveSddl)
         [IO.File]::SetAccessControl($TargetPath, $sd)
     }
 }
@@ -385,10 +418,16 @@ function Invoke-UninstallSafetyCheck {
     }
 }
 
+try {
+$script:CurrentOp = 'validate-paths'
+Write-HelperDiag ("START mode=$Mode ps=$($PSVersionTable.PSVersion) is_admin=$(Test-IsAdministrator) script_root=$PSScriptRoot")
+
 $normRecovery = Assert-SafeAbsolutePath -PathValue $RecoveryRoot -Label 'RecoveryRoot'
 
 if ($Mode -eq 'CheckUninstallSafety') {
+    $script:CurrentOp = 'check-uninstall-safety'
     $res = Invoke-UninstallSafetyCheck -NormRecoveryRoot $normRecovery
+    Write-HelperDiag 'DONE mode=CheckUninstallSafety exit=0'
     Write-Output ($res | ConvertTo-Json -Depth 5)
     exit 0
 }
@@ -564,6 +603,7 @@ function Copy-VerifiedEmergencyCliIfRecoveryExists {
 }
 
 if ($Mode -eq 'BackupBeforeUpgrade') {
+    $script:CurrentOp = 'backup-before-upgrade'
     if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
         throw 'SECURITY ABORT: BackupBeforeUpgrade requires Administrator privileges.'
     }
@@ -669,6 +709,7 @@ if ($Mode -eq 'BackupBeforeUpgrade') {
 }
 
 if ($Mode -eq 'RestoreUpgradeBackup') {
+    $script:CurrentOp = 'restore-upgrade-backup'
     if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
         throw 'SECURITY ABORT: RestoreUpgradeBackup requires Administrator privileges.'
     }
@@ -734,6 +775,7 @@ if ($Mode -eq 'RestoreUpgradeBackup') {
 }
 
 if ($Mode -eq 'CleanupUpgradeBackup') {
+    $script:CurrentOp = 'cleanup-upgrade-backup'
     if (-not $AllowNonProgramFilesForTest -and (-not (Test-IsAdministrator))) {
         throw 'SECURITY ABORT: CleanupUpgradeBackup requires Administrator privileges.'
     }
@@ -756,6 +798,7 @@ if ($Mode -eq 'CleanupUpgradeBackup') {
 }
 
 if ($Mode -eq 'PreserveEmergencyForUninstall') {
+    $script:CurrentOp = 'preserve-emergency'
     $safety = Invoke-UninstallSafetyCheck -NormRecoveryRoot $normRecovery
     if (-not $safety.warning_required) {
         $skipOut = [ordered]@{
@@ -785,6 +828,7 @@ if ($Mode -eq 'PreserveEmergencyForUninstall') {
 
 if ($Mode -eq 'HardenAndVerify') {
     if (-not $SkipGamingGateForTest) {
+        $script:CurrentOp = 'harden-gaming-gate'
         $gameSafety = Join-Path $PSScriptRoot 'game_safety.ps1'
         if (-not (Test-Path -LiteralPath $gameSafety -PathType Leaf)) {
             throw "SECURITY ABORT: Missing required gaming safety gate script '$gameSafety'."
@@ -794,10 +838,13 @@ if ($Mode -eq 'HardenAndVerify') {
         if ($hits.Count -gt 0) {
             throw "BLOCKED (GAMING SAFETY GATE): Active game/anti-cheat detected ($($hits -join ', '))."
         }
+        Write-HelperDiag 'gaming-gate=CLEAR'
     }
+    $script:CurrentOp = 'harden-admin-check'
     if (-not (Test-IsAdministrator)) {
         throw 'SECURITY ABORT: HardenAndVerify requires Administrator privileges.'
     }
+    $script:CurrentOp = 'harden-install-dir-check'
     if (-not (Test-Path -LiteralPath $normInstall -PathType Container)) {
         throw "INSTALL ABORT: Install directory does not exist: '$normInstall'."
     }
@@ -806,24 +853,31 @@ if ($Mode -eq 'HardenAndVerify') {
     }
 
     # 1. Verify all 4 binary hashes BEFORE hardening ACLs.
+    $script:CurrentOp = 'harden-verify-hashes'
     $hashReport = Verify-PinnedBinaryHashes -NormInstallDir $normInstall
+    Write-HelperDiag 'binary-hashes=VERIFIED'
 
     # 2. Harden install root directory + all contained subdirectories and files.
+    $script:CurrentOp = 'harden-acl-install-root'
     Set-HardenedSddlOnPath -TargetPath $normInstall -Sddl $script:INSTALL_HARDENED_SDDL -IsDirectory
+    $script:CurrentOp = 'harden-acl-install-subdirs'
     foreach ($subDir in @(Get-ChildItem -LiteralPath $normInstall -Recurse -Directory -Force)) {
         if (($subDir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "SECURITY ABORT: Reparse point subdirectory detected inside install root: '$($subDir.FullName)'."
         }
         Set-HardenedSddlOnPath -TargetPath $subDir.FullName -Sddl $script:INSTALL_HARDENED_SDDL -IsDirectory
     }
+    $script:CurrentOp = 'harden-acl-install-files'
     foreach ($file in @(Get-ChildItem -LiteralPath $normInstall -Recurse -File -Force)) {
         if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "SECURITY ABORT: Reparse point file detected inside install root: '$($file.FullName)'."
         }
-        Set-HardenedSddlOnPath -TargetPath $file.FullName -Sddl $script:INSTALL_HARDENED_SDDL
+        Set-HardenedSddlOnPath -TargetPath $file.FullName -Sddl $script:INSTALL_FILE_HARDENED_SDDL
     }
+    Write-HelperDiag 'install-acls=APPLIED'
 
     # 3. Ensure Recovery root exists with Admin+SYSTEM-only ACL WITHOUT touching existing keys/journals!
+    $script:CurrentOp = 'harden-create-recovery-dirs'
     if (Test-HasReparsePointInAncestors -TargetPath $normRecovery) {
         throw "SECURITY ABORT: Reparse point detected in recovery root '$normRecovery'."
     }
@@ -840,6 +894,7 @@ if ($Mode -eq 'HardenAndVerify') {
     }
 
     # 4. Re-verify EVERY hardened target independently after applying ACLs.
+    $script:CurrentOp = 'harden-verify-acls'
     $audits = New-Object System.Collections.Generic.List[object]
     $audits.Add((Get-PathAclAudit -TargetPath $normInstall))
     foreach ($bin in $script:V7_BINARIES) {
@@ -862,16 +917,20 @@ if ($Mode -eq 'HardenAndVerify') {
     }
     $json = $report | ConvertTo-Json -Depth 6
     if (-not [string]::IsNullOrWhiteSpace($AuditDir)) {
+        $script:CurrentOp = 'harden-write-audit-json'
         Write-HardenedAuditJson -TargetAuditDir $AuditDir -FileName 'v7_install_acl_audit.json' -JsonContent $json
     }
     Write-Output $json
     if ($failed.Count -gt 0) {
+        $script:CurrentOp = 'harden-verify-acls'
         throw "ACL VERIFICATION FAILED on $($failed.Count) path(s)."
     }
+    Write-HelperDiag 'DONE mode=HardenAndVerify exit=0'
     exit 0
 }
 
 # VerifyOnly mode (100% read-only, zero writes)
+$script:CurrentOp = 'verify-only'
 $verifyHashes = $null
 if (Test-Path -LiteralPath $normInstall -PathType Container) {
     $allBinsPresent = $true
@@ -914,6 +973,16 @@ $out = [ordered]@{
 }
 Write-Output ($out | ConvertTo-Json -Depth 6)
 if ($failedVerify.Count -gt 0) {
+    Write-HelperDiag ("DONE mode=VerifyOnly exit=2 failed=$($failedVerify.Count)")
     exit 2
 }
+Write-HelperDiag 'DONE mode=VerifyOnly exit=0'
 exit 0
+} catch {
+    $errLine = if ($null -ne $_.InvocationInfo) { $_.InvocationInfo.ScriptLineNumber } else { 0 }
+    $errType = if ($null -ne $_.Exception) { $_.Exception.GetType().FullName } else { 'UnknownException' }
+    $errMsg  = if ($null -ne $_.Exception) { $_.Exception.Message } else { [string]$_ }
+    Write-HelperDiag ("ERROR type=$errType line=$errLine message=$errMsg")
+    [Console]::Error.WriteLine("PCDX_HELPER_ERROR mode=$Mode op=$($script:CurrentOp) line=$errLine type=$errType message=$errMsg")
+    throw
+}

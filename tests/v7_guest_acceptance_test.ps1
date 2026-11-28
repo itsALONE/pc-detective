@@ -298,5 +298,8 @@ if ($stgRaw -match '\$pre\.preflight\.detected_vm\b' -or $stgRaw -notmatch '\$pr
 if ($idRaw -notmatch "SAFEBOOT_OPTION\s*-eq\s*'MINIMAL'") {
     throw 'v7_guest_identity.ps1 missing Safe Mode Minimal binding fallback for VM-13'
 }
+if ($stgRaw -notmatch 'PCDX:worker-removed-fail-closed=True') {
+    throw 'v7_guest_stages.ps1 INST-11 must verify fail-closed worker removal marker (DeleteFile) instead of non-existent .quarantined file'
+}
 
 Write-Output 'PASS guest acceptance regressions'

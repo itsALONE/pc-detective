@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     PC DETECTIVE X V7 — Offline Gaming-Safe Installer, ACL & Recovery Preservation Regression Suite.
 
@@ -597,6 +597,77 @@ try {
     Invoke-Scenario 'S33' 'Guest acceptance validators reject ambiguous and incomplete evidence' {
         $result = Invoke-ChildPs @('-File', (Join-Path $RepoRoot 'tests/v7_guest_acceptance_test.ps1'))
         if ($result.ExitCode -ne 0 -or $result.Output -notmatch 'PASS guest acceptance regressions') { throw $result.Output }
+    }
+    Invoke-Scenario 'S34' 'Embedded {tmp} pcdx_setup_helper.ps1 + game_safety.ps1 dependency resolution, diagnostic log capture & fail-closed worker removal contract' {
+        # 1. Reproduce the real Win11 guest failure: pcdx_setup_helper.ps1 in isolated {tmp} WITHOUT game_safety.ps1
+        $simTmp = Join-Path $tmpRoot 'sim_inno_tmp'
+        New-Item -ItemType Directory -Path $simTmp -Force | Out-Null
+        $simHelper = Join-Path $simTmp 'pcdx_setup_helper.ps1'
+        $simDiag1 = Join-Path $simTmp 'diag_missing_gs.log'
+        Copy-Item -LiteralPath $HardenPs1 -Destination $simHelper -Force
+
+        $rMissing = Invoke-ChildPs @('-File', $simHelper, '-Mode', 'HardenAndVerify', '-InstallDir', (Join-Path $tmpRoot 'unhardened_install'), '-DiagnosticLogPath', $simDiag1, '-AllowNonProgramFilesForTest')
+        if ($rMissing.ExitCode -eq 0) { throw 'Expected failure when game_safety.ps1 is absent beside pcdx_setup_helper.ps1' }
+        if ($rMissing.Output -notmatch 'Missing required gaming safety gate script' -or $rMissing.Output -notmatch 'PCDX_HELPER_ERROR.*op=harden-gaming-gate') {
+            throw "Expected exact structured gaming-gate missing diagnostic in stderr: $($rMissing.Output)"
+        }
+        if (-not (Test-Path -LiteralPath $simDiag1 -PathType Leaf)) {
+            throw 'DiagnosticLogPath was not created on helper failure'
+        }
+        $diag1Text = Get-Content -LiteralPath $simDiag1 -Raw
+        if ($diag1Text -notmatch 'START mode=HardenAndVerify' -or $diag1Text -notmatch '\[op=harden-gaming-gate\] ERROR' -or $diag1Text -notmatch 'Missing required gaming safety gate script') {
+            throw "Diagnostic log missing exact failure stage/exception: $diag1Text"
+        }
+
+        # 2. Place game_safety.ps1 beside pcdx_setup_helper.ps1 (matching the fixed installer) -> MUST resolve dependency cleanly!
+        Copy-Item -LiteralPath (Join-Path $RepoRoot 'scripts\game_safety.ps1') -Destination (Join-Path $simTmp 'game_safety.ps1') -Force
+        $simDiag2 = Join-Path $simTmp 'diag_with_gs.log'
+        $rPresent = Invoke-ChildPs @('-File', $simHelper, '-Mode', 'HardenAndVerify', '-InstallDir', (Join-Path $tmpRoot 'unhardened_install'), '-DiagnosticLogPath', $simDiag2, '-AllowNonProgramFilesForTest')
+        if ($rPresent.Output -match 'Missing required gaming safety gate script') {
+            throw "Helper still failed to resolve game_safety.ps1 even when present beside pcdx_setup_helper.ps1: $($rPresent.Output)"
+        }
+        if (-not (Test-Path -LiteralPath $simDiag2 -PathType Leaf)) {
+            throw 'DiagnosticLogPath was not created when game_safety.ps1 was present'
+        }
+        $diag2Text = Get-Content -LiteralPath $simDiag2 -Raw
+        if ($diag2Text -match 'Missing required gaming safety gate script') {
+            throw "Diagnostic log unexpectedly reported missing game_safety.ps1: $diag2Text"
+        }
+
+        # 3. Verify -SkipGamingGateForTest advances to harden-admin-check on standard user and records structured stage in diag log
+        $idNow = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $prNow = New-Object Security.Principal.WindowsPrincipal($idNow)
+        if (-not $prNow.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $simDiag3 = Join-Path $simTmp 'diag_admin_check.log'
+            $rAdmin = Invoke-ChildPs @('-File', $simHelper, '-Mode', 'HardenAndVerify', '-InstallDir', (Join-Path $tmpRoot 'unhardened_install'), '-DiagnosticLogPath', $simDiag3, '-AllowNonProgramFilesForTest', '-SkipGamingGateForTest')
+            $diag3Text = Get-Content -LiteralPath $simDiag3 -Raw
+            if ($rAdmin.ExitCode -eq 0 -or $diag3Text -notmatch '\[op=harden-admin-check\] ERROR.*Administrator privileges') {
+                throw "Expected structured harden-admin-check failure in diag log: $diag3Text"
+            }
+        }
+
+        # 4. Verify PCDetectiveX_V7.iss & package_v7_installer.ps1 embed + hash-pin game_safety.ps1 in {tmp}, wire diagnostics & log fail-closed worker removal
+        $issTxt = Get-Content -LiteralPath $IssV7 -Raw
+        $pkgTxt = Get-Content -LiteralPath $PkgPs1 -Raw
+        $hardenTxt = Get-Content -LiteralPath $HardenPs1 -Raw
+        foreach ($pat in @(
+            '#ifndef ExpectedGameSafetySha256',
+            'Source:\s*"\{#StageDir\}\\scripts\\game_safety\.ps1";\s*DestDir:\s*"\{tmp\}";\s*DestName:\s*"game_safety\.ps1";\s*Flags:\s*dontcopy',
+            "ExtractTemporaryFile\('game_safety\.ps1'\)",
+            "Uppercase\(GetSHA256OfFile\(GameSafetyTmp\)\)\s*<>\s*'\{#ExpectedGameSafetySha256\}'",
+            'procedure\s+LogHelperDiagnostics',
+            '-DiagnosticLogPath',
+            'PCDX:helper-exec stage=',
+            'PCDX:worker-removed-fail-closed=True'
+        )) {
+            if ($issTxt -notmatch $pat) { throw "Missing fixed installer contract in PCDetectiveX_V7.iss: $pat" }
+        }
+        if ($pkgTxt -notmatch '/DExpectedGameSafetySha256=\$gameSafetyHash') {
+            throw 'package_v7_installer.ps1 missing /DExpectedGameSafetySha256 pass-through to ISCC'
+        }
+        if ($hardenTxt -notmatch "INSTALL_FILE_HARDENED_SDDL\s*=\s*'O:BAG:BAD:P\(A;;FA;;;SY\)\(A;;FA;;;BA\)\(A;;0x1200a9;;;BU\)'") {
+            throw 'v7_harden_install_acl.ps1 missing clean leaf-file SDDL without container OICI flags'
+        }
     }
     Invoke-Scenario 'S38' 'VM-10 interrupted Intent (Applying) & UndoIntent (RollingBack) CRC32 fixtures pass end-to-end against real pcdx-emergency-recovery.exe binary' {
         $emergExe = Join-Path $RepoRoot 'dist\V7_RC1_RELEASE_PACKAGE\bin\pcdx-emergency-recovery.exe'

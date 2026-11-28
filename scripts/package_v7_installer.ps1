@@ -80,9 +80,12 @@ $requiredIssPatterns = @(
     @{ Name = 'Failed-upgrade atomic restore'; Pattern = 'RestoreUpgradeBackup' },
     @{ Name = 'Upgrade backup cleanup'; Pattern = 'CleanupUpgradeBackup' },
     @{ Name = 'Post-install ACL hardening'; Pattern = 'v7_harden_install_acl\.ps1' },
+    @{ Name = 'Embedded temp game safety script'; Pattern = 'DestName:\s*"game_safety\.ps1";\s*Flags:\s*dontcopy' },
+    @{ Name = 'Post-install helper diagnostic logging'; Pattern = 'LogHelperDiagnostics' },
     @{ Name = 'Recovery-preserving uninstall check'; Pattern = 'HasAuthenticatedRecoveryStore' },
     @{ Name = 'Emergency Recovery preservation on uninstall'; Pattern = 'PreserveEmergencyForUninstall' },
-    @{ Name = 'Compile-time binary SHA-256 pins'; Pattern = 'ExpectedWorkerExeSha256' }
+    @{ Name = 'Compile-time binary SHA-256 pins'; Pattern = 'ExpectedWorkerExeSha256' },
+    @{ Name = 'Compile-time game safety SHA-256 pin'; Pattern = 'ExpectedGameSafetySha256' }
 )
 foreach ($chk in $requiredIssPatterns) {
     if ($issText -notmatch $chk.Pattern) {
@@ -153,19 +156,21 @@ if ($workerAscii.IndexOf($hashes['pcdx-emergency-recovery.exe'], [StringComparis
 }
 
 $hardenHash = (Get-FileHash -LiteralPath $HardenPs1 -Algorithm SHA256).Hash.ToUpperInvariant()
+$gameSafetyHash = (Get-FileHash -LiteralPath $GameSafety -Algorithm SHA256).Hash.ToUpperInvariant()
 
 if ($ValidateOnly) {
     $valOut = [ordered]@{
-        mode                    = 'ValidateOnly'
-        zero_builds_executed    = $true
-        zero_iscc_executed      = $true
-        zero_writes_performed   = $true
-        iss_security_checks     = 'PASS'
-        ast_checks              = 'PASS'
-        cross_pin_verified      = $true
-        package_source          = $PackageDir
-        binary_hashes           = $hashes
-        harden_script_sha256    = $hardenHash
+        mode                      = 'ValidateOnly'
+        zero_builds_executed      = $true
+        zero_iscc_executed        = $true
+        zero_writes_performed     = $true
+        iss_security_checks       = 'PASS'
+        ast_checks                = 'PASS'
+        cross_pin_verified        = $true
+        package_source            = $PackageDir
+        binary_hashes             = $hashes
+        harden_script_sha256      = $hardenHash
+        game_safety_script_sha256 = $gameSafetyHash
     }
     Write-Output ($valOut | ConvertTo-Json -Depth 5)
     exit 0
@@ -227,6 +232,7 @@ foreach ($f in $allFiles) {
     $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToUpperInvariant()
     if ($hashes.Contains($rel) -and $hashes[$rel] -ne $h) { throw "Staged executable digest mismatch: $rel" }
     if ($rel -eq 'scripts/v7_harden_install_acl.ps1' -and $h -ne $hardenHash) { throw 'Staged hardening script digest mismatch' }
+    if ($rel -eq 'scripts/game_safety.ps1' -and $h -ne $gameSafetyHash) { throw 'Staged game safety script digest mismatch' }
     $sumLines.Add("$h  $rel")
     $fileMap[$rel] = [ordered]@{ size_bytes = [int64]$f.Length; sha256 = $h }
 }
@@ -281,6 +287,7 @@ if (-not [string]::IsNullOrWhiteSpace($IsccPath)) {
         "/DExpectedWorkerExeSha256=$($hashes['pcdx-optimizer-worker.exe'])" `
         "/DExpectedEmergencyExeSha256=$($hashes['pcdx-emergency-recovery.exe'])" `
         "/DExpectedHardenScriptSha256=$hardenHash" `
+        "/DExpectedGameSafetySha256=$gameSafetyHash" `
         $IssPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE."
