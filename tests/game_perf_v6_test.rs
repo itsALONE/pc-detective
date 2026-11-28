@@ -1831,6 +1831,9 @@ fn v64_bundled_presentmon_validation_and_priority_over_legacy_v1() {
         ),
     )
     .unwrap();
+    assert!(
+        select_best_presentmon_provider_from("", std::slice::from_ref(&legacy_v1_path)).is_err()
+    );
     let best = select_best_presentmon_provider_from("", &[legacy_v1_path.clone(), bundled.clone()])
         .expect("auto-select best provider");
     assert_eq!(best.path, bundled);

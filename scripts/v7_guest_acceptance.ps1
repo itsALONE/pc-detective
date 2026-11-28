@@ -71,7 +71,7 @@ function Read-JsonCommand($exe,[string[]]$options) {
     try {
         $global:LASTEXITCODE = $null
         $raw = @(& $exe @options 2>&1)
-        $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { -1 }
     } finally {
         $ErrorActionPreference = $prevEap
     }

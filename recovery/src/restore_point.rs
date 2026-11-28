@@ -314,16 +314,12 @@ impl WindowsRestorePointBackend {
     }
 
     fn powershell_path() -> Result<std::path::PathBuf, RestorePointError> {
-        let root = std::env::var_os("SystemRoot").ok_or_else(|| {
+        crate::gaming::system_powershell().map_err(|e| {
             RestorePointError::ServiceUnavailable(BilingualError::new(
-                "Windows SystemRoot environment variable is missing.",
-                "متغير البيئة SystemRoot غير متوفر في النظام.",
+                e,
+                "تعذر تحديد مجلد نظام Windows.",
             ))
-        })?;
-        Ok(
-            std::path::PathBuf::from(root)
-                .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe"),
-        )
+        })
     }
 }
 
@@ -338,7 +334,7 @@ impl RestorePointBackend for WindowsRestorePointBackend {
         // - Returns `AccessDenied` honestly when a non-admin caller cannot read `SPP\Clients`.
         let script = r#"
 $ErrorActionPreference = 'Stop'
-$env:PSModulePath = Join-Path $PSHOME 'Modules'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $sysDrive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
 $reg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
@@ -456,7 +452,7 @@ $avail = if ($null -eq $vss -or $null -eq $swprv -or $vssDisabled) {
         let ps = Self::powershell_path()?;
         let script = r#"
 $ErrorActionPreference = 'Stop'
-$env:PSModulePath = Join-Path $PSHOME 'Modules'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 try {
     $pts = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop | ForEach-Object {
@@ -541,7 +537,7 @@ try {
         }
         let ps = Self::powershell_path()?;
         let script = format!(
-            "$ErrorActionPreference='Stop'; $env:PSModulePath = Join-Path $PSHOME 'Modules'; \
+            "$ErrorActionPreference='Stop'; $env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules'); \
              try {{ Checkpoint-Computer -Description '{description}' -RestorePointType 'MODIFY_SETTINGS' -WarningVariable w -ErrorAction Stop; \
              if ($w -and (($w -join ' ') -match '(?i)frequency|24 hours|1440|skipped')) {{ exit 1440 }} }} \
              catch {{ if ($_.Exception.Message -match '(?i)Access (is )?denied|Administrator') {{ exit 5 }} \

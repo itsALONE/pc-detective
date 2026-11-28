@@ -873,3 +873,15 @@ On feat/v7-detective-optimizer the existing empty-selection rollback guard is pr
     - `dist\V7_GUEST_ACCEPTANCE_MEDIA_R4\media.json` SHA-256: **`865FB80C42FD07FD7CCFD5CA28C274F42ED9885ABE64CD942BE73A75C7C8AECF`** (`supersedes_media_sha256 = FC1FD3379EFEBE0AC5F87D9532EAFB90E522212DC2A316931F714EFC52B25218`; bit-identical `Setup.exe` `451F07C2...` & all 15 installed files).
     - `dist\PCDX_V7_GUEST_ACCEPTANCE_R4.iso` (`22,478,848` bytes, `PCDX_GUEST_QA`) SHA-256: **`4AE0688F3A5A04BCC6A4BB209C53AC6A3A22BBDA5B7B44F506F2215964F2D869`** (with `.sha256` sidecar).
   - **Next Step on `PCDX-QA11`:** Attach `R4.iso` and run `MigrateBinding` via PowerShell Direct (preserving `R3` install + `Prepare`/`Gates`/`Install` untouched), then resume interactively from `Standard` (`pcdx_user`) -> `SeparateAdmin` (`pcdx_user`) -> `Verify` (`pcdx_admin`, PowerShell Direct OK!).
+
+## Codex takeover following 1935f39
+
+Production changes invalidate R3/R4 acceptance for these binaries and installer. Retain historical evidence and use a fresh run binding. The original PCDX-WIN11-TEST is outside this procedure.
+
+- Recovery uses a session-local, creator-SID-only report mapping, verifies the owner and sends a fixed exit status for a different UAC identity. The original null SECURITY_ATTRIBUTES pointer selected the token default DACL. It did not specify a null DACL.
+- Recovery key storage rejects non-privileged read grants as well as writes. New native key files have a protected Administrators/SYSTEM descriptor at creation and publish without replacing an existing key. Existing keys are verified and never silently repaired.
+- V6 detection runs in the initiating token and passes a fixed status to Setup. The guest must verify the new notice acknowledgement and unchanged V6/user data. Separate-admin rejection requires visual review of the actual message.
+- Setup and uninstall run the packaged worker gaming classifier plus the native checks. Unavailable sensor-helper status blocks its optional path. PowerShell for recovery resolves via the Windows system-directory API.
+- Automatic PresentMon selection checks the pinned bundled image. An explicitly chosen compatible provider remains supported. Capture rechecks the selected digest and retains a read-only Windows lock through cleanup. Packaging specifies individual files and checks the bundled provider hash.
+- Guest Safe Mode adapter inventory fails closed on enumeration errors. Win10 build 19045 requires its own real acceptance. The 28 checks on each OS are initially NOT RUN for this product revision. No prior guest or performance PASS transfers.
+- Focused native report-mapping and mock key policy tests passed. The restricted-token trial denied reopening the private report mapping. The ordinary non-elevated Windows token passed. Offline guest review regressions passed. Full Host QA and disposable guest acceptance need fresh receipts.

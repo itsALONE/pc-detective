@@ -158,6 +158,11 @@ if ($workerAscii.IndexOf($hashes['pcdx-emergency-recovery.exe'], [StringComparis
 $hardenHash = (Get-FileHash -LiteralPath $HardenPs1 -Algorithm SHA256).Hash.ToUpperInvariant()
 $gameSafetyHash = (Get-FileHash -LiteralPath $GameSafety -Algorithm SHA256).Hash.ToUpperInvariant()
 
+$gateSource = '$ErrorActionPreference="Stop"; $env:PSModulePath=[IO.Path]::Combine($PSHOME,"Modules")' + [Environment]::NewLine +
+    [IO.File]::ReadAllText($GameSafety) + [Environment]::NewLine +
+    'if (@(Find-ActiveGamesOrAntiCheat).Count -ne 0) { exit 1 }; exit 0'
+$encodedGate = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($gateSource))
+
 if ($ValidateOnly) {
     $valOut = [ordered]@{
         mode                      = 'ValidateOnly'
@@ -221,7 +226,11 @@ foreach ($pmFile in @('PresentMon-2.6.0-x64.exe', 'LICENSE.txt', 'THIRD_PARTY_NO
     if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
         throw "PACKAGING ABORT: Missing PresentMon file '$src'."
     }
-    Copy-Item -LiteralPath $src -Destination (Join-Path $OutDir ("tools\PresentMon\" + $pmFile)) -Force
+    $dest = Join-Path $OutDir ("tools\PresentMon\" + $pmFile)
+    Copy-Item -LiteralPath $src -Destination $dest -Force
+    if ($pmFile -eq 'PresentMon-2.6.0-x64.exe' -and (Get-FileHash -LiteralPath $dest).Hash -ne 'B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF') {
+        throw 'PACKAGING ABORT: bundled PresentMon digest mismatch'
+    }
 }
 
 $allFiles = @(Get-ChildItem -LiteralPath $OutDir -Recurse -File | Sort-Object FullName)
@@ -287,6 +296,7 @@ if (-not [string]::IsNullOrWhiteSpace($IsccPath)) {
         "/DExpectedWorkerExeSha256=$($hashes['pcdx-optimizer-worker.exe'])" `
         "/DExpectedEmergencyExeSha256=$($hashes['pcdx-emergency-recovery.exe'])" `
         "/DExpectedHardenScriptSha256=$hardenHash" `
+        "/DBundledGameGate=$encodedGate" `
         "/DExpectedGameSafetySha256=$gameSafetyHash" `
         $IssPath
     if ($LASTEXITCODE -ne 0) {

@@ -57,12 +57,8 @@ function Get-VerifiedAcceptanceGuest {
     } else {
         throw 'BLOCKED: Hyper-V Guest Parameters VirtualMachineName missing'
     }
-    $connectedCount = if ($inSafeMode) {
-        $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up')
-        $adapters.Count
-    } else {
-        @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up').Count
-    }
+    # A failed inventory in Safe Mode cannot establish isolation.
+    $connectedCount = @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up').Count
     $facts = [ordered]@{
         vmName=$vmName
         machine=$sys.Name; manufacturer=$sys.Manufacturer; model=$sys.Model; domainJoined=$sys.PartOfDomain

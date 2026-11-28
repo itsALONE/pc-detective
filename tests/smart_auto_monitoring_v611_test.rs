@@ -260,6 +260,7 @@ fn v611_smart_auto_defaults_opt_in_safe_mode_and_process_scoping() {
         is_valid: true,
         is_bundled: true,
         is_official_v2: true,
+        ..Default::default()
     };
     let args = build_presentmon_command_args(&pmon_info, 8812, "pcdx_smart_auto_test");
     assert!(args.windows(2).any(|w| w == ["--process_id", "8812"]));

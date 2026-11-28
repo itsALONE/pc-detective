@@ -149,7 +149,9 @@ Source: "{#StageDir}\scripts\v7_harden_install_acl.ps1"; DestDir: "{app}\scripts
 Source: "{#StageDir}\scripts\v7_harden_install_acl.ps1"; DestDir: "{tmp}"; DestName: "pcdx_setup_helper.ps1"; Flags: dontcopy
 Source: "{#StageDir}\scripts\game_safety.ps1"; DestDir: "{tmp}"; DestName: "game_safety.ps1"; Flags: dontcopy
 Source: "{#StageDir}\scripts\game_safety.ps1"; DestDir: "{app}\scripts"; Flags: ignoreversion
-Source: "{#StageDir}\tools\PresentMon\*"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion recursesubdirs
+Source: "{#StageDir}\tools\PresentMon\PresentMon-2.6.0-x64.exe"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion
+Source: "{#StageDir}\tools\PresentMon\LICENSE.txt"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion
+Source: "{#StageDir}\tools\PresentMon\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion
 Source: "{#StageDir}\docs\V7_ARCHITECTURE_AR.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "{#StageDir}\docs\V7_INSTALLER_AND_SECURITY_AUDIT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "{#StageDir}\docs\V7_USER_GUIDE_AND_TROUBLESHOOTING_AR_EN.md"; DestDir: "{app}\docs"; Flags: ignoreversion
@@ -281,7 +283,8 @@ end;
 function IsBlockedGameOrAntiCheatName(const LowerName: string): Boolean;
 begin
   Result :=
-    (Pos('rob run', LowerName) > 0) or
+    (Pos('rob run', LowerName) > 0) or (Pos('robrun', LowerName) = 1) or
+    (Pos('rob_run', LowerName) = 1) or (Pos('rob-run', LowerName) = 1) or
     (Pos('easyanticheat', LowerName) > 0) or
     (Pos('vgc.exe', LowerName) > 0) or
     (Pos('vgtray.exe', LowerName) > 0) or
@@ -301,7 +304,7 @@ begin
     (LowerName = 'overwatch.exe') or
     (LowerName = 'cod.exe') or
     (LowerName = 'r5apex.exe') or
-    (Pos('fortniteclient', LowerName) > 0) or
+    (Pos('fortnite', LowerName) > 0) or
     (Pos('tslgame', LowerName) > 0) or
     (Pos('pubg', LowerName) > 0) or
     (LowerName = 'eldenring.exe') or
@@ -366,7 +369,15 @@ var
   Snap: THandle;
   PE: TProcessEntry32W;
   ExeLower: string;
+  GateCode: Integer;
 begin
+  Result := True;
+  { Run the same read-only process and driver classifier embedded by the Rust worker,
+    including at uninstall. No disk-sourced PowerShell code or inherited module paths. }
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoLogo -NoProfile -NonInteractive -EncodedCommand {#BundledGameGate}',
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, GateCode) then Exit;
+  if GateCode <> 0 then Exit;
   Result := False;
   if IsAnyAntiCheatDriverRunning then
   begin
@@ -395,6 +406,7 @@ begin
         Break;
       end;
     until not Process32NextW(Snap, PE);
+    if (not Result) and (DLLGetLastError <> 18) then Result := True;
   finally
     CloseHandle(Snap);
   end;
@@ -474,7 +486,7 @@ end;
 
 function InitializeSetup(): Boolean;
 var
-  TargetDir, LegacyDir: string;
+  TargetDir: string;
 begin
   PostInstallVerified := False;
   PostInstallFailed := False;
@@ -490,9 +502,31 @@ begin
 
   TargetDir := ExpandConstant('{commonpf64}\{#MyAppName}');
   IsUpgradeOrRepair := FileExists(AddBackslash(TargetDir) + '{#MyAppExeName}');
-  LegacyDir := ExpandConstant('{localappdata}\Programs\PC DETECTIVE X');
-  LegacyV6Detected := FileExists(AddBackslash(LegacyDir) + '{#MyAppExeName}');
+
   Result := True;
+end;
+
+procedure InitializeWizard;
+var
+  Code: Integer;
+  Probe: string;
+begin
+  { Only a fixed result code crosses from the original profile into elevated Setup. }
+  Probe := '-NoLogo -NoProfile -NonInteractive -Command "' +
+    'try { if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 12 }; ' +
+    '$p=[IO.Path]::Combine([Environment]::GetFolderPath(''LocalApplicationData''),''Programs\PC DETECTIVE X\{#MyAppExeName}''); ' +
+    'if (([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::Directory) -ne 0) { exit 12 }; exit 10 } ' +
+    'catch [IO.FileNotFoundException] { exit 11 } catch [IO.DirectoryNotFoundException] { exit 11 } catch { exit 12 }"';
+  LegacyV6Detected := False;
+  if ExecAsOriginalUser(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Probe,
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code) then
+  begin
+    LegacyV6Detected := Code = 10;
+    if LegacyV6Detected then Log('PCDX:legacy-original-user=present')
+    else if Code = 11 then Log('PCDX:legacy-original-user=absent')
+    else Log('PCDX:legacy-original-user=unknown');
+  end
+  else Log('PCDX:legacy-original-user=unknown');
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -500,9 +534,12 @@ begin
   if (CurPageID = wpReady) and (not WizardSilent) then
   begin
     if IsUpgradeOrRepair then
-      MsgBox(ExpandConstant('{cm:UpgradeNotice}'), mbInformation, MB_OK)
-    else if LegacyV6Detected then
+      MsgBox(ExpandConstant('{cm:UpgradeNotice}'), mbInformation, MB_OK);
+    if LegacyV6Detected then
+    begin
       MsgBox(ExpandConstant('{cm:LegacyV6Notice}'), mbInformation, MB_OK);
+      Log('PCDX:legacy-notice=acknowledged');
+    end;
   end;
 end;
 

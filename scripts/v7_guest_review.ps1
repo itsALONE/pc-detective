@@ -229,6 +229,9 @@ function Invoke-GuestEvidenceReview {
                         $attList.Add([ordered]@{ name = $attName; sha256 = $attHash; stage = $receipt.stage })
                     }
                 }
+                if ($id -ceq 'VM-03' -and $checkName -ceq 'separate-admin' -and $status -ceq 'PASS') {
+                    throw 'Separate-admin rejection requires independent visual review'
+                }
                 if ($status -ceq 'PASS' -and $attList.Count -eq 0) {
                     throw "Unbacked PASS observation without attachment evidence: $id/$checkName in $($receipt.stage)"
                 }
@@ -305,6 +308,10 @@ function Invoke-GuestEvidenceReview {
                 }
                 Test-EvidenceFile $info.dir $info.name $info.hash
                 $attList.Add([ordered]@{ name = $info.name; sha256 = $info.hash; stage = [string]$evRef.stage })
+            }
+            if ($id -ceq 'VM-03' -and $checkName -ceq 'separate-admin' -and $status -ceq 'PASS' -and
+                @($attList | Where-Object { $_.stage -ceq 'SeparateAdmin' -and $_.name -ceq 'separate-admin.png' }).Count -ne 1) {
+                throw 'Separate-admin visual approval requires the rejection capture from the SeparateAdmin stage'
             }
             if ($status -ceq 'PASS' -and $attList.Count -eq 0) {
                 throw "Manual PASS observation for $id/$checkName requires at least one verified stage attachment"

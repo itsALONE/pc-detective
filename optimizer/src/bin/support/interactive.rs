@@ -13,6 +13,11 @@ use pcdx_recovery::{
 
 pub(super) fn dispatch(args: Vec<String>) -> Result<(), String> {
     let (token, request) = args.split_last().ok_or("Missing report channel")?;
+    if let [_, sid, _, _] = request {
+        if *sid != pcdx_optimizer::worker::current_token_sid()? {
+            return Err(pcdx_optimizer::recovery_report::PROFILE_MISMATCH.into());
+        }
+    }
     let mut output = pcdx_optimizer::recovery_report::ReportBuffer::open(token)?;
     let result = execute(request);
     let detail = match &result {
@@ -67,7 +72,7 @@ foreach($name in 'PCDetectiveX','HostCanary_VisualAnimation'){
     }
 }
 "#;
-    let out = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+    let out = Command::new(pcdx_recovery::gaming::system_powershell()?)
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .map_err(|e| e.to_string())?;

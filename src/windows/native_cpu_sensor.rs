@@ -226,13 +226,20 @@ pub fn detect_running_games_or_anticheat() -> Vec<String> {
         "ricochet",
         "vanguard",
         "eaanticheat",
-        "rob run.exe",
+        "rob run",
+        "robrun",
+        "rob_run",
+        "rob-run",
+        "tslgame",
+        "faceit",
+        "hoyokprotect",
+        "xhunter1",
         "cs2.exe",
         "valorant",
         "overwatch.exe",
         "cod.exe",
         "r5apex.exe",
-        "fortniteclient",
+        "fortnite",
         "pubg",
         "eldenring.exe",
         "cyberpunk2077.exe",
@@ -253,8 +260,8 @@ pub fn detect_running_games_or_anticheat() -> Vec<String> {
                 dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
                 ..Default::default()
             };
-            let mut has_next = unsafe { Process32FirstW(snap, &mut entry).is_ok() };
-            while has_next {
+            let mut row = unsafe { Process32FirstW(snap, &mut entry) };
+            while row.is_ok() {
                 let nul_len = entry
                     .szExeFile
                     .iter()
@@ -268,11 +275,19 @@ pub fn detect_running_games_or_anticheat() -> Vec<String> {
                 {
                     found.push(format!("{name} (PID {})", entry.th32ProcessID));
                 }
-                has_next = unsafe { Process32NextW(snap, &mut entry).is_ok() };
+                row = unsafe { Process32NextW(snap, &mut entry) };
+            }
+            if row
+                .err()
+                .is_none_or(|e| e.code() != windows::core::HRESULT::from_win32(18))
+            {
+                found.push("Process inventory incomplete".into());
             }
             unsafe {
                 let _ = CloseHandle(snap);
             }
+        } else {
+            found.push("Process inventory unavailable".into());
         }
     }
 

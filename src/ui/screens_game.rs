@@ -1867,7 +1867,7 @@ impl GameDetectiveState {
         self.provider_probe_done = true;
         match select_best_presentmon_provider_from("", &candidates) {
             Ok(info) => {
-                settings.presentmon_exe_path = info.path.to_string_lossy().into_owned();
+                settings.presentmon_exe_path.clear(); // Keep automatic providers subject to the release digest on restart.
                 self.last_validated_path = settings.presentmon_exe_path.clone();
                 self.live_capture_detail = info.localized_summary(settings.language);
                 self.validated_provider = Some(info);

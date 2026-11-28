@@ -459,6 +459,7 @@ fn v6141_spaces_in_executable_names_discovery_csv_stream_and_session_ids() {
             is_valid: true,
             is_bundled: true,
             is_official_v2: true,
+            ..Default::default()
         };
         let args = build_presentmon_command_args(&pmon_info, pid, "PCDX_Live_Test");
         assert!(args

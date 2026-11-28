@@ -2086,6 +2086,16 @@ mod win32_security {
         sid_to_string(user.sid)
     }
 
+    pub(crate) fn current_token_sid() -> Result<String, String> {
+        let mut token = 0;
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err("Cannot open process token".into());
+        }
+        let sid = unsafe { token_user_sid(token) };
+        unsafe { CloseHandle(token) };
+        sid.ok_or_else(|| "Cannot read process token SID".into())
+    }
+
     pub fn inspect_current_os_identity() -> Result<OsCallerIdentity, String> {
         let mut token: isize = 0;
         if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -2331,6 +2341,17 @@ mod win32_security {
             parent_process_sid,
             parent_session_id,
         )
+    }
+}
+
+pub fn current_token_sid() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        win32_security::current_token_sid()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Windows token unavailable".into())
     }
 }
 

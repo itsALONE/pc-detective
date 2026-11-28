@@ -509,6 +509,9 @@ fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
         let status = GetExitCodeProcess(info.hProcess, &mut code);
         CloseHandle(info.hProcess).map_err(|e| e.to_string())?;
         status.map_err(|e| e.to_string())?;
+        if code == u32::from(pcdx_optimizer::recovery_report::PROFILE_MISMATCH_EXIT) {
+            return Err(pcdx_optimizer::recovery_report::PROFILE_MISMATCH.into());
+        }
         if code != 0 {
             return Err(report
                 .read()

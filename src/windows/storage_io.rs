@@ -110,6 +110,8 @@ mod native {
             } else {
                 Err(SensorAvailability::ApiUnavailable)
             }
+        } else if n as usize > output.len() {
+            Err(SensorAvailability::ApiUnavailable)
         } else {
             Ok(n as usize)
         }

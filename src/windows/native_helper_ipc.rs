@@ -381,16 +381,21 @@ pub fn detect_running_anticheat_kernel_drivers() -> Vec<String> {
 
         let mut active = Vec::new();
         let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) }) else {
-            return active;
+            return vec!["SCM status unavailable".into()];
         };
 
         for &drv_name in KNOWN_ANTICHEAT_DRIVERS {
             let wide: Vec<u16> = drv_name.encode_utf16().chain(std::iter::once(0)).collect();
-            let Ok(svc) =
-                (unsafe { OpenServiceW(scm, PCWSTR(wide.as_ptr()), SERVICE_QUERY_STATUS) })
-            else {
-                continue;
-            };
+            let svc =
+                match unsafe { OpenServiceW(scm, PCWSTR(wide.as_ptr()), SERVICE_QUERY_STATUS) } {
+                    Ok(svc) => svc,
+                    Err(e) => {
+                        if e.code() != windows::core::HRESULT::from_win32(1060) {
+                            active.push(format!("{drv_name} [status unavailable]"));
+                        }
+                        continue;
+                    }
+                };
             let mut status = SERVICE_STATUS_PROCESS::default();
             let mut needed = 0u32;
             let buf = unsafe {
@@ -404,6 +409,9 @@ pub fn detect_running_anticheat_kernel_drivers() -> Vec<String> {
             };
             unsafe {
                 let _ = CloseServiceHandle(svc);
+            }
+            if !ok {
+                active.push(format!("{drv_name} [status unavailable]"));
             }
             if ok
                 && (status.dwCurrentState == SERVICE_RUNNING

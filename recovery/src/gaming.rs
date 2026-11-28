@@ -57,17 +57,40 @@ pub fn parse_gaming_safety_gate_json(raw: &str) -> Result<GamingSafetyGateReport
     })
 }
 
+/// Resolve Windows PowerShell from the operating system, independently of caller environment.
+pub fn system_powershell() -> Result<std::path::PathBuf, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemDirectoryW(path: *mut u16, size: u32) -> u32;
+        }
+        let mut path = vec![0u16; 32768];
+        let n = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+        if n == 0 || n >= path.len() {
+            return Err("Windows system directory unavailable".into());
+        }
+        Ok(
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&path[..n]))
+                .join("WindowsPowerShell/v1.0/powershell.exe"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Windows required".into())
+    }
+}
+
 /// Authoritative, elevation-safe, read-only Gaming & Anti-Cheat Safety Gate check.
 ///
 /// Uses the EXACT same bundled `scripts/game_safety.ps1::Find-ActiveGamesOrAntiCheat` source
 /// as the host launcher, WITHOUT invoking `inspect.ps1`'s standard-user-only catalog guard.
 /// Always fails closed on probe error and reports exact blocking processes/drivers with timestamp.
 pub fn check_gaming_safety_gate() -> Result<GamingSafetyGateReport, String> {
-    let shell =
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows is required")?)
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let shell = system_powershell()?;
     let script = concat!(
-        "$env:PSModulePath = Join-Path $PSHOME 'Modules'\n$ErrorActionPreference='Stop'\n",
+        "$env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')\n$ErrorActionPreference='Stop'\n",
         include_str!("../../scripts/game_safety.ps1"),
         "\n",
         "$ErrorActionPreference = 'Stop'\n",

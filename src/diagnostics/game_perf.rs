@@ -6326,6 +6326,8 @@ impl LiveCaptureState {
 pub struct PresentMonProviderInfo {
     pub path: PathBuf,
     pub version: Option<String>,
+    #[serde(skip)]
+    pub validated_sha256: String,
     pub file_size_bytes: u64,
     pub supports_stdout_csv: bool,
     pub supports_process_id: bool,
@@ -6529,80 +6531,35 @@ fn is_bundled_presentmon_path(path: &Path) -> bool {
     false
 }
 
-/// Read-only discovery of bundled and installed PresentMon console executables, prioritizing
-/// the bundled official `tools/PresentMon/PresentMon-2.6.0-x64.exe` over external/1.x installs.
-/// Never downloads, installs, or executes any binary.
+// Only app-relative bundled locations are eligible for unattended discovery.
+// Cargo's target/{debug,release}[/deps] layout also supports source-tree tests.
 pub fn discover_presentmon_candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    let mut push_unique = |p: PathBuf| {
-        if p.is_file() && !candidates.iter().any(|c: &PathBuf| c == &p) {
-            candidates.push(p);
-        }
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
     };
-
-    let mut dirs = Vec::new();
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            dirs.push(exe_dir.join("tools").join("PresentMon"));
-            dirs.push(exe_dir.join("PresentMon"));
-            for anc in exe_dir.ancestors().skip(1).take(4) {
-                dirs.push(anc.join("tools").join("PresentMon"));
-            }
+    let Some(dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let bundled = Path::new("tools/PresentMon/PresentMon-2.6.0-x64.exe");
+    let mut candidates = vec![dir.join(bundled)];
+    let profile = if dir.ends_with("deps") {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    if (profile.ends_with("release") || profile.ends_with("debug"))
+        && profile.parent().is_some_and(|p| p.ends_with("target"))
+    {
+        if let Some(root) = profile.ancestors().nth(2) {
+            candidates.push(root.join(bundled));
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        dirs.push(cwd.join("tools").join("PresentMon"));
-    }
-
-    dirs.extend([
-        crate::settings::app_data_directory().join("tools"),
-        PathBuf::from(r"C:\Program Files\Intel\PresentMon"),
-        PathBuf::from(r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin"),
-        PathBuf::from(r"C:\Program Files (x86)\NVIDIA Corporation\FrameViewSDK\bin"),
-    ]);
-
-    for dir in &dirs {
-        push_unique(dir.join("PresentMon-2.6.0-x64.exe"));
-        let mut dir_exes = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten().take(32) {
-                let p = entry.path();
-                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    let lower = name.to_ascii_lowercase();
-                    if lower.starts_with("presentmon")
-                        && lower.ends_with(".exe")
-                        && !lower.contains("installer")
-                    {
-                        dir_exes.push(p);
-                    }
-                }
-            }
-        }
-        // Sort 2.x official names before older PresentMon.exe within the same directory.
-        dir_exes.sort_by(|a, b| {
-            let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let a_v2 = an.contains("-2.");
-            let b_v2 = bn.contains("-2.");
-            b_v2.cmp(&a_v2).then_with(|| bn.cmp(an))
-        });
-        for p in dir_exes {
-            push_unique(p);
-        }
-        push_unique(dir.join("PresentMon.exe"));
-        push_unique(dir.join("PresentMon_x64.exe"));
-    }
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var).take(64) {
-            push_unique(dir.join("PresentMon-2.6.0-x64.exe"));
-            push_unique(dir.join("PresentMon.exe"));
-            push_unique(dir.join("PresentMon_x64.exe"));
-        }
-    }
-
+    candidates.retain(|p| p.is_file());
     candidates
 }
+
+const BUNDLED_PRESENTMON_SHA256: &str =
+    "B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF";
 
 /// Validates a configured PresentMon console binary statically (including PE `PE\0\0` and x86_64
 /// machine architecture `0x8664` verification) without executing or elevating it.
@@ -6709,10 +6666,13 @@ pub fn validate_presentmon_provider(
     let is_official_v2 = version.as_deref().is_some_and(|v| v.starts_with("2."))
         || contains_ascii_or_utf16le(&bytes, "v2_metrics")
         || contains_ascii_or_utf16le(&bytes, "PresentMon 2.");
-    let is_bundled = is_bundled_presentmon_path(path);
+    let validated_sha256 = pcdx_recovery::crypto::sha256_hex(&bytes);
+    let is_bundled = is_bundled_presentmon_path(path)
+        && validated_sha256.eq_ignore_ascii_case(BUNDLED_PRESENTMON_SHA256);
 
     Ok(PresentMonProviderInfo {
         path: path.to_path_buf(),
+        validated_sha256,
         version,
         file_size_bytes: meta.len(),
         supports_stdout_csv,
@@ -6748,6 +6708,13 @@ pub fn select_best_presentmon_provider_from(
     let mut last_err: Option<(LiveCaptureState, String)> = None;
     for cand in candidates {
         match validate_presentmon_provider(cand) {
+            Ok(info)
+                if !info
+                    .validated_sha256
+                    .eq_ignore_ascii_case(BUNDLED_PRESENTMON_SHA256) =>
+            {
+                last_err = Some((LiveCaptureState::Unsupported, "Unverified automatic PresentMon provider / لم يتم التحقق من ملف PresentMon المكتشف".into()));
+            }
             Ok(info) => {
                 let score = (
                     info.is_official_v2,
@@ -7061,6 +7028,7 @@ pub fn send_live_capture_event_bounded(
 type FocusSampleQueue = Arc<Mutex<VecDeque<(i64, Option<u32>)>>>;
 
 pub struct LivePresentMonCaptureHandle {
+    _provider_lock: Option<std::fs::File>,
     pub provider_path: PathBuf,
     pub session_name: String,
     pub target_identity: TrackedGameIdentity,
@@ -7154,7 +7122,35 @@ impl LivePresentMonCaptureHandle {
         let session_name = format!("PCDX_Live_{}_{}", std::process::id(), seq);
         let args = build_presentmon_command_args(provider, target.pid, &session_name);
 
-        let mut cmd = Command::new(&provider.path);
+        let image_path = provider
+            .path
+            .canonicalize()
+            .map_err(|e| (LiveCaptureState::ProviderMissing, e.to_string()))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1); // Only concurrent readers, through the owned ETW cleanup.
+        }
+        let image = options
+            .open(&image_path)
+            .map_err(|e| (LiveCaptureState::AccessDenied, e.to_string()))?;
+        let mut bytes = Vec::new();
+        (&image)
+            .take(MAX_PROVIDER_BINARY_SCAN_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| (LiveCaptureState::Error, e.to_string()))?;
+        if bytes.len() as u64 > MAX_PROVIDER_BINARY_SCAN_BYTES
+            || pcdx_recovery::crypto::sha256_hex(&bytes) != provider.validated_sha256
+        {
+            return Err((
+                LiveCaptureState::Unsupported,
+                "PresentMon changed since validation / تغيّر ملف PresentMon بعد التحقق".into(),
+            ));
+        }
+        drop(bytes);
+        let mut cmd = Command::new(&image_path);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -7340,7 +7336,8 @@ impl LivePresentMonCaptureHandle {
             .ok();
 
         Ok(Self {
-            provider_path: provider.path.clone(),
+            _provider_lock: Some(image),
+            provider_path: image_path,
             session_name,
             target_identity: target,
             capture_start_unix_ms,
@@ -7369,6 +7366,7 @@ impl LivePresentMonCaptureHandle {
         rx: Receiver<LiveCaptureEvent>,
     ) -> Self {
         Self {
+            _provider_lock: None,
             provider_path: PathBuf::new(),
             session_name: "PCDX_Test".to_owned(),
             target_identity: target,

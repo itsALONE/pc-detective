@@ -100,6 +100,9 @@ switch ($Mode) {
         Assert-SameFiles $beforeUser $afterUser
         Assert-SameFiles $beforeV6 $afterV6
         Write-NewJson "$attempt\legacy-after.json" @{user=$afterUser;v6=$afterV6}
+        $legacyLog = [IO.File]::ReadAllText("$attempt\v7-over-v6.log")
+        if (!$legacyLog.Contains('PCDX:legacy-original-user=present') -or !$legacyLog.Contains('PCDX:legacy-notice=acknowledged')) { throw 'Missing original-user detection or acknowledged V6 notice' }
+        Record INST-08 legacy-notice 'Detected V6 in the initiating profile and acknowledged the coexistence notice' @('v7-over-v6.log')
         Record INST-08 legacy-preserved 'Legacy v6 folder and %LOCALAPPDATA%\PCDetectiveX preserved byte-for-byte' @('v6-install.log','v7-over-v6.log','legacy-before.json','legacy-after.json')
     }
     'Install' {
@@ -154,7 +157,8 @@ switch ($Mode) {
         $guiAfter = @(Get-Process -Name pc-detective-x -ErrorAction Stop | Where-Object { $_.Path -eq "$installed\pc-detective-x.exe" -and $_.SessionId -eq (Get-Process -Id $PID).SessionId })
         if ($guiAfter.Count -ne 1) { throw 'Expected installed standard-user GUI process to remain active' }
         Write-NewJson "$attempt\sep-session.json" @{sid=$identity.sid;user=$identity.user;elevated=$identity.elevated;gui_pid=$guiAfter[0].Id}
-        Record VM-03 separate-admin 'Captured separate-admin UAC rejection in standard-user GUI session' @('sep-session.json','separate-admin.png')
+        # The reviewer must read the fixed bilingual mismatch message in this capture.
+        # A live GUI and an image alone do not prove the worker rejected the other account.
     }
     'Verify' {
         Verify-Payload

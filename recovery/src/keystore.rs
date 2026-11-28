@@ -2,7 +2,7 @@
 //!
 //! Security & lifecycle invariants:
 //! 1. Restrictive administrator-controlled storage (verified via `StorageAclChecker`:
-//!    privileged owner, zero non-admin write ACEs, `SE_DACL_PROTECTED`, zero reparse points).
+//!    privileged owner, zero non-admin allow permissions, `SE_DACL_PROTECTED`, zero reparse points).
 //! 2. Zero plaintext key material in logs, CLI arguments, error messages, or exported reports
 //!    (wrapped in zeroizing `SecretKey32` with redacted `Debug`).
 //! 3. **NO SILENT REGENERATION:** If an existing recovery key file is missing, unreadable,
@@ -74,6 +74,7 @@ impl std::error::Error for KeyStoreError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StorageAclReport {
+    pub non_admin_access_acl_present: bool,
     pub path: PathBuf,
     pub owner_is_privileged: bool,
     pub non_admin_write_acl_present: bool,
@@ -84,6 +85,7 @@ pub struct StorageAclReport {
 impl StorageAclReport {
     pub fn is_restrictive_admin_only(&self) -> bool {
         self.owner_is_privileged
+            && !self.non_admin_access_acl_present
             && !self.non_admin_write_acl_present
             && self.dacl_protected_from_inheritance
             && !self.has_reparse_point_in_path
@@ -91,6 +93,9 @@ impl StorageAclReport {
 }
 
 pub trait StorageAclChecker {
+    fn create_key_file(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    }
     fn inspect_storage_acl(&self, path: &Path) -> Result<StorageAclReport, KeyStoreError>;
 }
 
@@ -138,10 +143,11 @@ fn verify_acl_or_fail(path: &Path, acl: &dyn StorageAclChecker) -> Result<(), Ke
     if !report.is_restrictive_admin_only() {
         return Err(KeyStoreError::InsecureStorageAcl(BilingualError::new(
             format!(
-                "Recovery key storage '{}' failed restrictive administrator ACL/reparse verification (owner_priv={}, non_admin_write={}, dacl_protected={}, reparse={}).",
+                "Recovery key storage '{}' failed restrictive administrator ACL/reparse verification (owner_priv={}, non_admin_write={}, non_admin_access={}, dacl_protected={}, reparse={}).",
                 path.display(),
                 report.owner_is_privileged,
                 report.non_admin_write_acl_present,
+                report.non_admin_access_acl_present,
                 report.dacl_protected_from_inheritance,
                 report.has_reparse_point_in_path
             ),
@@ -155,20 +161,20 @@ fn verify_acl_or_fail(path: &Path, acl: &dyn StorageAclChecker) -> Result<(), Ke
 }
 
 /// Atomic file write + flush + replace helper for sealed key metadata.
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
-    let tmp = target.with_extension("dpapi.tmp");
+fn write_file_atomic(
+    target: &Path,
+    store_id: &str,
+    bytes: &[u8],
+    acl: &dyn StorageAclChecker,
+) -> Result<(), KeyStoreError> {
+    let tmp = target.with_extension(format!("dpapi.{store_id}.tmp"));
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|e| {
-                KeyStoreError::IoFailure(BilingualError::new(
-                    format!("Failed to create temporary key file: {e}"),
-                    format!("تعذّر إنشاء ملف المفتاح المؤقت: {e}"),
-                ))
-            })?;
+        let mut f = acl.create_key_file(&tmp).map_err(|e| {
+            KeyStoreError::IoFailure(BilingualError::new(
+                format!("Failed to create temporary key file: {e}"),
+                format!("تعذّر إنشاء ملف المفتاح المؤقت: {e}"),
+            ))
+        })?;
         f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| {
             KeyStoreError::IoFailure(BilingualError::new(
                 format!("Failed to flush sealed recovery key: {e}"),
@@ -176,7 +182,7 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
             ))
         })?;
     }
-    atomic_replace_file(&tmp, target).map_err(|e| {
+    publish_new_file(&tmp, target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         KeyStoreError::IoFailure(BilingualError::new(
             format!("Failed to atomically place sealed recovery key: {e}"),
@@ -186,8 +192,24 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
     Ok(())
 }
 
+#[cfg(not(windows))]
+fn publish_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::hard_link(src, dst)?;
+    fs::remove_file(src)
+}
+
+#[cfg(windows)]
+fn publish_new_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    move_file(src, dst, false)
+}
+
 #[cfg(windows)]
 pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    move_file(src, dst, true)
+}
+
+#[cfg(windows)]
+fn move_file(src: &Path, dst: &Path, replace: bool) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
@@ -215,7 +237,12 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
         MoveFileExW(
             src_w.as_ptr(),
             dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_WRITE_THROUGH
+                | if replace {
+                    MOVEFILE_REPLACE_EXISTING
+                } else {
+                    0
+                },
         )
     };
     if ok == 0 {
@@ -315,7 +342,7 @@ impl KeyStore {
                 format!("تعذّر تسلسل بيانات المفتاح المشفّر: {e}"),
             ))
         })?;
-        write_file_atomic(&key_path, &encoded)?;
+        write_file_atomic(&key_path, &store_id, &encoded, acl)?;
 
         // Read back and verify round-trip unseal before declaring initialization complete.
         let verified = Self::load_existing(dir, dpapi, acl)?;
@@ -927,6 +954,65 @@ mod win32_storage_acl {
         fn GetAce(p_acl: *mut c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
     }
 
+    // Set the protected ACL at CREATE_NEW, before writing any machine-scoped DPAPI data.
+    pub fn create_private_key_file(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::{io, os::windows::io::FromRawHandle, ptr};
+        #[repr(C)]
+        struct Attributes {
+            length: u32,
+            descriptor: *mut c_void,
+            inherit: i32,
+        }
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text: *const u16,
+                revision: u32,
+                sd: *mut *mut c_void,
+                size: *mut u32,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                sharing: u32,
+                attributes: *const Attributes,
+                disposition: u32,
+                flags: u32,
+                template: isize,
+            ) -> isize;
+        }
+        let sddl: Vec<_> = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)\0".encode_utf16().collect();
+        let mut sd = ptr::null_mut();
+        let name = wide_z(path);
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut sd,
+                ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let attr = Attributes {
+                length: std::mem::size_of::<Attributes>() as u32,
+                descriptor: sd,
+                inherit: 0,
+            };
+            let raw = CreateFileW(name.as_ptr(), 0x40000000, 0, &attr, 1, 0x80, 0);
+            let file = if raw == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(std::fs::File::from_raw_handle(raw as *mut c_void))
+            };
+            LocalFree(sd);
+            file
+        }
+    }
+
     fn wide_z(p: &Path) -> Vec<u16> {
         p.as_os_str()
             .encode_wide()
@@ -1005,6 +1091,7 @@ mod win32_storage_acl {
         let dacl_protected = ctrl_ok != 0 && (control & SE_DACL_PROTECTED) != 0;
 
         let mut non_admin_write = false;
+        let mut non_admin_access = false;
         if dacl.is_null() {
             non_admin_write = true;
         } else {
@@ -1033,13 +1120,13 @@ mod win32_storage_acl {
                     let hdr = unsafe { &*(ace_ptr.cast::<AceHeader>()) };
                     if hdr.ace_type == ACCESS_ALLOWED_ACE_TYPE {
                         let ace = unsafe { &*(ace_ptr.cast::<AccessAllowedAce>()) };
-                        if (ace.mask & WRITE_MASK) != 0 {
+                        if ace.mask != 0 {
                             let sid_ptr =
                                 (&ace.sid_start as *const u32).cast_mut().cast::<c_void>();
                             let sid_str = unsafe { sid_to_string(sid_ptr) }.unwrap_or_default();
                             if !is_privileged_sid(&sid_str) {
-                                non_admin_write = true;
-                                break;
+                                non_admin_access = true;
+                                non_admin_write |= ace.mask & WRITE_MASK != 0;
                             }
                         }
                     } else if hdr.ace_type != ACCESS_DENIED_ACE_TYPE
@@ -1061,6 +1148,7 @@ mod win32_storage_acl {
             path: path.to_path_buf(),
             owner_is_privileged,
             non_admin_write_acl_present: non_admin_write,
+            non_admin_access_acl_present: non_admin_access || non_admin_write,
             dacl_protected_from_inheritance: dacl_protected,
             has_reparse_point_in_path: has_reparse_in_ancestors(path),
         })
@@ -1068,6 +1156,10 @@ mod win32_storage_acl {
 }
 
 impl StorageAclChecker for WindowsStorageAclChecker {
+    #[cfg(windows)]
+    fn create_key_file(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        win32_storage_acl::create_private_key_file(path)
+    }
     fn inspect_storage_acl(&self, path: &Path) -> Result<StorageAclReport, KeyStoreError> {
         #[cfg(windows)]
         {
@@ -1079,6 +1171,7 @@ impl StorageAclChecker for WindowsStorageAclChecker {
                 path: path.to_path_buf(),
                 owner_is_privileged: false,
                 non_admin_write_acl_present: true,
+                non_admin_access_acl_present: true,
                 dacl_protected_from_inheritance: false,
                 has_reparse_point_in_path: false,
             })
@@ -1207,6 +1300,7 @@ impl StorageAclChecker for MockStorageAclChecker {
             path: path.to_path_buf(),
             owner_is_privileged: self.owner_is_privileged,
             non_admin_write_acl_present: self.non_admin_write_acl_present,
+            non_admin_access_acl_present: self.non_admin_write_acl_present,
             dacl_protected_from_inheritance: self.dacl_protected_from_inheritance,
             has_reparse_point_in_path: self.has_reparse_point_in_path,
         })
@@ -1216,6 +1310,18 @@ impl StorageAclChecker for MockStorageAclChecker {
 #[cfg(test)]
 mod vm_hardware_gate_tests {
     use super::*;
+
+    #[test]
+    fn non_admin_read_is_rejected_even_without_write_permission() {
+        let path = Path::new("fixture");
+        let mut report = MockStorageAclChecker::admin_only_protected()
+            .inspect_storage_acl(path)
+            .unwrap();
+        assert!(report.is_restrictive_admin_only());
+        report.non_admin_access_acl_present = true;
+        assert!(!report.non_admin_write_acl_present);
+        assert!(!report.is_restrictive_admin_only());
+    }
 
     #[test]
     fn hypervisor_signature_classifier_distinguishes_vms_from_bare_metal() {

@@ -152,9 +152,7 @@ pub fn observe(d: &Definition, s: &Scan) -> Observation {
 /// Run only the bundled, fixed Windows queries. Selections are never supplied as commands.
 pub fn inspect() -> Result<Scan, String> {
     let c = catalog()?;
-    let shell =
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or("Windows is required")?)
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let shell = pcdx_recovery::gaming::system_powershell()?;
     let script = concat!(
         include_str!("../../scripts/game_safety.ps1"),
         "\n",

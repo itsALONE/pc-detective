@@ -300,6 +300,9 @@ fn run() -> Result<(), String> {
 fn main() -> ExitCode {
     if let Err(e) = run() {
         eprintln!("{e}");
+        if e == pcdx_optimizer::recovery_report::PROFILE_MISMATCH {
+            return ExitCode::from(pcdx_optimizer::recovery_report::PROFILE_MISMATCH_EXIT);
+        }
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
