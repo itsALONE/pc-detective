@@ -1059,37 +1059,7 @@ mod win32_storage_acl {
         false
     }
 
-    pub fn inspect(path: &Path) -> Result<StorageAclReport, KeyStoreError> {
-        let w = wide_z(path);
-        let mut owner_sid: *mut c_void = std::ptr::null_mut();
-        let mut dacl: *mut c_void = std::ptr::null_mut();
-        let mut sd: *mut c_void = std::ptr::null_mut();
-        let rc = unsafe {
-            GetNamedSecurityInfoW(
-                w.as_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner_sid,
-                std::ptr::null_mut(),
-                &mut dacl,
-                std::ptr::null_mut(),
-                &mut sd,
-            )
-        };
-        if rc != 0 {
-            return Err(KeyStoreError::InsecureStorageAcl(BilingualError::new(
-                format!("GetNamedSecurityInfoW failed on storage path (win32={rc})."),
-                format!("فشل فحص صلاحيات ACL لمسار التخزين (رمز الخطأ {rc})."),
-            )));
-        }
-        let owner = unsafe { sid_to_string(owner_sid) }.unwrap_or_default();
-        let owner_is_privileged = is_privileged_sid(&owner);
-
-        let mut control: u16 = 0;
-        let mut rev: u32 = 0;
-        let ctrl_ok = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) };
-        let dacl_protected = ctrl_ok != 0 && (control & SE_DACL_PROTECTED) != 0;
-
+    fn non_admin_grants(dacl: *mut c_void) -> (bool, bool) {
         let mut non_admin_write = false;
         let mut non_admin_access = false;
         if dacl.is_null() {
@@ -1139,6 +1109,41 @@ mod win32_storage_acl {
                 }
             }
         }
+        (non_admin_write, non_admin_access || non_admin_write)
+    }
+
+    pub fn inspect(path: &Path) -> Result<StorageAclReport, KeyStoreError> {
+        let w = wide_z(path);
+        let mut owner_sid: *mut c_void = std::ptr::null_mut();
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                w.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return Err(KeyStoreError::InsecureStorageAcl(BilingualError::new(
+                format!("GetNamedSecurityInfoW failed on storage path (win32={rc})."),
+                format!("فشل فحص صلاحيات ACL لمسار التخزين (رمز الخطأ {rc})."),
+            )));
+        }
+        let owner = unsafe { sid_to_string(owner_sid) }.unwrap_or_default();
+        let owner_is_privileged = is_privileged_sid(&owner);
+
+        let mut control: u16 = 0;
+        let mut rev: u32 = 0;
+        let ctrl_ok = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut rev) };
+        let dacl_protected = ctrl_ok != 0 && (control & SE_DACL_PROTECTED) != 0;
+
+        let (non_admin_write, non_admin_access) = non_admin_grants(dacl);
         if !sd.is_null() {
             unsafe {
                 LocalFree(sd);
@@ -1148,10 +1153,63 @@ mod win32_storage_acl {
             path: path.to_path_buf(),
             owner_is_privileged,
             non_admin_write_acl_present: non_admin_write,
-            non_admin_access_acl_present: non_admin_access || non_admin_write,
+            non_admin_access_acl_present: non_admin_access,
             dacl_protected_from_inheritance: dacl_protected,
             has_reparse_point_in_path: has_reparse_in_ancestors(path),
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn native_acl_distinguishes_read_grants_from_writes() {
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text: *const u16,
+                    rev: u32,
+                    sd: *mut *mut c_void,
+                    size: *mut u32,
+                ) -> i32;
+                fn GetSecurityDescriptorDacl(
+                    sd: *mut c_void,
+                    present: *mut i32,
+                    acl: *mut *mut c_void,
+                    defaulted: *mut i32,
+                ) -> i32;
+            }
+            for (text, expected) in [
+                ("D:P(A;;FA;;;SY)(A;;FA;;;BA)", (false, false)),
+                ("D:P(A;;FR;;;BU)", (false, true)),
+                ("D:P(A;;FW;;;BU)", (true, true)),
+            ] {
+                let wide: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
+                let mut sd = std::ptr::null_mut();
+                let mut acl = std::ptr::null_mut();
+                let (mut present, mut defaulted) = (0, 0);
+                unsafe {
+                    assert_ne!(
+                        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                            wide.as_ptr(),
+                            1,
+                            &mut sd,
+                            std::ptr::null_mut()
+                        ),
+                        0
+                    );
+                    assert_ne!(
+                        GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted),
+                        0
+                    );
+                    assert_ne!(present, 0);
+                    let got = non_admin_grants(acl);
+                    LocalFree(sd);
+                    assert_eq!(got, expected);
+                }
+            }
+            assert_eq!(non_admin_grants(std::ptr::null_mut()), (true, true));
+        }
     }
 }
 

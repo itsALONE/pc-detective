@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Standard-user builder for the read-only PC DETECTIVE X V7 guest acceptance medium (`PCDX_GUEST_QA`).
 
@@ -162,8 +162,9 @@ $normOut = ([IO.Path]::GetFullPath($OutDir)).TrimEnd('\')
 if ($normOut -notmatch '(?i)\\dist\\|\\target\\') {
     throw "Refusing to write guest acceptance media outside dist/ or target/: $OutDir"
 }
-if (Test-Path -LiteralPath $OutDir) {
-    Remove-Item -LiteralPath $OutDir -Recurse -Force
+if ((Test-Path -LiteralPath $OutDir) -or
+    (!$SkipIso -and ((Test-Path -LiteralPath $IsoPath) -or (Test-Path -LiteralPath "$IsoPath.sha256")))) {
+    throw 'Select fresh output names. Existing evidence will be preserved.'
 }
 $scriptsDest = Join-Path $OutDir 'scripts'
 $payloadDest = Join-Path $OutDir 'payload'
@@ -270,9 +271,6 @@ if (-not $SkipIso) {
     $isoParent = Split-Path -Parent $IsoPath
     if (!(Test-Path -LiteralPath $isoParent -PathType Container)) {
         $null = New-Item -ItemType Directory -Path $isoParent -Force
-    }
-    if (Test-Path -LiteralPath $IsoPath) {
-        Remove-Item -LiteralPath $IsoPath -Force
     }
     Add-Type -TypeDefinition @"
 using System;

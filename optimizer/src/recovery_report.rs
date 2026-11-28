@@ -128,72 +128,6 @@ impl Descriptor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn one_shot_mapping_only_grants_its_creator_and_round_trips_utf8() {
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                sd: *mut c_void,
-                rev: u32,
-                info: u32,
-                text: *mut *mut u16,
-                len: *mut u32,
-            ) -> i32;
-        }
-        let reader = ReportBuffer::create().unwrap();
-        let mut actual = ptr::null_mut();
-        let mut acl = ptr::null_mut();
-        unsafe {
-            assert_eq!(
-                GetSecurityInfo(
-                    reader.handle as *mut c_void,
-                    6,
-                    4,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut acl,
-                    ptr::null_mut(),
-                    &mut actual
-                ),
-                0
-            );
-            let _guard = Descriptor(actual);
-            assert!(!acl.is_null());
-            let mut out = ptr::null_mut();
-            let mut len = 0;
-            assert_ne!(
-                ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                    actual, 1, 4, &mut out, &mut len
-                ),
-                0
-            );
-            let _text = Descriptor(out.cast());
-            let s = String::from_utf16(std::slice::from_raw_parts(out, len as usize)).unwrap();
-            // A section is a kernel object. Windows may normalize DACL control flags.
-            // Verify the effective allow mask and sole trustee on the created object.
-            assert!(s.contains("(A;;"));
-            #[link(name = "advapi32")]
-            extern "system" {
-                fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
-            }
-            let mut ace = ptr::null_mut();
-            assert_ne!(GetAce(acl, 0, &mut ace), 0);
-            assert_eq!(*ace.cast::<u32>().add(1), READ_CONTROL | READ | WRITE);
-            assert_eq!(s.matches('(').count(), 1);
-            assert!(s.contains(&format!(
-                ";;;{})",
-                crate::worker::current_token_sid().unwrap()
-            )));
-        }
-        let mut writer = ReportBuffer::open(reader.token()).unwrap();
-        writer.write("Recovery — استرداد").unwrap();
-        assert_eq!(reader.read().unwrap(), "Recovery — استرداد");
-    }
-}
-
 pub struct ReportBuffer {
     handle: isize,
     view: *mut u8,
@@ -311,5 +245,71 @@ impl Drop for ReportBuffer {
             UnmapViewOfFile(self.view);
             CloseHandle(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_shot_mapping_only_grants_its_creator_and_round_trips_utf8() {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd: *mut c_void,
+                rev: u32,
+                info: u32,
+                text: *mut *mut u16,
+                len: *mut u32,
+            ) -> i32;
+        }
+        let reader = ReportBuffer::create().unwrap();
+        let mut actual = ptr::null_mut();
+        let mut acl = ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                GetSecurityInfo(
+                    reader.handle as *mut c_void,
+                    6,
+                    4,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut acl,
+                    ptr::null_mut(),
+                    &mut actual
+                ),
+                0
+            );
+            let _guard = Descriptor(actual);
+            assert!(!acl.is_null());
+            let mut out = ptr::null_mut();
+            let mut len = 0;
+            assert_ne!(
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    actual, 1, 4, &mut out, &mut len
+                ),
+                0
+            );
+            let _text = Descriptor(out.cast());
+            let s = String::from_utf16(std::slice::from_raw_parts(out, len as usize)).unwrap();
+            // A section is a kernel object. Windows may normalize DACL control flags.
+            // Verify the effective allow mask and sole trustee on the created object.
+            assert!(s.contains("(A;;"));
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn GetAce(acl: *mut c_void, index: u32, ace: *mut *mut c_void) -> i32;
+            }
+            let mut ace = ptr::null_mut();
+            assert_ne!(GetAce(acl, 0, &mut ace), 0);
+            assert_eq!(*ace.cast::<u32>().add(1), READ_CONTROL | READ | WRITE);
+            assert_eq!(s.matches('(').count(), 1);
+            assert!(s.contains(&format!(
+                ";;;{})",
+                crate::worker::current_token_sid().unwrap()
+            )));
+        }
+        let mut writer = ReportBuffer::open(reader.token()).unwrap();
+        writer.write("Recovery — استرداد").unwrap();
+        assert_eq!(reader.read().unwrap(), "Recovery — استرداد");
     }
 }

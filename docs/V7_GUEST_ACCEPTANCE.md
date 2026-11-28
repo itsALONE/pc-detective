@@ -62,7 +62,7 @@ Keep `PCDX-WIN11-TEST` and `01_CLEAN_WIN11` **completely untouched**.
    - **Memory:** `8192 MB` (disable Dynamic Memory for stable timing)
    - **Networking:** **Not Connected** (strict offline isolation — `0` connected NICs!)
    - **Virtual Hard Disk:** New `80 GB` dynamically expanding VHDX under `C:\PCDX\VMs\Disposable\<VMName>\`
-   - **Installation Options:** Install OS from verified ISO (`C:\PCDX\ISO\Windows11_Client_x64_en-us_26300_9457.iso` or `C:\PCDX\ISO\Windows10_22H2_x64.iso.iso`)
+   - **Installation Options:** Install OS from verified ISO (`C:\PCDX\ISO\Windows11_Client_x64_en-us_26300_9457.iso` or `C:\PCDX\ISO\Windows10_22H2_x64.iso`)
 3. **VM Settings BEFORE First Boot:**
    - **Processor:** `4`–`8` virtual processors
    - **Security:** Enable **Secure Boot** (`Microsoft Windows`) and **Enable Trusted Platform Module (TPM)** (required for Win11)
@@ -76,7 +76,7 @@ Keep `PCDX-WIN11-TEST` and `01_CLEAN_WIN11` **completely untouched**.
    ```powershell
    Rename-Computer -NewName 'PCDX-QA11' -Force   # Use 'PCDX-QA10' for Windows 10
    New-LocalUser -Name 'pcdx_user' -Password (Read-Host 'Password for pcdx_user' -AsSecureString) -PasswordNeverExpires
-   Add-LocalGroupMember -Group 'Users' -Member 'pcdx_user'
+   Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'pcdx_user'
    Enable-ComputerRestore -Drive 'C:\'
    Restart-Computer -Force
    ```
@@ -123,7 +123,7 @@ Take a clean Hyper-V Manager checkpoint named `00_PREPARED_CLEAN` before running
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode Standard -ConfirmDisposableGuest
    ```
-3. **Separate-Admin UAC Rejection (`VM-03:separate-admin`)** — Standard `pcdx_user`:
+3. **Separate-Admin UAC Rejection (`VM-03:separate-admin`)** — Use standard `pcdx_user`. An independent reviewer must read the bilingual account-mismatch message in `SeparateAdmin/separate-admin.png` before recording a manual PASS.
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File D:\scripts\v7_guest_acceptance.ps1 -Mode SeparateAdmin -ConfirmDisposableGuest
    ```
