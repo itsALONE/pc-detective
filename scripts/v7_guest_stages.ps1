@@ -120,7 +120,7 @@ switch ($Mode) {
         $pre=Read-JsonCommand $sysPs @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\v7_vm_acceptance_harness.ps1",'-Mode','PlanAndPreflightOnly')
         $scan=Read-JsonCommand "$installed\pcdx-optimizer.exe" @('detective')
         $hw=Read-JsonCommand "$installed\pcdx-optimizer.exe" @('hardware')
-        if (!$pre.zero_writes_performed -or !$pre.preflight.detected_vm -or $pre.preflight.is_elevated -or !$pre.preflight.gaming_gate_clear -or $scan.total_definitions -ne 145 -or !$scan.zero_writes_performed -or !$hw) {throw 'Standard scan incomplete'}
+        if (!$pre.zero_writes_performed -or !$pre.preflight.vm_detection.detected_vm -or $pre.preflight.is_elevated -or !$pre.preflight.gaming_gate_clear -or $scan.total_definitions -ne 145 -or !$scan.zero_writes_performed -or !$hw) {throw 'Standard scan incomplete'}
         Write-NewJson "$attempt\scan.json" @{scan=$scan;hardware=$hw;preflight=$pre.preflight}
         Record VM-01 standard-scan $identity.sid @('scan.json')
         # VM-02 (temp): Standard-user negative-path probe (never copy/execute TEMP binary while elevated!).
@@ -313,11 +313,11 @@ switch ($Mode) {
             if ($vss.Status -eq 'Running') { Stop-Service -Name VSS -Force -ErrorAction Stop }
             Set-Service -Name VSS -StartupType Disabled -ErrorAction Stop
             $vssProbe = Read-JsonCommand $worker @('host-canary-visual-animation','--store-dir',$store)
-            if ($vssProbe.ready_for_explicit_approval -ne $false -or $vssProbe.zero_writes_performed -ne $true) {
-                throw 'VM-06 VSS-disabled preflight did not block fail-closed'
+            if ($vssProbe.ready_for_explicit_approval -ne $false -or $vssProbe.zero_writes_performed -ne $true -or $vssProbe.system_protection.availability -ne 'ServiceUnavailable') {
+                throw "VM-06 VSS-disabled preflight did not detect ServiceUnavailable fail-closed (avail=$($vssProbe.system_protection.availability))"
             }
             Write-NewJson "$attempt\vm06-vss-off.json" $vssProbe
-            Record VM-06 vss-off 'Canary preflight blocked fail-closed with VSS disabled' @('vm06-vss-off.json')
+            Record VM-06 vss-off 'Canary preflight blocked fail-closed with VSS disabled (ServiceUnavailable)' @('vm06-vss-off.json')
         } finally {
             $restoreMode = if ($origVssStart -eq 'Auto') { 'Automatic' } else { 'Manual' }
             Set-Service -Name VSS -StartupType $restoreMode -ErrorAction SilentlyContinue
@@ -326,8 +326,8 @@ switch ($Mode) {
         try {
             Disable-ComputerRestore -Drive 'C:\' -ErrorAction Stop
             $spProbe = Read-JsonCommand $worker @('host-canary-visual-animation','--store-dir',$store)
-            if ($spProbe.ready_for_explicit_approval -ne $false -or $spProbe.system_protection.protection_enabled -eq $true) {
-                throw 'VM-06 System Protection disabled preflight did not block fail-closed'
+            if ($spProbe.ready_for_explicit_approval -ne $false -or $spProbe.system_protection.protection_enabled -ne $false -or $spProbe.system_protection.availability -ne 'SystemProtectionDisabled') {
+                throw "VM-06 System Protection disabled preflight did not block fail-closed (avail=$($spProbe.system_protection.availability))"
             }
             Write-NewJson "$attempt\vm06-sp-off.json" $spProbe
             Record VM-06 protection-off 'Canary preflight blocked fail-closed with System Protection disabled' @('vm06-sp-off.json')

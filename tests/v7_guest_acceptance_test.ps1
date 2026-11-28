@@ -292,6 +292,9 @@ if ($accRaw -match "'-NoProfile',\s*'-File'" -or $stgRaw -match "'-NoProfile',\s
 if ($stgRaw -match '\$scan\.definitions\b' -or $stgRaw -notmatch '\$scan\.total_definitions\s*-ne\s*145') {
     throw 'Standard stage must validate $scan.total_definitions (DetectiveReport schema)'
 }
+if ($stgRaw -match '\$pre\.preflight\.detected_vm\b' -or $stgRaw -notmatch '\$pre\.preflight\.vm_detection\.detected_vm') {
+    throw 'Standard stage must validate $pre.preflight.vm_detection.detected_vm (v7_vm_acceptance_harness schema)'
+}
 if ($idRaw -notmatch "SAFEBOOT_OPTION\s*-eq\s*'MINIMAL'") {
     throw 'v7_guest_identity.ps1 missing Safe Mode Minimal binding fallback for VM-13'
 }
