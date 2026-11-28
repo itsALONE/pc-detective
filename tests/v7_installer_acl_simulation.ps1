@@ -584,19 +584,50 @@ try {
         }
     }
 
-    Invoke-Scenario 'S32' 'v7_run_hyperv_vm_acceptance.ps1 parses cleanly, runs PlanOnly read-only, and fails closed when non-elevated' {
+    Invoke-Scenario 'S32' 'v7_run_hyperv_vm_acceptance.ps1 parses cleanly (incl. embedded scripts), covers all 28 scenarios, never deletes checkpoints, and fails closed non-elevated' {
         $hvScript = Join-Path $RepoRoot 'scripts\v7_run_hyperv_vm_acceptance.ps1'
         if (-not (Test-Path -LiteralPath $hvScript -PathType Leaf)) { throw "Missing $hvScript" }
         $t = $null; $e = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile($hvScript, [ref]$t, [ref]$e)
         if (@($e).Count -gt 0) { throw "AST error in v7_run_hyperv_vm_acceptance.ps1: $($e | ForEach-Object { $_.Message })" }
 
+        $rawHv = Get-Content -LiteralPath $hvScript -Raw
+        if ($rawHv -match '(?i)\b(Remove-VMSnapshot|Rename-VMSnapshot)\b') {
+            throw 'SAFETY VIOLATION: v7_run_hyperv_vm_acceptance.ps1 must NEVER delete or rename checkpoints!'
+        }
+        if ($rawHv -match '(?i)(Set-ItemProperty|New-ItemProperty|reg(\.exe)?\s+add)[^\r\n]*SystemRestorePointCreationFrequency') {
+            throw 'SAFETY VIOLATION: v7_run_hyperv_vm_acceptance.ps1 must NEVER modify SystemRestorePointCreationFrequency!'
+        }
+        # Verify every embedded PowerShell here-string inside v7_run_hyperv_vm_acceptance.ps1 AST-parses cleanly!
+        $hereBlocks = [regex]::Matches($rawHv, "@'\r?\n([\s\S]*?)\r?\n'@")
+        foreach ($mb in $hereBlocks) {
+            $body = $mb.Groups[1].Value
+            if ($body -notmatch '^@echo off') {
+                $et = $null; $ee = $null
+                [void][System.Management.Automation.Language.Parser]::ParseInput($body, [ref]$et, [ref]$ee)
+                if (@($ee).Count -gt 0) { throw "Embedded PS AST error: $($ee | ForEach-Object { $_.Message })" }
+            }
+        }
+
         $pRes = Invoke-ChildPs @('-File', $hvScript, '-Mode', 'PlanOnly')
         if ($pRes.ExitCode -ne 0) { throw "PlanOnly failed: $($pRes.Output)" }
         $pJson = $pRes.Output | ConvertFrom-Json
-        if (-not $pJson.zero_writes_performed -or $pJson.protected_clean_checkpoint.id -ne '43257d72-b5cd-472f-95d8-a45fdced7e45') {
-            throw "Unexpected PlanOnly output: $($pRes.Output)"
+        if (-not $pJson.zero_writes_performed -or
+            $pJson.scenario_count -ne 28 -or
+            $pJson.protected_clean_checkpoint.id -ne '43257d72-b5cd-472f-95d8-a45fdced7e45' -or
+            (-not $pJson.protected_clean_checkpoint.never_deleted) -or
+            (-not $pJson.default_destructive_gates.vm12_hard_power_off_enabled) -or
+            (-not $pJson.default_destructive_gates.vm13_safe_mode_enabled)) {
+            throw "Unexpected 28-scenario PlanOnly output: $($pRes.Output)"
         }
+        $idSet = @($pJson.scenarios | ForEach-Object { $_.id })
+        foreach ($i in 1..14) {
+            $instId = 'INST-{0:D2}' -f $i
+            $vmId   = 'VM-{0:D2}' -f $i
+            if ($instId -notin $idSet) { throw "Missing scenario $instId in orchestrator catalog" }
+            if ($vmId   -notin $idSet) { throw "Missing scenario $vmId in orchestrator catalog" }
+        }
+
         $id = [Security.Principal.WindowsIdentity]::GetCurrent()
         $pr = New-Object Security.Principal.WindowsPrincipal($id)
         if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
