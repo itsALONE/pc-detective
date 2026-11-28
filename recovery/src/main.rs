@@ -198,25 +198,40 @@ fn host_canary_rollback_visual_animation(
     )
     .map_err(|e| format!("{e:?}"))?;
     let acl = WindowsStorageAclChecker;
-    let mut engine =
-        RecoveryEngine::open_with_keystore(dir, &dpapi, &acl).map_err(|e| format!("{e:?}"))?;
     pcdx_recovery::gaming::require_clear()?;
-    let sid = &engine
-        .metadata(tx_id)
-        .map_err(|e| e.to_string())?
-        .target_user_sid;
     let identity = std::process::Command::new(r"C:\Windows\System32\whoami.exe")
         .args(["/user", "/fo", "csv", "/nh"])
         .output()
         .map_err(|e| e.to_string())?;
-    if !identity.status.success()
-        || String::from_utf8_lossy(&identity.stdout)
+    let current_sid = if identity.status.success() {
+        String::from_utf8_lossy(&identity.stdout)
             .trim()
             .rsplit(',')
             .next()
-            .map(|v| v.trim_matches('"'))
-            != Some(sid.as_str())
+            .map(|v| v.trim_matches('"').to_string())
+    } else {
+        None
+    };
+    // Pre-validate tx ownership strictly read-only so a wrong-user invocation never mutates disk.
     {
+        let inspected = RecoveryEngine::inspect_with_keystore(dir, &dpapi, &acl)
+            .map_err(|e| format!("{e:?}"))?;
+        let sid = &inspected
+            .metadata(tx_id)
+            .map_err(|e| e.to_string())?
+            .target_user_sid;
+        if current_sid.as_deref() != Some(sid.as_str()) {
+            return Err("Recovery target user does not match the interactive identity".into());
+        }
+    }
+    pcdx_recovery::gaming::require_clear()?;
+    let mut engine =
+        RecoveryEngine::open_with_keystore(dir, &dpapi, &acl).map_err(|e| format!("{e:?}"))?;
+    let sid = &engine
+        .metadata(tx_id)
+        .map_err(|e| e.to_string())?
+        .target_user_sid;
+    if current_sid.as_deref() != Some(sid.as_str()) {
         return Err("Recovery target user does not match the interactive identity".into());
     }
     let mut adapter = StandaloneVisualAnimationRollbackAdapter { allow_write: true };
@@ -296,9 +311,18 @@ fn verify_v2_dpapi_vm_only(dir: &Path, confirm_flag: bool) -> std::result::Resul
         WindowsDpapiProvider::for_verified_disposable_vm().map_err(|e| format!("{e:?}"))?;
     let acl = WindowsStorageAclChecker;
     let loaded = KeyStore::load_existing(dir, &dpapi, &acl).map_err(|e| format!("{e:?}"))?;
-    let engine = RecoveryEngine::open(dir, &loaded.key).map_err(|e| e.to_string())?;
+    // Strictly read-only inspection: never opens recovery files for write, never deletes
+    // `.seal.tmp`, and never silently heals a lagging head seal.
+    let inspected =
+        RecoveryEngine::inspect_with_expected_store_id(dir, &loaded.key, &loaded.store_id)
+            .map_err(|e| e.to_string())?;
+    let lagging = inspected.lagging_seal_detected();
+    let pending_tmp = inspected.pending_temp_seal_present();
+    if !lagging {
+        inspected.verify_journal().map_err(|e| e.to_string())?;
+    }
     let fp = loaded.key.fingerprint_sha256_hex();
-    let txs: Vec<serde_json::Value> = engine
+    let txs: Vec<serde_json::Value> = inspected
         .transactions()
         .into_iter()
         .map(|(id, state)| {
@@ -310,11 +334,17 @@ fn verify_v2_dpapi_vm_only(dir: &Path, confirm_flag: bool) -> std::result::Resul
         .collect();
     let out = serde_json::json!({
         "mode": "verify-v2-dpapi",
+        "read_only": true,
+        "zero_writes_performed": true,
         "dpapi_unseal_ok": true,
         "hardware_vm_evidence": hw_vm,
         "key_fingerprint_sha256_prefix": &fp[..16.min(fp.len())],
         "store_id": loaded.store_id,
-        "healed_lagging_seal": engine.healed_lagging_seal(),
+        "healed_lagging_seal": inspected.healed_lagging_seal(),
+        "lagging_seal_detected": lagging,
+        "pending_temp_seal_present": pending_tmp,
+        "recovery_required": lagging || pending_tmp,
+        "integrity_verified": !lagging,
         "transaction_count": txs.len(),
         "transactions": txs,
     });

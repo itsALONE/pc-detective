@@ -204,6 +204,39 @@ fn execute(args: &[String]) -> Result<String, String> {
     {
         return Err("Protected recovery journal unavailable / تعذر فتح سجل الاسترداد المحمي".into());
     }
+    // Pre-validate user ownership and explicit interactive confirmation strictly read-only
+    // so a cross-user rejection or cancelled "Restore All" prompt NEVER mutates journal/seal files.
+    let reviewed_scope = {
+        let inspected = RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl)
+            .map_err(|e| format!("{e:?}"))?;
+        for (id, state) in inspected.transactions() {
+            if state != TransactionState::RolledBack
+                && inspected
+                    .metadata(id)
+                    .map_err(|e| e.to_string())?
+                    .target_user_sid
+                    != *sid
+            {
+                return Err("Journal contains another user's active transaction".into());
+            }
+        }
+        if op == "all" {
+            let scope = inspected.restore_all_scope().ok_or(
+                "No active transactions in this journal / لا توجد معاملات نشطة في هذا السجل",
+            )?;
+            if !confirm_recovery(&format!(
+                "{}\nRestore all listed transactions? / هل تريد استعادة جميع المعاملات التالية؟\n{:?}",
+                dir.display(),
+                scope.transactions
+            )) {
+                return Err("Cancelled / أُلغيت الاستعادة".into());
+            }
+            Some(scope)
+        } else {
+            None
+        }
+    };
+    require_clear()?;
     let mut engine =
         RecoveryEngine::open_with_keystore(&dir, &dpapi, &acl).map_err(|e| format!("{e:?}"))?;
     let history = engine.transactions();
@@ -238,11 +271,9 @@ fn execute(args: &[String]) -> Result<String, String> {
             ))
         }
         "all" => {
-            let scope = engine.restore_all_scope().ok_or(
+            let scope = reviewed_scope.ok_or(
                 "No active transactions in this journal / لا توجد معاملات نشطة في هذا السجل",
             )?;
-            if !confirm_recovery(&format!("{}\nRestore all listed transactions? / هل تريد استعادة جميع المعاملات التالية؟\n{:?}",dir.display(),scope.transactions)){return Err("Cancelled / أُلغيت الاستعادة".into());}
-            require_clear()?;
             let rows = engine
                 .restore_reviewed_scope(&scope, &mut adapter)
                 .map_err(|e| e.to_string())?;

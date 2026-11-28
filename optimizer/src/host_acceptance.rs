@@ -477,6 +477,7 @@ pub enum ProtectedJournalStatus {
     MissingStore,
     MissingJournalOrKey,
     IncompleteStore,
+    RecoveryRequiredLaggingSeal,
     Verified,
 }
 
@@ -501,6 +502,9 @@ pub struct ProtectedJournalInspectionReport {
     pub seal_file_exists: bool,
     pub store_meta_exists: bool,
     pub integrity_verified: bool,
+    pub lagging_seal_detected: bool,
+    pub pending_temp_seal_present: bool,
+    pub recovery_required: bool,
     pub transaction_count: usize,
     pub transactions: Vec<ProtectedJournalTxEntry>,
     pub message_en: String,
@@ -508,8 +512,8 @@ pub struct ProtectedJournalInspectionReport {
 }
 
 /// Strictly read-only inspection of a protected recovery store: checks existence, ACL permissions,
-/// missing/incomplete artifacts, and full HMAC journal/seal integrity without ever creating files
-/// or regenerating keys.
+/// missing/incomplete artifacts, and full HMAC journal/seal integrity without ever creating files,
+/// deleting `.seal.tmp`, silently healing a lagging seal, or regenerating keys.
 pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
     store_dir: &Path,
     dpapi: &D,
@@ -527,6 +531,9 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
             seal_file_exists: false,
             store_meta_exists: false,
             integrity_verified: false,
+            lagging_seal_detected: false,
+            pending_temp_seal_present: false,
+            recovery_required: false,
             transaction_count: 0,
             transactions: Vec::new(),
             message_en: "No protected recovery journal exists yet at this location.".into(),
@@ -550,6 +557,7 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
     let journal_file_exists = store_dir.join("recovery-journal.v2").exists();
     let seal_file_exists = store_dir.join("recovery-head.v2.seal").exists();
     let store_meta_exists = store_dir.join("recovery-store.v2.meta").exists();
+    let pending_temp_seal_present = store_dir.join("recovery-head.v2.seal.tmp").exists();
 
     if !key_file_exists && !journal_file_exists && !seal_file_exists && !store_meta_exists {
         return Ok(ProtectedJournalInspectionReport {
@@ -562,6 +570,9 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
             seal_file_exists: false,
             store_meta_exists: false,
             integrity_verified: false,
+            lagging_seal_detected: false,
+            pending_temp_seal_present,
+            recovery_required: false,
             transaction_count: 0,
             transactions: Vec::new(),
             message_en: "Protected store directory exists with valid admin-only ACLs, but no recovery journal has been initialized yet.".into(),
@@ -580,6 +591,9 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
             seal_file_exists,
             store_meta_exists,
             integrity_verified: false,
+            lagging_seal_detected: false,
+            pending_temp_seal_present,
+            recovery_required: true,
             transaction_count: 0,
             transactions: Vec::new(),
             message_en: "Protected recovery store is incomplete (one or more required key/journal/seal/metadata files are missing); existing files were preserved untouched.".into(),
@@ -587,18 +601,15 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
         });
     }
 
-    let engine = RecoveryEngine::inspect_with_keystore(store_dir, dpapi, acl).map_err(|e| {
+    let inspected = RecoveryEngine::inspect_with_keystore(store_dir, dpapi, acl).map_err(|e| {
         format!("Protected journal open failed ({e:?}) / تعذر فتح سجل الاسترداد المحمي")
     })?;
-    engine.verify_journal().map_err(|e| {
-        format!(
-            "Protected journal integrity check failed ({e:?}) / فشل التحقق من سلامة سجل الاسترداد المحمي"
-        )
-    })?;
+    let lagging_seal_detected = inspected.lagging_seal_detected();
+    let pending_temp_seal_present = inspected.pending_temp_seal_present();
 
     let mut transactions = Vec::new();
-    for (tx_id, state) in engine.transactions() {
-        let meta = engine.metadata(tx_id).map_err(|e| e.to_string())?;
+    for (tx_id, state) in inspected.transactions() {
+        let meta = inspected.metadata(tx_id).map_err(|e| e.to_string())?;
         transactions.push(ProtectedJournalTxEntry {
             tx_id,
             state: format!("{state:?}"),
@@ -610,6 +621,37 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
     }
     let transaction_count = transactions.len();
 
+    if lagging_seal_detected {
+        return Ok(ProtectedJournalInspectionReport {
+            status: ProtectedJournalStatus::RecoveryRequiredLaggingSeal,
+            store_dir: dir_str,
+            store_exists: true,
+            acl_restrictive_admin_only: true,
+            key_file_exists: true,
+            journal_file_exists: true,
+            seal_file_exists: true,
+            store_meta_exists: true,
+            integrity_verified: false,
+            lagging_seal_detected: true,
+            pending_temp_seal_present,
+            recovery_required: true,
+            transaction_count,
+            transactions,
+            message_en: format!(
+                "Protected recovery journal has 1 authenticated unsealed frame (lagging head seal across {transaction_count} transaction(s)). Read-only inspection preserved all files untouched; run authorized recovery to reconcile the seal."
+            ),
+            message_ar: format!(
+                "يحتوي سجل الاسترداد المحمي على إطار موثّق واحد غير مختوم بعد (تأخّر في ختم الرأس ضمن {transaction_count} معاملة). حافظ الفحص للقراءة فقط على جميع الملفات دون أي تعديل؛ شغّل الاسترداد المصرح به لمزامنة الختم."
+            ),
+        });
+    }
+
+    inspected.verify_journal().map_err(|e| {
+        format!(
+            "Protected journal integrity check failed ({e:?}) / فشل التحقق من سلامة سجل الاسترداد المحمي"
+        )
+    })?;
+
     Ok(ProtectedJournalInspectionReport {
         status: ProtectedJournalStatus::Verified,
         store_dir: dir_str,
@@ -620,6 +662,9 @@ pub fn inspect_protected_journal<D: DpapiProvider, A: StorageAclChecker>(
         seal_file_exists: true,
         store_meta_exists: true,
         integrity_verified: true,
+        lagging_seal_detected: false,
+        pending_temp_seal_present,
+        recovery_required: pending_temp_seal_present,
         transaction_count,
         transactions,
         message_en: format!(

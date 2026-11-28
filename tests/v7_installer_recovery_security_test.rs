@@ -637,6 +637,133 @@ fn inspect_protected_journal_detects_missing_store_metadata_as_incomplete() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn inspect_protected_journal_reports_lagging_seal_read_only_without_mutating_store_hashes() {
+    use pcdx_recovery::engine::{AdapterRead, ResourceAdapter};
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    struct FlipAfterSnapshot(Cell<bool>);
+    impl ResourceAdapter for FlipAfterSnapshot {
+        fn read(&self, _: &ResourceId) -> AdapterRead {
+            // First read (snapshot): Bool(false). Second read (pre-intent): Bool(true) -> Conflict
+            // right after writing exactly 1 frame (Prepare), leaving seal count = 1.
+            let changed = self.0.replace(true);
+            AdapterRead::Observed {
+                value: Some(Value::Bool(changed)),
+                policy_controlled: false,
+            }
+        }
+        fn apply(&mut self, _: &ResourceId, _: &Option<Value>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn dir_hashes(dir: &Path) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = std::fs::read(entry.path()).unwrap();
+            map.insert(name, pcdx_recovery::crypto::sha256_hex(&bytes));
+        }
+        map
+    }
+
+    let dir = isolated_temp_dir("ro-lagging-seal");
+    let dpapi = MockDpapiProvider::for_machine(b"v7-lagging-seal-machine");
+    let acl = MockStorageAclChecker::admin_only_protected();
+    let rid = ResourceId::new("visual.animation").unwrap();
+    let rp = RestorePointVerification {
+        verified: true,
+        sequence_number: 5,
+        previous_max_sequence: 4,
+        unique_marker: "PCDX-V7-RO-LAG".into(),
+        description: "PC Detective X [PCDX-V7-RO-LAG]".into(),
+        created_at_utc: "2026-11-28T10:00:00Z".into(),
+    };
+
+    let seal_path = dir.join("recovery-head.v2.seal");
+    let tmp_seal_path = dir.join("recovery-head.v2.seal.tmp");
+    let journal_path = dir.join("recovery-journal.v2");
+
+    let seal_zero = {
+        let mut engine = RecoveryEngine::create_with_keystore(&dir, &dpapi, &acl).unwrap();
+        let initial_seal = std::fs::read(&seal_path).unwrap();
+        let mut adapter = FlipAfterSnapshot(Cell::new(false));
+        let res = engine.apply_transaction(
+            pcdx_recovery::crypto::sha256_hex(b"ro-lagging-plan"),
+            "S-1-5-21-101-202-303-1001".into(),
+            None,
+            rp,
+            vec![Change {
+                id: rid.clone(),
+                desired: Some(Value::Bool(true)),
+                requires: vec![],
+            }],
+            &mut adapter,
+        );
+        assert!(res.is_err(), "expected Conflict after Prepare frame");
+        initial_seal
+    };
+
+    // Simulate a crash right after frame 0 (`Prepare`) synced to disk and BEFORE seal advanced 0 -> 1,
+    // leaving an abandoned `.seal.tmp` behind as well.
+    std::fs::write(&seal_path, &seal_zero).unwrap();
+    std::fs::write(&tmp_seal_path, b"pending-temp-seal").unwrap();
+    let hashes_before = dir_hashes(&dir);
+
+    // Positive read-only check: accurately reports lagging seal WITHOUT healing or touching any file.
+    let report = inspect_protected_journal(&dir, &dpapi, &acl)
+        .expect("valid single-frame lagging seal must be reported accurately read-only");
+    assert_eq!(
+        report.status,
+        ProtectedJournalStatus::RecoveryRequiredLaggingSeal
+    );
+    assert!(report.lagging_seal_detected);
+    assert!(report.pending_temp_seal_present);
+    assert!(report.recovery_required);
+    assert!(!report.integrity_verified);
+    assert_eq!(report.transaction_count, 1);
+    assert_eq!(report.transactions[0].state, "Prepared");
+    assert_eq!(
+        dir_hashes(&dir),
+        hashes_before,
+        "read-only inspection MUST NOT modify, heal, or delete any file in the recovery store"
+    );
+
+    // Negative check: truncated journal fails closed AND leaves every file hash untouched.
+    let good_journal = std::fs::read(&journal_path).unwrap();
+    std::fs::write(&journal_path, &good_journal[..good_journal.len() - 4]).unwrap();
+    let hashes_trunc = dir_hashes(&dir);
+    assert!(inspect_protected_journal(&dir, &dpapi, &acl).is_err());
+    assert_eq!(dir_hashes(&dir), hashes_trunc);
+    std::fs::write(&journal_path, &good_journal).unwrap();
+
+    // Authorized recovery open DOES heal the single-frame lagging seal and removes `.seal.tmp`.
+    {
+        let mut recovered = RecoveryEngine::open_with_keystore(&dir, &dpapi, &acl).unwrap();
+        assert!(recovered.healed_lagging_seal());
+        assert!(!tmp_seal_path.exists());
+        let mut adapter = FlipAfterSnapshot(Cell::new(true));
+        recovered
+            .rollback_transaction(1, &[], &mut adapter)
+            .unwrap();
+    }
+
+    // After authorized recovery, read-only inspection reports Verified with unchanged hashes.
+    let hashes_verified = dir_hashes(&dir);
+    let post = inspect_protected_journal(&dir, &dpapi, &acl).unwrap();
+    assert_eq!(post.status, ProtectedJournalStatus::Verified);
+    assert!(post.integrity_verified);
+    assert!(!post.lagging_seal_detected);
+    assert!(!post.pending_temp_seal_present);
+    assert!(!post.recovery_required);
+    assert_eq!(dir_hashes(&dir), hashes_verified);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_install_inspector_rejects_hardlinked_integrity_manifest() {

@@ -161,7 +161,11 @@ struct AuthenticatedLog {
     key: SecretKey32,
     sequence: u64,
     previous_mac: String,
+    seal_count: u64,
+    open_mode: OpenMode,
     healed_lagging_seal: bool,
+    lagging_seal_detected: bool,
+    pending_temp_seal_present: bool,
 }
 
 struct JournalHead {
@@ -259,12 +263,16 @@ impl AuthenticatedLog {
         mode: OpenMode,
     ) -> Result<(Self, Vec<T>)> {
         let seal_path = dir.join(seal_name);
-        // Clean up any abandoned temporary seal file left by a crash before atomic replacement.
+        // Clean up any abandoned temporary seal file left by a crash before atomic replacement,
+        // strictly during authorized recovery opens; read-only inspection never mutates disk.
         let tmp_seal = seal_path.with_extension("seal.tmp");
+        let mut pending_temp_seal_present = tmp_seal.exists();
         if mode == OpenMode::Recover {
             match fs::remove_file(&tmp_seal) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(()) => pending_temp_seal_present = false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    pending_temp_seal_present = false;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -282,24 +290,27 @@ impl AuthenticatedLog {
         let seal = read_and_verify_seal_structure(&seal_path, &store_id, domain, &key)?;
 
         let mut healed_lagging_seal = false;
+        let mut lagging_seal_detected = false;
+        let mut effective_seal_count = seal.count;
         if seal.count == sequence
             && constant_time_eq(seal.latest_mac.as_bytes(), previous_mac.as_bytes())
         {
             // Healthy exact match.
         } else if sequence == seal.count.saturating_add(1) {
             // Crash-consistency window: journal synced frame N, process crashed BEFORE seal moved
-            // from N -> N+1. Only reconcile if the single unsealed frame is HMAC-authenticated
+            // from N -> N+1. Only recognize/reconcile if the single unsealed frame is HMAC-authenticated
             // (already verified above) AND chains directly onto `seal.latest_mac`.
             if !constant_time_eq(head.parent.as_bytes(), seal.latest_mac.as_bytes()) {
                 return Err(Error::Integrity(ENGINE_SEAL));
             }
             if mode == OpenMode::Inspect {
-                return Err(Error::Invalid(
-                    "authenticated journal has a pending seal update; recovery required",
-                ));
+                // Report the valid single-frame lag accurately without healing or writing disk.
+                lagging_seal_detected = true;
+            } else {
+                write_seal(&seal_path, &store_id, domain, sequence, &previous_mac, &key)?;
+                healed_lagging_seal = true;
+                effective_seal_count = sequence;
             }
-            write_seal(&seal_path, &store_id, domain, sequence, &previous_mac, &key)?;
-            healed_lagging_seal = true;
         } else {
             // Any truncation (`sequence < seal.count`) OR multi-frame seal rollback
             // (`sequence > seal.count + 1`) OR divergent MAC fails closed immediately.
@@ -315,7 +326,11 @@ impl AuthenticatedLog {
                 key,
                 sequence,
                 previous_mac,
+                seal_count: effective_seal_count,
+                open_mode: mode,
                 healed_lagging_seal,
+                lagging_seal_detected,
+                pending_temp_seal_present,
             },
             entries,
         ))
@@ -708,13 +723,30 @@ impl RecoveryEngine {
         Self::open_store(dir, dpapi, acl, OpenMode::Recover)
     }
 
-    /// Inspect a sealed journal without reconciling a frame or deleting a pending seal.
+    /// Read-only inspection view over an authenticated recovery journal.
+    /// Exposes NO mutating operations; never opens files for write, never deletes `.seal.tmp`,
+    /// and never silently heals a lagging head seal.
     pub fn inspect_with_keystore(
         dir: &Path,
         dpapi: &dyn DpapiProvider,
         acl: &dyn StorageAclChecker,
-    ) -> std::result::Result<impl std::ops::Deref<Target = Self>, KeyStoreError> {
-        Self::open_store(dir, dpapi, acl, OpenMode::Inspect).map(Box::new)
+    ) -> std::result::Result<InspectedJournal, KeyStoreError> {
+        Self::open_store(dir, dpapi, acl, OpenMode::Inspect).map(InspectedJournal)
+    }
+
+    /// Read-only inspection of an authenticated recovery store using an already-loaded master key.
+    pub fn inspect(dir: &Path, master_key: &SecretKey32) -> Result<InspectedJournal> {
+        Self::open_locked(dir, master_key, OpenMode::Inspect, None).map(InspectedJournal)
+    }
+
+    /// Read-only inspection verifying that on-disk `store_id` matches `expected_store_id`.
+    pub fn inspect_with_expected_store_id(
+        dir: &Path,
+        master_key: &SecretKey32,
+        expected_store_id: &str,
+    ) -> Result<InspectedJournal> {
+        Self::open_locked(dir, master_key, OpenMode::Inspect, Some(expected_store_id))
+            .map(InspectedJournal)
     }
 
     fn open_store(
@@ -773,11 +805,20 @@ impl RecoveryEngine {
         mode: OpenMode,
         expected_id: Option<&str>,
     ) -> Result<Self> {
-        let mut lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join(ENGINE_LOCK))?;
-        match lock.try_lock() {
+        let mut lock = if mode == OpenMode::Inspect {
+            OpenOptions::new().read(true).open(dir.join(ENGINE_LOCK))?
+        } else {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join(ENGINE_LOCK))?
+        };
+        let lock_result = if mode == OpenMode::Inspect {
+            lock.try_lock_shared()
+        } else {
+            lock.try_lock()
+        };
+        match lock_result {
             Ok(()) => (),
             Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Busy),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
@@ -866,6 +907,11 @@ impl RecoveryEngine {
     }
 
     fn record(&mut self, ev: EngineEvent) -> Result<()> {
+        if self.journal.open_mode == OpenMode::Inspect {
+            return Err(Error::Invalid(
+                "read-only journal inspection cannot write to recovery storage",
+            ));
+        }
         self.check_available()?;
         self.poisoned = true;
         let (next_seq, mac) = self.journal.append_frame(&ev)?;
@@ -1253,6 +1299,62 @@ impl RecoveryEngine {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
         }
         Ok(())
+    }
+}
+
+/// Strictly read-only handle returned by `RecoveryEngine::inspect*`.
+/// Holds only shared read handles and exposes no mutating recovery operations.
+pub struct InspectedJournal(RecoveryEngine);
+
+impl InspectedJournal {
+    pub fn store_id(&self) -> &str {
+        self.0.store_id()
+    }
+
+    pub fn state(&self, tx: u64) -> Result<TransactionState> {
+        self.0.state(tx)
+    }
+
+    pub fn metadata(&self, tx: u64) -> Result<&TransactionMetadata> {
+        self.0.metadata(tx)
+    }
+
+    pub fn transactions(&self) -> Vec<(u64, TransactionState)> {
+        self.0.transactions()
+    }
+
+    pub fn restore_all_scope(&self) -> Option<RestoreAllScope> {
+        self.0.restore_all_scope()
+    }
+
+    /// Re-verifies exact store metadata, journal HMAC chain, and matching head seal without writing.
+    /// Fails closed if the seal lags behind the journal or if any tamper occurred.
+    pub fn verify_journal(&self) -> Result<()> {
+        self.0.verify_journal()
+    }
+
+    /// True if read-only inspection observed a valid, HMAC-authenticated single-frame lagging seal
+    /// left by a crash between journal `sync_all` and atomic seal replacement. Never healed here.
+    pub fn lagging_seal_detected(&self) -> bool {
+        self.0.journal.lagging_seal_detected
+    }
+
+    /// True if an abandoned `.seal.tmp` file exists on disk. Never deleted during read-only inspection.
+    pub fn pending_temp_seal_present(&self) -> bool {
+        self.0.journal.pending_temp_seal_present
+    }
+
+    /// Always `false` for read-only inspection.
+    pub fn healed_lagging_seal(&self) -> bool {
+        self.0.journal.healed_lagging_seal
+    }
+
+    pub fn seal_count(&self) -> u64 {
+        self.0.journal.seal_count
+    }
+
+    pub fn journal_frame_count(&self) -> u64 {
+        self.0.journal.sequence
     }
 }
 
@@ -1707,7 +1809,19 @@ mod phase3_tests {
         let temp = seal_path.with_extension("seal.tmp");
         let original_seal = fs::read(&seal_path).unwrap();
         fs::write(&temp, b"pending").unwrap();
-        assert!(RecoveryEngine::open_locked(&dir.0, &key, OpenMode::Inspect, None).is_err());
+        {
+            let inspected = RecoveryEngine::inspect(&dir.0, &key).unwrap();
+            assert!(inspected.lagging_seal_detected());
+            assert!(inspected.pending_temp_seal_present());
+            assert!(!inspected.healed_lagging_seal());
+            assert_eq!(inspected.seal_count(), 0);
+            assert_eq!(inspected.journal_frame_count(), 1);
+            assert_eq!(inspected.state(1).unwrap(), TransactionState::Prepared);
+            assert!(matches!(
+                inspected.verify_journal(),
+                Err(Error::Integrity(ENGINE_SEAL))
+            ));
+        }
         assert_eq!(fs::read(&seal_path).unwrap(), original_seal);
         assert_eq!(fs::read(&temp).unwrap(), b"pending");
 
@@ -2002,5 +2116,157 @@ mod phase3_tests {
             Err(Error::Conflict(c)) if c == r_a
         ));
         assert_eq!(engine.state(tx2).unwrap(), TransactionState::Committed);
+    }
+
+    fn snapshot_dir_hashes(dir: &Path) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bytes = fs::read(entry.path()).unwrap();
+            out.insert(name, crate::crypto::sha256_hex(&bytes));
+        }
+        out
+    }
+
+    #[test]
+    fn read_only_inspection_never_mutates_files_reports_lagging_seal_and_rejects_corruption() {
+        let dir = TempDir::new("ro-inspect-hashes");
+        fs::create_dir_all(&dir.0).unwrap();
+        let dpapi = MockDpapiProvider::for_machine(b"ro-inspect-machine");
+        let acl = MockStorageAclChecker::admin_only_protected();
+        let rid = ResourceId::new("visual.animation").unwrap();
+        let mut adapter = MockAdapter::default();
+        adapter.values.insert(rid.clone(), Some(Value::Bool(true)));
+
+        let engine = RecoveryEngine::create_with_keystore(&dir.0, &dpapi, &acl).unwrap();
+        let seal_zero = fs::read(dir.0.join(ENGINE_SEAL)).unwrap();
+        let store_id = engine.store_id().to_string();
+
+        // 1. Healthy store: read-only inspection allows shared concurrent readers and changes zero bytes.
+        drop(engine);
+        let hashes_healthy_before = snapshot_dir_hashes(&dir.0);
+        {
+            let r1 = RecoveryEngine::inspect_with_keystore(&dir.0, &dpapi, &acl).unwrap();
+            let r2 = RecoveryEngine::inspect_with_keystore(&dir.0, &dpapi, &acl).unwrap();
+            assert!(!r1.lagging_seal_detected());
+            assert!(!r1.pending_temp_seal_present());
+            assert!(!r1.healed_lagging_seal());
+            assert_eq!(r1.store_id(), store_id);
+            assert_eq!(r2.store_id(), store_id);
+            r1.verify_journal().unwrap();
+            r2.verify_journal().unwrap();
+        }
+        assert_eq!(snapshot_dir_hashes(&dir.0), hashes_healthy_before);
+
+        // 2. Active exclusive writer blocks read-only inspection (no torn reads).
+        {
+            let mut writer = RecoveryEngine::open_with_keystore(&dir.0, &dpapi, &acl).unwrap();
+            let loaded = KeyStore::load_existing(&dir.0, &dpapi, &acl).unwrap();
+            assert!(matches!(
+                RecoveryEngine::inspect(&dir.0, &loaded.key),
+                Err(Error::Busy)
+            ));
+            // Trigger crash right after journal sync and BEFORE head seal update on Prepare!
+            writer.fault = Some(EngineFault::BeforeSealUpdate);
+            assert!(writer
+                .apply_transaction(
+                    digest_hex(),
+                    "S-1-5-21-100-200-300-1001".into(),
+                    None,
+                    valid_rp(2),
+                    vec![Change {
+                        id: rid.clone(),
+                        desired: Some(Value::Bool(false)),
+                        requires: vec![],
+                    }],
+                    &mut adapter,
+                )
+                .is_err());
+        }
+
+        // Leave an abandoned .seal.tmp file behind to prove read-only inspection NEVER deletes it.
+        let tmp_seal = dir.0.join(ENGINE_SEAL).with_extension("seal.tmp");
+        fs::write(&tmp_seal, b"abandoned-temp-seal-bytes").unwrap();
+        let hashes_lagging_before = snapshot_dir_hashes(&dir.0);
+        assert!(hashes_lagging_before.contains_key("recovery-head.v2.seal.tmp"));
+
+        // 3. Valid single-frame lagging seal: reported accurately with ZERO writes (all hashes identical).
+        {
+            let inspected = RecoveryEngine::inspect_with_keystore(&dir.0, &dpapi, &acl).unwrap();
+            assert!(inspected.lagging_seal_detected());
+            assert!(inspected.pending_temp_seal_present());
+            assert!(!inspected.healed_lagging_seal());
+            assert_eq!(inspected.seal_count(), 0);
+            assert_eq!(inspected.journal_frame_count(), 1);
+            assert_eq!(
+                inspected.transactions(),
+                vec![(1, TransactionState::Prepared)]
+            );
+            assert!(matches!(
+                inspected.verify_journal(),
+                Err(Error::Integrity(ENGINE_SEAL))
+            ));
+        }
+        assert_eq!(snapshot_dir_hashes(&dir.0), hashes_lagging_before);
+
+        // 4. Negative cases under read-only inspection: rejected fail-closed with ZERO file changes.
+        let journal_path = dir.0.join(ENGINE_JOURNAL);
+        let seal_path = dir.0.join(ENGINE_SEAL);
+        let valid_journal = fs::read(&journal_path).unwrap();
+        let valid_lag_seal = fs::read(&seal_path).unwrap();
+
+        // 4a. Truncated journal frame
+        fs::write(&journal_path, &valid_journal[..valid_journal.len() - 5]).unwrap();
+        let h_trunc = snapshot_dir_hashes(&dir.0);
+        assert!(RecoveryEngine::inspect_with_keystore(&dir.0, &dpapi, &acl).is_err());
+        assert_eq!(snapshot_dir_hashes(&dir.0), h_trunc);
+
+        // 4b. Tampered journal payload
+        let tampered_journal = String::from_utf8_lossy(&valid_journal).replace("true", "false");
+        fs::write(&journal_path, tampered_journal.as_bytes()).unwrap();
+        let h_tamp = snapshot_dir_hashes(&dir.0);
+        assert!(RecoveryEngine::inspect_with_keystore(&dir.0, &dpapi, &acl).is_err());
+        assert_eq!(snapshot_dir_hashes(&dir.0), h_tamp);
+        fs::write(&journal_path, &valid_journal).unwrap();
+
+        // 4c. Corrupted seal bytes
+        fs::write(&seal_path, b"{\"broken\":true}").unwrap();
+        let h_bad_seal = snapshot_dir_hashes(&dir.0);
+        assert!(RecoveryEngine::inspect_with_keystore(&dir.0, &dpapi, &acl).is_err());
+        assert_eq!(snapshot_dir_hashes(&dir.0), h_bad_seal);
+        fs::write(&seal_path, &valid_lag_seal).unwrap();
+
+        // 4d. Mismatched expected store_id
+        let loaded = KeyStore::load_existing(&dir.0, &dpapi, &acl).unwrap();
+        let h_mismatch = snapshot_dir_hashes(&dir.0);
+        assert!(matches!(
+            RecoveryEngine::inspect_with_expected_store_id(
+                &dir.0,
+                &loaded.key,
+                "00000000000000000000000000000000",
+            ),
+            Err(Error::Integrity(ENGINE_META))
+        ));
+        assert_eq!(snapshot_dir_hashes(&dir.0), h_mismatch);
+
+        // 5. Authorized recovery open DOES heal the single-frame lagging seal, cleans .seal.tmp,
+        //    and allows full rollback!
+        {
+            let mut recovered = RecoveryEngine::open_with_keystore(&dir.0, &dpapi, &acl).unwrap();
+            assert!(recovered.healed_lagging_seal());
+            assert!(!tmp_seal.exists());
+            recovered
+                .rollback_transaction(1, &[], &mut adapter)
+                .unwrap();
+            assert_eq!(recovered.state(1).unwrap(), TransactionState::RolledBack);
+            recovered.verify_journal().unwrap();
+        }
+
+        // 6. Multi-frame seal rollback (count=0 seal on multi-frame journal) rejected read-only with ZERO writes.
+        fs::write(&seal_path, &seal_zero).unwrap();
+        let h_rollback_attack = snapshot_dir_hashes(&dir.0);
+        assert!(RecoveryEngine::inspect_with_keystore(&dir.0, &dpapi, &acl).is_err());
+        assert_eq!(snapshot_dir_hashes(&dir.0), h_rollback_attack);
     }
 }

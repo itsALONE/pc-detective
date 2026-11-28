@@ -116,6 +116,41 @@ fn authenticated_guest_transaction() {
     }
     assert_eq!(action, "resume");
     assert_eq!(fs::read_to_string(marker).unwrap(), boundary);
+    // Verify read-only inspection accurately detects the lagging seal without modifying a single byte.
+    let before_inspect: BTreeMap<String, Vec<u8>> = fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    {
+        let inspected = RecoveryEngine::inspect_with_keystore(&store, &dpapi, &acl).unwrap();
+        assert!(inspected.lagging_seal_detected());
+        assert!(!inspected.healed_lagging_seal());
+        assert_eq!(
+            inspected.state(1).unwrap(),
+            if boundary == "undo" {
+                TransactionState::RollingBack
+            } else {
+                TransactionState::Applying
+            }
+        );
+    }
+    let after_inspect: BTreeMap<String, Vec<u8>> = fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(before_inspect, after_inspect);
     let mut engine = RecoveryEngine::open_with_keystore(&store, &dpapi, &acl).unwrap();
     assert!(engine.healed_lagging_seal());
     assert_eq!(
