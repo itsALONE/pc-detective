@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     PC DETECTIVE X V7.0 (Phase 5A) — Reproducible Disposable Windows 10 / Windows 11 VM Acceptance Harness.
 
@@ -114,15 +114,102 @@ function Get-VmScenarioMatrix {
     )
 }
 
+function Get-ReadOnlyPathState {
+    param(
+        [Parameter(Mandatory)][string]$TargetPath,
+        [ValidateSet('Any', 'Container', 'Leaf')]
+        [string]$ExpectedKind = 'Any'
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        return [ordered]@{ state = 'unknown'; exists = $null; error = 'Empty path' }
+    }
+    try {
+        $testArgs = @{ LiteralPath = $TargetPath; ErrorAction = 'Stop' }
+        if ($ExpectedKind -ne 'Any') {
+            $testArgs['PathType'] = $ExpectedKind
+        }
+        $present = [bool](Test-Path @testArgs)
+        if (-not $present) {
+            # Distinguish truly missing path from an inaccessible ancestor directory.
+            $parent = Split-Path -Parent $TargetPath
+            if (-not [string]::IsNullOrWhiteSpace($parent) -and $parent -ne $TargetPath) {
+                try {
+                    if (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Stop) {
+                        $null = [IO.Directory]::EnumerateFileSystemEntries($parent) | Select-Object -First 1
+                    }
+                } catch [System.UnauthorizedAccessException] {
+                    return [ordered]@{ state = 'access_denied'; exists = $null; error = $_.Exception.Message }
+                } catch {
+                    if ($_.Exception -is [System.UnauthorizedAccessException] -or $_.CategoryInfo.Category -eq 'PermissionDenied' -or $_.FullyQualifiedErrorId -match 'UnauthorizedAccess') {
+                        return [ordered]@{ state = 'access_denied'; exists = $null; error = $_.Exception.Message }
+                    }
+                }
+            }
+            return [ordered]@{ state = 'missing'; exists = $false; error = $null }
+        }
+        # Path exists in parent listing; verify actual read/traverse accessibility without modifying anything.
+        if ($ExpectedKind -eq 'Container' -or (($ExpectedKind -eq 'Any') -and (Test-Path -LiteralPath $TargetPath -PathType Container -ErrorAction Stop))) {
+            $null = [IO.Directory]::EnumerateFileSystemEntries($TargetPath) | Select-Object -First 1
+        } else {
+            $fs = [IO.File]::Open($TargetPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            $fs.Dispose()
+        }
+        return [ordered]@{ state = 'accessible'; exists = $true; error = $null }
+    } catch [System.UnauthorizedAccessException] {
+        return [ordered]@{ state = 'access_denied'; exists = $null; error = $_.Exception.Message }
+    } catch {
+        $isAccessDenied = ($_.Exception -is [System.UnauthorizedAccessException]) -or
+            ($null -ne $_.Exception.InnerException -and $_.Exception.InnerException -is [System.UnauthorizedAccessException]) -or
+            ($_.CategoryInfo.Category -eq 'PermissionDenied') -or
+            ($_.FullyQualifiedErrorId -match 'UnauthorizedAccess') -or
+            ($_.Exception.Message -match '(?i)Access.*denied|UnauthorizedAccess')
+        if ($isAccessDenied) {
+            return [ordered]@{ state = 'access_denied'; exists = $null; error = $_.Exception.Message }
+        }
+        return [ordered]@{ state = 'unknown'; exists = $null; error = $_.Exception.Message }
+    }
+}
+
+function Get-ReadOnlyRegistryState {
+    param([Parameter(Mandatory)][string]$RegistryPath)
+    try {
+        if (-not (Test-Path -LiteralPath $RegistryPath -ErrorAction Stop)) {
+            return [ordered]@{ state = 'missing'; properties = $null; error = $null }
+        }
+        $props = Get-ItemProperty -LiteralPath $RegistryPath -ErrorAction Stop
+        return [ordered]@{ state = 'accessible'; properties = $props; error = $null }
+    } catch {
+        $isAccessDenied = ($_.Exception -is [System.UnauthorizedAccessException]) -or
+            ($_.Exception -is [System.Security.SecurityException]) -or
+            ($_.CategoryInfo.Category -eq 'PermissionDenied') -or
+            ($_.FullyQualifiedErrorId -match 'UnauthorizedAccess|SecurityError') -or
+            ($_.Exception.Message -match '(?i)Access.*denied|Requested registry access is not allowed')
+        if ($isAccessDenied) {
+            return [ordered]@{ state = 'access_denied'; properties = $null; error = $_.Exception.Message }
+        }
+        return [ordered]@{ state = 'unknown'; properties = $null; error = $_.Exception.Message }
+    }
+}
+
 function Get-ReadOnlyPreflight {
     $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
     $vm = Test-IsDisposableVirtualMachine
     $games = @(Find-ActiveGamesOrAntiCheat)
-    $srReg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
-    $vss = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction SilentlyContinue
+    $srProbe = Get-ReadOnlyRegistryState -RegistryPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+    $srReg = $srProbe.properties
+    $vssStateProbe = 'unknown'
+    $vss = $null
+    try {
+        $vss = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction Stop
+        $vssStateProbe = if ($null -ne $vss) { 'accessible' } else { 'missing' }
+    } catch {
+        $vssStateProbe = if ($_.Exception.Message -match '(?i)Access.*denied|Unauthorized') { 'access_denied' } else { 'unknown' }
+    }
     $safeBoot = if ($env:SAFEBOOT_OPTION) { [string]$env:SAFEBOOT_OPTION } else { 'Normal' }
     $disableSrProp = if ($srReg) { $srReg.PSObject.Properties['DisableSR'] } else { $null }
     $rpsProp = if ($srReg) { $srReg.PSObject.Properties['RPSessionInterval'] } else { $null }
+    $installProbe = Get-ReadOnlyPathState -TargetPath $InstallDir -ExpectedKind Container
+    $recoveryProbe = Get-ReadOnlyPathState -TargetPath $RecoveryDir -ExpectedKind Container
     return [ordered]@{
         os_caption = if ($os) { [string]$os.Caption } else { 'Unknown' }
         os_build = if ($os) { [string]$os.BuildNumber } else { 'Unknown' }
@@ -130,12 +217,18 @@ function Get-ReadOnlyPreflight {
         is_elevated = [bool](Test-IsElevated)
         vm_detection = $vm
         gaming_gate_clear = ($games.Count -eq 0)
-        system_restore_disable_sr = if ($disableSrProp) { [int]$disableSrProp.Value } else { 0 }
-        system_restore_rp_session_interval = if ($rpsProp) { [int]$rpsProp.Value } else { 0 }
-        vss_start_mode = if ($vss) { [string]$vss.StartMode } else { 'Missing' }
-        vss_state = if ($vss) { [string]$vss.State } else { 'Missing' }
-        install_dir_exists = [bool](Test-Path $InstallDir)
-        recovery_dir_exists = [bool](Test-Path $RecoveryDir)
+        system_restore_registry_state = $srProbe.state
+        system_restore_disable_sr = if ($srProbe.state -eq 'accessible') { if ($disableSrProp) { [int]$disableSrProp.Value } else { 0 } } else { $null }
+        system_restore_rp_session_interval = if ($srProbe.state -eq 'accessible') { if ($rpsProp) { [int]$rpsProp.Value } else { 0 } } else { $null }
+        vss_service_probe_state = $vssStateProbe
+        vss_start_mode = if ($vss) { [string]$vss.StartMode } elseif ($vssStateProbe -eq 'missing') { 'Missing' } else { $vssStateProbe }
+        vss_state = if ($vss) { [string]$vss.State } elseif ($vssStateProbe -eq 'missing') { 'Missing' } else { $vssStateProbe }
+        install_dir_state = $installProbe.state
+        install_dir_exists = $installProbe.exists
+        install_dir_probe = $installProbe
+        recovery_dir_state = $recoveryProbe.state
+        recovery_dir_exists = $recoveryProbe.exists
+        recovery_dir_probe = $recoveryProbe
     }
 }
 

@@ -258,6 +258,46 @@ try {
     # Tampered receipt attachment on disk MUST fail closed!
     [IO.File]::WriteAllText((Join-Path $stageVerify 'installed.json'), '{"ok":false,"tampered":true}')
     Assert-Throws { $null = Invoke-GuestEvidenceReview -AdminRunDir $adminRun -UserRunDir $userRun -ExpectedBinding $binding } 'Missing or changed attachment' 'tampered-receipt-attachment'
+
+    # 5d. Chained binding-migration.json acceptance (R3 -> R4) vs unverified previous_media rejection
+    $migRoot = Join-Path $tmpRoot 'mig_test'
+    $migAdmin = Join-Path $migRoot "admin\$validRunHex"
+    $migUser = Join-Path $migRoot "user\$validRunHex"
+    $migInstall = Join-Path $migUser 'Install'
+    $migStd = Join-Path $migUser 'Standard'
+    $null = New-Item -ItemType Directory -Path $migAdmin, $migInstall, $migStd -Force
+    $r3Media = '3' * 64
+    $r4Media = '4' * 64
+    [IO.File]::WriteAllText((Join-Path $migInstall 'setup.log'), 'r3 setup ok')
+    $r3LogHash = (Get-FileHash -LiteralPath (Join-Path $migInstall 'setup.log') -Algorithm SHA256).Hash
+    Write-NewJson (Join-Path $migInstall 'started.json') ([ordered]@{ identity = @{ run = $validRunHex; uuid = $validGuid }; stage = 'Install'; started = $ts; media = $r3Media })
+    Write-NewJson (Join-Path $migInstall 'receipt.json') ([ordered]@{
+        schema = 1; run = $validRunHex; uuid = $validGuid; media = $r3Media; stage = 'Install'
+        sid = 'S-1-5-21-1-2-3-1002'; role = 'PCDX-QA11\pcdx_user'; started = $ts; ended = $ts; error = $null
+        checks = @([ordered]@{ id = 'INST-02'; check = 'original-user'; status = 'PASS'; detail = 'ok'; attachments = [ordered]@{ 'setup.log' = $r3LogHash } })
+    })
+    [IO.File]::WriteAllText((Join-Path $migStd 'scan.json'), '{"definitions":145}')
+    $r4ScanHash = (Get-FileHash -LiteralPath (Join-Path $migStd 'scan.json') -Algorithm SHA256).Hash
+    Write-NewJson (Join-Path $migStd 'started.json') ([ordered]@{ identity = @{ run = $validRunHex; uuid = $validGuid }; stage = 'Standard'; started = $ts; media = $r4Media })
+    Write-NewJson (Join-Path $migStd 'receipt.json') ([ordered]@{
+        schema = 1; run = $validRunHex; uuid = $validGuid; media = $r4Media; stage = 'Standard'
+        sid = 'S-1-5-21-1-2-3-1002'; role = 'PCDX-QA11\pcdx_user'; started = $ts; ended = $ts; error = $null
+        checks = @([ordered]@{ id = 'VM-01'; check = 'standard-scan'; status = 'PASS'; detail = 'ok'; attachments = [ordered]@{ 'scan.json' = $r4ScanHash } })
+    })
+    $r4BindingNoMig = [ordered]@{ run = $validRunHex; uuid = $validGuid; build = 26300; media = $r4Media }
+    # Without binding-migration.json, R3 Install receipt MUST be rejected!
+    Assert-Throws { $null = Invoke-GuestEvidenceReview -AdminRunDir $migAdmin -UserRunDir $migUser -ExpectedBinding $r4BindingNoMig } 'binding mismatch' 'unmigrated-r3-receipt'
+    # Claiming previous_media without binding-migration.json MUST also be rejected!
+    $r4BindingClaimed = [ordered]@{ run = $validRunHex; uuid = $validGuid; build = 26300; media = $r4Media; previous_media = @($r3Media) }
+    Assert-Throws { $null = Invoke-GuestEvidenceReview -AdminRunDir $migAdmin -UserRunDir $migUser -ExpectedBinding $r4BindingClaimed } 'Unverified previous_media' 'unverified-previous-media'
+    # Adding valid binding-migration.json chains R3 -> R4 cleanly!
+    Write-NewJson (Join-Path $migAdmin 'binding-migration.json') ([ordered]@{
+        schema = 1; run = $validRunHex; uuid = $validGuid; build = 26300; from_media = $r3Media; to_media = $r4Media; migrated_utc = $ts
+    })
+    $migRev = Invoke-GuestEvidenceReview -AdminRunDir $migAdmin -UserRunDir $migUser -ExpectedBinding $r4BindingClaimed
+    if ($migRev.counts.passed -ne 1 -or $migRev.counts.partial -ne 1 -or $migRev.overall_status -cne 'PARTIAL_INCOMPLETE') {
+        throw "Migrated R3->R4 review failed: $($migRev.counts | ConvertTo-Json -Compress)"
+    }
 } finally {
     Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -300,6 +340,32 @@ if ($idRaw -notmatch "SAFEBOOT_OPTION\s*-eq\s*'MINIMAL'") {
 }
 if ($stgRaw -notmatch 'PCDX:worker-removed-fail-closed=True') {
     throw 'v7_guest_stages.ps1 INST-11 must verify fail-closed worker removal marker (DeleteFile) instead of non-existent .quarantined file'
+}
+if ($stgRaw -match "'/VERYSILENT'\s*,\s*'/NORESTART'") {
+    throw 'Every /VERYSILENT Inno Setup call in v7_guest_stages.ps1 must also pass /SUPPRESSMSGBOXES to prevent silent MsgBox hangs'
+}
+if ($stgRaw -match 'if \(Test-Path -LiteralPath \$store\) \{ throw ''CleanUninstall') {
+    throw 'CleanUninstall must check for actual recovery files (Get-ExactFiles $store), not empty pre-created Recovery directory'
+}
+if ($accRaw -notmatch 'SessionId -eq 0' -or $accRaw -notmatch 'supersedes_media_sha256') {
+    throw 'v7_guest_acceptance.ps1 missing Session-0 interactive guard or cryptographic MigrateBinding supersedes check'
+}
+# 8. Behavioral check of Read-JsonCommand stderr exception preservation
+$fnMatch = [regex]::Match($accRaw, 'function Read-JsonCommand\([^)]*\)\s*\{[\s\S]*?\r?\n\}')
+if (-not $fnMatch.Success) { throw 'Could not extract Read-JsonCommand function for behavioral test' }
+$rjTmp = Join-Path ([IO.Path]::GetTempPath()) ('pcdx_rj_test_' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
+try {
+    $rjCode = $fnMatch.Value + "`r`nRead-JsonCommand '$SysPs' @('-NoProfile','-Command','Write-Error ''Simulated UnauthorizedAccessException: Access is denied''; exit 1')`r`n"
+    [IO.File]::WriteAllText($rjTmp, $rjCode, [Text.UTF8Encoding]::new($false))
+    $prevEap2 = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $rjOut = (& $SysPs -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $rjTmp 2>&1) | Out-String
+    $rjExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap2
+} finally {
+    Remove-Item -LiteralPath $rjTmp -Force -ErrorAction SilentlyContinue
+}
+if ($rjExit -eq 0 -or $rjOut -notmatch 'Command failed \(1\)' -or $rjOut -notmatch 'Simulated UnauthorizedAccessException' -or $rjOut -notmatch 'Access is denied') {
+    throw "Read-JsonCommand did not preserve underlying stderr exception: exit=$rjExit out=$rjOut"
 }
 
 Write-Output 'PASS guest acceptance regressions'

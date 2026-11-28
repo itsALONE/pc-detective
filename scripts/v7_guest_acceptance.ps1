@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('PlanOnly','Prepare','Gates','PartialInstall','LegacyInstall','Install','Standard','SeparateAdmin','Verify','Gui','SecurityNegatives','RestorePoints','LiveRecovery','Relogin','InstallerRollback','Upgrade','CleanUninstall','Uninstall','Faults','ArmPower','ResumePower','SafeMode','PostSafeMode','Review')]
+    [ValidateSet('PlanOnly','Prepare','MigrateBinding','Gates','PartialInstall','LegacyInstall','Install','Standard','SeparateAdmin','Verify','Gui','SecurityNegatives','RestorePoints','LiveRecovery','Relogin','InstallerRollback','Upgrade','CleanUninstall','Uninstall','Faults','ArmPower','ResumePower','SafeMode','PostSafeMode','Review')]
     [string]$Mode='PlanOnly',
     [switch]$ConfirmDisposableGuest
 )
@@ -63,12 +63,113 @@ function New-PrivateDir($path,[switch]$Existing) {
         if ($ace.AccessControlType -eq 'Allow' -and $ace.IdentityReference.Value -notin $priv) {throw 'Untrusted guest evidence ACL'}
     }
 }
+$interactiveModes = @('Install','Standard','SeparateAdmin','Gui','LegacyInstall','SecurityNegatives','LiveRecovery','Relogin','Uninstall')
+if ($Mode -in $interactiveModes -and (Get-Process -Id $PID).SessionId -eq 0) {
+    throw "BLOCKED: Stage '$Mode' requires an interactive desktop session inside the guest VM (cannot run in non-interactive PowerShell Direct Session 0)."
+}
 $binding=[ordered]@{run=$identity.run;uuid=$identity.uuid;build=$identity.build;media=$mediaHash}
+$reviewBinding = $binding
 if ($Mode -eq 'Prepare') {
     if ((Test-Path -LiteralPath $installed) -or (Test-Path -LiteralPath $store) -or (Test-Path -LiteralPath "$env:ProgramData\PCDetectiveX_UpgradeBackup")) {throw 'Fresh guest required'}
     New-PrivateDir $adminRoot -Existing
     New-PrivateDir $runDir
     Write-NewJson "$runDir\binding.json" $binding
+} elseif ($Mode -eq 'MigrateBinding') {
+    if (!(Test-Path -LiteralPath "$runDir\binding.json" -PathType Leaf)) {throw 'BLOCKED: Existing binding.json required for MigrateBinding'}
+    New-PrivateDir $adminRoot -Existing
+    New-PrivateDir $runDir -Existing
+    $saved=Get-Content -LiteralPath "$runDir\binding.json" -Raw | ConvertFrom-Json
+    if ($saved.run -cne $binding.run -or $saved.uuid -cne $binding.uuid -or $saved.build -ne $binding.build) {
+        throw 'BLOCKED: Guest identity changed; refusing binding migration'
+    }
+    if ($saved.media -ceq $binding.media) {
+        Write-Host "Binding already matches current medium ($($binding.media))."
+        return
+    }
+    $supersedesProp = $manifest.PSObject.Properties['supersedes_media_sha256']
+    if ($null -eq $supersedesProp -or ([string]$supersedesProp.Value) -cne ([string]$saved.media)) {
+        throw "BLOCKED: Mounted medium does not cryptographically supersede saved binding media ($($saved.media))"
+    }
+    if (!(Test-Path -LiteralPath $installed -PathType Container)) {
+        throw 'BLOCKED: Existing verified installation required before MigrateBinding'
+    }
+    # Require installed Program Files payload and hardened ACLs to match the new medium 100% before migrating binding.
+    $aclRaw = & $sysPs -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\v7_harden_install_acl.ps1" -Mode VerifyOnly -InstallDir $installed
+    if ($LASTEXITCODE -ne 0) { throw "BLOCKED: Installed ACL verification failed ($LASTEXITCODE) before MigrateBinding" }
+    $aclObj = ($aclRaw -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+    if ($aclObj.all_compliant -ne $true) { throw 'BLOCKED: Installed ACL verification non-compliant before MigrateBinding' }
+    foreach ($p in $manifest.installed.PSObject.Properties) {
+        $pPath = Join-Path $installed $p.Name
+        if (!(Test-Path -LiteralPath $pPath -PathType Leaf) -or (Get-FileHash -LiteralPath $pPath -Algorithm SHA256).Hash -ne $p.Value) {
+            throw "BLOCKED: Installed file mismatch before MigrateBinding: $($p.Name)"
+        }
+    }
+    # Preserve any failed zero-check stage attempt from the superseded medium without deleting evidence.
+    $archivedAttempts = @()
+    $userRunPath = Join-Path 'C:\Users\pcdx_user\AppData\Local\PCDXGuestEvidence' $identity.run
+    $supRoot = Join-Path $runDir 'superseded-attempts'
+    foreach ($pair in @(@{src='admin';dir=$runDir}, @{src='user';dir=$userRunPath})) {
+        if (!(Test-Path -LiteralPath $pair.dir -PathType Container)) { continue }
+        foreach ($stDir in @(Get-ChildItem -LiteralPath $pair.dir -Directory -Force | Where-Object { $_.Name -ne 'superseded-attempts' })) {
+            $rPath = Join-Path $stDir.FullName 'receipt.json'
+            if (!(Test-Path -LiteralPath $rPath -PathType Leaf)) { continue }
+            $rObj = Get-Content -LiteralPath $rPath -Raw | ConvertFrom-Json -ErrorAction Stop
+            if ($rObj.media -ceq $saved.media -and -not [string]::IsNullOrWhiteSpace([string]$rObj.error) -and @($rObj.checks).Count -eq 0) {
+                New-PrivateDir $supRoot -Existing
+                $stamp = [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
+                $dest = Join-Path $supRoot "$($pair.src)-$($stDir.Name)-$stamp"
+                Move-Item -LiteralPath $stDir.FullName -Destination $dest
+                $archivedAttempts += [ordered]@{
+                    source = $pair.src
+                    stage = $stDir.Name
+                    archived_path = $dest
+                    receipt_sha256 = (Get-FileHash -LiteralPath (Join-Path $dest 'receipt.json') -Algorithm SHA256).Hash
+                    error = [string]$rObj.error
+                }
+            }
+        }
+    }
+    $prevList = New-Object Collections.Generic.List[string]
+    if ($saved.PSObject.Properties['previous_media']) {
+        foreach ($pm in @($saved.previous_media)) {
+            if (-not [string]::IsNullOrWhiteSpace([string]$pm) -and ($prevList -cnotcontains [string]$pm)) {
+                $prevList.Add([string]$pm)
+            }
+        }
+    }
+    if ($prevList -cnotcontains [string]$saved.media) { $prevList.Add([string]$saved.media) }
+    $migratedUtc = [datetime]::UtcNow.ToString('o')
+    $migrationRecord = [ordered]@{
+        schema = 1
+        run = $binding.run
+        uuid = $binding.uuid
+        build = $binding.build
+        from_media = [string]$saved.media
+        to_media = $binding.media
+        installer_sha256 = [string]$manifest.installer_sha256
+        reason = if ($manifest.PSObject.Properties['supersedes_reason']) { [string]$manifest.supersedes_reason } else { 'QA-script-only update' }
+        migrated_utc = $migratedUtc
+        archived_failed_attempts = @($archivedAttempts)
+    }
+    $migPath = Join-Path $runDir 'binding-migration.json'
+    if (Test-Path -LiteralPath $migPath) {
+        $migPath = Join-Path $runDir ("binding-migration-" + [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') + ".json")
+    }
+    Write-NewJson $migPath $migrationRecord
+    $newBinding = [ordered]@{
+        run = $binding.run
+        uuid = $binding.uuid
+        build = $binding.build
+        media = $binding.media
+        previous_media = @($prevList.ToArray())
+        migrated_utc = $migratedUtc
+    }
+    $tmpBinding = "$runDir\binding.json.tmp"
+    $bBytes = [Text.Encoding]::UTF8.GetBytes(($newBinding | ConvertTo-Json -Depth 10))
+    [IO.File]::WriteAllBytes($tmpBinding, $bBytes)
+    [IO.File]::Replace($tmpBinding, "$runDir\binding.json", [Management.Automation.Language.NullString]::Value)
+    Write-Output ($migrationRecord | ConvertTo-Json -Depth 8)
+    return
 } elseif ($standard) {
     $null=[IO.Directory]::CreateDirectory($runDir)
 } else {
@@ -77,6 +178,12 @@ if ($Mode -eq 'Prepare') {
     New-PrivateDir $runDir -Existing
     $saved=Get-Content -LiteralPath "$runDir\binding.json" -Raw | ConvertFrom-Json
     foreach($k in $binding.Keys) {if ($saved.$k -ne $binding[$k]) {throw 'Guest binding changed'}}
+    if ($saved.PSObject.Properties['previous_media']) {
+        $reviewBinding = [ordered]@{
+            run = $binding.run; uuid = $binding.uuid; build = $binding.build; media = $binding.media
+            previous_media = @($saved.previous_media)
+        }
+    }
 }
 if ($Mode -eq 'Review') {
     . "$PSScriptRoot\v7_guest_review.ps1"
@@ -105,9 +212,39 @@ function Run-Setup($file,[string[]]$options,[int]$expected) {
     if ($p.ExitCode -ne $expected) {throw "Installer exit $($p.ExitCode), expected $expected"}
 }
 function Read-JsonCommand($exe,[string[]]$options) {
-    $data=& $exe @options
-    if ($LASTEXITCODE -ne 0) {throw "Command failed ($LASTEXITCODE): $([IO.Path]::GetFileName($exe))"}
-    ($data -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $raw = @()
+    $code = -1
+    try {
+        $global:LASTEXITCODE = $null
+        $raw = @(& $exe @options 2>&1)
+        $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $stdoutLines = New-Object Collections.Generic.List[string]
+    $stderrLines = New-Object Collections.Generic.List[string]
+    foreach ($item in $raw) {
+        if ($item -is [Management.Automation.ErrorRecord]) {
+            $stderrLines.Add($item.ToString())
+        } else {
+            $stdoutLines.Add([string]$item)
+        }
+    }
+    $stdoutText = ($stdoutLines -join [Environment]::NewLine).Trim()
+    $stderrText = ($stderrLines -join ' | ').Trim()
+    if ($code -ne 0) {
+        $detail = if ($stderrText) { $stderrText } elseif ($stdoutText) { $stdoutText } else { 'no output captured' }
+        if ($detail.Length -gt 800) { $detail = $detail.Substring(0, 800) + '...[truncated]' }
+        throw "Command failed ($code): $([IO.Path]::GetFileName($exe)) :: $detail"
+    }
+    try {
+        return ($stdoutText | ConvertFrom-Json -ErrorAction Stop)
+    } catch {
+        $preview = if ($stdoutText.Length -gt 300) { $stdoutText.Substring(0, 300) + '...' } else { $stdoutText }
+        throw "Invalid JSON from $([IO.Path]::GetFileName($exe)): $($_.Exception.Message) :: stdout='$preview' stderr='$stderrText'"
+    }
 }
 function Verify-Payload {
     $acl=Read-JsonCommand $sysPs @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\v7_harden_install_acl.ps1",'-Mode','VerifyOnly','-InstallDir',$installed)

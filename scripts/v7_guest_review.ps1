@@ -48,6 +48,51 @@ function Invoke-GuestEvidenceReview {
     }
     Test-NoReparseInPath $AdminRunDir
 
+    # Build strict allowlist of accepted media digests: current media plus any prior media
+    # explicitly chained through verified immutable binding-migration*.json records.
+    $allowedMedia = New-Object Collections.Generic.List[string]
+    $allowedMedia.Add([string]$ExpectedBinding.media)
+    $migrationFiles = @(Get-ChildItem -LiteralPath $AdminRunDir -Filter 'binding-migration*.json' -File -Force -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($migrationFiles.Count -gt 0) {
+        $edges = @{}
+        foreach ($mf in $migrationFiles) {
+            if ($mf.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Redirected migration record rejected: $($mf.FullName)"
+            }
+            $mObj = Get-Content -LiteralPath $mf.FullName -Raw | ConvertFrom-Json -ErrorAction Stop
+            if ($mObj.schema -ne 1 -or
+                $mObj.run -cne $ExpectedBinding.run -or
+                $mObj.uuid -cne $ExpectedBinding.uuid -or
+                [string]::IsNullOrWhiteSpace([string]$mObj.from_media) -or
+                [string]::IsNullOrWhiteSpace([string]$mObj.to_media)) {
+                throw "Invalid binding migration record: $($mf.Name)"
+            }
+            $edges[[string]$mObj.to_media] = [string]$mObj.from_media
+        }
+        $cursor = [string]$ExpectedBinding.media
+        $hops = 0
+        while ($edges.ContainsKey($cursor) -and $hops -lt 10) {
+            $prevM = $edges[$cursor]
+            if ($allowedMedia -cnotcontains $prevM) { $allowedMedia.Add($prevM) }
+            $cursor = $prevM
+            $hops++
+        }
+    }
+    $allowedMediaArr = @($allowedMedia.ToArray())
+    if ($ExpectedBinding -is [Collections.IDictionary] -and $ExpectedBinding.Contains('previous_media')) {
+        foreach ($pm in @($ExpectedBinding['previous_media'])) {
+            if ([string]$pm -cnotin $allowedMediaArr) {
+                throw "Unverified previous_media entry without matching binding-migration record: $pm"
+            }
+        }
+    } elseif ($ExpectedBinding.PSObject.Properties['previous_media']) {
+        foreach ($pm in @($ExpectedBinding.previous_media)) {
+            if ([string]$pm -cnotin $allowedMediaArr) {
+                throw "Unverified previous_media entry without matching binding-migration record: $pm"
+            }
+        }
+    }
+
     $roots = New-Object Collections.Generic.List[object]
     $roots.Add([pscustomobject]@{ source = 'admin'; path = $AdminRunDir })
     if (-not [string]::IsNullOrWhiteSpace($UserRunDir) -and (Test-Path -LiteralPath $UserRunDir -PathType Container)) {
@@ -82,7 +127,7 @@ function Invoke-GuestEvidenceReview {
             if ($receipt.schema -ne 1 -or
                 $receipt.run -cne $ExpectedBinding.run -or
                 $receipt.uuid -cne $ExpectedBinding.uuid -or
-                $receipt.media -cne $ExpectedBinding.media -or
+                ($receipt.media -cnotin $allowedMediaArr) -or
                 $receipt.stage -cne $stageDir.Name -or
                 $startedObj.stage -cne $receipt.stage -or
                 $startedObj.media -cne $receipt.media -or
@@ -294,10 +339,11 @@ function Invoke-GuestEvidenceReview {
 if ((Get-Variable -Name Mode -ErrorAction SilentlyContinue) -and $Mode -eq 'Review') {
     $userEvidenceDir = Join-Path 'C:\Users\pcdx_user\AppData\Local\PCDXGuestEvidence' $identity.run
     $manualPath = Join-Path $runDir 'manual-observations.json'
+    $effectiveBinding = if (Get-Variable -Name reviewBinding -ErrorAction SilentlyContinue) { $reviewBinding } else { $binding }
     $report = Invoke-GuestEvidenceReview `
         -AdminRunDir $runDir `
         -UserRunDir $userEvidenceDir `
-        -ExpectedBinding $binding `
+        -ExpectedBinding $effectiveBinding `
         -ManualObservationsPath $manualPath
     $stamp = [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
     $reviewPath = Join-Path $runDir "review-$stamp.json"

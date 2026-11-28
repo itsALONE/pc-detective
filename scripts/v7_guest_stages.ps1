@@ -29,7 +29,7 @@ switch ($Mode) {
         try {
             $mk = & cmd.exe /c "mklink /J `"$installed`" `"$jTarget`"" 2>&1
             if ($LASTEXITCODE -ne 0) { throw "Failed creating junction fixture: $mk" }
-            $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/NORESTART',"/LOG=$attempt\junction.log") -PassThru
+            $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\junction.log") -PassThru
             if (!$p.WaitForExit(300000)) { throw 'Junction setup timeout' }
             $jLog = [IO.File]::ReadAllText("$attempt\junction.log")
             $jFiles = @(Get-ChildItem -LiteralPath $jTarget -Recurse -Force -ErrorAction SilentlyContinue)
@@ -46,7 +46,7 @@ switch ($Mode) {
         $dummyProc = Start-Process -FilePath $dummyExe -ArgumentList @('-n','120','127.0.0.1') -WindowStyle Hidden -PassThru
         try {
             Start-Sleep -Milliseconds 400
-            $p2 = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/NORESTART',"/LOG=$attempt\game-install.log") -PassThru
+            $p2 = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\game-install.log") -PassThru
             if (!$p2.WaitForExit(300000)) { throw 'Game-gate setup timeout' }
             $gLog = [IO.File]::ReadAllText("$attempt\game-install.log")
             if ($p2.ExitCode -eq 0 -or $gLog.IndexOf('PCDX:gaming-gate') -lt 0 -or (Test-Path -LiteralPath $installed)) {
@@ -66,7 +66,7 @@ switch ($Mode) {
         if (!(Test-Path -LiteralPath $auditFile)) { [IO.File]::WriteAllText($auditFile, '{}') }
         $lock = [IO.File]::Open($auditFile, 'Open', 'Read', 'None')
         try {
-            Run-Setup $setup @('/VERYSILENT','/NORESTART',"/LOG=$attempt\partial.log") 1
+            Run-Setup $setup @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\partial.log") 1
             $pLog = [IO.File]::ReadAllText("$attempt\partial.log")
             $workerPresent = Test-Path -LiteralPath $worker
             $legacyQuarantineFile = Test-Path -LiteralPath "$worker.quarantined"
@@ -86,7 +86,7 @@ switch ($Mode) {
         if (!(Test-Path -LiteralPath $v6Setup -PathType Leaf)) { throw 'Missing pinned payload\setup-v6.exe on acceptance medium' }
         if (Test-Path -LiteralPath $installed) { throw 'Clean pre-install checkpoint required for LegacyInstall' }
         $v6Dir = Join-Path $env:LOCALAPPDATA 'Programs\PC DETECTIVE X'
-        Run-Setup $v6Setup @('/VERYSILENT','/NORESTART',"/LOG=$attempt\v6-install.log") 0
+        Run-Setup $v6Setup @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\v6-install.log") 0
         if (!(Test-Path -LiteralPath $v6Dir -PathType Container)) { throw 'Legacy v6 folder not created under %LOCALAPPDATA%\Programs' }
         if (!(Test-Path -LiteralPath $stdData)) { $null = [IO.Directory]::CreateDirectory($stdData) }
         [IO.File]::WriteAllText((Join-Path $stdData 'v6-legacy-marker.txt'), "legacy-v6-$($identity.run)")
@@ -121,7 +121,7 @@ switch ($Mode) {
         $pre=Read-JsonCommand $sysPs @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\v7_vm_acceptance_harness.ps1",'-Mode','PlanAndPreflightOnly')
         $scan=Read-JsonCommand "$installed\pcdx-optimizer.exe" @('detective')
         $hw=Read-JsonCommand "$installed\pcdx-optimizer.exe" @('hardware')
-        if (!$pre.zero_writes_performed -or !$pre.preflight.vm_detection.detected_vm -or $pre.preflight.is_elevated -or !$pre.preflight.gaming_gate_clear -or $scan.total_definitions -ne 145 -or !$scan.zero_writes_performed -or !$hw) {throw 'Standard scan incomplete'}
+        if (!$pre.zero_writes_performed -or !$pre.preflight.vm_detection.detected_vm -or $pre.preflight.is_elevated -or !$pre.preflight.gaming_gate_clear -or $pre.preflight.install_dir_state -ne 'accessible' -or $pre.preflight.recovery_dir_state -eq 'accessible' -or $scan.total_definitions -ne 145 -or !$scan.zero_writes_performed -or !$hw) {throw "Standard scan incomplete (install_state=$($pre.preflight.install_dir_state), recovery_state=$($pre.preflight.recovery_dir_state))"}
         Write-NewJson "$attempt\scan.json" @{scan=$scan;hardware=$hw;preflight=$pre.preflight}
         Record VM-01 standard-scan $identity.sid @('scan.json')
         # VM-02 (temp): Standard-user negative-path probe (never copy/execute TEMP binary while elevated!).
@@ -216,7 +216,7 @@ switch ($Mode) {
         try {
             Start-Sleep -Seconds 2
             if ($guiProc.HasExited) { throw 'Test GUI process exited prematurely before INST-14 check' }
-            $pSilent = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/NORESTART',"/LOG=$attempt\running-silent.log") -PassThru
+            $pSilent = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\running-silent.log") -PassThru
             if (!$pSilent.WaitForExit(300000)) { throw 'INST-14 silent setup timeout' }
             $guiProc.Refresh()
             if ($pSilent.ExitCode -eq 0 -or $guiProc.HasExited) {
@@ -236,7 +236,7 @@ switch ($Mode) {
         $dummyProc = Start-Process -FilePath $dummyExe -ArgumentList @('-n','120','127.0.0.1') -WindowStyle Hidden -PassThru
         try {
             Start-Sleep -Milliseconds 400
-            $pUn = Start-Process -FilePath $un[0].FullName -ArgumentList @('/VERYSILENT','/NORESTART',"/LOG=$attempt\game-uninstall.log") -PassThru
+            $pUn = Start-Process -FilePath $un[0].FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\game-uninstall.log") -PassThru
             if (!$pUn.WaitForExit(300000)) { throw 'INST-03 uninstall gate timeout' }
             $uLog = [IO.File]::ReadAllText("$attempt\game-uninstall.log")
             if ($pUn.ExitCode -eq 0 -or $uLog.IndexOf('PCDX:gaming-gate') -lt 0 -or !(Test-Path -LiteralPath "$installed\pc-detective-x.exe")) {
@@ -440,13 +440,15 @@ switch ($Mode) {
     }
     'CleanUninstall' {
         Verify-Payload
-        if (Test-Path -LiteralPath $store) { throw 'CleanUninstall requires zero recovery store (run Uninstall for recovery-preserving uninstall)' }
+        $existingRecFiles = Get-ExactFiles $store
+        $existingCanaryFiles = Get-ExactFiles "$env:ProgramData\PCDetectiveX\HostCanary_VisualAnimation"
+        if ($existingRecFiles.Count -gt 0 -or $existingCanaryFiles.Count -gt 0) { throw 'CleanUninstall requires zero authenticated recovery store files (run Uninstall for recovery-preserving uninstall)' }
         $userBefore = Get-ExactFiles $stdData
         if (!$userBefore.Count) { throw 'Expected non-empty %LOCALAPPDATA%\PCDetectiveX user baseline' }
         Write-NewJson "$attempt\user-before.json" $userBefore
         $un = @(Get-ChildItem -LiteralPath $installed -Filter 'unins*.exe' -File)
         if ($un.Count -ne 1) { throw 'Expected single uninstaller for CleanUninstall' }
-        Run-Setup $un[0].FullName @('/VERYSILENT','/NORESTART',"/LOG=$attempt\clean-uninstall.log") 0
+        Run-Setup $un[0].FullName @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\clean-uninstall.log") 0
         if (Test-Path -LiteralPath "$installed\pc-detective-x.exe") { throw 'App executable still present after CleanUninstall' }
         $userAfter = Get-ExactFiles $stdData
         Assert-SameFiles $userBefore $userAfter
@@ -513,7 +515,7 @@ switch ($Mode) {
         try {
             [IO.File]::WriteAllText($file,($data|ConvertTo-Json -Depth 12))
             $marked=(Get-FileHash -LiteralPath $file).Hash
-            Run-Setup $setup @('/VERYSILENT','/NORESTART',"/LOG=$attempt\rollback.log") 1
+            Run-Setup $setup @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\rollback.log") 1
             $log=[IO.File]::ReadAllText("$attempt\rollback.log")
             $newHash=$manifest.installed.'RELEASE_MANIFEST.json'
             $overwrite=$log.IndexOf("PCDX:installed-manifest-sha256=$newHash")
@@ -534,7 +536,7 @@ switch ($Mode) {
                 # Preserve executable identity; displace the optimizer only, inside this verified new guest.
                 [IO.File]::Move("$installed\pcdx-optimizer.exe","$attempt\optimizer.before")
             }
-            Run-Setup $setup @('/VERYSILENT','/NORESTART',"/LOG=$attempt\$step.log") 0
+            Run-Setup $setup @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\$step.log") 0
             Verify-Payload
             Assert-SameFiles $before (Get-ExactFiles $store) -RequireStore
             Assert-SameFiles $user (Get-ExactFiles $stdData)

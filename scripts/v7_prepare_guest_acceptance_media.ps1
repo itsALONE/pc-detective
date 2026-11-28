@@ -31,6 +31,10 @@ param(
 
     [string]$IsoPath = '',
 
+    [string]$SupersedesMediaJsonPath = '',
+
+    [string]$SupersedesReason = 'QA-script-only update; installer and installed production files unchanged',
+
     [switch]$SkipIso
 )
 
@@ -209,6 +213,36 @@ if (!$installedMap.Contains('RELEASE_MANIFEST.json') -or !$installedMap.Contains
     throw 'Expected RELEASE_MANIFEST.json and SHA256SUMS.txt in Host QA stage directory.'
 }
 
+$supersedesMediaSha = ''
+if (-not [string]::IsNullOrWhiteSpace($SupersedesMediaJsonPath)) {
+    if (!(Test-Path -LiteralPath $SupersedesMediaJsonPath -PathType Leaf)) {
+        throw "SupersedesMediaJsonPath not found: $SupersedesMediaJsonPath"
+    }
+    $priorDoc = Get-Content -LiteralPath $SupersedesMediaJsonPath -Raw | ConvertFrom-Json -ErrorAction Stop
+    if ([string]$priorDoc.revision -cne $EvidenceRevision -or
+        [string]$priorDoc.installer_sha256 -cne $actualSetupHash -or
+        [string]$priorDoc.legacy_v6_sha256 -cne $legacyV6Hash) {
+        throw 'Cannot mark medium as superseding prior media.json: revision or installer SHA-256 differs.'
+    }
+    foreach ($payKey in 'payload/setup.exe', 'payload/recovery-tests.exe', 'payload/setup-v6.exe') {
+        $inNew = $mediaFiles.Contains($payKey)
+        $inOld = ($null -ne $priorDoc.files.PSObject.Properties[$payKey])
+        if ($inNew -ne $inOld -or ($inNew -and [string]$priorDoc.files.$payKey -cne $mediaFiles[$payKey])) {
+            throw "Cannot mark medium as superseding prior media.json: payload digest mismatch for '$payKey'."
+        }
+    }
+    $oldInstalledProps = @($priorDoc.installed.PSObject.Properties)
+    if ($oldInstalledProps.Count -ne $installedMap.Count) {
+        throw 'Cannot mark medium as superseding prior media.json: installed file count differs.'
+    }
+    foreach ($op in $oldInstalledProps) {
+        if (-not $installedMap.Contains($op.Name) -or $installedMap[$op.Name] -cne [string]$op.Value) {
+            throw "Cannot mark medium as superseding prior media.json: installed file digest differs for '$($op.Name)'."
+        }
+    }
+    $supersedesMediaSha = (Get-FileHash -LiteralPath $SupersedesMediaJsonPath -Algorithm SHA256).Hash.ToUpperInvariant()
+}
+
 $mediaDoc = [ordered]@{
     schema             = 1
     volume_label       = 'PCDX_GUEST_QA'
@@ -219,6 +253,10 @@ $mediaDoc = [ordered]@{
     legacy_v6_sha256   = $legacyV6Hash
     files              = $mediaFiles
     installed          = $installedMap
+}
+if (-not [string]::IsNullOrWhiteSpace($supersedesMediaSha)) {
+    $mediaDoc['supersedes_media_sha256'] = $supersedesMediaSha
+    $mediaDoc['supersedes_reason'] = $SupersedesReason
 }
 $mediaJsonPath = Join-Path $OutDir 'media.json'
 [IO.File]::WriteAllText($mediaJsonPath, ($mediaDoc | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))

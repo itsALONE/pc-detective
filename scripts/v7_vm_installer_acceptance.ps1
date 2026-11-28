@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     PC DETECTIVE X V7 — Disposable Windows 10/11 VM Installer Acceptance Harness (INST-01..INST-14).
 
@@ -271,10 +271,64 @@ function Invoke-CleanInstallChecks {
     return $checks.ToArray()
 }
 
+function Get-ReadOnlyPathState {
+    param(
+        [Parameter(Mandatory)][string]$TargetPath,
+        [ValidateSet('Any', 'Container', 'Leaf')]
+        [string]$ExpectedKind = 'Any'
+    )
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        return [ordered]@{ state = 'unknown'; exists = $null; error = 'Empty path' }
+    }
+    try {
+        $testArgs = @{ LiteralPath = $TargetPath; ErrorAction = 'Stop' }
+        if ($ExpectedKind -ne 'Any') {
+            $testArgs['PathType'] = $ExpectedKind
+        }
+        $present = [bool](Test-Path @testArgs)
+        if (-not $present) {
+            $parent = Split-Path -Parent $TargetPath
+            if (-not [string]::IsNullOrWhiteSpace($parent) -and $parent -ne $TargetPath) {
+                try {
+                    if (Test-Path -LiteralPath $parent -PathType Container -ErrorAction Stop) {
+                        $null = [IO.Directory]::EnumerateFileSystemEntries($parent) | Select-Object -First 1
+                    }
+                } catch {
+                    if ($_.Exception -is [System.UnauthorizedAccessException] -or $_.CategoryInfo.Category -eq 'PermissionDenied' -or $_.FullyQualifiedErrorId -match 'UnauthorizedAccess') {
+                        return [ordered]@{ state = 'access_denied'; exists = $null; error = $_.Exception.Message }
+                    }
+                }
+            }
+            return [ordered]@{ state = 'missing'; exists = $false; error = $null }
+        }
+        if ($ExpectedKind -eq 'Container' -or (($ExpectedKind -eq 'Any') -and (Test-Path -LiteralPath $TargetPath -PathType Container -ErrorAction Stop))) {
+            $null = [IO.Directory]::EnumerateFileSystemEntries($TargetPath) | Select-Object -First 1
+        } else {
+            $fs = [IO.File]::Open($TargetPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            $fs.Dispose()
+        }
+        return [ordered]@{ state = 'accessible'; exists = $true; error = $null }
+    } catch {
+        $isAccessDenied = ($_.Exception -is [System.UnauthorizedAccessException]) -or
+            ($null -ne $_.Exception.InnerException -and $_.Exception.InnerException -is [System.UnauthorizedAccessException]) -or
+            ($_.CategoryInfo.Category -eq 'PermissionDenied') -or
+            ($_.FullyQualifiedErrorId -match 'UnauthorizedAccess') -or
+            ($_.Exception.Message -match '(?i)Access.*denied|UnauthorizedAccess')
+        if ($isAccessDenied) {
+            return [ordered]@{ state = 'access_denied'; exists = $null; error = $_.Exception.Message }
+        }
+        return [ordered]@{ state = 'unknown'; exists = $null; error = $_.Exception.Message }
+    }
+}
+
 $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
 $vmInfo = Test-IsDisposableVmEnvironment
 $games = @(Find-ActiveGamesOrAntiCheat)
 $isccDetected = Find-LocalIsccPath
+$installProbe = Get-ReadOnlyPathState -TargetPath $InstallDir -ExpectedKind Container
+$recoveryRootProbe = Get-ReadOnlyPathState -TargetPath $RecoveryRoot -ExpectedKind Container
+$userDataProbe = Get-ReadOnlyPathState -TargetPath $UserDataDir -ExpectedKind Container
+$installerProbe = if ($InstallerPath) { Get-ReadOnlyPathState -TargetPath $InstallerPath -ExpectedKind Leaf } else { [ordered]@{ state = 'missing'; exists = $false; error = $null } }
 
 $report = [ordered]@{
     schema_version        = 1
@@ -290,10 +344,14 @@ $report = [ordered]@{
         active_game_blockers  = $games
         iscc_found            = (-not [string]::IsNullOrWhiteSpace($isccDetected))
         iscc_path             = $isccDetected
-        install_dir_exists    = [bool](Test-Path -LiteralPath $InstallDir -PathType Container)
-        recovery_root_exists  = [bool](Test-Path -LiteralPath $RecoveryRoot -PathType Container)
-        user_data_dir_exists  = [bool](Test-Path -LiteralPath $UserDataDir -PathType Container)
-        installer_path_exists = if ($InstallerPath) { [bool](Test-Path -LiteralPath $InstallerPath -PathType Leaf) } else { $false }
+        install_dir_state     = $installProbe.state
+        install_dir_exists    = $installProbe.exists
+        recovery_root_state   = $recoveryRootProbe.state
+        recovery_root_exists  = $recoveryRootProbe.exists
+        user_data_dir_state   = $userDataProbe.state
+        user_data_dir_exists  = $userDataProbe.exists
+        installer_path_state  = $installerProbe.state
+        installer_path_exists = $installerProbe.exists
     }
     scenarios             = Get-InstallerScenarioMatrix
     results               = @()
