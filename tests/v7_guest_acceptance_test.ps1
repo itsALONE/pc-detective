@@ -290,14 +290,41 @@ try {
     # Claiming previous_media without binding-migration.json MUST also be rejected!
     $r4BindingClaimed = [ordered]@{ run = $validRunHex; uuid = $validGuid; build = 26300; media = $r4Media; previous_media = @($r3Media) }
     Assert-Throws { $null = Invoke-GuestEvidenceReview -AdminRunDir $migAdmin -UserRunDir $migUser -ExpectedBinding $r4BindingClaimed } 'Unverified previous_media' 'unverified-previous-media'
-    # Adding valid binding-migration.json chains R3 -> R4 cleanly!
-    Write-NewJson (Join-Path $migAdmin 'binding-migration.json') ([ordered]@{
+    # Adding valid binding-migration.json with frozen preserved_prior_receipts chains R3 -> R4 cleanly!
+    $r3InstallReceiptSha = (Get-FileHash -LiteralPath (Join-Path $migInstall 'receipt.json') -Algorithm SHA256).Hash
+    $r3InstallStartedSha = (Get-FileHash -LiteralPath (Join-Path $migInstall 'started.json') -Algorithm SHA256).Hash
+    $migRecPath = Join-Path $migAdmin ('binding-migration-' + $r3Media.Substring(0,16) + '-to-' + $r4Media.Substring(0,16) + '.json')
+    Write-NewJson $migRecPath ([ordered]@{
         schema = 1; run = $validRunHex; uuid = $validGuid; build = 26300; from_media = $r3Media; to_media = $r4Media; migrated_utc = $ts
+        preserved_prior_receipts = @(
+            [ordered]@{ source = 'user'; stage = 'Install'; media = $r3Media; receipt_sha256 = $r3InstallReceiptSha; started_sha256 = $r3InstallStartedSha; checks_count = 1 }
+        )
     })
     $migRev = Invoke-GuestEvidenceReview -AdminRunDir $migAdmin -UserRunDir $migUser -ExpectedBinding $r4BindingClaimed
     if ($migRev.counts.passed -ne 1 -or $migRev.counts.partial -ne 1 -or $migRev.overall_status -cne 'PARTIAL_INCOMPLETE') {
         throw "Migrated R3->R4 review failed: $($migRev.counts | ConvertTo-Json -Compress)"
     }
+    # Silently rewriting preserved R3 receipt after migration MUST fail closed!
+    $origR3Receipt = [IO.File]::ReadAllText((Join-Path $migInstall 'receipt.json'))
+    [IO.File]::WriteAllText((Join-Path $migInstall 'receipt.json'), $origR3Receipt.Replace('"detail":  "ok"', '"detail":  "rewritten"'))
+    Assert-Throws { $null = Invoke-GuestEvidenceReview -AdminRunDir $migAdmin -UserRunDir $migUser -ExpectedBinding $r4BindingClaimed } 'rewritten or tampered' 'rewritten-r3-receipt'
+    [IO.File]::WriteAllText((Join-Path $migInstall 'receipt.json'), $origR3Receipt)
+    # Injecting a forged backdated R3 receipt unlisted in preserved_prior_receipts MUST fail closed!
+    $forgedR3 = Join-Path $migAdmin 'Gates'
+    $null = New-Item -ItemType Directory -Path $forgedR3 -Force
+    [IO.File]::WriteAllText((Join-Path $forgedR3 'junction.log'), 'forged')
+    $fjHash = (Get-FileHash -LiteralPath (Join-Path $forgedR3 'junction.log') -Algorithm SHA256).Hash
+    Write-NewJson (Join-Path $forgedR3 'started.json') ([ordered]@{ identity = @{ run = $validRunHex; uuid = $validGuid }; stage = 'Gates'; started = $ts; media = $r3Media })
+    Write-NewJson (Join-Path $forgedR3 'receipt.json') ([ordered]@{
+        schema = 1; run = $validRunHex; uuid = $validGuid; media = $r3Media; stage = 'Gates'
+        sid = 'S-1-5-21-1-2-3-1001'; role = 'PCDX-QA11\pcdx_admin'; started = $ts; ended = $ts; error = $null
+        checks = @([ordered]@{ id = 'INST-04'; check = 'junction'; status = 'PASS'; detail = 'forged'; attachments = [ordered]@{ 'junction.log' = $fjHash } })
+    })
+    Assert-Throws { $null = Invoke-GuestEvidenceReview -AdminRunDir $migAdmin -UserRunDir $migUser -ExpectedBinding $r4BindingClaimed } 'Unlisted prior-media receipt' 'forged-backdated-r3-receipt'
+    Remove-Item -LiteralPath $forgedR3 -Recurse -Force
+    # Deleting a preserved R3 receipt after migration MUST fail closed!
+    Remove-Item -LiteralPath (Join-Path $migInstall 'receipt.json') -Force
+    Assert-Throws { $null = Invoke-GuestEvidenceReview -AdminRunDir $migAdmin -UserRunDir $migUser -ExpectedBinding $r4BindingClaimed } 'missing after migration' 'deleted-r3-receipt'
 } finally {
     Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -347,8 +374,11 @@ if ($stgRaw -match "'/VERYSILENT'\s*,\s*'/NORESTART'") {
 if ($stgRaw -match 'if \(Test-Path -LiteralPath \$store\) \{ throw ''CleanUninstall') {
     throw 'CleanUninstall must check for actual recovery files (Get-ExactFiles $store), not empty pre-created Recovery directory'
 }
-if ($accRaw -notmatch 'SessionId -eq 0' -or $accRaw -notmatch 'supersedes_media_sha256') {
-    throw 'v7_guest_acceptance.ps1 missing Session-0 interactive guard or cryptographic MigrateBinding supersedes check'
+if ($accRaw -notmatch 'SessionId -eq 0' -or $accRaw -notmatch 'supersedes_media_sha256' -or $accRaw -notmatch 'preserved_prior_receipts') {
+    throw 'v7_guest_acceptance.ps1 missing Session-0 interactive guard, supersedes_media_sha256, or preserved_prior_receipts freeze'
+}
+if ($stgRaw -notmatch "recovery_dir_state -cne 'access_denied'" -or $stgRaw -notmatch 'DEFERRED_TO_ELEVATED_VERIFY') {
+    throw 'Standard stage must require explicit access_denied (never conflating missing/unknown) and mark full ACL proof as DEFERRED_TO_ELEVATED_VERIFY'
 }
 # 8. Behavioral check of Read-JsonCommand stderr exception preservation
 $fnMatch = [regex]::Match($accRaw, 'function Read-JsonCommand\([^)]*\)\s*\{[\s\S]*?\r?\n\}')

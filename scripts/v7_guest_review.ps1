@@ -50,11 +50,14 @@ function Invoke-GuestEvidenceReview {
 
     # Build strict allowlist of accepted media digests: current media plus any prior media
     # explicitly chained through verified immutable binding-migration*.json records.
+    # Also freeze preserved prior-media receipt/started SHA-256 maps so prior receipts can NEVER be silently rewritten or forged!
     $allowedMedia = New-Object Collections.Generic.List[string]
     $allowedMedia.Add([string]$ExpectedBinding.media)
+    $frozenPriorByMedia = @{}
     $migrationFiles = @(Get-ChildItem -LiteralPath $AdminRunDir -Filter 'binding-migration*.json' -File -Force -ErrorAction SilentlyContinue | Sort-Object Name)
     if ($migrationFiles.Count -gt 0) {
         $edges = @{}
+        $recordsByTo = @{}
         foreach ($mf in $migrationFiles) {
             if ($mf.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 throw "Redirected migration record rejected: $($mf.FullName)"
@@ -67,13 +70,35 @@ function Invoke-GuestEvidenceReview {
                 [string]::IsNullOrWhiteSpace([string]$mObj.to_media)) {
                 throw "Invalid binding migration record: $($mf.Name)"
             }
-            $edges[[string]$mObj.to_media] = [string]$mObj.from_media
+            $toKey = [string]$mObj.to_media
+            if ($edges.ContainsKey($toKey)) {
+                throw "Conflicting duplicate binding migration records targeting media '$toKey'"
+            }
+            $edges[$toKey] = [string]$mObj.from_media
+            $recordsByTo[$toKey] = $mObj
         }
         $cursor = [string]$ExpectedBinding.media
         $hops = 0
         while ($edges.ContainsKey($cursor) -and $hops -lt 10) {
             $prevM = $edges[$cursor]
+            $recObj = $recordsByTo[$cursor]
             if ($allowedMedia -cnotcontains $prevM) { $allowedMedia.Add($prevM) }
+            if ($recObj.PSObject.Properties['preserved_prior_receipts']) {
+                $stageMap = @{}
+                foreach ($pr in @($recObj.preserved_prior_receipts)) {
+                    if ($null -eq $pr) { continue }
+                    $k = "$($pr.source)::$($pr.stage)"
+                    $stageMap[$k] = [ordered]@{
+                        source = [string]$pr.source
+                        stage = [string]$pr.stage
+                        media = [string]$pr.media
+                        receipt_sha256 = [string]$pr.receipt_sha256
+                        started_sha256 = [string]$pr.started_sha256
+                        seen = $false
+                    }
+                }
+                $frozenPriorByMedia[$prevM] = $stageMap
+            }
             $cursor = $prevM
             $hops++
         }
@@ -138,6 +163,19 @@ function Invoke-GuestEvidenceReview {
             }
 
             $receiptHash = (Get-FileHash -LiteralPath $receiptPath -Algorithm SHA256).Hash
+            $startedHash = (Get-FileHash -LiteralPath $startedPath -Algorithm SHA256).Hash
+            if ($receipt.media -cne $ExpectedBinding.media -and $frozenPriorByMedia.ContainsKey([string]$receipt.media)) {
+                $fMap = $frozenPriorByMedia[[string]$receipt.media]
+                $fKey = "$($rootEntry.source)::$($receipt.stage)"
+                if (-not $fMap.ContainsKey($fKey)) {
+                    throw "Unlisted prior-media receipt rejected after migration: $fKey ($($receipt.media))"
+                }
+                $expEntry = $fMap[$fKey]
+                if ($expEntry.receipt_sha256 -cne $receiptHash -or $expEntry.started_sha256 -cne $startedHash) {
+                    throw "Preserved prior-media receipt rewritten or tampered after migration: $fKey"
+                }
+                $expEntry.seen = $true
+            }
             $stageHasError = -not [string]::IsNullOrWhiteSpace([string]$receipt.error)
             if ($stageHasError) {
                 $null = $stageErrors.Add([ordered]@{
@@ -215,6 +253,15 @@ function Invoke-GuestEvidenceReview {
                 checks_count   = @($receipt.checks).Count
                 receipt_sha256 = $receiptHash
             })
+        }
+    }
+
+    # Verify every frozen prior-media receipt recorded at migration time is still present and unchanged.
+    foreach ($priorMediaKey in $frozenPriorByMedia.Keys) {
+        foreach ($entry in $frozenPriorByMedia[$priorMediaKey].Values) {
+            if (-not $entry.seen) {
+                throw "Preserved prior-media receipt missing after migration: $($entry.source)::$($entry.stage) ($priorMediaKey)"
+            }
         }
     }
 

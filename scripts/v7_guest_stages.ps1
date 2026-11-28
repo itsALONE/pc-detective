@@ -121,8 +121,8 @@ switch ($Mode) {
         $pre=Read-JsonCommand $sysPs @('-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\v7_vm_acceptance_harness.ps1",'-Mode','PlanAndPreflightOnly')
         $scan=Read-JsonCommand "$installed\pcdx-optimizer.exe" @('detective')
         $hw=Read-JsonCommand "$installed\pcdx-optimizer.exe" @('hardware')
-        if (!$pre.zero_writes_performed -or !$pre.preflight.vm_detection.detected_vm -or $pre.preflight.is_elevated -or !$pre.preflight.gaming_gate_clear -or $pre.preflight.install_dir_state -ne 'accessible' -or $pre.preflight.recovery_dir_state -eq 'accessible' -or $scan.total_definitions -ne 145 -or !$scan.zero_writes_performed -or !$hw) {throw "Standard scan incomplete (install_state=$($pre.preflight.install_dir_state), recovery_state=$($pre.preflight.recovery_dir_state))"}
-        Write-NewJson "$attempt\scan.json" @{scan=$scan;hardware=$hw;preflight=$pre.preflight}
+        if (!$pre.zero_writes_performed -or !$pre.preflight.vm_detection.detected_vm -or $pre.preflight.is_elevated -or !$pre.preflight.gaming_gate_clear -or $pre.preflight.install_dir_state -cne 'accessible' -or $pre.preflight.recovery_dir_state -cne 'access_denied' -or $scan.total_definitions -ne 145 -or !$scan.zero_writes_performed -or !$hw) {throw "Standard scan incomplete (install_state=$($pre.preflight.install_dir_state), recovery_state=$($pre.preflight.recovery_dir_state))"}
+        Write-NewJson "$attempt\scan.json" @{scan=$scan;hardware=$hw;preflight=$pre.preflight;recovery_dir_access_denied_only_preliminary=$true;recovery_dir_acl_proof='DEFERRED_TO_ELEVATED_VERIFY'}
         Record VM-01 standard-scan $identity.sid @('scan.json')
         # VM-02 (temp): Standard-user negative-path probe (never copy/execute TEMP binary while elevated!).
         $tempProbeDir = Join-Path $env:TEMP ("pcdx-worker-probe-" + $identity.run)
