@@ -15,7 +15,7 @@ if ($errors -and $errors.Count -gt 0) {
 }
 
 $raw = Get-Content -Path $vmScript -Raw
-foreach ($requiredGuard in @('ConfirmDisposableVm', 'PCDX_DISPOSABLE_VM_APPROVED', 'YES_DISPOSABLE_VM_ONLY', 'Find-ActiveGamesOrAntiCheat')) {
+foreach ($requiredGuard in @('ConfirmDisposableVm', 'PCDX_DISPOSABLE_VM_APPROVED', 'YES_DISPOSABLE_VM_ONLY', 'Find-ActiveGamesOrAntiCheat', 'FAIL_UNRELATED_WMI_OR_SYSTEM_ERROR', 'FAIL_MISSING_REQUIRED_KEY_OR_JOURNAL')) {
     if ($raw -notmatch [regex]::Escape($requiredGuard)) {
         throw "Missing required VM safety lock token '$requiredGuard' in v7_vm_acceptance_harness.ps1"
     }
