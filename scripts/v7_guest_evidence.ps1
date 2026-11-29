@@ -13,6 +13,18 @@ function Get-GuestMatrix {
         'VM-12'='power-boundary','postboot'; 'VM-13'='safe-rollback','normal-boot'; 'VM-14'='all-four-identical','post-uninstall'
     }
 }
+function Assert-WorkerHashRejection($code,[string]$output,[string]$actual,[string]$expected) {
+    $reason = "SHA-256 mismatch for 'pcdx-optimizer-worker.exe' (actual=$actual expected=$expected)"
+    if ($code -isnot [int] -or $code -eq 0 -or $actual -notmatch '^[0-9a-f]{64}$' -or
+        $expected -notmatch '^[0-9a-f]{64}$' -or $actual -eq $expected -or !$output.Contains($reason)) {
+        throw 'Read-only verifier did not reject the worker for the expected digest mismatch'
+    }
+    $reason
+}
+function Assert-VssRestored($before,$after,$previousStatus,$currentStatus) {
+    if ($after.StartMode -ne $before.StartMode -or $after.DelayedAutoStart -ne $before.DelayedAutoStart -or
+        $currentStatus -ne $previousStatus) { throw 'VSS restoration failed read-back verification' }
+}
 function Assert-ExactRows($actual,[string[]]$expected) {
     if (@($actual).Count -ne $expected.Count -or !$expected.Count) { throw 'Incomplete result set' }
     foreach ($key in $expected) {

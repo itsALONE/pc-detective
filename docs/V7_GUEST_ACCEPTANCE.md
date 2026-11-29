@@ -86,6 +86,32 @@ Keep `PCDX-WIN11-TEST` and `01_CLEAN_WIN11` **completely untouched**.
 
 ## 3. Complete 28-Scenario Guest Execution Sequence (`INST-01..14`, `VM-01..14`)
 
+### Continuing the November 29 R5 run
+
+The R5 production revision is `af3c918d2ba24dd601560fc72d07db3975c8f926`. Keep the R5 install and all receipts. The updated guest QA scripts use an inert worker copy for the digest test and require read-back of VSS and System Protection restoration. The original R5 SecurityNegatives script can run an altered executable and can miss a cleanup failure.
+
+Use the following in a **normal, non-administrator host PowerShell** under `C:\PCDX\pc-detective-x`. The packager independently verifies the original Host QA report, the original installed file set, and all three original payload hashes before accepting the QA-only media transition. Both output paths must be new.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+Set-Location 'C:\PCDX\pc-detective-x'
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests/v7_guest_acceptance_test.ps1
+if ($LASTEXITCODE -ne 0) { throw 'Guest regression suite failed' }
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File scripts/v7_prepare_guest_acceptance_media.ps1 `
+    -Mode BuildMedia -HostReport target/release-qa/fa2cd15845ca4ce3b1a92f416f3220f7/report.json `
+    -EvidenceRevision af3c918d2ba24dd601560fc72d07db3975c8f926 `
+    -RecoveryTestExePath dist/V7_GUEST_ACCEPTANCE_MEDIA_R5/payload/recovery-tests.exe `
+    -LegacyV6InstallerPath dist/V7_GUEST_ACCEPTANCE_MEDIA_R5/payload/setup-v6.exe `
+    -SupersedesMediaJsonPath dist/V7_GUEST_ACCEPTANCE_MEDIA_R5/media.json `
+    -OutDir C:\PCDX\pc-detective-x\dist\V7_GUEST_ACCEPTANCE_MEDIA_R5_1 `
+    -IsoPath C:\PCDX\pc-detective-x\dist\PCDX_V7_GUEST_ACCEPTANCE_R5_1.iso
+if ($LASTEXITCODE -ne 0) { throw 'QA-only media build failed' }
+```
+
+Before switching DVDs, review R5 receipts in the guest and preserve the check-specific screenshots. Use the optical drive labelled `PCDX_GUEST_QA`. In the guest administrator console run `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File D:\scripts\v7_guest_acceptance.ps1 -Mode Review -ConfirmDisposableGuest` (substitute the actual DVD letter). After attaching the verified new DVD to QA10, run the same guest command with `-Mode MigrateBinding` before launching the outstanding stages. Interactive stages need the signed-in guest desktop. A PowerShell Direct session is suitable for non-interactive review.
+
+Product changes require a fresh tested installer. Changes to worker authorization, journal/restore-point handling or the installer require corresponding real acceptance on each OS. Recovery/Optimizer UI changes require fresh bilingual layout, GUI/UAC, responsiveness and idle measurements on the changed binaries. Reusing the R5 install receipts for a different product digest is disallowed.
+
 > **Important Ordering Rules:**
 > - Always run **safe checks before destructive checks**.
 > - Always run **`SecurityNegatives` (`VM-06`) BEFORE `LiveRecovery` / `RestorePoints`**, because Windows `Disable-ComputerRestore -Drive 'C:\'` deletes existing System Restore points.

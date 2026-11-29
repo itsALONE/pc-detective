@@ -282,9 +282,12 @@ switch ($Mode) {
         Write-NewJson "$attempt\vm02-acl.json" $aclInsp
         Record VM-02 acl 'inspect-v2 rejected user-writable recovery directory' @('vm02-acl.json')
 
-        # VM-02 (tamper): tampered copy of worker fails verify-recovery-binary / worker integrity check.
+        # Exercise the installed read-only hash verifier against inert copies.
         $tamperDir = Join-Path $attempt 'vm02-tamper'
         New-PrivateDir $tamperDir
+        foreach ($name in 'pc-detective-x.exe','pcdx-optimizer.exe','pcdx-emergency-recovery.exe') {
+            Copy-Item -LiteralPath (Join-Path $installed $name) -Destination $tamperDir
+        }
         $tamperWorker = Join-Path $tamperDir 'pcdx-optimizer-worker.exe'
         $bytes = [IO.File]::ReadAllBytes($worker)
         $bytes[$bytes.Length - 1] = $bytes[$bytes.Length - 1] -bxor 0xFF
@@ -294,15 +297,13 @@ switch ($Mode) {
         if ($tamperHash -eq $origHash) { throw 'Tamper byte flip did not alter SHA-256' }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $tOut = (& $tamperWorker self-check 2>&1) | Out-String
-        $tExit = $LASTEXITCODE
-        $ErrorActionPreference = $prevEap
-        $tJson = try { $tOut | ConvertFrom-Json } catch { $null }
-        if ($tExit -eq 0 -and $null -ne $tJson -and $tJson.under_protected_install_root -eq $true) {
-            throw 'Tampered worker outside Program Files unexpectedly passed self-check'
-        }
-        Write-NewJson "$attempt\vm02-tamper.json" @{original_sha256=$origHash;tampered_sha256=$tamperHash;exit_code=$tExit}
-        Record VM-02 tamper 'Tampered worker digest differs and self-check fails closed' @('vm02-tamper.json')
+        try {
+            $tOut = (& $sysPs -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PSScriptRoot\v7_harden_install_acl.ps1" -Mode VerifyOnly -AllowNonProgramFilesForTest -InstallDir $tamperDir -ExpectedWorkerSha256 $origHash 2>&1) | Out-String
+            $tExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $prevEap }
+        $reason = Assert-WorkerHashRejection $tExit $tOut $tamperHash $origHash
+        Write-NewJson "$attempt\vm02-tamper.json" @{original_sha256=$origHash;tampered_sha256=$tamperHash;exit_code=$tExit;verifier_reason=$reason}
+        Record VM-02 tamper 'Read-only integrity verifier rejected the altered worker for its precise SHA-256 mismatch' @('vm02-tamper.json')
 
         # VM-06 (vss-off, protection-off, unchanged): verify fail-closed when VSS or System Protection is unavailable.
         # Note: Windows Disable-ComputerRestore clears existing restore points, so run SecurityNegatives BEFORE LiveRecovery/RestorePoints!
@@ -312,8 +313,13 @@ switch ($Mode) {
         }
         Write-NewJson "$attempt\vm06-before.json" $beforeVm06
         $vss = Get-Service -Name VSS -ErrorAction Stop
-        $origVssStart = (Get-CimInstance Win32_Service -Filter "Name='VSS'").StartMode
+        $origService = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction Stop
+        $origVssStart = $origService.StartMode
         $origVssStatus = $vss.Status
+        $baseline = Read-JsonCommand $worker @('host-canary-visual-animation','--store-dir',$store)
+        if ($origVssStart -notin 'Auto','Manual' -or $origService.DelayedAutoStart -or
+            $origVssStatus -notin 'Running','Stopped' -or $baseline.system_protection.availability -ne 'Available' -or
+            $baseline.system_protection.protection_enabled -ne $true) { throw 'Unsupported VSS or System Protection baseline; no negative probe started' }
         try {
             if ($vss.Status -eq 'Running') { Stop-Service -Name VSS -Force -ErrorAction Stop }
             Set-Service -Name VSS -StartupType Disabled -ErrorAction Stop
@@ -325,8 +331,10 @@ switch ($Mode) {
             Record VM-06 vss-off 'Canary preflight blocked fail-closed with VSS disabled (ServiceUnavailable)' @('vm06-vss-off.json')
         } finally {
             $restoreMode = if ($origVssStart -eq 'Auto') { 'Automatic' } else { 'Manual' }
-            Set-Service -Name VSS -StartupType $restoreMode -ErrorAction SilentlyContinue
-            if ($origVssStatus -eq 'Running') { Start-Service -Name VSS -ErrorAction SilentlyContinue }
+            Set-Service -Name VSS -StartupType $restoreMode -ErrorAction Stop
+            if ($origVssStatus -eq 'Running') { Start-Service -Name VSS -ErrorAction Stop }
+            $restoredService = Get-CimInstance Win32_Service -Filter "Name='VSS'" -ErrorAction Stop
+            Assert-VssRestored $origService $restoredService $origVssStatus (Get-Service VSS -ErrorAction Stop).Status
         }
         try {
             Disable-ComputerRestore -Drive 'C:\' -ErrorAction Stop
@@ -337,7 +345,11 @@ switch ($Mode) {
             Write-NewJson "$attempt\vm06-sp-off.json" $spProbe
             Record VM-06 protection-off 'Canary preflight blocked fail-closed with System Protection disabled' @('vm06-sp-off.json')
         } finally {
-            Enable-ComputerRestore -Drive 'C:\' -ErrorAction SilentlyContinue
+            Enable-ComputerRestore -Drive 'C:\' -ErrorAction Stop
+            $restored = Read-JsonCommand $worker @('host-canary-visual-animation','--store-dir',$store)
+            if ($restored.system_protection.availability -ne 'Available' -or $restored.system_protection.protection_enabled -ne $true) {
+                throw 'System Protection restoration failed read-back verification'
+            }
         }
         $afterVm06 = Get-UiState
         Write-NewJson "$attempt\vm06-after.json" $afterVm06

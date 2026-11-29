@@ -34,6 +34,20 @@ function Assert-Throws {
     }
 }
 
+$changedHash='A'*64
+$pinnedHash='B'*64
+$reason="SHA-256 mismatch for 'pcdx-optimizer-worker.exe' (actual=$changedHash expected=$pinnedHash)"
+if ((Assert-WorkerHashRejection 1 $reason $changedHash $pinnedHash) -cne $reason) {throw 'Lost verifier rejection reason'}
+Assert-Throws {Assert-WorkerHashRejection 0 $reason $changedHash $pinnedHash} 'expected digest mismatch' 'successful verifier'
+Assert-Throws {Assert-WorkerHashRejection 1 'Access denied' $changedHash $pinnedHash} 'expected digest mismatch' 'unrelated error'
+Assert-Throws {Assert-WorkerHashRejection 1 $reason $pinnedHash $changedHash} 'expected digest mismatch' 'swapped pins'
+Assert-Throws {Assert-WorkerHashRejection $null $reason $changedHash $pinnedHash} 'expected digest mismatch' 'missing exit status'
+$baseline = @{StartMode='Manual';DelayedAutoStart=$false}
+Assert-VssRestored $baseline $baseline 'Running' 'Running'
+Assert-Throws {Assert-VssRestored $baseline @{StartMode='Disabled';DelayedAutoStart=$false} 'Stopped' 'Stopped'} 'read-back' 'VSS left disabled'
+Assert-Throws {Assert-VssRestored $baseline $baseline 'Running' 'Stopped'} 'read-back' 'VSS not restarted'
+Assert-Throws {Assert-VssRestored $baseline @{StartMode='Manual';DelayedAutoStart=$true} 'Running' 'Running'} 'read-back' 'VSS delayed start changed'
+
 # 1. PowerShell AST syntax check across ALL guest-side acceptance scripts
 $guestScripts = @(
     'scripts\v7_guest_identity.ps1',
