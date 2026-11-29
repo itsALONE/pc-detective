@@ -174,7 +174,24 @@ if ($Mode -eq 'Prepare') {
             }
             $rObj = Get-Content -LiteralPath $rPath -Raw | ConvertFrom-Json -ErrorAction Stop
             if ($rObj.media -cne $fromMedia) { continue }
-            if (-not [string]::IsNullOrWhiteSpace([string]$rObj.error) -and @($rObj.checks).Count -eq 0) {
+            # R5_1 formatted the helper's stderr before comparing it. Keep the whole failed
+            # directory as evidence and replay all five prior checks on the replacement medium.
+            $retryDigestProbe = $pair.src -ceq 'admin' -and $stDir.Name -ceq 'SecurityNegatives' -and
+                $fromMedia -ceq '4CF0BC1482533A37632E75022F66595F4E9EDD2DDC09D6658AD29E5638A8BE6D' -and
+                $rObj.stage -ceq $stDir.Name -and $rObj.uuid -ceq $binding.uuid -and $rObj.run -ceq $binding.run -and
+                $rObj.error -ceq 'Read-only verifier did not reject the worker for the expected digest mismatch'
+            if ($retryDigestProbe) {
+                $keys = @($rObj.checks | ForEach-Object { "$($_.id)/$($_.check)/$($_.status)" })
+                if (($keys -join ',') -cne 'INST-05/hardlink/PASS,INST-14/silent-block/PASS,INST-03/uninstall-gate/PASS,VM-02/junction/PASS,VM-02/acl/PASS') {
+                    throw 'BLOCKED: unexpected partial SecurityNegatives receipt'
+                }
+                foreach ($fixture in 'worker-hardlink-alias.exe','cs2.exe','vm02-jlink') {
+                    if (@(Get-ChildItem -LiteralPath $stDir.FullName -Force | Where-Object Name -eq $fixture).Count) {
+                        throw "BLOCKED: fixture cleanup incomplete: $fixture"
+                    }
+                }
+            }
+            if ($retryDigestProbe -or (-not [string]::IsNullOrWhiteSpace([string]$rObj.error) -and @($rObj.checks).Count -eq 0)) {
                 New-PrivateDir $supRoot -Existing
                 $dest = Join-Path $supRoot "$($pair.src)-$($stDir.Name)-from-$from16"
                 if (Test-Path -LiteralPath $dest) { throw "BLOCKED: Conflicting superseded attempt archive already exists: $dest" }
@@ -300,6 +317,23 @@ if ($Mode -eq 'Prepare') {
 if ($Mode -eq 'Review') {
     . "$PSScriptRoot\v7_guest_review.ps1"
     return
+}
+if ($Mode -in 'LiveRecovery','RestorePoints') {
+    . "$PSScriptRoot\v7_guest_review.ps1"
+    $report = Invoke-GuestEvidenceReview -AdminRunDir $runDir -ExpectedBinding $reviewBinding -UserRunDir (Join-Path 'C:\Users\pcdx_user\AppData\Local\PCDXGuestEvidence' $identity.run)
+    $security = @($report.receipts | Where-Object { $_.stage -ceq 'SecurityNegatives' })
+    if ($security.Count -ne 1 -or $security[0].source -cne 'admin' -or $security[0].error -or $security[0].sid -cne $identity.sid) {
+        throw 'BLOCKED: a completed administrator SecurityNegatives receipt is required'
+    }
+    $required = 'INST-05/hardlink','INST-14/silent-block','INST-03/uninstall-gate','VM-02/junction','VM-02/acl','VM-02/tamper','VM-06/vss-off','VM-06/protection-off','VM-06/unchanged'
+    $rows = foreach ($scenario in $report.scenarios) {
+        foreach ($observation in $scenario.observations) {
+            if ($observation.source -ceq 'stage:SecurityNegatives') {
+                [pscustomobject]@{id="$($scenario.id)/$($observation.check)";status=$observation.status}
+            }
+        }
+    }
+    Assert-ExactRows $rows $required
 }
 $attempt=Join-Path $runDir $Mode
 if ([IO.Directory]::Exists($attempt)) {throw 'Stage already started. Preserve evidence and review before retrying from a fresh checkpoint.'}

@@ -412,4 +412,5 @@ if ($rjExit -eq 0 -or $rjOut -notmatch 'Command failed \(1\)' -or $rjOut -notmat
     throw "Read-JsonCommand did not preserve underlying stderr exception: exit=$rjExit out=$rjOut"
 }
 
+& "$PSScriptRoot\v7_worker_hash_probe_test.ps1"
 Write-Output 'PASS guest acceptance regressions'

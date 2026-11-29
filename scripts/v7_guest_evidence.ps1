@@ -13,9 +13,29 @@ function Get-GuestMatrix {
         'VM-12'='power-boundary','postboot'; 'VM-13'='safe-rollback','normal-boot'; 'VM-14'='all-four-identical','post-uninstall'
     }
 }
+function Read-WorkerHashProbe([string]$helperPath,[string]$fixtureDir,[string]$pin) {
+    if ($pin -notmatch '^[0-9a-f]{64}$') { throw 'Invalid expected worker pin' }
+    foreach ($path in $helperPath,$fixtureDir) {
+        if (!$path -or $path -match '["\r\n]' -or $path.EndsWith('\') -or ![IO.Path]::IsPathRooted($path)) { throw 'Invalid verifier path' }
+    }
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $info.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Mode VerifyOnly -AllowNonProgramFilesForTest -InstallDir "{1}" -ExpectedWorkerSha256 {2}' -f $helperPath,$fixtureDir,$pin
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $out = $process.StandardOutput.ReadToEndAsync()
+        $err = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(60000)) { $process.Kill(); $process.WaitForExit(); throw 'Read-only verifier timed out' }
+        [ordered]@{executable=$info.FileName;arguments=$info.Arguments;exit_code=$process.ExitCode;stdout=$out.GetAwaiter().GetResult();stderr=$err.GetAwaiter().GetResult()}
+    } finally { $process.Dispose() }
+}
 function Assert-WorkerHashRejection($code,[string]$output,[string]$actual,[string]$expected) {
     $reason = "SHA-256 mismatch for 'pcdx-optimizer-worker.exe' (actual=$actual expected=$expected)"
-    if ($code -isnot [int] -or $code -eq 0 -or $actual -notmatch '^[0-9a-f]{64}$' -or
+    if ($code -isnot [int] -or $code -ne 1 -or $actual -notmatch '^[0-9a-f]{64}$' -or
         $expected -notmatch '^[0-9a-f]{64}$' -or $actual -eq $expected -or !$output.Contains($reason)) {
         throw 'Read-only verifier did not reject the worker for the expected digest mismatch'
     }

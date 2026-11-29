@@ -295,14 +295,11 @@ switch ($Mode) {
         $tamperHash = (Get-FileHash -LiteralPath $tamperWorker -Algorithm SHA256).Hash
         $origHash = $manifest.installed.'pcdx-optimizer-worker.exe'
         if ($tamperHash -eq $origHash) { throw 'Tamper byte flip did not alter SHA-256' }
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            $tOut = (& $sysPs -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PSScriptRoot\v7_harden_install_acl.ps1" -Mode VerifyOnly -AllowNonProgramFilesForTest -InstallDir $tamperDir -ExpectedWorkerSha256 $origHash 2>&1) | Out-String
-            $tExit = $LASTEXITCODE
-        } finally { $ErrorActionPreference = $prevEap }
-        $reason = Assert-WorkerHashRejection $tExit $tOut $tamperHash $origHash
-        Write-NewJson "$attempt\vm02-tamper.json" @{original_sha256=$origHash;tampered_sha256=$tamperHash;exit_code=$tExit;verifier_reason=$reason}
+        $probe = Read-WorkerHashProbe "$PSScriptRoot\v7_harden_install_acl.ps1" $tamperDir $origHash
+        $probe.original_sha256 = $origHash
+        $probe.tampered_sha256 = $tamperHash
+        Write-NewJson "$attempt\vm02-tamper.json" $probe
+        $null = Assert-WorkerHashRejection $probe.exit_code $probe.stderr $tamperHash $origHash
         Record VM-02 tamper 'Read-only integrity verifier rejected the altered worker for its precise SHA-256 mismatch' @('vm02-tamper.json')
 
         # VM-06 (vss-off, protection-off, unchanged): verify fail-closed when VSS or System Protection is unavailable.
