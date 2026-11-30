@@ -64,11 +64,11 @@ impl TelemetryStore {
         path: &Path,
         retry_window: std::time::Duration,
     ) -> Result<Self, redb::Error> {
-        let deadline = std::time::Instant::now() + retry_window;
+        let started = std::time::Instant::now();
         loop {
             match Self::open(path) {
                 Ok(store) => return Ok(store),
-                Err(redb::Error::DatabaseAlreadyOpen) if std::time::Instant::now() < deadline => {
+                Err(redb::Error::DatabaseAlreadyOpen) if started.elapsed() < retry_window => {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(e) => return Err(e),

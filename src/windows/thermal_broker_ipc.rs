@@ -1006,9 +1006,10 @@ fn start_demand_broker_service_and_wait_pid(timeout_ms: u64) -> Result<u32, Ther
         }
     }
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let started = Instant::now();
+    let timeout = Duration::from_millis(timeout_ms);
     let mut running_pid = None;
-    while Instant::now() < deadline {
+    while started.elapsed() < timeout {
         let mut ssp = SERVICE_STATUS_PROCESS::default();
         let mut needed = 0u32;
         let buf = unsafe {

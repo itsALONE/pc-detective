@@ -310,6 +310,9 @@ pub struct CollectorChannels {
 
 type ProcessHistoryEntry = (u64, Vec<(f64, f64)>);
 
+mod poll_clock;
+use poll_clock::poll_due;
+
 struct ResetFlagOnDrop(Arc<AtomicBool>);
 impl Drop for ResetFlagOnDrop {
     fn drop(&mut self) {
@@ -332,7 +335,7 @@ fn handle_collector_command(
     blackbox: &mut Option<crate::storage::blackbox::BlackBox>,
     shutdown_flag: &Arc<AtomicBool>,
     deep_scan_in_flight: &Arc<AtomicBool>,
-    last_temp_poll: &mut Instant,
+    last_temp_poll: &mut Option<Instant>,
     cached_hwinfo_install: &mut HwinfoInstallInfo,
     native_cpu_provider: &mut NativeCpuTempProvider,
 ) -> ControlFlow<()> {
@@ -351,7 +354,7 @@ fn handle_collector_command(
                 } else {
                     native_cpu_provider.clear_broker_retry_backoff();
                 }
-                *last_temp_poll = Instant::now() - Duration::from_secs(60);
+                *last_temp_poll = None;
             }
             ControlFlow::Continue(())
         }
@@ -361,12 +364,12 @@ fn handle_collector_command(
         }
         CollectorCommand::RefreshHwinfoSensor => {
             *cached_hwinfo_install = detect_installed_hwinfo();
-            *last_temp_poll = Instant::now() - Duration::from_secs(60);
+            *last_temp_poll = None;
             ControlFlow::Continue(())
         }
         CollectorCommand::RefreshNativeCpuSensor => {
             native_cpu_provider.refresh_environment();
-            *last_temp_poll = Instant::now() - Duration::from_secs(60);
+            *last_temp_poll = None;
             ControlFlow::Continue(())
         }
         CollectorCommand::StartNativeThermalHelper => {
@@ -374,12 +377,12 @@ fn handle_collector_command(
                 settings.native_cpu_temp_enabled,
                 settings.effective_safe_mode(),
             );
-            *last_temp_poll = Instant::now() - Duration::from_secs(60);
+            *last_temp_poll = None;
             ControlFlow::Continue(())
         }
         CollectorCommand::StopNativeThermalHelper => {
             native_cpu_provider.stop_helper();
-            *last_temp_poll = Instant::now() - Duration::from_secs(60);
+            *last_temp_poll = None;
             ControlFlow::Continue(())
         }
         CollectorCommand::RefreshEventsAndInventory => {
@@ -526,10 +529,10 @@ pub fn spawn_collector_worker(
             let _ = events_tx.try_send(initial_events);
             let _ = event_meta_tx.try_send(initial_meta);
 
-            let mut last_temp_poll = Instant::now() - Duration::from_secs(60);
-            let mut last_disk_proc_poll = Instant::now() - Duration::from_secs(60);
-            let mut last_disk_latency_poll = Instant::now() - Duration::from_secs(60);
-            let mut last_network_poll = Instant::now() - Duration::from_secs(60);
+            let mut last_temp_poll = None;
+            let mut last_disk_proc_poll = None;
+            let mut last_disk_latency_poll = None;
+            let mut last_network_poll = None;
             let mut last_db_flush = Instant::now();
             let mut cached_cpu_temp = SourcedMetric::unavailable(
                 SensorAvailability::UnsupportedByHardware,
@@ -599,7 +602,7 @@ pub fn spawn_collector_worker(
                 //    Priority 1: Native Rust Intel DTS (signed PawnIO IntelMSR — zero HWiNFO64 dependency)
                 //    Priority 2: Optional HWiNFO64 Shared Memory fallback (FILE_MAP_READ)
                 //    Priority 3: Honest Unavailable status (never invents fake ACPI temperatures)
-                if last_temp_poll.elapsed() >= intervals.temperatures {
+                if poll_due(last_temp_poll, loop_start, intervals.temperatures) {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let native_poll = native_cpu_provider.poll_with_broker_opt_in(
                         settings.native_cpu_temp_enabled,
@@ -642,15 +645,18 @@ pub fn spawn_collector_worker(
                             os_temp,
                         );
                     }
-                    last_temp_poll = Instant::now();
+                    last_temp_poll = Some(Instant::now());
                 }
 
                 // 3. Refresh Disks & Processes (Every 5s in Balanced Mode)
                 let mut disk_read_mbps = 0.0;
                 let mut disk_write_mbps = 0.0;
 
-                if last_disk_proc_poll.elapsed() >= intervals.disk_and_processes {
-                    let dt_secs = last_disk_proc_poll.elapsed().as_secs_f64().max(1.0);
+                if poll_due(last_disk_proc_poll, loop_start, intervals.disk_and_processes) {
+                    // Preserve the historical first-sample normalization without backdating the clock.
+                    let dt_secs = last_disk_proc_poll.map_or(60.0, |last| {
+                        loop_start.saturating_duration_since(last).as_secs_f64().max(1.0)
+                    });
                     disks.refresh();
 
                     // Only refresh process memory, CPU, disk I/O & exe path once per new PID
@@ -791,7 +797,7 @@ pub fn spawn_collector_worker(
                     last_disk_write_mbps = disk_write_mbps;
                     cached_processes = procs;
                     cached_storage = collect_storage_overview(&disks, safe_mode);
-                    last_disk_proc_poll = Instant::now();
+                    last_disk_proc_poll = Some(Instant::now());
                 }
 
                 // 4. Query GPU Telemetry via NVML (if NVIDIA GPU present & Safe Mode is off)
@@ -873,11 +879,11 @@ pub fn spawn_collector_worker(
                 } else {
                     intervals.disk_and_processes
                 };
-                if last_disk_latency_poll.elapsed() >= disk_lat_interval {
+                if poll_due(last_disk_latency_poll, loop_start, disk_lat_interval) {
                     let disk_sample =
                         disk_latency_sampler.sample(frame.timestamp_unix_ms, safe_mode);
                     let _ = disk_latency_tx.try_send(disk_sample);
-                    last_disk_latency_poll = Instant::now();
+                    last_disk_latency_poll = Some(Instant::now());
                 }
 
                 // Passive read-only Windows interface throughput poll (1-2s cadence in Balanced/Deep, 5s in Eco).
@@ -885,10 +891,10 @@ pub fn spawn_collector_worker(
                 let net_interval = intervals
                     .cpu_ram_gpu
                     .clamp(Duration::from_secs(1), Duration::from_secs(5));
-                if last_network_poll.elapsed() >= net_interval {
+                if poll_due(last_network_poll, loop_start, net_interval) {
                     let net_sample = network_sampler.sample(frame.timestamp_unix_ms);
                     let _ = network_tx.try_send(net_sample);
-                    last_network_poll = Instant::now();
+                    last_network_poll = Some(Instant::now());
                 }
 
                 let _ = frame_tx.try_send(frame);
