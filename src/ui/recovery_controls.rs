@@ -85,7 +85,7 @@ pub fn format_uac_launch_error(hresult_or_code: i32, raw_detail: &str) -> String
     }
 }
 
-fn check_worker_install_boundary() -> Result<(), String> {
+pub(super) fn check_worker_install_boundary() -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| e.to_string())?
         .with_file_name("pcdx-optimizer-worker.exe");
@@ -95,16 +95,21 @@ fn check_worker_install_boundary() -> Result<(), String> {
 }
 
 impl Controls {
-    pub(super) fn invalidate_boundary_cache(&mut self) {
-        self.worker_boundary = None;
+    pub(super) fn set_worker_boundary(&mut self, result: Option<Result<(), String>>) {
+        self.worker_boundary = result;
     }
 
     pub(super) fn render(&mut self, ui: &mut Ui, lang: Language) {
-        let boundary = self
-            .worker_boundary
-            .get_or_insert_with(check_worker_install_boundary);
-        rtl::row_wrapped(ui, lang, |ui| match boundary {
-            Ok(()) => {
+        rtl::row_wrapped(ui, lang, |ui| match &self.worker_boundary {
+            None => {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(lang, "Checking protected worker…", "جارٍ فحص العامل المحمي…"),
+                    Palette::TEXT_MUTED,
+                );
+            }
+            Some(Ok(())) => {
                 rtl::pill(
                     ui,
                     lang,
@@ -116,7 +121,7 @@ impl Controls {
                     ),
                 );
             }
-            Err(reason) => {
+            Some(Err(reason)) => {
                 rtl::pill(
                     ui,
                     lang,

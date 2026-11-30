@@ -538,6 +538,11 @@ fn finding_kind_label(kind: FindingKind, lang: Language) -> (&'static str, Sever
     }
 }
 
+struct RecoveryProbeResult {
+    status: HostRecoveryReadOnlyStatus,
+    worker_boundary: Result<(), String>,
+}
+
 /// Read-only snapshot of real Windows recovery readiness (never writes to Windows).
 #[derive(Debug, Clone)]
 pub struct HostRecoveryReadOnlyStatus {
@@ -1088,7 +1093,7 @@ pub struct OptimizerUiState {
 
     live_recovery: recovery_controls::Controls,
     pub host_recovery_status: Option<HostRecoveryReadOnlyStatus>,
-    pending_recovery_rx: Option<Receiver<HostRecoveryReadOnlyStatus>>,
+    pending_recovery_rx: Option<Receiver<RecoveryProbeResult>>,
     pub recovery_probe_requested_once: bool,
 
     pub sim_sandbox: Option<SimulatedRecoverySandbox>,
@@ -1182,20 +1187,27 @@ impl OptimizerUiState {
 
     /// Trigger a single-shot read-only host recovery status probe (never creates restore points).
     pub fn trigger_async_recovery_probe(&mut self) {
-        self.live_recovery.invalidate_boundary_cache();
         if self.pending_recovery_rx.is_some() {
             return;
         }
+        self.live_recovery.set_worker_boundary(None);
         self.recovery_probe_requested_once = true;
         let (tx, rx) = crossbeam_channel::bounded(1);
         let spawned = std::thread::Builder::new()
             .name("pcdx_rec_probe".to_owned())
             .spawn(move || {
                 let status = HostRecoveryReadOnlyStatus::probe_read_only();
-                let _ = tx.send(status);
+                let worker_boundary = recovery_controls::check_worker_install_boundary();
+                let _ = tx.send(RecoveryProbeResult {
+                    status,
+                    worker_boundary,
+                });
             });
-        if spawned.is_ok() {
-            self.pending_recovery_rx = Some(rx);
+        match spawned {
+            Ok(_) => self.pending_recovery_rx = Some(rx),
+            Err(error) => self
+                .live_recovery
+                .set_worker_boundary(Some(Err(error.to_string()))),
         }
     }
 
@@ -1220,10 +1232,15 @@ impl OptimizerUiState {
         if let Some(rx) = &self.pending_recovery_rx {
             match rx.try_recv() {
                 Ok(status) => {
-                    self.host_recovery_status = Some(status);
+                    self.live_recovery
+                        .set_worker_boundary(Some(status.worker_boundary));
+                    self.host_recovery_status = Some(status.status);
                     self.pending_recovery_rx = None;
                 }
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.live_recovery.set_worker_boundary(Some(Err(
+                        "Recovery probe disconnected / انقطع فحص الاسترداد".into(),
+                    )));
                     self.pending_recovery_rx = None;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {}

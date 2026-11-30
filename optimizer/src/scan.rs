@@ -1,10 +1,6 @@
 use crate::catalog::{catalog, Definition, Source};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    process::{Command, Stdio},
-};
+use std::{collections::BTreeMap, io::Write, process::Stdio};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
@@ -152,7 +148,7 @@ pub fn observe(d: &Definition, s: &Scan) -> Observation {
 /// Run only the bundled, fixed Windows queries. Selections are never supplied as commands.
 pub fn inspect() -> Result<Scan, String> {
     let c = catalog()?;
-    let shell = pcdx_recovery::gaming::system_powershell()?;
+
     let script = concat!(
         include_str!("../../scripts/game_safety.ps1"),
         "\n",
@@ -163,7 +159,7 @@ pub fn inspect() -> Result<Scan, String> {
         .filter(|d| matches!(d.source, Source::Registry | Source::Tcp))
         .map(|d| serde_json::json!({"id":d.id,"source":d.source,"target":d.target}))
         .collect();
-    let mut child = Command::new(shell)
+    let mut child = pcdx_recovery::gaming::background_powershell()?
         .args([
             "-NoLogo",
             "-NoProfile",

@@ -82,13 +82,26 @@ pub fn system_powershell() -> Result<std::path::PathBuf, String> {
     }
 }
 
+/// Construct an ordinary noninteractive child. UAC and interactive launches use separate paths.
+pub fn background_powershell() -> Result<Command, String> {
+    let command = Command::new(system_powershell()?);
+    #[cfg(windows)]
+    let command = {
+        let mut command = command;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    };
+    Ok(command)
+}
+
 /// Authoritative, elevation-safe, read-only Gaming & Anti-Cheat Safety Gate check.
 ///
 /// Uses the EXACT same bundled `scripts/game_safety.ps1::Find-ActiveGamesOrAntiCheat` source
 /// as the host launcher, WITHOUT invoking `inspect.ps1`'s standard-user-only catalog guard.
 /// Always fails closed on probe error and reports exact blocking processes/drivers with timestamp.
 pub fn check_gaming_safety_gate() -> Result<GamingSafetyGateReport, String> {
-    let shell = system_powershell()?;
     let script = concat!(
         "$env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')\n$ErrorActionPreference='Stop'\n",
         include_str!("../../scripts/game_safety.ps1"),
@@ -102,7 +115,7 @@ pub fn check_gaming_safety_gate() -> Result<GamingSafetyGateReport, String> {
         "}\n",
         "$out | ConvertTo-Json -Compress -Depth 4\n"
     );
-    let out = Command::new(shell)
+    let out = background_powershell()?
         .args([
             "-NoLogo",
             "-NoProfile",

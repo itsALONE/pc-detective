@@ -313,8 +313,8 @@ impl WindowsRestorePointBackend {
         })
     }
 
-    fn powershell_path() -> Result<std::path::PathBuf, RestorePointError> {
-        crate::gaming::system_powershell().map_err(|e| {
+    fn powershell_command() -> Result<std::process::Command, RestorePointError> {
+        crate::gaming::background_powershell().map_err(|e| {
             RestorePointError::ServiceUnavailable(BilingualError::new(
                 e,
                 "تعذر تحديد مجلد نظام Windows.",
@@ -325,7 +325,7 @@ impl WindowsRestorePointBackend {
 
 impl RestorePointBackend for WindowsRestorePointBackend {
     fn probe_protection(&self) -> Result<SystemProtectionInfo, RestorePointError> {
-        let ps = Self::powershell_path()?;
+        let mut ps = Self::powershell_command()?;
         // Authoritative Windows 10/11 System Protection probe:
         // - NEVER infers System Protection is disabled solely from legacy `RPSessionInterval=0`.
         // - Checks Group Policy `DisableSR`, local `DisableSR`, `VSS` + `swprv` services,
@@ -418,7 +418,7 @@ $avail = if ($null -eq $vss -or $null -eq $swprv -or $vssDisabled) {
     detail = "SPP=$sppState; PolicyDisableSR=$polDisableSr; DisableSR=$disableSr; DiskPercent=$diskPct; LastIndex=$lastIdx; LegacyRPSessionInterval=$rps; VSS=$($vssCim.StartMode)/$($vssCim.State); swprv=$($swprvCim.StartMode)/$($swprvCim.State)"
 } | ConvertTo-Json -Compress
 "#;
-        let out = std::process::Command::new(ps)
+        let out = ps
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -449,7 +449,7 @@ $avail = if ($null -eq $vss -or $null -eq $swprv -or $vssDisabled) {
     }
 
     fn list_restore_points(&self) -> Result<Vec<RestorePointRecord>, RestorePointError> {
-        let ps = Self::powershell_path()?;
+        let mut ps = Self::powershell_command()?;
         let script = r#"
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')
@@ -474,7 +474,7 @@ try {
     exit 1
 }
 "#;
-        let out = std::process::Command::new(ps)
+        let out = ps
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -535,7 +535,7 @@ try {
                 ),
             ));
         }
-        let ps = Self::powershell_path()?;
+        let mut ps = Self::powershell_command()?;
         let script = format!(
             "$ErrorActionPreference='Stop'; $env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules'); \
              try {{ Checkpoint-Computer -Description '{description}' -RestorePointType 'MODIFY_SETTINGS' -WarningVariable w -ErrorAction Stop; \
@@ -544,7 +544,7 @@ try {
              if ($_.Exception.Message -match '(?i)frequency|24 hours|1440') {{ exit 1440 }} \
              Write-Error $_.Exception.Message; exit 1 }}"
         );
-        let out = std::process::Command::new(ps)
+        let out = ps
             .args([
                 "-NoLogo",
                 "-NoProfile",

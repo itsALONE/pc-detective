@@ -216,10 +216,19 @@ switch ($Mode) {
         Verify-Payload
 
         # INST-14 (silent-block): Running pc-detective-x.exe MUST block silent setup and NEVER be killed!
-        $guiProc = Start-Process -FilePath "$installed\pc-detective-x.exe" -PassThru
+        $guiProc = Start-Process -FilePath "$installed\pc-detective-x.exe" -WorkingDirectory $installed -RedirectStandardOutput "$attempt\inst14-gui.stdout.log" -RedirectStandardError "$attempt\inst14-gui.stderr.log" -PassThru
         try {
             Start-Sleep -Seconds 2
-            if ($guiProc.HasExited) { throw 'Test GUI process exited prematurely before INST-14 check' }
+            if ($guiProc.HasExited) {
+                $guiProc.WaitForExit()
+                $exitCode = $guiProc.ExitCode
+                Write-NewJson "$attempt\inst14-gui-exit.json" @{
+                    pid=$guiProc.Id; exit_code=$exitCode; executable="$installed\pc-detective-x.exe"
+                    arguments=@(); working_directory=$installed; utc=[datetime]::UtcNow.ToString('o')
+                    stdout='inst14-gui.stdout.log'; stderr='inst14-gui.stderr.log'
+                }
+                throw "Test GUI process exited prematurely before INST-14 check (exit=$exitCode)"
+            }
             $pSilent = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=$attempt\running-silent.log") -PassThru
             if (!$pSilent.WaitForExit(300000)) { throw 'INST-14 silent setup timeout' }
             $guiProc.Refresh()
