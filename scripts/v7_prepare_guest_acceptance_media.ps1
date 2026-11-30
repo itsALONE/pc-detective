@@ -51,6 +51,7 @@ $GuestScripts = @(
     'v7_guest_evidence.ps1',
     'v7_guest_stages.ps1',
     'v7_guest_faults.ps1',
+    'v7_guest_optimizer_measure.ps1',
     'v7_guest_review.ps1',
     'v7_vm_installer_acceptance.ps1',
     'v7_vm_acceptance_harness.ps1',
