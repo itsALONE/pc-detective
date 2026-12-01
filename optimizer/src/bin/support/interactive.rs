@@ -319,106 +319,7 @@ fn execute(args: &[String]) -> Result<String, String> {
 
         #[cfg(windows)]
         {
-            let mut changes: Vec<Change> = Vec::new();
-            let mut seen_power = false;
-            for (id, desired_on) in &selections {
-                if id == POWER_PERFORMANCE_ID || id == POWER_BALANCED_ID {
-                    if !*desired_on || seen_power {
-                        continue;
-                    }
-                    seen_power = true;
-                    let target_guid = if id == POWER_PERFORMANCE_ID {
-                        POWER_PERFORMANCE_GUID
-                    } else {
-                        POWER_BALANCED_GUID
-                    };
-                    let rid =
-                        ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).map_err(|e| e.to_string())?;
-                    if let AdapterRead::Observed {
-                        value: Some(Value::Text(cur)),
-                        ..
-                    } = adapter.read(&rid)
-                    {
-                        if cur.eq_ignore_ascii_case(target_guid) {
-                            continue;
-                        }
-                    }
-                    changes.push(Change {
-                        id: rid,
-                        desired: Some(Value::Text(target_guid.to_owned())),
-                        requires: vec![],
-                    });
-                    continue;
-                }
-
-                let rid = ResourceId::new(id).map_err(|e| e.to_string())?;
-                let current_read = adapter.read(&rid);
-                let current_val = match current_read {
-                    AdapterRead::Observed {
-                        policy_controlled: true,
-                        ..
-                    } => {
-                        return Err(format!(
-                            "'{id}' is controlled by Group Policy / «{id}» محكوم بسياسة المجموعة"
-                        ));
-                    }
-                    AdapterRead::Observed { value, .. } => value,
-                    AdapterRead::Unsupported(msg)
-                    | AdapterRead::AccessDenied(msg)
-                    | AdapterRead::Error(msg) => {
-                        return Err(format!("'{id}' unavailable: {msg}"));
-                    }
-                };
-
-                let desired_val: Option<Value> =
-                    if id == VISUAL_ANIMATION_RESOURCE || task_path_for_resource(id).is_some() {
-                        Some(Value::Bool(*desired_on))
-                    } else if matches!(
-                        id.as_str(),
-                        GAMING_MODE_RESOURCE
-                            | GAMEDVR_ENABLED_RESOURCE
-                            | APPCAPTURE_ENABLED_RESOURCE
-                            | PRIVACY_ADVERTISING_RESOURCE
-                    ) {
-                        Some(Value::Integer(i64::from(*desired_on)))
-                    } else if id == STARTUP_PCDX_RESOURCE {
-                        if *desired_on {
-                            Some(Value::Text(startup_cmd.clone()))
-                        } else {
-                            None
-                        }
-                    } else if service_name_for_resource(id).is_some() {
-                        let target_snap = if *desired_on {
-                            ServiceSnapshot::MANUAL_STOPPED
-                        } else {
-                            ServiceSnapshot::DISABLED_STOPPED
-                        };
-                        Some(Value::Text(target_snap.to_snapshot_string()))
-                    } else {
-                        return Err(format!("Unsupported tweak '{id}'"));
-                    };
-
-                if current_val == desired_val {
-                    continue;
-                }
-                changes.push(Change {
-                    id: rid,
-                    desired: desired_val,
-                    requires: vec![],
-                });
-            }
-
-            if changes.is_empty() {
-                return Err(
-                    "All selected tweaks are already in their requested state / جميع الخيارات المحددة في حالتها المطلوبة بالفعل"
-                        .into(),
-                );
-            }
-            // Windows mirrors writes to `AppCaptureEnabled` onto `GameDVR_Enabled` in real time.
-            // Ensure `reg.gamedvr-enabled` always applies BEFORE `reg.appcaptureenabled` (and
-            // therefore rolls back AFTER `reg.appcaptureenabled`) so simultaneous batches never
-            // hit a false self-conflict or leave `GameDVR_Enabled` un-restored.
-            order_apply_changes(&mut changes);
+            let changes = plan_apply_changes(&selections, &adapter, &startup_cmd)?;
 
             require_clear()?;
             let mut tag = [0u8; 12];
@@ -650,6 +551,164 @@ fn execute(args: &[String]) -> Result<String, String> {
     }
 }
 
+fn plan_apply_changes(
+    selections: &BTreeMap<String, bool>,
+    adapter: &dyn ResourceAdapter,
+    startup_cmd: &str,
+) -> Result<Vec<Change>, String> {
+    if let (Some(&gdvr_on), Some(&appcap_on)) = (
+        selections.get(GAMEDVR_ENABLED_RESOURCE),
+        selections.get(APPCAPTURE_ENABLED_RESOURCE),
+    ) {
+        if gdvr_on != appcap_on {
+            return Err(
+                "Windows synchronizes GameDVR_Enabled with AppCaptureEnabled; conflicting values cannot be applied simultaneously / يقوم ويندوز بمزامنة GameDVR_Enabled مع AppCaptureEnabled تلقائياً؛ لا يمكن تطبيق قيمتين متعارضتين معاً"
+                    .into(),
+            );
+        }
+    }
+
+    let mut changes: Vec<Change> = Vec::new();
+    let mut seen_power = false;
+    for (id, desired_on) in selections {
+        if id == POWER_PERFORMANCE_ID || id == POWER_BALANCED_ID {
+            if !*desired_on || seen_power {
+                continue;
+            }
+            seen_power = true;
+            let target_guid = if id == POWER_PERFORMANCE_ID {
+                POWER_PERFORMANCE_GUID
+            } else {
+                POWER_BALANCED_GUID
+            };
+            let rid = ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).map_err(|e| e.to_string())?;
+            if let AdapterRead::Observed {
+                value: Some(Value::Text(cur)),
+                ..
+            } = adapter.read(&rid)
+            {
+                if cur.eq_ignore_ascii_case(target_guid) {
+                    continue;
+                }
+            }
+            changes.push(Change {
+                id: rid,
+                desired: Some(Value::Text(target_guid.to_owned())),
+                requires: vec![],
+            });
+            continue;
+        }
+
+        let rid = ResourceId::new(id).map_err(|e| e.to_string())?;
+        let current_val = read_uncontrolled_resource(adapter, &rid, id)?;
+
+        let desired_val: Option<Value> =
+            if id == VISUAL_ANIMATION_RESOURCE || task_path_for_resource(id).is_some() {
+                Some(Value::Bool(*desired_on))
+            } else if matches!(
+                id.as_str(),
+                GAMING_MODE_RESOURCE
+                    | GAMEDVR_ENABLED_RESOURCE
+                    | APPCAPTURE_ENABLED_RESOURCE
+                    | PRIVACY_ADVERTISING_RESOURCE
+            ) {
+                Some(Value::Integer(i64::from(*desired_on)))
+            } else if id == STARTUP_PCDX_RESOURCE {
+                if *desired_on {
+                    Some(Value::Text(startup_cmd.to_owned()))
+                } else {
+                    None
+                }
+            } else if service_name_for_resource(id).is_some() {
+                let target_snap = if *desired_on {
+                    ServiceSnapshot::MANUAL_STOPPED
+                } else {
+                    ServiceSnapshot::DISABLED_STOPPED
+                };
+                Some(Value::Text(target_snap.to_snapshot_string()))
+            } else {
+                return Err(format!("Unsupported tweak '{id}'"));
+            };
+
+        if current_val == desired_val {
+            continue;
+        }
+        changes.push(Change {
+            id: rid,
+            desired: desired_val,
+            requires: vec![],
+        });
+    }
+
+    // Windows BroadcastDVR synchronously mirrors writes to `AppCaptureEnabled` (`0` or `1`)
+    // onto `GameDVR_Enabled`, but deleting `AppCaptureEnabled` does NOT revert `GameDVR_Enabled`.
+    // Therefore, whenever `reg.appcaptureenabled` is mutated, we MUST also snapshot and include
+    // `reg.gamedvr-enabled` BEFORE it in the same transaction (with an explicit `requires` edge),
+    // so apply never hits a false self-conflict AND rollback always restores both keys cleanly!
+    if let Some(appcap_desired) = changes
+        .iter()
+        .find(|c| c.id.as_str() == APPCAPTURE_ENABLED_RESOURCE)
+        .and_then(|c| c.desired.clone())
+    {
+        let gdvr_rid = ResourceId::new(GAMEDVR_ENABLED_RESOURCE).map_err(|e| e.to_string())?;
+        let gdvr_already_planned = changes
+            .iter()
+            .any(|c| c.id.as_str() == GAMEDVR_ENABLED_RESOURCE);
+        if !gdvr_already_planned {
+            let cur_gdvr =
+                read_uncontrolled_resource(adapter, &gdvr_rid, GAMEDVR_ENABLED_RESOURCE)?;
+            if cur_gdvr != Some(appcap_desired.clone()) {
+                changes.push(Change {
+                    id: gdvr_rid.clone(),
+                    desired: Some(appcap_desired),
+                    requires: vec![],
+                });
+            }
+        }
+        if changes
+            .iter()
+            .any(|c| c.id.as_str() == GAMEDVR_ENABLED_RESOURCE)
+        {
+            if let Some(appcap_change) = changes
+                .iter_mut()
+                .find(|c| c.id.as_str() == APPCAPTURE_ENABLED_RESOURCE)
+            {
+                if !appcap_change.requires.contains(&gdvr_rid) {
+                    appcap_change.requires.push(gdvr_rid);
+                }
+            }
+        }
+    }
+
+    if changes.is_empty() {
+        return Err(
+            "All selected tweaks are already in their requested state / جميع الخيارات المحددة في حالتها المطلوبة بالفعل"
+                .into(),
+        );
+    }
+    order_apply_changes(&mut changes);
+    Ok(changes)
+}
+
+fn read_uncontrolled_resource(
+    adapter: &dyn ResourceAdapter,
+    rid: &ResourceId,
+    label: &str,
+) -> Result<Option<Value>, String> {
+    match adapter.read(rid) {
+        AdapterRead::Observed {
+            policy_controlled: true,
+            ..
+        } => Err(format!(
+            "'{label}' is controlled by Group Policy / «{label}» محكوم بسياسة المجموعة"
+        )),
+        AdapterRead::Observed { value, .. } => Ok(value),
+        AdapterRead::Unsupported(msg)
+        | AdapterRead::AccessDenied(msg)
+        | AdapterRead::Error(msg) => Err(format!("'{label}' unavailable: {msg}")),
+    }
+}
+
 fn order_apply_changes(changes: &mut [Change]) {
     changes.sort_by_key(|c| {
         let priority: u8 = match c.id.as_str() {
@@ -664,6 +723,234 @@ fn order_apply_changes(changes: &mut [Change]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcdx_recovery::{
+        crypto::SecretKey32, engine::RecoveryEngine, restore_point::RestorePointVerification,
+        Error as RecoveryError, TransactionState,
+    };
+
+    /// Faithful Windows 10/11 GameDVR/AppCapture coupling adapter for unit testing:
+    /// - Writing `AppCaptureEnabled = v` synchronously overwrites `GameDVR_Enabled = v`.
+    /// - Deleting `AppCaptureEnabled` does NOT restore `GameDVR_Enabled`.
+    /// - Writing `GameDVR_Enabled` does NOT touch `AppCaptureEnabled`.
+    struct CoupledGameDvrAdapter {
+        gamedvr: Option<i64>,
+        appcapture: Option<i64>,
+        fail_appcapture_write: bool,
+    }
+
+    impl CoupledGameDvrAdapter {
+        fn win10_default() -> Self {
+            Self {
+                gamedvr: Some(1),
+                appcapture: None,
+                fail_appcapture_write: false,
+            }
+        }
+    }
+
+    impl ResourceAdapter for CoupledGameDvrAdapter {
+        fn read(&self, id: &ResourceId) -> AdapterRead {
+            let value = match id.as_str() {
+                GAMEDVR_ENABLED_RESOURCE => self.gamedvr.map(Value::Integer),
+                APPCAPTURE_ENABLED_RESOURCE => self.appcapture.map(Value::Integer),
+                other => return AdapterRead::Unsupported(other.into()),
+            };
+            AdapterRead::Observed {
+                value,
+                policy_controlled: false,
+            }
+        }
+
+        fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+            match id.as_str() {
+                GAMEDVR_ENABLED_RESOURCE => {
+                    self.gamedvr = match desired {
+                        None => None,
+                        Some(Value::Integer(n)) => Some(*n),
+                        _ => return Err("bad gamedvr value".into()),
+                    };
+                    Ok(())
+                }
+                APPCAPTURE_ENABLED_RESOURCE => {
+                    if self.fail_appcapture_write {
+                        return Err("simulated partial failure on AppCaptureEnabled".into());
+                    }
+                    match desired {
+                        None => {
+                            // Windows does NOT revert GameDVR_Enabled when AppCaptureEnabled is deleted!
+                            self.appcapture = None;
+                        }
+                        Some(Value::Integer(n)) => {
+                            self.appcapture = Some(*n);
+                            // Windows BroadcastDVR synchronously mirrors AppCaptureEnabled onto GameDVR_Enabled!
+                            self.gamedvr = Some(*n);
+                        }
+                        _ => return Err("bad appcapture value".into()),
+                    }
+                    Ok(())
+                }
+                other => Err(format!("unsupported: {other}")),
+            }
+        }
+    }
+
+    fn temp_engine_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "pcdx_gamedvr_test_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn test_rp() -> RestorePointVerification {
+        RestorePointVerification {
+            previous_max_sequence: 0,
+            sequence_number: 1,
+            description: "PC Detective X V7 [PCDX-V7-TEST]".into(),
+            unique_marker: "PCDX-V7-TEST".into(),
+            created_at_utc: "2026-12-01T00:00:00Z".into(),
+            verified: true,
+        }
+    }
+
+    #[test]
+    fn gamedvr_alone_appcapture_alone_and_both_together_rollback_cleanly_under_os_coupling() {
+        let dir = temp_engine_dir("all_modes");
+        let key = SecretKey32::from_bytes([0x42u8; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let mut adapter = CoupledGameDvrAdapter::win10_default();
+
+        // 1. GameDVR alone: 1 -> 0 -> 1 (AppCapture stays None)
+        let sel1 = parse_apply_spec("reg.gamedvr-enabled=0").unwrap();
+        let changes1 = plan_apply_changes(&sel1, &adapter, "").unwrap();
+        assert_eq!(changes1.len(), 1);
+        let tx1 = engine
+            .apply_transaction(
+                "1".repeat(64),
+                "S-1-5-21-1-2-3-1000".into(),
+                None,
+                test_rp(),
+                changes1,
+                &mut adapter,
+            )
+            .unwrap();
+        assert_eq!((adapter.gamedvr, adapter.appcapture), (Some(0), None));
+        engine.undo_last_optimization(&mut adapter).unwrap();
+        assert_eq!(engine.state(tx1).unwrap(), TransactionState::RolledBack);
+        assert_eq!((adapter.gamedvr, adapter.appcapture), (Some(1), None));
+
+        // 2. AppCaptureEnabled ALONE: must auto-pair GameDVR_Enabled so rollback restores BOTH!
+        let sel2 = parse_apply_spec("reg.appcaptureenabled=0").unwrap();
+        let changes2 = plan_apply_changes(&sel2, &adapter, "").unwrap();
+        assert_eq!(changes2.len(), 2);
+        assert_eq!(changes2[0].id.as_str(), GAMEDVR_ENABLED_RESOURCE);
+        assert_eq!(changes2[1].id.as_str(), APPCAPTURE_ENABLED_RESOURCE);
+        assert_eq!(changes2[1].requires.len(), 1);
+        let tx2 = engine
+            .apply_transaction(
+                "2".repeat(64),
+                "S-1-5-21-1-2-3-1000".into(),
+                None,
+                test_rp(),
+                changes2,
+                &mut adapter,
+            )
+            .unwrap();
+        assert_eq!((adapter.gamedvr, adapter.appcapture), (Some(0), Some(0)));
+        engine.undo_last_optimization(&mut adapter).unwrap();
+        assert_eq!(engine.state(tx2).unwrap(), TransactionState::RolledBack);
+        assert_eq!(
+            (adapter.gamedvr, adapter.appcapture),
+            (Some(1), None),
+            "AppCaptureEnabled rollback MUST also restore OS-coupled GameDVR_Enabled back to 1!"
+        );
+
+        // 3. BOTH together: zero self-conflict on apply, exact rollback of BOTH!
+        let sel3 = parse_apply_spec("reg.appcaptureenabled=0,reg.gamedvr-enabled=0").unwrap();
+        let changes3 = plan_apply_changes(&sel3, &adapter, "").unwrap();
+        assert_eq!(changes3.len(), 2);
+        let tx3 = engine
+            .apply_transaction(
+                "3".repeat(64),
+                "S-1-5-21-1-2-3-1000".into(),
+                None,
+                test_rp(),
+                changes3,
+                &mut adapter,
+            )
+            .unwrap();
+        assert_eq!((adapter.gamedvr, adapter.appcapture), (Some(0), Some(0)));
+        engine.undo_last_optimization(&mut adapter).unwrap();
+        assert_eq!(engine.state(tx3).unwrap(), TransactionState::RolledBack);
+        assert_eq!((adapter.gamedvr, adapter.appcapture), (Some(1), None));
+
+        // 4. Conflicting values rejected fail-closed!
+        let sel_conflict =
+            parse_apply_spec("reg.appcaptureenabled=0,reg.gamedvr-enabled=1").unwrap();
+        assert!(plan_apply_changes(&sel_conflict, &adapter, "").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gamedvr_appcapture_partial_failure_and_external_change_are_safe() {
+        let dir = temp_engine_dir("partial_and_ext");
+        let key = SecretKey32::from_bytes([0x43u8; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let mut adapter = CoupledGameDvrAdapter::win10_default();
+
+        // 1. Partial failure: GameDVR writes 0, then AppCapture write fails -> rollback restores GameDVR=1!
+        adapter.fail_appcapture_write = true;
+        let sel = parse_apply_spec("reg.appcaptureenabled=0").unwrap();
+        let changes = plan_apply_changes(&sel, &adapter, "").unwrap();
+        let err = engine.apply_transaction(
+            "4".repeat(64),
+            "S-1-5-21-1-2-3-1000".into(),
+            None,
+            test_rp(),
+            changes,
+            &mut adapter,
+        );
+        assert!(err.is_err());
+        // RecoveryEngine leaves failed tx in Applying/Failed state; rolling back restores GameDVR=1 cleanly!
+        adapter.fail_appcapture_write = false;
+        let last_tx = engine.transactions().last().unwrap().0;
+        engine
+            .rollback_transaction(last_tx, &[], &mut adapter)
+            .unwrap();
+        assert_eq!((adapter.gamedvr, adapter.appcapture), (Some(1), None));
+
+        // 2. External modification after apply MUST trigger Conflict without overwriting external value!
+        let sel2 = parse_apply_spec("reg.appcaptureenabled=0,reg.gamedvr-enabled=0").unwrap();
+        let changes2 = plan_apply_changes(&sel2, &adapter, "").unwrap();
+        let tx = engine
+            .apply_transaction(
+                "5".repeat(64),
+                "S-1-5-21-1-2-3-1000".into(),
+                None,
+                test_rp(),
+                changes2,
+                &mut adapter,
+            )
+            .unwrap();
+        // External tool modifies GameDVR_Enabled to 2
+        adapter.gamedvr = Some(2);
+        let rb_err = engine.undo_last_optimization(&mut adapter);
+        assert!(
+            matches!(rb_err, Err(RecoveryError::Conflict(r)) if r.as_str() == GAMEDVR_ENABLED_RESOURCE)
+        );
+        assert_eq!(engine.state(tx).unwrap(), TransactionState::Committed);
+        assert_eq!(
+            adapter.gamedvr,
+            Some(2),
+            "External modification must NEVER be overwritten!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn order_apply_changes_places_gamedvr_before_appcapture() {

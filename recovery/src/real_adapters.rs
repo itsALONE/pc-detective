@@ -34,6 +34,22 @@ pub const POWER_PERFORMANCE_ID: &str = "power.performance";
 pub const POWER_BALANCED_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 pub const POWER_PERFORMANCE_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 
+/// Sentinel stored in recovery snapshots when an HKCU DWORD's parent registry key
+/// did not exist at all prior to optimization (`AbsentKey`), distinct from `None`
+/// (`AbsentValue`, where the parent key already existed without the named value).
+pub const ABSENT_KEY_SENTINEL: &str = "absent:key";
+
+/// Exact pre-write state of an HKCU REG_DWORD resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HkcuDwordState {
+    /// Parent registry subkey did not exist at all.
+    AbsentKey,
+    /// Parent registry subkey existed, but the named value was absent.
+    AbsentValue,
+    /// Named REG_DWORD value was present with the exact `u32` value.
+    Present(u32),
+}
+
 /// All 26 catalog tweak IDs backed by a real, reversible production execution path.
 pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
     VISUAL_ANIMATION_RESOURCE,
@@ -324,13 +340,18 @@ pub trait RealTweakBackend {
         subkey: &str,
         value_name: &str,
         policy: Option<(&str, &str)>,
-    ) -> Result<(Option<u32>, bool), String>;
+    ) -> Result<(HkcuDwordState, bool), String>;
     fn write_hkcu_dword(
         &mut self,
         subkey: &str,
         value_name: &str,
-        value: Option<u32>,
+        value: HkcuDwordState,
     ) -> Result<(), String>;
+    /// Returns true if the HKCU subkey exists and contains at least one value or child subkey.
+    fn hkcu_subkey_has_entries(&self, subkey: &str) -> Result<bool, String> {
+        let _ = subkey;
+        Ok(false)
+    }
 
     fn read_hkcu_string(&self, subkey: &str, value_name: &str) -> Result<Option<String>, String>;
     fn write_hkcu_string(
@@ -375,6 +396,10 @@ impl<B: RealTweakBackend> WindowsRealTweaksAdapter<B> {
     pub fn backend(&self) -> &B {
         &self.backend
     }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
 }
 
 impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
@@ -394,10 +419,17 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 .backend
                 .read_hkcu_dword(spec.subkey, spec.value_name, spec.policy)
             {
-                Ok((val, policy_controlled)) => AdapterRead::Observed {
-                    value: val.map(|v| Value::Integer(i64::from(v))),
-                    policy_controlled,
-                },
+                Ok((state, policy_controlled)) => {
+                    let value = match state {
+                        HkcuDwordState::AbsentKey => Some(Value::Text(ABSENT_KEY_SENTINEL.into())),
+                        HkcuDwordState::AbsentValue => None,
+                        HkcuDwordState::Present(v) => Some(Value::Integer(i64::from(v))),
+                    };
+                    AdapterRead::Observed {
+                        value,
+                        policy_controlled,
+                    }
+                }
                 Err(e) => AdapterRead::Error(e),
             };
         }
@@ -473,13 +505,14 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 ));
             }
             let target = match desired {
-                None => None,
+                None => HkcuDwordState::AbsentValue,
+                Some(Value::Text(s)) if s == ABSENT_KEY_SENTINEL => HkcuDwordState::AbsentKey,
                 Some(Value::Integer(n)) => {
                     let v = u32::try_from(*n)
                         .map_err(|_| format!("Invalid DWORD value {n} for '{key}'"))?;
-                    Some(v)
+                    HkcuDwordState::Present(v)
                 }
-                Some(Value::Bool(b)) => Some(u32::from(*b)),
+                Some(Value::Bool(b)) => HkcuDwordState::Present(u32::from(*b)),
                 _ => return Err(format!("Expected DWORD or Absent value for '{key}'")),
             };
             return self
@@ -542,6 +575,42 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
         Err(format!(
             "Refusing write to non-allowlisted resource '{key}'"
         ))
+    }
+
+    fn verify(&self, id: &ResourceId, expected: &Option<Value>) -> Result<bool, String> {
+        let key = id.as_str();
+        if let Some(spec) = hkcu_dword_spec(key) {
+            if matches!(expected, Some(Value::Text(s)) if s == ABSENT_KEY_SENTINEL) {
+                let (state, policy) =
+                    self.backend
+                        .read_hkcu_dword(spec.subkey, spec.value_name, spec.policy)?;
+                if policy {
+                    return Ok(false);
+                }
+                return match state {
+                    HkcuDwordState::AbsentKey => Ok(true),
+                    // If an unrelated sibling value or child subkey was added externally inside
+                    // the parent key, we intentionally preserved the key while deleting our value.
+                    HkcuDwordState::AbsentValue => {
+                        self.backend.hkcu_subkey_has_entries(spec.subkey)
+                    }
+                    HkcuDwordState::Present(_) => Ok(false),
+                };
+            }
+        }
+        match self.read(id) {
+            AdapterRead::Observed {
+                value,
+                policy_controlled: false,
+            } => Ok(&value == expected),
+            AdapterRead::Observed {
+                policy_controlled: true,
+                ..
+            } => Ok(false),
+            AdapterRead::Unsupported(m) | AdapterRead::AccessDenied(m) | AdapterRead::Error(m) => {
+                Err(m)
+            }
+        }
     }
 }
 
@@ -731,6 +800,21 @@ pub mod win32 {
             cb_data: u32,
         ) -> i32;
         fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+        fn RegDeleteKeyW(hkey: isize, sub_key: *const u16) -> i32;
+        fn RegQueryInfoKeyW(
+            hkey: isize,
+            lp_class: *mut u16,
+            lpcch_class: *mut u32,
+            lp_reserved: *mut u32,
+            lpc_sub_keys: *mut u32,
+            lpcb_max_sub_key_len: *mut u32,
+            lpcb_max_class_len: *mut u32,
+            lpc_values: *mut u32,
+            lpcb_max_value_name_len: *mut u32,
+            lpcb_max_value_len: *mut u32,
+            lpcb_security_descriptor: *mut u32,
+            lpft_last_write_time: *mut c_void,
+        ) -> i32;
         fn RegCloseKey(hkey: isize) -> i32;
 
         fn OpenSCManagerW(
@@ -819,13 +903,17 @@ pub mod win32 {
         Ok(p)
     }
 
-    fn read_reg_dword(root: isize, subkey: &str, name: &str) -> Result<Option<u32>, String> {
+    fn read_reg_dword_state(
+        root: isize,
+        subkey: &str,
+        name: &str,
+    ) -> Result<HkcuDwordState, String> {
         let sub_w = wide_z(subkey);
         let name_w = wide_z(name);
         let mut hkey: isize = 0;
         let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
         if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
-            return Ok(None);
+            return Ok(HkcuDwordState::AbsentKey);
         }
         if rc != ERROR_SUCCESS || hkey == 0 {
             return Err(format!("Registry open failed ({subkey}): {rc}"));
@@ -845,7 +933,7 @@ pub mod win32 {
             )
         };
         if qrc == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
+            return Ok(HkcuDwordState::AbsentValue);
         }
         if qrc != ERROR_SUCCESS {
             return Err(format!("Registry query failed ({subkey}|{name}): {qrc}"));
@@ -855,7 +943,39 @@ pub mod win32 {
                 "Unexpected registry value type {val_type} for {subkey}|{name}"
             ));
         }
-        Ok(Some(u32::from_le_bytes(buf)))
+        Ok(HkcuDwordState::Present(u32::from_le_bytes(buf)))
+    }
+
+    fn query_reg_key_counts(hkey: isize) -> Result<(u32, u32), String> {
+        let mut sub_keys: u32 = 0;
+        let mut values: u32 = 0;
+        let rc = unsafe {
+            RegQueryInfoKeyW(
+                hkey,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sub_keys,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut values,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return Err(format!("RegQueryInfoKeyW failed: {rc}"));
+        }
+        Ok((sub_keys, values))
+    }
+
+    fn read_reg_dword(root: isize, subkey: &str, name: &str) -> Result<Option<u32>, String> {
+        match read_reg_dword_state(root, subkey, name)? {
+            HkcuDwordState::Present(v) => Ok(Some(v)),
+            HkcuDwordState::AbsentKey | HkcuDwordState::AbsentValue => Ok(None),
+        }
     }
 
     fn query_service_runtime(svc_handle: isize) -> Result<u32, String> {
@@ -957,35 +1077,51 @@ pub mod win32 {
             subkey: &str,
             value_name: &str,
             policy: Option<(&str, &str)>,
-        ) -> Result<(Option<u32>, bool), String> {
+        ) -> Result<(HkcuDwordState, bool), String> {
             let policy_controlled = match policy {
                 Some((p_sub, p_val)) => read_reg_dword(HKEY_LOCAL_MACHINE, p_sub, p_val)?.is_some(),
                 None => false,
             };
-            let val = read_reg_dword(HKEY_CURRENT_USER, subkey, value_name)?;
-            Ok((val, policy_controlled))
+            let state = read_reg_dword_state(HKEY_CURRENT_USER, subkey, value_name)?;
+            Ok((state, policy_controlled))
+        }
+
+        fn hkcu_subkey_has_entries(&self, subkey: &str) -> Result<bool, String> {
+            let sub_w = wide_z(subkey);
+            let mut hkey: isize = 0;
+            let rc =
+                unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+            if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+                return Ok(false);
+            }
+            if rc != ERROR_SUCCESS || hkey == 0 {
+                return Err(format!("RegOpenKeyExW(query) failed: {rc}"));
+            }
+            let _guard = RegKeyHandle(hkey);
+            let (sub_keys, values) = query_reg_key_counts(hkey)?;
+            Ok(sub_keys > 0 || values > 0)
         }
 
         fn write_hkcu_dword(
             &mut self,
             subkey: &str,
             value_name: &str,
-            value: Option<u32>,
+            value: HkcuDwordState,
         ) -> Result<(), String> {
             self.ensure_write_permitted()?;
             let sub_w = wide_z(subkey);
             let name_w = wide_z(value_name);
             match value {
-                None => {
+                HkcuDwordState::AbsentValue | HkcuDwordState::AbsentKey => {
+                    let remove_empty_key = matches!(value, HkcuDwordState::AbsentKey);
                     let mut hkey: isize = 0;
+                    let access = if remove_empty_key {
+                        KEY_SET_VALUE | KEY_READ
+                    } else {
+                        KEY_SET_VALUE
+                    };
                     let rc = unsafe {
-                        RegOpenKeyExW(
-                            HKEY_CURRENT_USER,
-                            sub_w.as_ptr(),
-                            0,
-                            KEY_SET_VALUE,
-                            &mut hkey,
-                        )
+                        RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, access, &mut hkey)
                     };
                     if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
                         return Ok(());
@@ -993,14 +1129,33 @@ pub mod win32 {
                     if rc != ERROR_SUCCESS || hkey == 0 {
                         return Err(format!("RegOpenKeyExW(delete) failed: {rc}"));
                     }
-                    let _guard = RegKeyHandle(hkey);
-                    let drc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
-                    if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
-                        return Err(format!("RegDeleteValueW failed: {drc}"));
+                    let should_delete_key = {
+                        let _guard = RegKeyHandle(hkey);
+                        let drc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                        if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
+                            return Err(format!("RegDeleteValueW failed: {drc}"));
+                        }
+                        if remove_empty_key {
+                            let (sub_keys, values) = query_reg_key_counts(hkey)?;
+                            // SAFETY INVARIANT: Only delete the container key if it has ZERO
+                            // child subkeys and ZERO remaining values (never delete unrelated values!).
+                            sub_keys == 0 && values == 0
+                        } else {
+                            false
+                        }
+                    };
+                    if should_delete_key {
+                        let krc = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, sub_w.as_ptr()) };
+                        if krc != ERROR_SUCCESS
+                            && krc != ERROR_FILE_NOT_FOUND
+                            && krc != ERROR_PATH_NOT_FOUND
+                        {
+                            return Err(format!("RegDeleteKeyW failed: {krc}"));
+                        }
                     }
                     Ok(())
                 }
-                Some(v) => {
+                HkcuDwordState::Present(v) => {
                     let mut hkey: isize = 0;
                     let mut disp: u32 = 0;
                     let rc = unsafe {
@@ -1508,6 +1663,8 @@ mod tests {
     struct MockRealTweakBackend {
         animation: bool,
         animation_policy: bool,
+        existing_keys: BTreeSet<String>,
+        sibling_entries: BTreeMap<String, BTreeSet<String>>,
         dwords: BTreeMap<(String, String), Option<u32>>,
         policies: BTreeSet<(String, String)>,
         strings: BTreeMap<(String, String), Option<String>>,
@@ -1523,6 +1680,11 @@ mod tests {
             installed_powers.insert(POWER_BALANCED_GUID.into());
             installed_powers.insert(POWER_PERFORMANCE_GUID.into());
             installed_powers.insert("11111111-2222-3333-4444-555555555555".into());
+
+            let mut existing_keys = BTreeSet::new();
+            existing_keys.insert(r"Software\Microsoft\GameBar".into());
+            existing_keys.insert(r"System\GameConfigStore".into());
+            existing_keys.insert(r"Software\Microsoft\Windows\CurrentVersion\GameDVR".into());
 
             let mut services = BTreeMap::new();
             services.insert(
@@ -1557,6 +1719,8 @@ mod tests {
             Self {
                 animation: true,
                 animation_policy: false,
+                existing_keys,
+                sibling_entries: BTreeMap::new(),
                 dwords: BTreeMap::new(),
                 policies: BTreeSet::new(),
                 strings: BTreeMap::new(),
@@ -1581,26 +1745,51 @@ mod tests {
             subkey: &str,
             value_name: &str,
             policy: Option<(&str, &str)>,
-        ) -> Result<(Option<u32>, bool), String> {
+        ) -> Result<(HkcuDwordState, bool), String> {
             let p = policy.is_some_and(|(s, v)| self.policies.contains(&(s.into(), v.into())));
+            if !self.existing_keys.contains(subkey) {
+                return Ok((HkcuDwordState::AbsentKey, p));
+            }
             let val = self
                 .dwords
                 .get(&(subkey.into(), value_name.into()))
                 .copied()
                 .flatten();
-            Ok((val, p))
+            let state = match val {
+                Some(v) => HkcuDwordState::Present(v),
+                None => HkcuDwordState::AbsentValue,
+            };
+            Ok((state, p))
+        }
+        fn hkcu_subkey_has_entries(&self, subkey: &str) -> Result<bool, String> {
+            if !self.existing_keys.contains(subkey) {
+                return Ok(false);
+            }
+            let has_dwords = self.dwords.keys().any(|(k, _)| k == subkey);
+            let has_siblings = self
+                .sibling_entries
+                .get(subkey)
+                .is_some_and(|s| !s.is_empty());
+            Ok(has_dwords || has_siblings)
         }
         fn write_hkcu_dword(
             &mut self,
             subkey: &str,
             value_name: &str,
-            value: Option<u32>,
+            value: HkcuDwordState,
         ) -> Result<(), String> {
             match value {
-                None => {
+                HkcuDwordState::AbsentValue => {
                     self.dwords.remove(&(subkey.into(), value_name.into()));
                 }
-                Some(v) => {
+                HkcuDwordState::AbsentKey => {
+                    self.dwords.remove(&(subkey.into(), value_name.into()));
+                    if !self.hkcu_subkey_has_entries(subkey)? {
+                        self.existing_keys.remove(subkey);
+                    }
+                }
+                HkcuDwordState::Present(v) => {
+                    self.existing_keys.insert(subkey.into());
                     self.dwords
                         .insert((subkey.into(), value_name.into()), Some(v));
                 }
@@ -1861,5 +2050,111 @@ mod tests {
             ),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn privacy_advertising_absent_key_restores_cleanly_without_deleting_unrelated_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx_absent_key_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = SecretKey32::from_bytes([0x5Au8; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let adv_subkey = r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo";
+        let adv_id = ResourceId::new(PRIVACY_ADVERTISING_RESOURCE).unwrap();
+
+        // Case 1: AdvertisingInfo key did NOT exist (AbsentKey) -> apply creates key+Enabled=0 -> rollback removes empty key!
+        let backend = MockRealTweakBackend::seeded();
+        assert!(!backend.existing_keys.contains(adv_subkey));
+        let mut adapter = WindowsRealTweaksAdapter::writable(backend);
+        let make_rp = |seq: u32| RestorePointVerification {
+            previous_max_sequence: seq - 1,
+            sequence_number: seq,
+            description: format!("PC Detective X V7 [PCDX-V7-AK{seq}]"),
+            unique_marker: format!("PCDX-V7-AK{seq}"),
+            created_at_utc: "2026-12-01T00:00:00Z".into(),
+            verified: true,
+        };
+        let tx1 = engine
+            .apply_transaction(
+                "1".repeat(64),
+                "S-1-5-21-1-2-3-1001".into(),
+                None,
+                make_rp(1),
+                vec![Change {
+                    id: adv_id.clone(),
+                    desired: Some(Value::Integer(0)),
+                    requires: vec![],
+                }],
+                &mut adapter,
+            )
+            .unwrap();
+        assert!(adapter.backend().existing_keys.contains(adv_subkey));
+        engine.rollback_transaction(tx1, &[], &mut adapter).unwrap();
+        assert!(
+            !adapter.backend().existing_keys.contains(adv_subkey),
+            "Empty AdvertisingInfo key created by apply must be removed on AbsentKey rollback"
+        );
+
+        // Case 2: AdvertisingInfo was AbsentKey, apply creates it, then an UNRELATED sibling value is added ->
+        // rollback MUST delete ONLY Enabled and preserve the key + unrelated sibling value!
+        let tx2 = engine
+            .apply_transaction(
+                "2".repeat(64),
+                "S-1-5-21-1-2-3-1001".into(),
+                None,
+                make_rp(2),
+                vec![Change {
+                    id: adv_id.clone(),
+                    desired: Some(Value::Integer(0)),
+                    requires: vec![],
+                }],
+                &mut adapter,
+            )
+            .unwrap();
+        adapter
+            .backend_mut()
+            .sibling_entries
+            .entry(adv_subkey.into())
+            .or_default()
+            .insert("UnrelatedId".into());
+        engine.rollback_transaction(tx2, &[], &mut adapter).unwrap();
+        assert!(
+            adapter.backend().existing_keys.contains(adv_subkey),
+            "Key with unrelated sibling value MUST NOT be deleted!"
+        );
+        assert!(adapter.backend().sibling_entries[adv_subkey].contains("UnrelatedId"));
+        assert!(!adapter
+            .backend()
+            .dwords
+            .contains_key(&(adv_subkey.into(), "Enabled".into())));
+
+        // Case 3: Pre-existing empty AdvertisingInfo key (AbsentValue) -> rollback MUST preserve the pre-existing key!
+        adapter.backend_mut().sibling_entries.clear();
+        assert!(adapter.backend().existing_keys.contains(adv_subkey));
+        let tx3 = engine
+            .apply_transaction(
+                "3".repeat(64),
+                "S-1-5-21-1-2-3-1001".into(),
+                None,
+                make_rp(3),
+                vec![Change {
+                    id: adv_id,
+                    desired: Some(Value::Integer(0)),
+                    requires: vec![],
+                }],
+                &mut adapter,
+            )
+            .unwrap();
+        engine.rollback_transaction(tx3, &[], &mut adapter).unwrap();
+        assert!(
+            adapter.backend().existing_keys.contains(adv_subkey),
+            "Pre-existing empty AdvertisingInfo key (AbsentValue) must be preserved on rollback"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

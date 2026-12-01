@@ -61,15 +61,37 @@ function Get-TaskXmlEnabled([string]$TaskPath) {
     return [ordered]@{ available = $false; enabled = $null }
 }
 
+function Get-Win32VisualAnimationEnabled {
+    if (-not ('PcdxBenchSpiAnim' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PcdxBenchSpiAnim {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ANIMATIONINFO { public uint cbSize; public int iMinAnimate; }
+    [DllImport("user32.dll", SetLastError=true)]
+    public static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, ref ANIMATIONINFO pvParam, uint fWinIni);
+    public static bool ReadEnabled() {
+        var info = new ANIMATIONINFO { cbSize = (uint)Marshal.SizeOf(typeof(ANIMATIONINFO)), iMinAnimate = 0 };
+        if (!SystemParametersInfoW(0x0048, info.cbSize, ref info, 0)) {
+            throw new InvalidOperationException("SPI_GETANIMATION failed");
+        }
+        return info.iMinAnimate != 0;
+    }
+}
+'@
+    }
+    return [bool][PcdxBenchSpiAnim]::ReadEnabled()
+}
+
 function Invoke-SnapshotTweaks([string]$OutPath) {
     if (-not $OutPath) { throw 'OutJsonPath is required for SnapshotTweaks' }
-    Add-Type -AssemblyName System.Windows.Forms
     $tweaks = [ordered]@{}
 
-    # 1. visual.animation
+    # 1. visual.animation (direct Win32 SPI_GETANIMATION matching recovery/src/real_adapters.rs)
     $tweaks['visual.animation'] = [ordered]@{
         available = $true
-        value     = [bool][System.Windows.Forms.SystemInformation]::IsMinimizeRestoreAnimationEnabled
+        value     = (Get-Win32VisualAnimationEnabled)
     }
 
     # 2-5. HKCU DWORD user tweaks
@@ -234,9 +256,18 @@ function Invoke-CompareReport {
             $exactRestoreTotal++
             $restoredExact = ($sb -ceq $sr)
             if ($restoredExact) { $exactRestoreMatches++ }
+            $changed = ($sb -cne $sa)
+            $classification = if (-not $restoredExact) {
+                'RollbackMismatch'
+            } elseif ($changed) {
+                'MutatedAndRestored'
+            } else {
+                'IntentionallyUnchanged'
+            }
             $tweakDiff += [ordered]@{
                 id             = $id
-                changed        = ($sb -cne $sa)
+                classification = $classification
+                changed        = $changed
                 restored_exact = $restoredExact
                 baseline       = $sb
                 applied        = $sa
@@ -245,16 +276,23 @@ function Invoke-CompareReport {
         }
     }
 
+    $mutatedAndRestoredCount = @($tweakDiff | Where-Object { $_.classification -eq 'MutatedAndRestored' }).Count
+    $unchangedCount = @($tweakDiff | Where-Object { $_.classification -eq 'IntentionallyUnchanged' }).Count
+    $mismatchCount = @($tweakDiff | Where-Object { $_.classification -eq 'RollbackMismatch' }).Count
+
     $report = [ordered]@{
         generated_utc         = [datetime]::UtcNow.ToString('o')
         baseline              = $b
         applied               = $a
         recovered             = $r
         tweak_verification    = [ordered]@{
-            total_checked         = $exactRestoreTotal
-            exact_restore_matches = $exactRestoreMatches
-            changed_count         = @($tweakDiff | Where-Object { $_.changed }).Count
-            items                 = $tweakDiff
+            total_checked               = $exactRestoreTotal
+            exact_restore_matches       = $exactRestoreMatches
+            changed_count               = @($tweakDiff | Where-Object { $_.changed }).Count
+            mutated_and_restored_count  = $mutatedAndRestoredCount
+            intentionally_unchanged_count = $unchangedCount
+            rollback_mismatch_count     = $mismatchCount
+            items                       = $tweakDiff
         }
     }
 
@@ -279,12 +317,12 @@ function Invoke-CompareReport {
         }
         if ($exactRestoreTotal -gt 0) {
             [void]$sb.AppendLine('')
-            [void]$sb.AppendLine("## Real Windows Setting Verification ($exactRestoreMatches / $exactRestoreTotal Restored Exactly)")
+            [void]$sb.AppendLine("## Real Windows Setting Verification ($mutatedAndRestoredCount Mutated & Restored, $unchangedCount Unchanged, $mismatchCount Mismatches; $exactRestoreMatches / $exactRestoreTotal Exact Match)")
             [void]$sb.AppendLine('')
-            [void]$sb.AppendLine('| Tweak ID | Changed On Apply | Exact Rollback Match |')
-            [void]$sb.AppendLine('|---|---|---|')
+            [void]$sb.AppendLine('| Tweak ID | Status | Changed On Apply | Exact Rollback Match |')
+            [void]$sb.AppendLine('|---|---|---|---|')
             foreach ($item in $tweakDiff) {
-                [void]$sb.AppendLine("| ``$($item.id)`` | $($item.changed) | $($item.restored_exact) |")
+                [void]$sb.AppendLine("| ``$($item.id)`` | $($item.classification) | $($item.changed) | $($item.restored_exact) |")
             }
         }
         $parent = Split-Path -Parent $OutMarkdownPath
