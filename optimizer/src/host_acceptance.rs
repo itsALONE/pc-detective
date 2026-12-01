@@ -147,9 +147,12 @@ pub fn preflight_host_canary_read_only(
     if policy_ctrl {
         notes.push("Blocked: visual.animation is controlled by Windows Group Policy (TurnOffSPIAnimations).".into());
     }
-    if sys_prot.protection_enabled != Some(true) {
+    let sp_ready = sys_prot.protection_enabled == Some(true)
+        && sys_prot.availability
+            == pcdx_recovery::restore_point::SystemRestoreAvailability::Available;
+    if !sp_ready {
         notes.push(format!(
-            "System Protection not verified enabled ({:?}): {}. Elevate as Administrator to inspect SPP\\Clients / enable System Protection on C: before live canary.",
+            "System Protection not available ({:?}): {}. Ensure System Protection is enabled on C: and the VSS service is available before live canary.",
             sys_prot.availability, sys_prot.detail
         ));
     }
@@ -157,11 +160,7 @@ pub fn preflight_host_canary_read_only(
         notes.push("Isolated canary recovery directory not yet initialized with admin-only protected ACLs (expected prior to approval).".into());
     }
 
-    let ready = gaming_gate.clear
-        && observed.is_some()
-        && !policy_ctrl
-        && sys_prot.protection_enabled == Some(true)
-        && acl_ok;
+    let ready = gaming_gate.clear && observed.is_some() && !policy_ctrl && sp_ready && acl_ok;
     Ok(HostCanaryPreflightReport {
         mode: "host-canary-visual-animation-preflight",
         resource_id: VISUAL_ANIMATION_ID,

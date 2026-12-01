@@ -18,6 +18,7 @@ impl Boundary {
             let mut file = File::create_new(&self.marker)?;
             file.write_all(self.name.as_bytes())?;
             file.sync_all()?;
+            drop(file);
             println!("PCDX_BOUNDARY {} pid={}", self.name, std::process::id());
             std::io::stdout().flush()?;
             // Returning here would allow the seal to advance. Deadline must fail the test.

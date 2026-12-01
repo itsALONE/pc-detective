@@ -242,11 +242,14 @@ fn execute(args: &[String]) -> Result<String, String> {
         let protection = rp_backend
             .probe_protection()
             .map_err(|e| format!("{}\n{}", e.bilingual().ar, e.bilingual().en))?;
-        if protection.protection_enabled != Some(true) {
-            return Err(
-                "Windows System Protection is OFF on drive C:. Enable System Protection in Windows System Properties, then click Prepare Recovery again.\nحماية النظام في ويندوز متوقفة على القرص C:. فعّل حماية النظام من خصائص النظام في ويندوز ثم اضغط «تهيئة الاسترداد» مجدداً."
-                    .into(),
-            );
+        if protection.protection_enabled != Some(true)
+            || protection.availability
+                != pcdx_recovery::restore_point::SystemRestoreAvailability::Available
+        {
+            return Err(format!(
+                "Windows System Protection or VSS is unavailable on drive C: ({:?}). Enable System Protection and ensure the Volume Shadow Copy (VSS) service is available, then click Prepare Recovery again.\nحماية النظام أو خدمة VSS غير متاحة على القرص C: ({:?}). فعّل حماية النظام وتأكد من توفر خدمة VSS ثم اضغط «تهيئة الاسترداد» مجدداً.",
+                protection.availability, protection.availability
+            ));
         }
         let mut tag = [0u8; 12];
         pcdx_recovery::crypto::fill_random(&mut tag).map_err(|e| e.to_string())?;

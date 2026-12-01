@@ -14,7 +14,16 @@ function Start-Boundary($case) {
     $deadline=[datetime]::UtcNow.AddSeconds(90)
     while (!(Test-Path -LiteralPath "$dir\boundary" -PathType Leaf) -and !$p.HasExited -and [datetime]::UtcNow -lt $deadline) {Start-Sleep -Milliseconds 100}
     $expected=if ($case -eq 'undo') {'undo'} else {'apply'}
-    if ($p.HasExited -or !(Test-Path -LiteralPath "$dir\boundary") -or [IO.File]::ReadAllText("$dir\boundary") -cne $expected) {
+    $markerText = ''
+    if (Test-Path -LiteralPath "$dir\boundary" -PathType Leaf) {
+        $fs = [IO.File]::Open("$dir\boundary", [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            $sr = New-Object IO.StreamReader($fs)
+            $markerText = $sr.ReadToEnd()
+            $sr.Dispose()
+        } finally { $fs.Dispose() }
+    }
+    if ($p.HasExited -or !(Test-Path -LiteralPath "$dir\boundary") -or $markerText -cne $expected) {
         if (!$p.HasExited) {$p.Kill(); $p.WaitForExit()}
         throw 'Boundary not reached; inspect writer.log and writer.err'
     }
@@ -42,6 +51,9 @@ if ($Mode -eq 'Faults') {
     $negStore = Join-Path $attempt 'neg-store'
     New-PrivateDir $negStore
     Copy-Item -LiteralPath "$runDir\apply\store\*" -Destination $negStore -Force
+    $keySd = New-Object Security.AccessControl.FileSecurity
+    $keySd.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)')
+    Set-Acl -LiteralPath (Join-Path $negStore 'recovery-key.v1.dpapi') -AclObject $keySd
     $em = if (Test-Path -LiteralPath $emergency -PathType Leaf) { $emergency } else { "$env:ProgramData\PCDetectiveX\EmergencyRecovery\pcdx-emergency-recovery.exe" }
     $origMap = Get-ExactFiles $negStore
     Assert-SameFiles $origMap $origMap -RequireStore
