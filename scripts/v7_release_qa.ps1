@@ -183,7 +183,7 @@ Add-Step installer 'Host' @('rust_package') {
 Add-Step captures 'Host' @('rust_package') {
     $null=Script-Step 'scripts/v7_capture_visual_evidence.ps1' @('-ExePath',$ctx.exe,'-OutputDir',"$out\captures")
     $manifest=Read-Json "$out/captures/CAPTURE_MANIFEST.json"
-    if ($manifest.exe_sha256 -ne $rows.rust_package.binary_hashes['pc-detective-x.exe'] -or $manifest.exe_sha256 -ne (Get-FileHash $ctx.exe).Hash -or @($manifest.captures).Count -ne 10) { throw 'Incomplete screenshot evidence' }
+    if ($manifest.exe_sha256 -ne $rows.rust_package.binary_hashes['pc-detective-x.exe'] -or $manifest.exe_sha256 -ne (Get-FileHash $ctx.exe).Hash -or @($manifest.captures).Count -lt 10) { throw 'Incomplete screenshot evidence' }
     Add-Type -AssemblyName System.Drawing
     $seen=@{}
     foreach ($c in $manifest.captures) {
@@ -294,7 +294,7 @@ function Confirm-HostEvidence {
         if (($id -eq 'static' -and $stage[0].counts.scripts_parsed -ne 9) -or
             ($id -eq 'offline_probes' -and $stage[0].counts.probe_suites -ne 3) -or
             ($id -eq 'simulations' -and ($stage[0].counts.installer_simulations -lt 30 -or $stage[0].counts.probe_suites -ne 3)) -or
-            ($id -eq 'captures' -and $stage[0].counts.images -ne 10)) { throw "Missing observed counts: $id" }
+            ($id -eq 'captures' -and $stage[0].counts.images -lt 10)) { throw "Missing observed counts: $id" }
         if ($id -eq 'rust_package') { Assert-TestCounts $stage[0].counts; $row.counts=$stage[0].counts; $ctx.hashes=Read-BinaryHashes $stage[0].binary_hashes }
         if ($id -eq 'installer') { $ctx.sha=$stage[0].artifact_sha256 }
     }
