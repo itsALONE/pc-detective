@@ -40,6 +40,13 @@ pub const REG_ENABLE_PREFETCHER_RESOURCE: &str = "reg.enableprefetcher";
 pub const CPU_AC_MAXIMUM_RESOURCE: &str = "cpu.ac-maximum";
 pub const TCP_NODELAY_RESOURCE: &str = "tcp.tcpnodelay";
 pub const TCP_ACK_FREQUENCY_RESOURCE: &str = "tcp.tcpackfrequency";
+pub const NIC_EEE_RESOURCE: &str = "nic.energy-efficient-ethernet";
+pub const NIC_ADVANCED_EEE_RESOURCE: &str = "nic.advanced-eee";
+pub const NIC_GREEN_ETHERNET_RESOURCE: &str = "nic.green-ethernet";
+pub const NIC_INTERRUPT_MOD_RESOURCE: &str = "nic.interrupt-moderation";
+pub const NIC_JUMBO_PACKET_RESOURCE: &str = "nic.jumbo-packet";
+pub const NIC_POWER_SAVING_RESOURCE: &str = "nic.power-saving-mode";
+pub const NIC_GIGABIT_LITE_RESOURCE: &str = "nic.gigabit-lite";
 
 /// Sentinel stored in recovery snapshots when an HKCU DWORD's parent registry key
 /// did not exist at all prior to optimization (`AbsentKey`), distinct from `None`
@@ -74,6 +81,14 @@ pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
     CPU_AC_MAXIMUM_RESOURCE,
     TCP_NODELAY_RESOURCE,
     TCP_ACK_FREQUENCY_RESOURCE,
+    // --- 7 Network Adapter Advanced Properties (explicit adapter selection; hardware validation required) ---
+    NIC_EEE_RESOURCE,
+    NIC_ADVANCED_EEE_RESOURCE,
+    NIC_GREEN_ETHERNET_RESOURCE,
+    NIC_INTERRUPT_MOD_RESOURCE,
+    NIC_JUMBO_PACKET_RESOURCE,
+    NIC_POWER_SAVING_RESOURCE,
+    NIC_GIGABIT_LITE_RESOURCE,
     // --- 50 Production Windows Services (48 fixed + 2 dynamically resolved per-user templates) ---
     "svc.ajrouter",
     "svc.appvclient",
@@ -500,6 +515,120 @@ pub fn make_tcp_interface_resource_id(base_id: &str, interface_guid: &str) -> Op
     Some(format!("{base_id}.{compact}"))
 }
 
+/// Known driver `DisplayName` + vendor `RegistryKeyword` aliases (Intel, Realtek, Killer, etc.)
+/// for the 7 allowlisted NIC advanced properties.
+pub fn nic_property_spec(base_id: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match base_id {
+        NIC_EEE_RESOURCE => Some((
+            "Energy-Efficient Ethernet",
+            &["*EEE", "EEELinkAdvertisement", "EEE"],
+        )),
+        NIC_ADVANCED_EEE_RESOURCE => Some(("Advanced EEE", &["AdvancedEEE"])),
+        NIC_GREEN_ETHERNET_RESOURCE => Some(("Green Ethernet", &["EnableGreenEthernet"])),
+        NIC_INTERRUPT_MOD_RESOURCE => Some(("Interrupt Moderation", &["*InterruptModeration"])),
+        NIC_JUMBO_PACKET_RESOURCE => Some(("Jumbo Packet", &["*JumboPacket"])),
+        NIC_POWER_SAVING_RESOURCE => Some(("Power Saving Mode", &["PowerSavingMode"])),
+        NIC_GIGABIT_LITE_RESOURCE => Some(("Gigabit Lite", &["GigaLite"])),
+        _ => None,
+    }
+}
+
+pub fn is_hardware_validation_required(id: &str) -> bool {
+    matches!(
+        id,
+        TCP_NODELAY_RESOURCE
+            | TCP_ACK_FREQUENCY_RESOURCE
+            | NIC_EEE_RESOURCE
+            | NIC_ADVANCED_EEE_RESOURCE
+            | NIC_GREEN_ETHERNET_RESOURCE
+            | NIC_INTERRUPT_MOD_RESOURCE
+            | NIC_JUMBO_PACKET_RESOURCE
+            | NIC_POWER_SAVING_RESOURCE
+            | NIC_GIGABIT_LITE_RESOURCE
+    )
+}
+
+/// Parses a per-adapter NIC property resource ID (`nic.<prop>.<32hex>`).
+/// Returns `(base_id, display_name, known_keywords, braced_windows_guid)`.
+pub fn parse_nic_property_resource(
+    id: &str,
+) -> Option<(&'static str, &'static str, &'static [&'static str], String)> {
+    for base in [
+        NIC_EEE_RESOURCE,
+        NIC_ADVANCED_EEE_RESOURCE,
+        NIC_GREEN_ETHERNET_RESOURCE,
+        NIC_INTERRUPT_MOD_RESOURCE,
+        NIC_JUMBO_PACKET_RESOURCE,
+        NIC_POWER_SAVING_RESOURCE,
+        NIC_GIGABIT_LITE_RESOURCE,
+    ] {
+        let prefix = format!("{base}.");
+        if let Some(rest) = id.strip_prefix(&prefix) {
+            if rest.len() == 32 {
+                let braced = format_guid_braced(rest)?;
+                let (disp, kws) = nic_property_spec(base)?;
+                return Some((base, disp, kws, braced));
+            }
+        }
+    }
+    None
+}
+
+/// Builds a strictly bounded (`<= 62` chars) per-adapter NIC property `ResourceId`.
+pub fn make_nic_property_resource_id(base_id: &str, interface_guid: &str) -> Option<String> {
+    nic_property_spec(base_id)?;
+    let compact = normalize_guid_compact(interface_guid)?;
+    Some(format!("{base_id}.{compact}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NicPropertyObservation {
+    pub registry_keyword: String,
+    pub registry_value: String,
+    pub display_value: String,
+    pub valid_registry_values: Vec<String>,
+}
+
+pub fn format_nic_property_snapshot(keyword: &str, registry_value: &str) -> String {
+    format!("keyword={};value={}", keyword.trim(), registry_value.trim())
+}
+
+pub fn parse_nic_property_snapshot(raw: &str) -> Option<(String, String)> {
+    let mut keyword = None;
+    let mut value = None;
+    for part in raw.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "keyword" => {
+                let kw = v.trim();
+                if !kw.is_empty()
+                    && kw.len() <= 64
+                    && kw
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"*_-".contains(&b))
+                {
+                    keyword = Some(kw.to_owned());
+                }
+            }
+            "value" => {
+                let val = v.trim();
+                if !val.is_empty()
+                    && val.len() <= 64
+                    && val
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                {
+                    value = Some(val.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((keyword?, value?))
+}
+
 pub fn is_adapter_resource_id(id: &str) -> bool {
     id == VISUAL_ANIMATION_RESOURCE
         || id == STARTUP_PCDX_RESOURCE
@@ -508,6 +637,7 @@ pub fn is_adapter_resource_id(id: &str) -> bool {
         || hkcu_dword_spec(id).is_some()
         || hklm_dword_spec(id).is_some()
         || parse_tcp_interface_resource(id).is_some()
+        || parse_nic_property_resource(id).is_some()
         || is_any_production_service(id)
         || is_any_production_task(id)
 }
@@ -771,6 +901,26 @@ pub trait RealTweakBackend {
             "No scheduled task found matching '{prefix}{{GUID}}'"
         ))
     }
+
+    fn read_nic_advanced_property(
+        &self,
+        interface_guid: &str,
+        display_name: &str,
+        known_keywords: &[&str],
+    ) -> Result<NicPropertyObservation, String> {
+        let _ = (interface_guid, display_name, known_keywords);
+        Err("Network adapter property inspection unavailable".into())
+    }
+
+    fn write_nic_advanced_property(
+        &mut self,
+        interface_guid: &str,
+        registry_keyword: &str,
+        registry_value: &str,
+    ) -> Result<(), String> {
+        let _ = (interface_guid, registry_keyword, registry_value);
+        Err("Network adapter property write unavailable".into())
+    }
 }
 
 /// Unified `ResourceAdapter` covering all 25 canonical production resources.
@@ -951,6 +1101,21 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                     policy_controlled: false,
                 },
                 Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some((_, disp_name, known_kws, guid_braced)) = parse_nic_property_resource(key) {
+            return match self
+                .backend
+                .read_nic_advanced_property(&guid_braced, disp_name, known_kws)
+            {
+                Ok(obs) => AdapterRead::Observed {
+                    value: Some(Value::Text(format_nic_property_snapshot(
+                        &obs.registry_keyword,
+                        &obs.registry_value,
+                    ))),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Unsupported(e),
             };
         }
         AdapterRead::Unsupported(format!(
@@ -1183,6 +1348,41 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 ));
             }
             return self.backend.write_scheduled_task(&path, enabled);
+        }
+        if let Some((_, disp_name, known_kws, guid_braced)) = parse_nic_property_resource(key) {
+            let Some(Value::Text(raw)) = desired else {
+                return Err(format!(
+                    "Network adapter property '{key}' requires a structured snapshot"
+                ));
+            };
+            let (req_kw, req_val) = parse_nic_property_snapshot(raw)
+                .ok_or_else(|| format!("Invalid NIC property snapshot '{raw}' for '{key}'"))?;
+            // Dynamically verify the selected adapter ACTUALLY exposes this property AND allows `req_val`!
+            let live =
+                self.backend
+                    .read_nic_advanced_property(&guid_braced, disp_name, known_kws)?;
+            if !live.registry_keyword.eq_ignore_ascii_case(&req_kw) {
+                return Err(format!(
+                    "NIC property keyword mismatch for '{guid_braced}': expected '{}', got '{req_kw}'",
+                    live.registry_keyword
+                ));
+            }
+            if !live.valid_registry_values.is_empty()
+                && !live
+                    .valid_registry_values
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(&req_val))
+            {
+                return Err(format!(
+                    "Value '{req_val}' is not supported by driver for '{disp_name}' on '{guid_braced}' (allowed: {}) / القيمة غير مدعومة من تعريف محوّل الشبكة",
+                    live.valid_registry_values.join(", ")
+                ));
+            }
+            return self.backend.write_nic_advanced_property(
+                &guid_braced,
+                &live.registry_keyword,
+                &req_val,
+            );
         }
         Err(format!(
             "Refusing write to non-allowlisted resource '{key}'"
@@ -2718,6 +2918,125 @@ pub mod win32 {
                 )),
             }
         }
+
+        fn read_nic_advanced_property(
+            &self,
+            interface_guid: &str,
+            display_name: &str,
+            known_keywords: &[&str],
+        ) -> Result<NicPropertyObservation, String> {
+            let norm = format_guid_braced(interface_guid)
+                .ok_or_else(|| format!("Invalid network adapter GUID '{interface_guid}'"))?;
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$guid = $env:PCDX_NIC_GUID
+$disp = $env:PCDX_NIC_DISPLAY
+$kws = @($env:PCDX_NIC_KEYWORDS -split ',' | Where-Object { $_ })
+$nic = Get-NetAdapter -IncludeHidden:$false | Where-Object { $_.InterfaceGuid -ieq $guid } | Select-Object -First 1
+if (-not $nic) { throw "Adapter not found: $guid" }
+$all = @(Get-NetAdapterAdvancedProperty -Name $nic.Name -AllProperties -ErrorAction Stop)
+$prop = $all | Where-Object { $kws -contains $_.RegistryKeyword } | Select-Object -First 1
+if (-not $prop) {
+    $prop = $all | Where-Object { $_.DisplayName -ieq $disp } | Select-Object -First 1
+}
+if (-not $prop) { throw "Property '$disp' not supported by adapter '$($nic.Name)'" }
+$valid = @()
+if ($prop.ValidRegistryValues) {
+    $valid = @($prop.ValidRegistryValues | ForEach-Object { [string]$_ })
+}
+[ordered]@{
+    registry_keyword = [string]$prop.RegistryKeyword
+    registry_value = [string]($prop.RegistryValue -join ',')
+    display_value = [string]$prop.DisplayValue
+    valid_registry_values = $valid
+} | ConvertTo-Json -Compress
+"#;
+            let out = crate::gaming::background_powershell()?
+                .env("PCDX_NIC_GUID", &norm)
+                .env("PCDX_NIC_DISPLAY", display_name)
+                .env("PCDX_NIC_KEYWORDS", known_keywords.join(","))
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .output()
+                .map_err(|e| format!("NIC property probe failed: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(if err.is_empty() {
+                    format!("Property '{display_name}' unavailable on adapter '{norm}'")
+                } else {
+                    err
+                });
+            }
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let val: serde_json::Value = serde_json::from_str(raw.trim())
+                .map_err(|e| format!("Invalid NIC property JSON: {e}"))?;
+            let registry_keyword = val
+                .get("registry_keyword")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing registry_keyword")?
+                .to_owned();
+            let registry_value = val
+                .get("registry_value")
+                .and_then(|v| v.as_str())
+                .ok_or("Missing registry_value")?
+                .to_owned();
+            let display_value = val
+                .get("display_value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let valid_registry_values = val
+                .get("valid_registry_values")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(NicPropertyObservation {
+                registry_keyword,
+                registry_value,
+                display_value,
+                valid_registry_values,
+            })
+        }
+
+        fn write_nic_advanced_property(
+            &mut self,
+            interface_guid: &str,
+            registry_keyword: &str,
+            registry_value: &str,
+        ) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let norm = format_guid_braced(interface_guid)
+                .ok_or_else(|| format!("Invalid network adapter GUID '{interface_guid}'"))?;
+            let script = r#"
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME,'Modules')
+$guid = $env:PCDX_NIC_GUID
+$kw = $env:PCDX_NIC_KEYWORD
+$val = $env:PCDX_NIC_VALUE
+$nic = Get-NetAdapter -IncludeHidden:$false | Where-Object { $_.InterfaceGuid -ieq $guid } | Select-Object -First 1
+if (-not $nic) { throw "Adapter not found: $guid" }
+Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword $kw -RegistryValue $val -ErrorAction Stop | Out-Null
+"#;
+            let out = crate::gaming::background_powershell()?
+                .env("PCDX_NIC_GUID", &norm)
+                .env("PCDX_NIC_KEYWORD", registry_keyword)
+                .env("PCDX_NIC_VALUE", registry_value)
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .output()
+                .map_err(|e| format!("Set-NetAdapterAdvancedProperty failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Set-NetAdapterAdvancedProperty failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2747,6 +3066,7 @@ mod tests {
         active_dependents: BTreeMap<String, Vec<String>>,
         rdp_session: bool,
         tasks: BTreeMap<String, bool>,
+        nic_props: BTreeMap<(String, String), NicPropertyObservation>,
     }
 
     impl MockRealTweakBackend {
@@ -2808,6 +3128,7 @@ mod tests {
                 active_dependents: BTreeMap::new(),
                 rdp_session: false,
                 tasks,
+                nic_props: BTreeMap::new(),
             }
         }
     }
@@ -3033,6 +3354,47 @@ mod tests {
                 1 => Ok(hits.remove(0)),
                 _ => Err(format!("Ambiguous dynamic tasks for '{prefix}'")),
             }
+        }
+        fn read_nic_advanced_property(
+            &self,
+            interface_guid: &str,
+            display_name: &str,
+            known_keywords: &[&str],
+        ) -> Result<NicPropertyObservation, String> {
+            for kw in known_keywords {
+                if let Some(obs) = self
+                    .nic_props
+                    .get(&(interface_guid.to_ascii_uppercase(), (*kw).into()))
+                {
+                    return Ok(obs.clone());
+                }
+            }
+            if let Some(obs) = self
+                .nic_props
+                .get(&(interface_guid.to_ascii_uppercase(), display_name.into()))
+            {
+                return Ok(obs.clone());
+            }
+            Err(format!(
+                "Property '{display_name}' not supported on adapter '{interface_guid}'"
+            ))
+        }
+        fn write_nic_advanced_property(
+            &mut self,
+            interface_guid: &str,
+            registry_keyword: &str,
+            registry_value: &str,
+        ) -> Result<(), String> {
+            let key = (
+                interface_guid.to_ascii_uppercase(),
+                registry_keyword.to_owned(),
+            );
+            let entry = self
+                .nic_props
+                .get_mut(&key)
+                .ok_or_else(|| format!("Missing NIC property {key:?}"))?;
+            entry.registry_value = registry_value.to_owned();
+            Ok(())
         }
     }
 
@@ -3806,6 +4168,153 @@ mod tests {
             .backend()
             .hklm_dwords
             .contains_key(&(nic_subkey, "TcpAckFrequency".into())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nic_advanced_properties_support_intel_realtek_validate_driver_values_and_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx_batch5_nic_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = SecretKey32::from_bytes([0x9Eu8; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let mut backend = MockRealTweakBackend::seeded();
+
+        let intel_guid = "{11111111-AAAA-BBBB-CCCC-222222222222}";
+        let realtek_guid = "{33333333-DDDD-EEEE-FFFF-444444444444}";
+        let hyperv_guid = "{55555555-6666-7777-8888-999999999999}";
+
+        backend.nic_props.insert(
+            (intel_guid.into(), "*EEE".into()),
+            NicPropertyObservation {
+                registry_keyword: "*EEE".into(),
+                registry_value: "1".into(),
+                display_value: "Enabled".into(),
+                valid_registry_values: vec!["0".into(), "1".into()],
+            },
+        );
+        backend.nic_props.insert(
+            (intel_guid.into(), "*JumboPacket".into()),
+            NicPropertyObservation {
+                registry_keyword: "*JumboPacket".into(),
+                registry_value: "1514".into(),
+                display_value: "Disabled".into(),
+                valid_registry_values: vec!["1514".into(), "4088".into(), "9014".into()],
+            },
+        );
+        backend.nic_props.insert(
+            (realtek_guid.into(), "EnableGreenEthernet".into()),
+            NicPropertyObservation {
+                registry_keyword: "EnableGreenEthernet".into(),
+                registry_value: "1".into(),
+                display_value: "Enabled".into(),
+                valid_registry_values: vec!["0".into(), "1".into()],
+            },
+        );
+        let mut adapter = WindowsRealTweaksAdapter::writable(backend);
+
+        // Total verified production allowlist count is 96 (26 original + 70 new)!
+        assert_eq!(PRODUCTION_REAL_TWEAK_IDS.len(), 96);
+
+        // Hyper-V synthetic NIC without Green Ethernet -> rejected cleanly
+        let hv_green =
+            make_nic_property_resource_id(NIC_GREEN_ETHERNET_RESOURCE, hyperv_guid).unwrap();
+        assert!(matches!(
+            adapter.read(&ResourceId::new(&hv_green).unwrap()),
+            AdapterRead::Unsupported(_)
+        ));
+
+        // Invented Jumbo Packet value (65535 not in driver's ValidRegistryValues!) -> rejected fail-closed!
+        let intel_jumbo =
+            make_nic_property_resource_id(NIC_JUMBO_PACKET_RESOURCE, intel_guid).unwrap();
+        assert!(adapter
+            .apply(
+                &ResourceId::new(&intel_jumbo).unwrap(),
+                &Some(Value::Text(format_nic_property_snapshot(
+                    "*JumboPacket",
+                    "65535"
+                )))
+            )
+            .is_err());
+
+        // Apply valid Intel EEE + Jumbo Packet + Realtek Green Ethernet in ONE transaction, then rollback!
+        let intel_eee = make_nic_property_resource_id(NIC_EEE_RESOURCE, intel_guid).unwrap();
+        let rtk_green =
+            make_nic_property_resource_id(NIC_GREEN_ETHERNET_RESOURCE, realtek_guid).unwrap();
+        let rp = RestorePointVerification {
+            previous_max_sequence: 0,
+            sequence_number: 1,
+            description: "PC Detective X V7 [PCDX-V7-B5]".into(),
+            unique_marker: "PCDX-V7-B5".into(),
+            created_at_utc: "2026-12-01T23:15:00Z".into(),
+            verified: true,
+        };
+        let tx = engine
+            .apply_transaction(
+                "e".repeat(64),
+                "S-1-5-21-1-2-3-1001".into(),
+                None,
+                rp,
+                vec![
+                    Change {
+                        id: ResourceId::new(&intel_eee).unwrap(),
+                        desired: Some(Value::Text(format_nic_property_snapshot("*EEE", "0"))),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new(&intel_jumbo).unwrap(),
+                        desired: Some(Value::Text(format_nic_property_snapshot(
+                            "*JumboPacket",
+                            "4088",
+                        ))),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new(&rtk_green).unwrap(),
+                        desired: Some(Value::Text(format_nic_property_snapshot(
+                            "EnableGreenEthernet",
+                            "0",
+                        ))),
+                        requires: vec![],
+                    },
+                ],
+                &mut adapter,
+            )
+            .unwrap();
+
+        assert_eq!(
+            adapter.backend().nic_props[&(intel_guid.into(), "*EEE".into())].registry_value,
+            "0"
+        );
+        assert_eq!(
+            adapter.backend().nic_props[&(intel_guid.into(), "*JumboPacket".into())].registry_value,
+            "4088"
+        );
+        assert_eq!(
+            adapter.backend().nic_props[&(realtek_guid.into(), "EnableGreenEthernet".into())]
+                .registry_value,
+            "0"
+        );
+
+        engine.rollback_transaction(tx, &[], &mut adapter).unwrap();
+        assert_eq!(
+            adapter.backend().nic_props[&(intel_guid.into(), "*EEE".into())].registry_value,
+            "1"
+        );
+        assert_eq!(
+            adapter.backend().nic_props[&(intel_guid.into(), "*JumboPacket".into())].registry_value,
+            "1514"
+        );
+        assert_eq!(
+            adapter.backend().nic_props[&(realtek_guid.into(), "EnableGreenEthernet".into())]
+                .registry_value,
+            "1"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

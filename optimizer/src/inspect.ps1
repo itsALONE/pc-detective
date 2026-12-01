@@ -61,6 +61,23 @@ Probe 'gpu' { Get-CimInstance Win32_VideoController | ForEach-Object { Row $_.Ad
 Probe 'ram' { Row 'bytes' (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory }
 Probe 'storage' { Get-PhysicalDisk | ForEach-Object { Row $_.MediaType $_.BusType } }
 Probe 'network' { Get-NetAdapter -Physical | ForEach-Object { Row $_.InterfaceGuid "$($_.PhysicalMediaType) / $($_.InterfaceDescription) / $($_.Status)" } }
+Probe 'network-all' {
+    Get-NetAdapter -IncludeHidden:$false | ForEach-Object {
+        $desc = [string]$_.InterfaceDescription
+        $kind = if ($_.HardwareInterface -and $_.InterfaceType -eq 6) {
+            'Physical Ethernet'
+        } elseif ($_.HardwareInterface -and $_.InterfaceType -eq 71) {
+            'Physical Wi-Fi'
+        } elseif ($desc -match 'Hyper-V') {
+            'Hyper-V Virtual'
+        } elseif ($desc -match 'VPN|WireGuard|OpenVPN|TAP-Windows|Wintun|Cisco AnyConnect|Tailscale|ZeroTier|NordLynx|Proton') {
+            'VPN Adapter'
+        } else {
+            'Other Virtual'
+        }
+        Row $_.InterfaceGuid "$kind | $($_.Name) | $desc | $($_.Status) | $($_.LinkSpeed)" ($_.Status -eq 'Up')
+    }
+}
 Probe 'ethernet' { Get-NetAdapter -Physical | Where-Object InterfaceType -eq 6 | ForEach-Object { Row $_.InterfaceGuid $_.InterfaceDescription } }
 Probe 'wifi' { Get-NetAdapter -Physical | Where-Object InterfaceType -eq 71 | ForEach-Object { Row $_.InterfaceGuid $_.InterfaceDescription } }
 Probe 'bluetooth' { Get-PnpDevice -Class Bluetooth -PresentOnly | ForEach-Object { Row 'Bluetooth' $_.Class ($_.Status -eq 'OK') } }
@@ -114,6 +131,19 @@ foreach ($wave2Task in @(
 Probe 'adapters' { Get-NetAdapterAdvancedProperty -AllProperties | ForEach-Object {
     Row $_.DisplayName "$($_.Name) / $($_.RegistryKeyword) / $($_.RegistryValue -join ',') / $($_.DisplayValue)"
 } }
+Probe 'adapters-detailed' {
+    $nicMap = @{}
+    Get-NetAdapter -IncludeHidden:$false | ForEach-Object { $nicMap[$_.Name] = $_.InterfaceGuid }
+    Get-NetAdapterAdvancedProperty -AllProperties | Where-Object {
+        $_.DisplayName -in 'Energy-Efficient Ethernet','Advanced EEE','Green Ethernet','Interrupt Moderation','Jumbo Packet','Power Saving Mode','Gigabit Lite' -or
+        $_.RegistryKeyword -in '*EEE','EEELinkAdvertisement','EEE','AdvancedEEE','EnableGreenEthernet','*InterruptModeration','*JumboPacket','PowerSavingMode','GigaLite'
+    } | ForEach-Object {
+        $g = if ($nicMap.ContainsKey($_.Name)) { $nicMap[$_.Name] } else { '' }
+        $vReg = if ($_.ValidRegistryValues) { ($_.ValidRegistryValues -join ',') } else { '' }
+        $vDisp = if ($_.ValidDisplayValues) { ($_.ValidDisplayValues -join ',') } else { '' }
+        Row "$g|$($_.DisplayName)" "$($_.Name) | $($_.RegistryKeyword) | $($_.RegistryValue -join ',') | $($_.DisplayValue) | reg=[$vReg] | disp=[$vDisp]"
+    }
+}
 foreach ($q in $queries) {
     if ($q.source -eq 'Registry') {
         $binary = $q.id -in 'reg.gamedvr-enabled','reg.appcaptureenabled','reg.allowgamedvr','gaming.mode','privacy.advertising','reg.excludewudriversinqualityupdate'
