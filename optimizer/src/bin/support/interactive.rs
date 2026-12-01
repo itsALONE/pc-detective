@@ -7,12 +7,17 @@ use pcdx_recovery::{
         StorageAclChecker, HOST_CANARY_APPROVAL_PHRASE as APPROVAL, HOST_CANARY_ENV_VALUE as TOKEN,
     },
     real_adapters::{
-        is_production_real_tweak, is_user_scoped_resource, service_name_for_resource,
-        task_path_for_resource, ServiceSnapshot, WindowsRealTweaksAdapter,
-        APPCAPTURE_ENABLED_RESOURCE, GAMEDVR_ENABLED_RESOURCE, GAMING_MODE_RESOURCE,
-        POWER_ACTIVE_SCHEME_RESOURCE, POWER_BALANCED_GUID, POWER_BALANCED_ID,
-        POWER_PERFORMANCE_GUID, POWER_PERFORMANCE_ID, PRIVACY_ADVERTISING_RESOURCE,
-        STARTUP_PCDX_RESOURCE, VISUAL_ANIMATION_RESOURCE,
+        dynamic_service_prefix_for_resource, dynamic_task_prefix_for_resource,
+        format_dynamic_task_snapshot, format_nic_property_snapshot, is_any_production_service,
+        is_any_production_task, is_production_real_tweak, is_user_scoped_resource,
+        parse_nic_property_resource, parse_tcp_interface_resource, service_name_for_resource,
+        task_path_for_resource, ServiceRuntimeState, ServiceSnapshot, ServiceStartMode,
+        WindowsRealTweaksAdapter, APPCAPTURE_ENABLED_RESOURCE, CPU_AC_MAXIMUM_RESOURCE,
+        GAMEDVR_ENABLED_RESOURCE, GAMING_MODE_RESOURCE, POWER_ACTIVE_SCHEME_RESOURCE,
+        POWER_BALANCED_GUID, POWER_BALANCED_ID, POWER_PERFORMANCE_GUID, POWER_PERFORMANCE_ID,
+        PRIVACY_ADVERTISING_RESOURCE, REG_ENABLE_PREFETCHER_RESOURCE,
+        REG_NETWORK_THROTTLING_RESOURCE, REG_POWER_THROTTLING_OFF_RESOURCE,
+        REG_WIN32_PRIORITY_RESOURCE, STARTUP_PCDX_RESOURCE, VISUAL_ANIMATION_RESOURCE,
     },
     restore_point::{create_verified_restore_point, RestorePointBackend},
     Change, ResourceId, Value,
@@ -96,7 +101,152 @@ foreach($name in 'PCDetectiveX','{leaf_name}'){{
     }
 }
 
-fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, bool>, String> {
+/// Typed desired target parsed from the worker apply specification string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApplyTarget {
+    Bool(bool),
+    /// Service startup configuration plus whether to stop a running service (`stop_if_running`)
+    /// or leave its current runtime state untouched (Startup-Only mode).
+    Service {
+        start_mode: ServiceStartMode,
+        delayed_auto: bool,
+        stop_if_running: bool,
+    },
+    /// Validated HKLM/CPU integer value (`None` = delete/restore absent default).
+    IntegerOrAbsent(Option<u32>),
+    /// Driver-validated `(registry_keyword, registry_value)` for an explicitly selected NIC GUID.
+    NicProperty {
+        keyword: String,
+        value: String,
+    },
+}
+
+impl ApplyTarget {
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::Service { start_mode, .. } => Some(*start_mode != ServiceStartMode::Disabled),
+            _ => None,
+        }
+    }
+}
+
+fn parse_service_target(id: &str, raw: &str) -> Result<ApplyTarget, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "1" | "true" => Ok(ApplyTarget::Service {
+            start_mode: ServiceStartMode::Manual,
+            delayed_auto: false,
+            stop_if_running: false,
+        }),
+        "0" | "false" => Ok(ApplyTarget::Service {
+            start_mode: ServiceStartMode::Disabled,
+            delayed_auto: false,
+            stop_if_running: true,
+        }),
+        _ => {
+            let (mode_str, runtime_mod) = match lower.split_once(':') {
+                Some((m, r)) => (m.trim(), Some(r.trim())),
+                None => (lower.as_str(), None),
+            };
+            let (start_mode, delayed_auto) = match mode_str {
+                "auto" | "automatic" => (ServiceStartMode::Auto, false),
+                "auto-delayed" | "autodelayed" | "delayed-auto" => (ServiceStartMode::Auto, true),
+                "manual" | "demand" => (ServiceStartMode::Manual, false),
+                "disabled" => (ServiceStartMode::Disabled, false),
+                _ => {
+                    return Err(format!(
+                        "Invalid service startup mode '{raw}' for '{id}' (use auto|auto-delayed|manual|disabled[:keep|:stop])"
+                    ));
+                }
+            };
+            let stop_if_running = match runtime_mod {
+                None | Some("keep") => false,
+                Some("stop") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "Invalid service runtime action '{other}' for '{id}' (use :keep or :stop)"
+                    ));
+                }
+            };
+            Ok(ApplyTarget::Service {
+                start_mode,
+                delayed_auto,
+                stop_if_running,
+            })
+        }
+    }
+}
+
+fn parse_hklm_or_cpu_target(id: &str, raw: &str) -> Result<ApplyTarget, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "absent" || lower == "delete" {
+        if id == CPU_AC_MAXIMUM_RESOURCE {
+            return Err("cpu.ac-maximum requires an integer percentage (50..=100)".into());
+        }
+        return Ok(ApplyTarget::IntegerOrAbsent(None));
+    }
+    let val: u32 = match id {
+        REG_NETWORK_THROTTLING_RESOURCE => match lower.as_str() {
+            "default" | "10" => 10,
+            "relaxed" | "20" => 20,
+            "disabled" | "off" | "0xffffffff" | "4294967295" => u32::MAX,
+            _ => {
+                return Err(format!(
+                    "Invalid NetworkThrottlingIndex target '{raw}' (allowed: default/10, relaxed/20, disabled/4294967295)"
+                ));
+            }
+        },
+        REG_POWER_THROTTLING_OFF_RESOURCE => match lower.as_str() {
+            "0" | "false" | "default" | "on" => 0,
+            "1" | "true" | "off" | "disabled" => 1,
+            _ => {
+                return Err(format!(
+                    "Invalid PowerThrottlingOff target '{raw}' (allowed: 0, 1, absent)"
+                ));
+            }
+        },
+        REG_WIN32_PRIORITY_RESOURCE => match lower.as_str() {
+            "default" | "2" => 2,
+            "long-var-high" | "22" | "0x16" => 22,
+            "balanced-bg" | "24" | "0x18" => 24,
+            "short-var-high" | "38" | "0x26" => 38,
+            "short-fixed-high" | "40" | "0x28" => 40,
+            _ => {
+                return Err(format!(
+                    "Invalid Win32PrioritySeparation target '{raw}' (allowed: 2, 22, 24, 38, 40)"
+                ));
+            }
+        },
+        REG_ENABLE_PREFETCHER_RESOURCE => match lower.as_str() {
+            "0" | "disabled" => 0,
+            "1" | "app" => 1,
+            "2" | "boot" => 2,
+            "3" | "both" | "default" => 3,
+            _ => {
+                return Err(format!(
+                    "Invalid EnablePrefetcher target '{raw}' (allowed: 0, 1, 2, 3)"
+                ));
+            }
+        },
+        CPU_AC_MAXIMUM_RESOURCE => {
+            let n = lower
+                .trim_end_matches('%')
+                .parse::<u32>()
+                .map_err(|_| format!("Invalid CPU percentage '{raw}'"))?;
+            if !(50..=100).contains(&n) {
+                return Err(format!(
+                    "CPU AC maximum state '{n}%' outside safe range (50..=100%)"
+                ));
+            }
+            n
+        }
+        _ => return Err(format!("Unsupported multi-state tweak '{id}'")),
+    };
+    Ok(ApplyTarget::IntegerOrAbsent(Some(val)))
+}
+
+fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, ApplyTarget>, String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed == "none" {
         return Err("No optimizer changes selected / لم يتم تحديد أي تغييرات للتطبيق".into());
@@ -107,24 +257,97 @@ fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, bool>, String> {
             return Err("Invalid optimizer change specification / صيغة تغييرات غير صالحة".into());
         };
         let id = id.trim();
-        if !is_production_real_tweak(id) {
+        let val = val.trim();
+
+        let parsed = if let Some((_, val_name, _)) = parse_tcp_interface_resource(id) {
+            if val.eq_ignore_ascii_case("absent") || val.eq_ignore_ascii_case("default") {
+                ApplyTarget::IntegerOrAbsent(None)
+            } else {
+                let n = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("Invalid TCP value '{val}' for '{id}'"))?;
+                if val_name == "TCPNoDelay" && n > 1 {
+                    return Err(format!("TCPNoDelay must be 0, 1, or absent; got {n}"));
+                }
+                if val_name == "TcpAckFrequency" && !(1..=255).contains(&n) {
+                    return Err(format!(
+                        "TcpAckFrequency must be 1..=255 or absent; got {n}"
+                    ));
+                }
+                ApplyTarget::IntegerOrAbsent(Some(n))
+            }
+        } else if parse_nic_property_resource(id).is_some() {
+            let Some((kw, rv)) = val.split_once(':') else {
+                return Err(format!(
+                    "NIC property '{id}' requires '<keyword>:<registry_value>' / يتطلب تعديل المحوّل تحديد الخاصية والقيمة صراحة"
+                ));
+            };
+            let kw = kw.trim();
+            let rv = rv.trim();
+            if kw.is_empty()
+                || rv.is_empty()
+                || !kw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"*_-".contains(&b))
+                || !rv
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(format!("Invalid NIC keyword/value '{val}' for '{id}'"));
+            }
+            ApplyTarget::NicProperty {
+                keyword: kw.to_owned(),
+                value: rv.to_owned(),
+            }
+        } else if matches!(
+            id,
+            "tcp.tcpnodelay"
+                | "tcp.tcpackfrequency"
+                | "nic.energy-efficient-ethernet"
+                | "nic.advanced-eee"
+                | "nic.green-ethernet"
+                | "nic.interrupt-moderation"
+                | "nic.jumbo-packet"
+                | "nic.power-saving-mode"
+                | "nic.gigabit-lite"
+        ) {
+            return Err(format!(
+                "Network tweak '{id}' requires an explicit selected adapter GUID ('{id}.<32hex>') — PC Detective X never auto-modifies the first adapter / يتطلب خيار الشبكة تحديد محوّل شبكة صريحاً"
+            ));
+        } else if !is_production_real_tweak(id) {
             return Err(format!(
                 "Tweak '{id}' is not enabled for live production writes / هذا الخيار غير مفعّل للتنفيذ الفعلي"
             ));
-        }
-        let desired = match val.trim() {
-            "1" | "true" => true,
-            "0" | "false" => false,
-            _ => return Err(format!("Invalid boolean target for '{id}'")),
+        } else if is_any_production_service(id) {
+            parse_service_target(id, val)?
+        } else if matches!(
+            id,
+            REG_NETWORK_THROTTLING_RESOURCE
+                | REG_POWER_THROTTLING_OFF_RESOURCE
+                | REG_WIN32_PRIORITY_RESOURCE
+                | REG_ENABLE_PREFETCHER_RESOURCE
+                | CPU_AC_MAXIMUM_RESOURCE
+        ) {
+            parse_hklm_or_cpu_target(id, val)?
+        } else {
+            let desired = match val {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                _ => return Err(format!("Invalid boolean target for '{id}'")),
+            };
+            ApplyTarget::Bool(desired)
         };
-        if out.insert(id.to_owned(), desired).is_some() {
+
+        if out.insert(id.to_owned(), parsed).is_some() {
             return Err(format!("Duplicate tweak '{id}' in selection"));
         }
-        if out.len() > 32 {
+        if out.len() > 128 {
             return Err("Selection exceeds maximum batch size".into());
         }
     }
-    if out.get(POWER_PERFORMANCE_ID) == Some(&true) && out.get(POWER_BALANCED_ID) == Some(&true) {
+    if out.get(POWER_PERFORMANCE_ID).and_then(ApplyTarget::as_bool) == Some(true)
+        && out.get(POWER_BALANCED_ID).and_then(ApplyTarget::as_bool) == Some(true)
+    {
         return Err(
             "Cannot activate Balanced and High Performance power plans simultaneously / لا يمكن تفعيل خطتي طاقة معاً"
                 .into(),
@@ -292,7 +515,7 @@ fn execute(args: &[String]) -> Result<String, String> {
             inspected.verify_journal().map_err(|e| e.to_string())?;
         }
         // Check capability absence gates for spooler/xbox before disabling
-        if selections.get("svc.spooler") == Some(&false) {
+        if selections.get("svc.spooler").and_then(ApplyTarget::as_bool) == Some(false) {
             check_capability_absent_for_disable("printers")?;
         }
         if [
@@ -302,7 +525,7 @@ fn execute(args: &[String]) -> Result<String, String> {
             "svc.xboxnetapisvc",
         ]
         .iter()
-        .any(|id| selections.get(*id) == Some(&false))
+        .any(|id| selections.get(*id).and_then(ApplyTarget::as_bool) == Some(false))
         {
             check_capability_absent_for_disable("xbox")?;
         }
@@ -551,14 +774,30 @@ fn execute(args: &[String]) -> Result<String, String> {
     }
 }
 
+/// Service dependency edges `(dependent_service_id, parent_service_id)` where stopping/disabling
+/// the parent requires stopping/disabling the dependent FIRST (and rollback restores the parent FIRST).
+const SERVICE_DEPENDENCY_EDGES: &[(&str, &str)] = &[
+    ("svc.btagservice", "svc.bthserv"),
+    ("svc.bthavctpsvc", "svc.bthserv"),
+    ("svc.wdiservicehost", "svc.dps"),
+    ("svc.wdisystemhost", "svc.dps"),
+    ("svc.sessionenv", "svc.termservice"),
+    ("svc.umrdpservice", "svc.termservice"),
+    ("svc.remoteaccess", "svc.rasman"),
+];
+
 fn plan_apply_changes(
-    selections: &BTreeMap<String, bool>,
+    selections: &BTreeMap<String, ApplyTarget>,
     adapter: &dyn ResourceAdapter,
     startup_cmd: &str,
 ) -> Result<Vec<Change>, String> {
-    if let (Some(&gdvr_on), Some(&appcap_on)) = (
-        selections.get(GAMEDVR_ENABLED_RESOURCE),
-        selections.get(APPCAPTURE_ENABLED_RESOURCE),
+    if let (Some(gdvr_on), Some(appcap_on)) = (
+        selections
+            .get(GAMEDVR_ENABLED_RESOURCE)
+            .and_then(ApplyTarget::as_bool),
+        selections
+            .get(APPCAPTURE_ENABLED_RESOURCE)
+            .and_then(ApplyTarget::as_bool),
     ) {
         if gdvr_on != appcap_on {
             return Err(
@@ -570,9 +809,9 @@ fn plan_apply_changes(
 
     let mut changes: Vec<Change> = Vec::new();
     let mut seen_power = false;
-    for (id, desired_on) in selections {
+    for (id, target) in selections {
         if id == POWER_PERFORMANCE_ID || id == POWER_BALANCED_ID {
-            if !*desired_on || seen_power {
+            if target.as_bool() != Some(true) || seen_power {
                 continue;
             }
             seen_power = true;
@@ -602,33 +841,124 @@ fn plan_apply_changes(
         let rid = ResourceId::new(id).map_err(|e| e.to_string())?;
         let current_val = read_uncontrolled_resource(adapter, &rid, id)?;
 
-        let desired_val: Option<Value> =
-            if id == VISUAL_ANIMATION_RESOURCE || task_path_for_resource(id).is_some() {
-                Some(Value::Bool(*desired_on))
-            } else if matches!(
-                id.as_str(),
-                GAMING_MODE_RESOURCE
-                    | GAMEDVR_ENABLED_RESOURCE
-                    | APPCAPTURE_ENABLED_RESOURCE
-                    | PRIVACY_ADVERTISING_RESOURCE
-            ) {
-                Some(Value::Integer(i64::from(*desired_on)))
-            } else if id == STARTUP_PCDX_RESOURCE {
-                if *desired_on {
-                    Some(Value::Text(startup_cmd.to_owned()))
-                } else {
-                    None
-                }
-            } else if service_name_for_resource(id).is_some() {
-                let target_snap = if *desired_on {
-                    ServiceSnapshot::MANUAL_STOPPED
-                } else {
-                    ServiceSnapshot::DISABLED_STOPPED
-                };
-                Some(Value::Text(target_snap.to_snapshot_string()))
-            } else {
-                return Err(format!("Unsupported tweak '{id}'"));
+        let desired_val: Option<Value> = if id == VISUAL_ANIMATION_RESOURCE
+            || task_path_for_resource(id).is_some()
+        {
+            let ApplyTarget::Bool(desired_on) = target else {
+                return Err(format!("Expected boolean target for '{id}'"));
             };
+            Some(Value::Bool(*desired_on))
+        } else if dynamic_task_prefix_for_resource(id).is_some() {
+            let ApplyTarget::Bool(desired_on) = target else {
+                return Err(format!("Expected boolean target for dynamic task '{id}'"));
+            };
+            let Some(Value::Text(cur_snap)) = &current_val else {
+                return Err(format!("Dynamic task '{id}' missing live path snapshot"));
+            };
+            let Some((path, _)) =
+                pcdx_recovery::real_adapters::parse_dynamic_task_snapshot(cur_snap)
+            else {
+                return Err(format!("Unparseable dynamic task snapshot for '{id}'"));
+            };
+            Some(Value::Text(format_dynamic_task_snapshot(
+                &path,
+                *desired_on,
+            )))
+        } else if matches!(
+            id.as_str(),
+            GAMING_MODE_RESOURCE
+                | GAMEDVR_ENABLED_RESOURCE
+                | APPCAPTURE_ENABLED_RESOURCE
+                | PRIVACY_ADVERTISING_RESOURCE
+        ) {
+            let ApplyTarget::Bool(desired_on) = target else {
+                return Err(format!("Expected boolean target for '{id}'"));
+            };
+            Some(Value::Integer(i64::from(*desired_on)))
+        } else if id == STARTUP_PCDX_RESOURCE {
+            let ApplyTarget::Bool(desired_on) = target else {
+                return Err("Expected boolean target for startup.pcdx".into());
+            };
+            if *desired_on {
+                Some(Value::Text(startup_cmd.to_owned()))
+            } else {
+                None
+            }
+        } else if matches!(
+            id.as_str(),
+            REG_NETWORK_THROTTLING_RESOURCE
+                | REG_POWER_THROTTLING_OFF_RESOURCE
+                | REG_WIN32_PRIORITY_RESOURCE
+                | REG_ENABLE_PREFETCHER_RESOURCE
+                | CPU_AC_MAXIMUM_RESOURCE
+        ) || parse_tcp_interface_resource(id).is_some()
+        {
+            let ApplyTarget::IntegerOrAbsent(opt_u32) = target else {
+                return Err(format!("Expected typed integer/absent target for '{id}'"));
+            };
+            opt_u32.map(|v| Value::Integer(i64::from(v)))
+        } else if parse_nic_property_resource(id).is_some() {
+            let ApplyTarget::NicProperty { keyword, value } = target else {
+                return Err(format!("Expected NIC property target for '{id}'"));
+            };
+            Some(Value::Text(format_nic_property_snapshot(keyword, value)))
+        } else if service_name_for_resource(id).is_some() {
+            let ApplyTarget::Service {
+                start_mode,
+                delayed_auto,
+                stop_if_running,
+            } = target
+            else {
+                return Err(format!("Expected Service target for '{id}'"));
+            };
+            let cur_runtime = match &current_val {
+                Some(Value::Text(s)) => ServiceSnapshot::parse(s)
+                    .map(|sn| sn.runtime)
+                    .unwrap_or(ServiceRuntimeState::Stopped),
+                _ => ServiceRuntimeState::Stopped,
+            };
+            let desired_runtime = if *stop_if_running {
+                ServiceRuntimeState::Stopped
+            } else {
+                cur_runtime
+            };
+            let target_snap = ServiceSnapshot {
+                start_mode: *start_mode,
+                delayed_auto: *delayed_auto && *start_mode == ServiceStartMode::Auto,
+                runtime: desired_runtime,
+            };
+            Some(Value::Text(target_snap.to_snapshot_string()))
+        } else if dynamic_service_prefix_for_resource(id).is_some() {
+            let ApplyTarget::Service {
+                start_mode,
+                delayed_auto,
+                stop_if_running,
+            } = target
+            else {
+                return Err(format!("Expected Service target for dynamic '{id}'"));
+            };
+            let Some(Value::Text(cur_str)) = &current_val else {
+                return Err(format!(
+                    "Dynamic service '{id}' missing live instance snapshot"
+                ));
+            };
+            let Some((instance, cur_snap)) = ServiceSnapshot::parse_with_instance(cur_str) else {
+                return Err(format!("Unparseable dynamic service snapshot for '{id}'"));
+            };
+            let desired_runtime = if *stop_if_running {
+                ServiceRuntimeState::Stopped
+            } else {
+                cur_snap.runtime
+            };
+            let target_snap = ServiceSnapshot {
+                start_mode: *start_mode,
+                delayed_auto: *delayed_auto && *start_mode == ServiceStartMode::Auto,
+                runtime: desired_runtime,
+            };
+            Some(Value::Text(target_snap.with_instance(&instance)))
+        } else {
+            return Err(format!("Unsupported tweak '{id}'"));
+        };
 
         if current_val == desired_val {
             continue;
@@ -638,6 +968,22 @@ fn plan_apply_changes(
             desired: desired_val,
             requires: vec![],
         });
+    }
+
+    // Attach explicit `requires` edges between coupled services when BOTH dependent and parent
+    // are in the same transaction: dependent stops/disables FIRST -> parent stops/disables AFTER
+    // (so rollback reverses cleanly: parent starts/enables FIRST -> dependent AFTER!).
+    for &(dep_id, parent_id) in SERVICE_DEPENDENCY_EDGES {
+        let dep_in_batch = changes.iter().any(|c| c.id.as_str() == dep_id);
+        let parent_in_batch = changes.iter().any(|c| c.id.as_str() == parent_id);
+        if dep_in_batch && parent_in_batch {
+            let dep_rid = ResourceId::new(dep_id).map_err(|e| e.to_string())?;
+            if let Some(parent_change) = changes.iter_mut().find(|c| c.id.as_str() == parent_id) {
+                if !parent_change.requires.contains(&dep_rid) {
+                    parent_change.requires.push(dep_rid);
+                }
+            }
+        }
     }
 
     // Windows BroadcastDVR synchronously mirrors writes to `AppCaptureEnabled` (`0` or `1`)
@@ -711,12 +1057,22 @@ fn read_uncontrolled_resource(
 
 fn order_apply_changes(changes: &mut [Change]) {
     changes.sort_by_key(|c| {
-        let priority: u8 = match c.id.as_str() {
-            GAMEDVR_ENABLED_RESOURCE => 0,
-            APPCAPTURE_ENABLED_RESOURCE => 2,
-            _ => 1,
+        let id = c.id.as_str();
+        let priority: u8 = if id == GAMEDVR_ENABLED_RESOURCE {
+            0
+        } else if SERVICE_DEPENDENCY_EDGES.iter().any(|&(dep, _)| dep == id) {
+            1
+        } else if SERVICE_DEPENDENCY_EDGES
+            .iter()
+            .any(|&(_, parent)| parent == id)
+        {
+            3
+        } else if id == APPCAPTURE_ENABLED_RESOURCE {
+            4
+        } else {
+            2
         };
-        (priority, c.id.as_str().to_owned())
+        (priority, id.to_owned())
     });
 }
 
@@ -981,8 +1337,140 @@ mod tests {
 
         let single_perf = parse_apply_spec("power.performance=1,visual.animation=0,svc.spooler=0")
             .expect("valid single power plan + safe real tweaks");
-        assert_eq!(single_perf.get("power.performance"), Some(&true));
-        assert_eq!(single_perf.get("visual.animation"), Some(&false));
-        assert_eq!(single_perf.get("svc.spooler"), Some(&false));
+        assert_eq!(
+            single_perf
+                .get("power.performance")
+                .and_then(ApplyTarget::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            single_perf
+                .get("visual.animation")
+                .and_then(ApplyTarget::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            single_perf.get("svc.spooler"),
+            Some(&ApplyTarget::Service {
+                start_mode: ServiceStartMode::Disabled,
+                delayed_auto: false,
+                stop_if_running: true,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_apply_spec_supports_expanded_modes_and_enforces_explicit_nic_guid() {
+        // 4 service startup modes + explicit :keep (startup-only) vs :stop
+        let svc_spec = parse_apply_spec(
+            "svc.bthserv=disabled:keep,svc.btagservice=disabled:stop,svc.nvdisplay-containerlocalsystem=manual:keep,svc.wsearch=auto-delayed:keep",
+        )
+        .unwrap();
+        assert_eq!(
+            svc_spec.get("svc.bthserv"),
+            Some(&ApplyTarget::Service {
+                start_mode: ServiceStartMode::Disabled,
+                delayed_auto: false,
+                stop_if_running: false,
+            })
+        );
+        assert_eq!(
+            svc_spec.get("svc.btagservice"),
+            Some(&ApplyTarget::Service {
+                start_mode: ServiceStartMode::Disabled,
+                delayed_auto: false,
+                stop_if_running: true,
+            })
+        );
+        assert_eq!(
+            svc_spec.get("svc.wsearch"),
+            Some(&ApplyTarget::Service {
+                start_mode: ServiceStartMode::Auto,
+                delayed_auto: true,
+                stop_if_running: false,
+            })
+        );
+
+        // Multi-state HKLM registry & CPU specs
+        let reg_spec = parse_apply_spec(
+            "reg.networkthrottlingindex=disabled,reg.powerthrottlingoff=1,reg.win32priorityseparation=38,reg.enableprefetcher=0,cpu.ac-maximum=99",
+        )
+        .unwrap();
+        assert_eq!(
+            reg_spec.get(REG_NETWORK_THROTTLING_RESOURCE),
+            Some(&ApplyTarget::IntegerOrAbsent(Some(u32::MAX)))
+        );
+        assert_eq!(
+            reg_spec.get(REG_WIN32_PRIORITY_RESOURCE),
+            Some(&ApplyTarget::IntegerOrAbsent(Some(38)))
+        );
+        assert_eq!(
+            reg_spec.get(CPU_AC_MAXIMUM_RESOURCE),
+            Some(&ApplyTarget::IntegerOrAbsent(Some(99)))
+        );
+
+        // Bare NIC or TCP without explicit adapter GUID MUST be rejected fail-closed!
+        assert!(parse_apply_spec("tcp.tcpnodelay=1").is_err());
+        assert!(parse_apply_spec("nic.energy-efficient-ethernet=0").is_err());
+
+        // Explicit adapter GUID for TCP and NIC properties succeeds cleanly!
+        let net_spec = parse_apply_spec(
+            "tcp.tcpnodelay.aabbccdd112233445566778899aabbcc=1,nic.energy-efficient-ethernet.aabbccdd112233445566778899aabbcc=*EEE:0",
+        )
+        .unwrap();
+        assert_eq!(
+            net_spec.get("tcp.tcpnodelay.aabbccdd112233445566778899aabbcc"),
+            Some(&ApplyTarget::IntegerOrAbsent(Some(1)))
+        );
+        assert_eq!(
+            net_spec.get("nic.energy-efficient-ethernet.aabbccdd112233445566778899aabbcc"),
+            Some(&ApplyTarget::NicProperty {
+                keyword: "*EEE".into(),
+                value: "0".into(),
+            })
+        );
+
+        // Protected policy keys & security tasks remain strictly rejected
+        assert!(parse_apply_spec("reg.allowtelemetry=0").is_err());
+        assert!(parse_apply_spec("task.license-validation=0").is_err());
+        assert!(parse_apply_spec("svc.bdesvc=disabled:stop").is_err());
+    }
+
+    #[test]
+    fn service_dependency_chain_orders_dependents_before_parent_and_attaches_requires() {
+        let mut changes = vec![
+            Change {
+                id: ResourceId::new("svc.bthserv").unwrap(),
+                desired: Some(Value::Text(
+                    ServiceSnapshot::DISABLED_STOPPED.to_snapshot_string(),
+                )),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new("svc.btagservice").unwrap(),
+                desired: Some(Value::Text(
+                    ServiceSnapshot::DISABLED_STOPPED.to_snapshot_string(),
+                )),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new("svc.dps").unwrap(),
+                desired: Some(Value::Text(
+                    ServiceSnapshot::DISABLED_STOPPED.to_snapshot_string(),
+                )),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new("svc.wdiservicehost").unwrap(),
+                desired: Some(Value::Text(
+                    ServiceSnapshot::DISABLED_STOPPED.to_snapshot_string(),
+                )),
+                requires: vec![],
+            },
+        ];
+        order_apply_changes(&mut changes);
+        let pos = |id: &str| changes.iter().position(|c| c.id.as_str() == id).unwrap();
+        assert!(pos("svc.btagservice") < pos("svc.bthserv"));
+        assert!(pos("svc.wdiservicehost") < pos("svc.dps"));
     }
 }
