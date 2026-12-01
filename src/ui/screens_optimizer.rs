@@ -34,6 +34,7 @@ use pcdx_optimizer::adapters::{
     optional_feature::{self, OptionalFeatureModel},
     service_simulation::{self, ServiceModel},
     user_preferences::{self, UserPreferenceModel},
+    PRODUCTION_REAL_TWEAK_ALLOWLIST,
 };
 use pcdx_optimizer::{
     cards,
@@ -47,6 +48,14 @@ use pcdx_optimizer::{
 use pcdx_recovery::{
     crypto::SecretKey32,
     engine::{AdapterRead, RecoveryEngine, ResourceAdapter},
+    real_adapters::{
+        format_guid_braced, is_any_production_service, is_hardware_validation_required,
+        make_nic_property_resource_id, make_tcp_interface_resource_id, nic_property_spec,
+        normalize_guid_compact, parse_nic_property_resource, parse_tcp_interface_resource,
+        CPU_AC_MAXIMUM_RESOURCE, REG_ENABLE_PREFETCHER_RESOURCE, REG_NETWORK_THROTTLING_RESOURCE,
+        REG_POWER_THROTTLING_OFF_RESOURCE, REG_WIN32_PRIORITY_RESOURCE, TCP_ACK_FREQUENCY_RESOURCE,
+        TCP_NODELAY_RESOURCE,
+    },
     restore_point::{
         RestorePointBackend, RestorePointVerification, SystemProtectionInfo,
         SystemRestoreAvailability, WindowsRestorePointBackend,
@@ -213,6 +222,664 @@ pub fn category_label_logical(cat: Category, lang: Language) -> &'static str {
         (Category::Visual, Language::English) => "Visual",
         (Category::Visual, Language::Arabic) => "المؤثرات البصرية",
     }
+}
+
+/// Complete 15-category organization for the comprehensive V7 Optimizer UI.
+/// Every catalog item (96 live production tweaks, 44 Protected system/security entries,
+/// and 5 read-only diagnostic observations) is cleanly reachable without clutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OptimizerCategoryGroup {
+    #[default]
+    All,
+    Gaming,
+    Services,
+    ScheduledTasks,
+    Network,
+    CpuPower,
+    GpuNvidia,
+    Memory,
+    Storage,
+    Bluetooth,
+    RemoteAccess,
+    BackgroundStartup,
+    Privacy,
+    WindowsFeatures,
+    SecurityProtection,
+}
+
+impl OptimizerCategoryGroup {
+    pub const ALL: [Self; 15] = [
+        Self::All,
+        Self::Gaming,
+        Self::Services,
+        Self::ScheduledTasks,
+        Self::Network,
+        Self::CpuPower,
+        Self::GpuNvidia,
+        Self::Memory,
+        Self::Storage,
+        Self::Bluetooth,
+        Self::RemoteAccess,
+        Self::BackgroundStartup,
+        Self::Privacy,
+        Self::WindowsFeatures,
+        Self::SecurityProtection,
+    ];
+
+    pub const fn label_logical(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::English) => "All Tweaks",
+            (Self::All, Language::Arabic) => "كل التحسينات",
+            (Self::Gaming, Language::English) => "Gaming",
+            (Self::Gaming, Language::Arabic) => "الألعاب",
+            (Self::Services, Language::English) => "Services",
+            (Self::Services, Language::Arabic) => "الخدمات",
+            (Self::ScheduledTasks, Language::English) => "Scheduled Tasks",
+            (Self::ScheduledTasks, Language::Arabic) => "المهام المجدولة",
+            (Self::Network, Language::English) => "Network",
+            (Self::Network, Language::Arabic) => "الشبكة",
+            (Self::CpuPower, Language::English) => "CPU & Power",
+            (Self::CpuPower, Language::Arabic) => "المعالج والطاقة",
+            (Self::GpuNvidia, Language::English) => "GPU & NVIDIA",
+            (Self::GpuNvidia, Language::Arabic) => "الرسوميات وNVIDIA",
+            (Self::Memory, Language::English) => "Memory",
+            (Self::Memory, Language::Arabic) => "الذاكرة",
+            (Self::Storage, Language::English) => "Storage",
+            (Self::Storage, Language::Arabic) => "التخزين",
+            (Self::Bluetooth, Language::English) => "Bluetooth",
+            (Self::Bluetooth, Language::Arabic) => "البلوتوث",
+            (Self::RemoteAccess, Language::English) => "Remote Access",
+            (Self::RemoteAccess, Language::Arabic) => "الوصول البعيد",
+            (Self::BackgroundStartup, Language::English) => "Background & Startup",
+            (Self::BackgroundStartup, Language::Arabic) => "الخلفية وبدء التشغيل",
+            (Self::Privacy, Language::English) => "Privacy",
+            (Self::Privacy, Language::Arabic) => "الخصوصية",
+            (Self::WindowsFeatures, Language::English) => "Windows Features",
+            (Self::WindowsFeatures, Language::Arabic) => "ميزات ويندوز",
+            (Self::SecurityProtection, Language::English) => "Security & Protection",
+            (Self::SecurityProtection, Language::Arabic) => "الأمان وحماية النظام",
+        }
+    }
+
+    /// Returns true if a catalog definition belongs to this UI category group.
+    pub fn matches_definition(self, def: &Definition) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        if self == Self::SecurityProtection {
+            return def.class == Class::Protected;
+        }
+        if def.class == Class::Protected {
+            return false;
+        }
+        let id = def.id.as_str();
+        match self {
+            Self::All | Self::SecurityProtection => unreachable!(),
+            Self::Gaming => {
+                def.category == Category::Gaming
+                    || matches!(
+                        id,
+                        "svc.xblauthmanager"
+                            | "svc.xblgamesave"
+                            | "svc.xboxgipsvc"
+                            | "svc.xboxnetapisvc"
+                            | "visual.animation"
+                    )
+            }
+            Self::Services => def.category == Category::Services,
+            Self::ScheduledTasks => def.category == Category::Tasks,
+            Self::Network => {
+                def.category == Category::Network
+                    || matches!(
+                        id,
+                        "svc.wlansvc"
+                            | "svc.wwansvc"
+                            | "svc.dusmsvc"
+                            | "svc.ssdpsrv"
+                            | "svc.nettcpportsharing"
+                    )
+            }
+            Self::CpuPower => {
+                matches!(def.category, Category::CPU | Category::Power)
+                    || id == "task.analyzesystem"
+            }
+            Self::GpuNvidia => {
+                def.category == Category::GPU || id == "svc.nvdisplay-containerlocalsystem"
+            }
+            Self::Memory => {
+                def.category == Category::Memory || matches!(id, "svc.sysmain" | "svc.pcasvc")
+            }
+            Self::Storage => {
+                def.category == Category::Storage
+                    || matches!(
+                        id,
+                        "svc.wsearch"
+                            | "svc.cscservice"
+                            | "svc.trkwks"
+                            | "task.hybriddrivecacheprepopulate"
+                            | "task.hybriddrivecacherebalance"
+                            | "task.background-synchronization"
+                            | "task.logon-synchronization"
+                    )
+            }
+            Self::Bluetooth => matches!(
+                id,
+                "svc.bthserv" | "svc.btagservice" | "svc.bthavctpsvc" | "svc.bluetoothuserservice"
+            ),
+            Self::RemoteAccess => matches!(
+                id,
+                "svc.termservice"
+                    | "svc.sessionenv"
+                    | "svc.umrdpservice"
+                    | "svc.rasman"
+                    | "svc.remoteaccess"
+                    | "svc.remoteregistry"
+                    | "svc.lanmanserver"
+                    | "svc.ssh-agent"
+                    | "svc.tapisrv"
+            ),
+            Self::BackgroundStartup => {
+                matches!(def.category, Category::Startup | Category::Background)
+                    || matches!(
+                        id,
+                        "svc.wpnuserservice"
+                            | "svc.mapsbroker"
+                            | "svc.wmpnetworksvc"
+                            | "svc.retaildemo"
+                            | "task.startupapptask"
+                            | "task.pre-staged-app-cleanup"
+                            | "task.uninstallation"
+                            | "task.machinecore"
+                            | "task.machineua"
+                            | "task.mapstoasttask"
+                            | "task.mapsupdatetask"
+                            | "task.hiveuploadtask"
+                            | "task.property-definition-sync"
+                            | "task.winsat"
+                    )
+            }
+            Self::Privacy => {
+                def.category == Category::Privacy
+                    || matches!(
+                        id,
+                        "svc.diagtrack"
+                            | "svc.dmwappushservice"
+                            | "svc.wersvc"
+                            | "task.dmclient"
+                            | "task.dmclientonscenariodownload"
+                            | "task.consolidator"
+                            | "task.usbceip"
+                            | "task.sqm-tasks"
+                            | "task.queuereporting"
+                            | "task.microsoft-compatibility-appraiser"
+                            | "task.marebackup"
+                            | "task.programdataupdater"
+                    )
+            }
+            Self::WindowsFeatures => {
+                matches!(def.category, Category::Features | Category::Visual)
+                    || matches!(
+                        id,
+                        "svc.spooler"
+                            | "svc.fax"
+                            | "svc.tabletinputservice"
+                            | "svc.ajrouter"
+                            | "svc.appvclient"
+                            | "svc.dialogblockingservice"
+                            | "svc.jhi-service"
+                            | "svc.shpamsvc"
+                            | "svc.tzautoupdate"
+                            | "svc.uevagentservice"
+                            | "svc.wisvc"
+                            | "svc.wmiregistrationservice"
+                            | "svc.dps"
+                            | "svc.wdiservicehost"
+                            | "svc.wdisystemhost"
+                    )
+            }
+        }
+    }
+}
+
+/// Discovered Windows network adapter parsed from the `network-all` (or `network`) scan probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredNetworkAdapter {
+    pub guid_braced: String,
+    pub guid_compact: String,
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub status: String,
+    pub link_speed: String,
+}
+
+impl DiscoveredNetworkAdapter {
+    pub fn kind_label(&self, lang: Language) -> &str {
+        match (self.kind.as_str(), lang) {
+            ("Physical Ethernet", Language::Arabic) => "إيثرنت فعلي",
+            ("Physical Wi-Fi", Language::Arabic) => "واي فاي فعلي",
+            ("Hyper-V Virtual", Language::Arabic) => "محوّل Hyper-V افتراضي",
+            ("VPN Adapter", Language::Arabic) => "محوّل VPN",
+            ("Other Virtual", Language::Arabic) => "محوّل افتراضي آخر",
+            (other, _) => other,
+        }
+    }
+
+    pub fn kind_tone(&self) -> SeverityTone {
+        match self.kind.as_str() {
+            "Physical Ethernet" | "Physical Wi-Fi" => SeverityTone::Ok,
+            "Hyper-V Virtual" | "VPN Adapter" => SeverityTone::Warn,
+            _ => SeverityTone::Neutral,
+        }
+    }
+}
+
+/// Driver-enumerated advanced property info for one selected network adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverNicPropertyInfo {
+    pub adapter_name: String,
+    pub display_name: String,
+    pub registry_keyword: String,
+    pub current_registry_value: String,
+    pub current_display_value: String,
+    pub valid_options: Vec<(String, String)>,
+}
+
+/// Parses discovered adapters from `network-all` (with fallback to `network`) in a read-only `Scan`.
+pub fn discovered_network_adapters(scan: &Scan) -> Vec<DiscoveredNetworkAdapter> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(obs) = scan
+        .get("network-all")
+        .filter(|o| o.status == Status::Known)
+    {
+        for row in &obs.rows {
+            let Some(compact) = normalize_guid_compact(&row.key) else {
+                continue;
+            };
+            if !seen.insert(compact.clone()) {
+                continue;
+            }
+            let braced = format_guid_braced(&compact).unwrap_or_else(|| row.key.clone());
+            let parts: Vec<&str> = row.detail.split(" | ").map(str::trim).collect();
+            let kind = parts.first().copied().unwrap_or("Other Virtual").to_owned();
+            let name = parts.get(1).copied().unwrap_or("Adapter").to_owned();
+            let description = parts.get(2).copied().unwrap_or("").to_owned();
+            let status = parts.get(3).copied().unwrap_or("").to_owned();
+            let link_speed = parts.get(4).copied().unwrap_or("").to_owned();
+            out.push(DiscoveredNetworkAdapter {
+                guid_braced: braced,
+                guid_compact: compact,
+                kind,
+                name,
+                description,
+                status,
+                link_speed,
+            });
+        }
+    }
+    if out.is_empty() {
+        if let Some(obs) = scan.get("network").filter(|o| o.status == Status::Known) {
+            for row in &obs.rows {
+                let Some(compact) = normalize_guid_compact(&row.key) else {
+                    continue;
+                };
+                if !seen.insert(compact.clone()) {
+                    continue;
+                }
+                let braced = format_guid_braced(&compact).unwrap_or_else(|| row.key.clone());
+                let parts: Vec<&str> = row.detail.split(" / ").map(str::trim).collect();
+                let media = parts.first().copied().unwrap_or("");
+                let desc = parts.get(1).copied().unwrap_or("").to_owned();
+                let status = parts.get(2).copied().unwrap_or("").to_owned();
+                let kind = if media.contains("802.3") {
+                    "Physical Ethernet"
+                } else if media.contains("802.11") {
+                    "Physical Wi-Fi"
+                } else {
+                    "Other Virtual"
+                }
+                .to_owned();
+                out.push(DiscoveredNetworkAdapter {
+                    guid_braced: braced,
+                    guid_compact: compact,
+                    kind,
+                    name: if desc.is_empty() {
+                        "Adapter".to_owned()
+                    } else {
+                        desc.clone()
+                    },
+                    description: desc,
+                    status,
+                    link_speed: String::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_bracket_csv(raw: &str, prefix: &str) -> Vec<String> {
+    let Some(rest) = raw.trim().strip_prefix(prefix) else {
+        return Vec::new();
+    };
+    let inner = rest
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or("");
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Looks up driver-enumerated NIC property details for `(base_id, selected_guid_compact)`.
+pub fn driver_nic_property_info(
+    scan: &Scan,
+    base_id: &str,
+    selected_guid_compact: &str,
+) -> Option<DriverNicPropertyInfo> {
+    let (expected_display, known_keywords) = nic_property_spec(base_id)?;
+    let obs = scan
+        .get("adapters-detailed")
+        .filter(|o| o.status == Status::Known)?;
+    for row in &obs.rows {
+        let Some((row_guid, row_disp)) = row.key.split_once('|') else {
+            continue;
+        };
+        let Some(row_compact) = normalize_guid_compact(row_guid) else {
+            continue;
+        };
+        if row_compact != selected_guid_compact {
+            continue;
+        }
+        let parts: Vec<&str> = row.detail.split(" | ").map(str::trim).collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let adapter_name = parts[0];
+        let keyword = parts[1];
+        let reg_val = parts[2];
+        let disp_val = parts[3];
+        let disp_match = row_disp.trim().eq_ignore_ascii_case(expected_display);
+        let kw_match = known_keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(keyword));
+        if !disp_match && !kw_match {
+            continue;
+        }
+        let valid_reg = parts
+            .get(4)
+            .map(|p| parse_bracket_csv(p, "reg="))
+            .unwrap_or_default();
+        let valid_disp = parts
+            .get(5)
+            .map(|p| parse_bracket_csv(p, "disp="))
+            .unwrap_or_default();
+        let mut valid_options = Vec::new();
+        for (i, rv) in valid_reg.iter().enumerate() {
+            let dv = valid_disp.get(i).cloned().unwrap_or_else(|| rv.clone());
+            valid_options.push((rv.clone(), dv));
+        }
+        if valid_options.is_empty() && !reg_val.is_empty() {
+            valid_options.push((
+                reg_val.to_owned(),
+                if disp_val.is_empty() {
+                    reg_val.to_owned()
+                } else {
+                    disp_val.to_owned()
+                },
+            ));
+        }
+        return Some(DriverNicPropertyInfo {
+            adapter_name: adapter_name.to_owned(),
+            display_name: row_disp.trim().to_owned(),
+            registry_keyword: keyword.to_owned(),
+            current_registry_value: reg_val.to_owned(),
+            current_display_value: disp_val.to_owned(),
+            valid_options,
+        });
+    }
+    None
+}
+
+fn parse_dword_from_obs(obs: &Observation) -> Option<u32> {
+    if obs.status != Status::Known {
+        return None;
+    }
+    let row = obs.rows.first()?;
+    let detail = row.detail.trim();
+    if detail.eq_ignore_ascii_case("absent") {
+        return None;
+    }
+    if let Some(num_str) = detail
+        .strip_prefix("DWord ")
+        .or_else(|| detail.strip_prefix("DWORD "))
+    {
+        let raw = num_str.trim();
+        if let Ok(v) = raw.parse::<u32>() {
+            return Some(v);
+        }
+        if let Ok(v_i32) = raw.parse::<i32>() {
+            return Some(v_i32 as u32);
+        }
+    }
+    detail.parse::<u32>().ok()
+}
+
+fn parse_tcp_value_for_guid(scan: &Scan, base_id: &str, guid_compact: &str) -> Option<u32> {
+    let obs = scan.get(base_id).filter(|o| o.status == Status::Known)?;
+    for row in &obs.rows {
+        if normalize_guid_compact(&row.key).as_deref() == Some(guid_compact) {
+            let detail = row.detail.trim();
+            if let Some(num_str) = detail
+                .strip_prefix("DWord ")
+                .or_else(|| detail.strip_prefix("DWORD "))
+            {
+                if let Ok(v) = num_str.trim().parse::<u32>() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_cpu_ac_max_from_obs(obs: &Observation) -> Option<u32> {
+    if obs.status != Status::Known {
+        return None;
+    }
+    obs.rows.first()?.detail.trim().parse::<u32>().ok()
+}
+
+/// Higher-impact optional services that default to Startup-Only mode when toggled OFF
+/// and show a clear amber warning badge.
+pub fn is_higher_impact_service(id: &str) -> bool {
+    matches!(
+        id,
+        "svc.bthserv"
+            | "svc.btagservice"
+            | "svc.bthavctpsvc"
+            | "svc.bluetoothuserservice"
+            | "svc.nvdisplay-containerlocalsystem"
+            | "svc.termservice"
+            | "svc.sessionenv"
+            | "svc.umrdpservice"
+            | "svc.rasman"
+            | "svc.remoteaccess"
+            | "svc.lanmanserver"
+            | "svc.wlansvc"
+            | "svc.wwansvc"
+            | "svc.dps"
+            | "svc.wdiservicehost"
+            | "svc.wdisystemhost"
+            | "svc.spooler"
+            | "svc.wpnuserservice"
+            | "svc.sysmain"
+            | "svc.wsearch"
+    )
+}
+
+/// Returns true for multi-state HKLM registry, CPU, TCP, or NIC tweaks that render
+/// segmented multi-option selectors instead of a single binary switch.
+pub fn is_multi_state_tweak(id: &str) -> bool {
+    matches!(
+        id,
+        REG_NETWORK_THROTTLING_RESOURCE
+            | REG_POWER_THROTTLING_OFF_RESOURCE
+            | REG_WIN32_PRIORITY_RESOURCE
+            | REG_ENABLE_PREFETCHER_RESOURCE
+            | CPU_AC_MAXIMUM_RESOURCE
+            | TCP_NODELAY_RESOURCE
+            | TCP_ACK_FREQUENCY_RESOURCE
+    ) || nic_property_spec(id).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UiServiceSnapshot {
+    start_mode: &'static str, // "auto", "auto-delayed", "manual", "disabled"
+    running: bool,
+}
+
+impl UiServiceSnapshot {
+    fn from_obs(obs: &Observation) -> Option<Self> {
+        if obs.status != Status::Known {
+            return None;
+        }
+        let row = obs.rows.first()?;
+        let parsed = service_simulation::ServiceState::parse_detail(&row.detail)?;
+        let start_mode = match (parsed.start_mode, parsed.delayed_auto) {
+            (service_simulation::StartMode::Auto, true) => "auto-delayed",
+            (service_simulation::StartMode::Auto, false) => "auto",
+            (service_simulation::StartMode::Manual, _) => "manual",
+            (service_simulation::StartMode::Disabled, _) => "disabled",
+        };
+        Some(Self {
+            start_mode,
+            running: parsed.runtime == service_simulation::RuntimeState::Running,
+        })
+    }
+
+    fn is_enabled(self) -> bool {
+        self.start_mode != "disabled"
+    }
+
+    fn plain_label(self, lang: Language) -> String {
+        let mode_lbl = service_mode_label(self.start_mode, lang);
+        let run_lbl = if self.running {
+            tr_logical(lang, "Running", "قيد التشغيل")
+        } else {
+            tr_logical(lang, "Stopped", "متوقف")
+        };
+        if lang == Language::Arabic {
+            format!("البدء: {mode_lbl} • الحالة: {run_lbl}")
+        } else {
+            format!("Startup: {mode_lbl} • {run_lbl}")
+        }
+    }
+}
+
+fn service_mode_label(mode: &str, lang: Language) -> &'static str {
+    match mode {
+        "auto" => tr_logical(lang, "Automatic", "تلقائي"),
+        "auto-delayed" => tr_logical(lang, "Auto (Delayed)", "تلقائي (مؤجل)"),
+        "manual" => tr_logical(lang, "Manual", "يدوي"),
+        "disabled" => tr_logical(lang, "Disabled", "معطّل"),
+        _ => tr_logical(lang, "Custom", "مخصص"),
+    }
+}
+
+fn parse_service_spec_parts(spec: &str) -> (&str, bool) {
+    let (m, act) = spec.split_once(':').unwrap_or((spec, "keep"));
+    (m, act == "stop")
+}
+
+fn format_service_spec_label(spec: &str, lang: Language) -> String {
+    let (mode, stop_now) = parse_service_spec_parts(spec);
+    let m_lbl = service_mode_label(mode, lang);
+    if stop_now {
+        if lang == Language::Arabic {
+            format!("{m_lbl} + إيقاف فوري")
+        } else {
+            format!("{m_lbl} + Stop running service")
+        }
+    } else if lang == Language::Arabic {
+        format!("{m_lbl} (بدء التشغيل فقط)")
+    } else {
+        format!("{m_lbl} (Startup-only)")
+    }
+}
+
+fn format_typed_target_label(id: &str, val: &str, lang: Language) -> String {
+    if is_any_production_service(id) {
+        return format_service_spec_label(val, lang);
+    }
+    if id == REG_NETWORK_THROTTLING_RESOURCE {
+        return match val {
+            "10" => tr_logical(lang, "Windows Default (10)", "افتراضي ويندوز (10)").to_owned(),
+            "20" => tr_logical(lang, "Relaxed (20)", "مخفّف (20)").to_owned(),
+            "4294967295" => tr_logical(lang, "Disabled", "معطّل").to_owned(),
+            "absent" => tr_logical(lang, "Restore Default (Unset)", "استعادة الافتراضي").to_owned(),
+            _ => val.to_owned(),
+        };
+    }
+    if id == REG_POWER_THROTTLING_OFF_RESOURCE {
+        return match val {
+            "0" => tr_logical(
+                lang,
+                "Power Throttling ON (Default)",
+                "تفعيل خفض الطاقة (افتراضي)",
+            )
+            .to_owned(),
+            "1" => {
+                tr_logical(lang, "Disable Power Throttling", "تعطيل خفض الطاقة العام").to_owned()
+            }
+            "absent" => tr_logical(lang, "Windows Default (Unset)", "افتراضي ويندوز").to_owned(),
+            _ => val.to_owned(),
+        };
+    }
+    if id == REG_WIN32_PRIORITY_RESOURCE {
+        return match val {
+            "2" => tr_logical(lang, "Windows Default (2)", "افتراضي ويندوز (2)").to_owned(),
+            "22" => tr_logical(lang, "Long Variable (22)", "شريحة طويلة متغيرة (22)").to_owned(),
+            "24" => tr_logical(lang, "Balanced (24)", "متوازن (24)").to_owned(),
+            "38" => tr_logical(lang, "Short Variable (38)", "شريحة قصيرة متغيرة (38)").to_owned(),
+            "40" => tr_logical(lang, "Short Fixed (40)", "شريحة قصيرة ثابتة (40)").to_owned(),
+            _ => val.to_owned(),
+        };
+    }
+    if id == REG_ENABLE_PREFETCHER_RESOURCE {
+        return match val {
+            "0" => tr_logical(lang, "Disabled (0)", "معطّل (0)").to_owned(),
+            "1" => tr_logical(lang, "Apps Only (1)", "التطبيقات فقط (1)").to_owned(),
+            "2" => tr_logical(lang, "Boot Only (2)", "الإقلاع فقط (2)").to_owned(),
+            "3" => tr_logical(lang, "Apps & Boot (3)", "الإقلاع والتطبيقات (3)").to_owned(),
+            _ => val.to_owned(),
+        };
+    }
+    if id == CPU_AC_MAXIMUM_RESOURCE {
+        return format!("{val}%");
+    }
+    if parse_tcp_interface_resource(id).is_some() {
+        return match val {
+            "absent" => tr_logical(lang, "Windows Default (Unset)", "افتراضي ويندوز").to_owned(),
+            "0" => tr_logical(lang, "Default Buffering (0)", "تجميع افتراضي (0)").to_owned(),
+            "1" => tr_logical(lang, "Immediate / NoDelay (1)", "فوري / بلا تأخير (1)").to_owned(),
+            "2" => tr_logical(lang, "Standard Delayed ACK (2)", "تأكيد قياسي (2)").to_owned(),
+            _ => val.to_owned(),
+        };
+    }
+    if parse_nic_property_resource(id).is_some() {
+        if let Some((_, rv)) = val.split_once(':') {
+            return format!("{}: {rv}", tr_logical(lang, "Driver Value", "قيمة التعريف"));
+        }
+    }
+    val.to_owned()
 }
 
 pub fn class_label_logical(class: Class, lang: Language) -> &'static str {
@@ -1144,6 +1811,7 @@ impl SimulatedRecoverySandbox {
 pub struct OptimizerUiState {
     pub catalog: Catalog,
     pub sub_view: OptimizerSubView,
+    pub group_filter: OptimizerCategoryGroup,
     pub category_filter: Option<Category>,
     pub class_filter: Option<Class>,
     pub status_filter: Option<Status>,
@@ -1152,6 +1820,12 @@ pub struct OptimizerUiState {
     pub only_real_tweaks: bool,
     confirm_apply_live: bool,
     pub selections: Selection,
+    /// Typed non-boolean & explicit-mode selections (4-mode services with Startup-Only vs Stop,
+    /// multi-state HKLM/CPU settings, and explicit per-adapter `tcp.*.<32hex>` / `nic.*.<32hex>`).
+    pub typed_selections: BTreeMap<String, String>,
+    /// Explicitly chosen network adapter compact 32-hex GUID (ALWAYS starts as `None` — never
+    /// auto-selects the first adapter!).
+    pub selected_nic_guid: Option<String>,
     pub expanded_details: BTreeSet<String>,
 
     pub scan: Option<Scan>,
@@ -1198,6 +1872,7 @@ impl OptimizerUiState {
         Self {
             catalog: cat,
             sub_view: OptimizerSubView::Tweaks,
+            group_filter: OptimizerCategoryGroup::All,
             category_filter: None,
             class_filter: None,
             status_filter: None,
@@ -1206,6 +1881,8 @@ impl OptimizerUiState {
             only_real_tweaks: true,
             confirm_apply_live: false,
             selections: Selection::new(),
+            typed_selections: BTreeMap::new(),
+            selected_nic_guid: None,
             expanded_details: BTreeSet::new(),
             scan: None,
             scan_timestamp_utc: None,
@@ -1276,6 +1953,116 @@ impl OptimizerUiState {
             out.push((id.clone(), desired));
         }
         out
+    }
+
+    /// Returns the full unified list of pending worker spec entries `(resource_id, value_spec)`,
+    /// merging boolean `selections` with typed `typed_selections` (4-mode services, multi-state
+    /// HKLM/CPU settings, and explicit per-adapter NIC/TCP targets) and filtering verified no-ops.
+    pub fn effective_live_pending_spec_entries(&self) -> Vec<(String, String)> {
+        let mut merged: BTreeMap<String, String> = BTreeMap::new();
+        for (id, desired) in self.effective_live_pending_changes() {
+            if self.typed_selections.contains_key(&id) {
+                continue;
+            }
+            merged.insert(id, if desired { "1".into() } else { "0".into() });
+        }
+        for (id, spec_val) in &self.typed_selections {
+            let valid_target = has_production_adapter(id)
+                || parse_tcp_interface_resource(id).is_some()
+                || parse_nic_property_resource(id).is_some();
+            if !valid_target {
+                continue;
+            }
+            if self.is_typed_selection_noop(id, spec_val) {
+                continue;
+            }
+            merged.insert(id.clone(), spec_val.clone());
+        }
+        merged.into_iter().collect()
+    }
+
+    fn is_typed_selection_noop(&self, id: &str, spec_val: &str) -> bool {
+        let Some(scan) = self.scan.as_ref() else {
+            return false;
+        };
+        if is_any_production_service(id) {
+            if let Some(def) = self.catalog.get(id) {
+                let obs = pcdx_optimizer::scan::observe(def, scan);
+                if let Some(cur) = UiServiceSnapshot::from_obs(&obs) {
+                    let (want_mode, stop_now) = parse_service_spec_parts(spec_val);
+                    return cur.start_mode == want_mode && (!stop_now || !cur.running);
+                }
+            }
+            return false;
+        }
+        if matches!(
+            id,
+            REG_NETWORK_THROTTLING_RESOURCE
+                | REG_POWER_THROTTLING_OFF_RESOURCE
+                | REG_WIN32_PRIORITY_RESOURCE
+                | REG_ENABLE_PREFETCHER_RESOURCE
+        ) {
+            if let Some(def) = self.catalog.get(id) {
+                let obs = pcdx_optimizer::scan::observe(def, scan);
+                let cur = parse_dword_from_obs(&obs);
+                if spec_val == "absent" {
+                    return cur.is_none();
+                }
+                if let Ok(want) = spec_val.parse::<u32>() {
+                    return cur == Some(want);
+                }
+            }
+            return false;
+        }
+        if id == CPU_AC_MAXIMUM_RESOURCE {
+            if let Some(def) = self.catalog.get(id) {
+                let obs = pcdx_optimizer::scan::observe(def, scan);
+                if let (Some(cur), Ok(want)) =
+                    (parse_cpu_ac_max_from_obs(&obs), spec_val.parse::<u32>())
+                {
+                    return cur == want;
+                }
+            }
+            return false;
+        }
+        if let Some((base_id, _, braced_guid)) = parse_tcp_interface_resource(id) {
+            if let Some(compact) = normalize_guid_compact(&braced_guid) {
+                let cur = parse_tcp_value_for_guid(scan, base_id, &compact);
+                if spec_val == "absent" {
+                    return cur.is_none();
+                }
+                if let Ok(want) = spec_val.parse::<u32>() {
+                    return cur == Some(want);
+                }
+            }
+            return false;
+        }
+        if let Some((base_id, _, _, braced_guid)) = parse_nic_property_resource(id) {
+            if let (Some(compact), Some((_, want_val))) = (
+                normalize_guid_compact(&braced_guid),
+                spec_val.split_once(':'),
+            ) {
+                if let Some(info) = driver_nic_property_info(scan, base_id, &compact) {
+                    return info
+                        .current_registry_value
+                        .eq_ignore_ascii_case(want_val.trim());
+                }
+            }
+        }
+        false
+    }
+
+    /// Explicitly selects or clears the single target network adapter GUID (never auto-selected).
+    pub fn select_network_adapter(&mut self, guid_opt: Option<&str>) {
+        self.confirm_apply_live = false;
+        self.selected_nic_guid = guid_opt.and_then(normalize_guid_compact);
+    }
+
+    pub fn clear_all_selections(&mut self) {
+        self.selections.clear();
+        self.typed_selections.clear();
+        self.confirm_apply_live = false;
+        self.sim_error = None;
     }
 
     /// Computes linked OS settings that the worker will auto-include so the confirmation dialog
@@ -1501,6 +2288,12 @@ impl OptimizerUiState {
                         sandbox.adapter.values.remove(&id);
                     }
                 }
+            }
+        }
+        if let Some(ref selected_guid) = self.selected_nic_guid {
+            let adapters = discovered_network_adapters(&scan);
+            if !adapters.iter().any(|a| &a.guid_compact == selected_guid) {
+                self.selected_nic_guid = None;
             }
         }
         self.hardware = Some(detect(&scan));
@@ -1997,7 +2790,7 @@ pub fn render_optimizer_sidebar(
             };
             rtl::small(ui, lang, &msg, Palette::TEXT_MUTED);
         }
-        let pending_n = state.effective_live_pending_changes().len();
+        let pending_n = state.effective_live_pending_spec_entries().len();
         if pending_n > 0 {
             ui.add_space(4.0);
             let badge = if lang == Language::Arabic {
@@ -2085,7 +2878,7 @@ pub fn render_optimizer_screen_with_context(
     }
 
     let adv_view = host.view_mode == UiViewMode::Advanced;
-    let pending_count = state.effective_live_pending_changes().len();
+    let pending_count = state.effective_live_pending_spec_entries().len();
 
     // 1. Persistent Compact Integrated Recovery Panel (always at top of Optimizer!)
     let recovery_completed = state.live_recovery.render_compact_panel(
@@ -2101,8 +2894,7 @@ pub fn render_optimizer_screen_with_context(
             .last_apply_outcome()
             .is_some_and(|o| o.ok)
         {
-            state.selections.clear();
-            state.confirm_apply_live = false;
+            state.clear_all_selections();
         }
         state.trigger_async_readonly_scan();
         state.trigger_async_recovery_probe();
@@ -2235,15 +3027,89 @@ fn plain_state_for_tweak(
         );
     }
 
-    // Service capability gates (e.g., Xbox app installed, physical printer detected)
-    if service_simulation::is_candidate(&def.id) {
-        if let Err(reason) = ServiceModel::from_scan(def, scan) {
-            let clean = localized_bilingual_text(&reason, lang).to_owned();
+    // Production Windows Services (all 50 — enforces live capability gates for Spooler & Xbox)
+    if is_any_production_service(&def.id) {
+        if def.id == "svc.spooler" {
+            let blocked_reason = match scan.get("printers").filter(|o| o.status == Status::Known) {
+                Some(o) if o.rows.is_empty() => None,
+                Some(_) => Some(tr_logical(
+                    lang,
+                    "Physical printer detected — disabling Print Spooler is blocked.",
+                    "تم رصد طابعة فعلية — تم حجب تعطيل خدمة الطباعة.",
+                )),
+                None => Some(tr_logical(
+                    lang,
+                    "Printer inventory unverified — disabling Print Spooler is blocked.",
+                    "تعذّر التحقق من الطابعات — تم حجب تعطيل خدمة الطباعة.",
+                )),
+            };
+            if let Some(reason) = blocked_reason {
+                return (
+                    PlainToggleState::Unavailable(reason.to_owned()),
+                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                );
+            }
+        }
+        if matches!(
+            def.id.as_str(),
+            "svc.xblauthmanager" | "svc.xblgamesave" | "svc.xboxgipsvc" | "svc.xboxnetapisvc"
+        ) {
+            let blocked_reason = match scan.get("xbox").filter(|o| o.status == Status::Known) {
+                Some(o) if o.rows.is_empty() => None,
+                Some(_) => Some(tr_logical(
+                    lang,
+                    "Xbox app detected — disabling Xbox services is blocked.",
+                    "تم رصد تطبيق Xbox — تم حجب تعطيل خدمات Xbox.",
+                )),
+                None => Some(tr_logical(
+                    lang,
+                    "Xbox inventory unverified — disabling Xbox services is blocked.",
+                    "تعذّر التحقق من تطبيقات Xbox — تم حجب تعطيل خدمات Xbox.",
+                )),
+            };
+            if let Some(reason) = blocked_reason {
+                return (
+                    PlainToggleState::Unavailable(reason.to_owned()),
+                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                );
+            }
+        }
+        if let Some(svc) = UiServiceSnapshot::from_obs(obs) {
             return (
-                PlainToggleState::Unavailable(clean),
-                tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+                PlainToggleState::Ready {
+                    display_on: svc.is_enabled(),
+                    explicit_bool: Some(svc.is_enabled()),
+                    is_default_absent: false,
+                },
+                svc.plain_label(lang),
             );
         }
+        let reason = match obs.status {
+            Status::Unavailable => tr_logical(
+                lang,
+                "This Windows service is not installed on this PC.",
+                "هذه الخدمة غير مثبتة على هذا الجهاز.",
+            ),
+            Status::AccessDenied => tr_logical(
+                lang,
+                "Windows restricted reading this service under the current user.",
+                "قيّد ويندوز قراءة هذه الخدمة بحساب المستخدم الحالي.",
+            ),
+            Status::Unsupported => tr_logical(
+                lang,
+                "Not supported on this Windows edition or version.",
+                "غير مدعوم على إصدار ويندوز الحالي.",
+            ),
+            _ => tr_logical(
+                lang,
+                "Service state could not be verified — click Refresh System State.",
+                "تعذّر التحقق من حالة الخدمة — اضغط «تحديث حالة النظام».",
+            ),
+        };
+        return (
+            PlainToggleState::Unavailable(reason.to_owned()),
+            tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+        );
     }
     if capture_preferences::candidate(&def.id) {
         if let Err(reason) = CaptureValue::from_scan(def, scan) {
@@ -2353,10 +3219,12 @@ fn render_tweaks_subview(
     host: &OptimizerHostContext<'_>,
 ) {
     let adv_view = host.view_mode == UiViewMode::Advanced;
-    // Simple View defaults strictly to the 26 implemented tweaks; Advanced View lets users switch to Full Catalog (145)
+    // Simple View shows all 96 implemented production tweaks (plus Protected items when
+    // the user selects the Security & Protection category); Advanced View adds Full Catalog (145).
     let show_real_only = !adv_view || state.only_real_tweaks;
+    let prod_count = PRODUCTION_REAL_TWEAK_ALLOWLIST.len();
 
-    // 1. Single Search Bar + Single Compact Category Filter Strip (zero duplicate navigation!)
+    // 1. Single Search Bar + Single Compact 15-Category Filter Strip
     card_frame()
         .inner_margin(egui::Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
@@ -2367,8 +3235,8 @@ fn render_tweaks_subview(
                         if adv_view {
                             tr_logical(
                                 lang,
-                                "Search tweaks by name, service, or ID…",
-                                "ابحث في التحسينات بالاسم أو الخدمة أو المعرّف…",
+                                "Search tweaks by name, service, task, or ID…",
+                                "ابحث في التحسينات بالاسم أو الخدمة أو المهمة أو المعرّف…",
                             )
                         } else {
                             tr_logical(
@@ -2401,32 +3269,42 @@ fn render_tweaks_subview(
 
                     if adv_view {
                         ui.separator();
+                        let impl_lbl = if lang == Language::Arabic {
+                            format!("المنفّذة فعلياً ({prod_count})")
+                        } else {
+                            format!("Implemented ({prod_count})")
+                        };
                         if rtl::button_styled_with_min_width(
                             ui,
                             lang,
                             ButtonVariant::Tab,
-                            tr_logical(lang, "Implemented (26)", "المنفّذة فعلياً (26)"),
+                            &impl_lbl,
                             state.only_real_tweaks,
                             true,
                             None,
                             None,
-                            Some(124.0),
+                            Some(128.0),
                         )
                         .clicked()
                         {
                             state.only_real_tweaks = true;
                             state.class_filter = None;
                         }
+                        let full_lbl = if lang == Language::Arabic {
+                            format!("الفهرس الكامل ({})", state.catalog.len())
+                        } else {
+                            format!("Full Catalog ({})", state.catalog.len())
+                        };
                         if rtl::button_styled_with_min_width(
                             ui,
                             lang,
                             ButtonVariant::Tab,
-                            tr_logical(lang, "Full Catalog (145)", "الفهرس الكامل (145)"),
+                            &full_lbl,
                             !state.only_real_tweaks,
                             true,
                             None,
                             None,
-                            Some(128.0),
+                            Some(132.0),
                         )
                         .clicked()
                         {
@@ -2438,67 +3316,16 @@ fn render_tweaks_subview(
 
                 ui.add_space(6.0);
 
-                // Compact Category Filter Chips (only categories present in the active view!)
-                let visible_categories: &[Category] = if show_real_only {
-                    &[
-                        Category::Gaming,
-                        Category::Power,
-                        Category::Visual,
-                        Category::Services,
-                        Category::Tasks,
-                        Category::Privacy,
-                        Category::Startup,
-                    ]
-                } else {
-                    &[
-                        Category::Gaming,
-                        Category::Power,
-                        Category::Visual,
-                        Category::Services,
-                        Category::Tasks,
-                        Category::Privacy,
-                        Category::Startup,
-                        Category::Network,
-                        Category::CPU,
-                        Category::Memory,
-                        Category::Storage,
-                        Category::GPU,
-                        Category::Features,
-                        Category::Updates,
-                        Category::Background,
-                    ]
-                };
-
-                // Clear stale category filter if switching from Full Catalog to Simple View
-                if let Some(active_cat) = state.category_filter {
-                    if !visible_categories.contains(&active_cat) {
-                        state.category_filter = None;
-                    }
-                }
-
+                // Compact 15-Category Filter Chips covering every domain cleanly
                 rtl::row_wrapped(ui, lang, |ui| {
-                    if rtl::button_styled_with_min_width(
-                        ui,
-                        lang,
-                        ButtonVariant::Secondary,
-                        tr_logical(lang, "All", "الكل"),
-                        state.category_filter.is_none(),
-                        true,
-                        None,
-                        None,
-                        Some(56.0),
-                    )
-                    .clicked()
-                    {
-                        state.category_filter = None;
-                    }
-                    for &cat in visible_categories {
+                    for group in OptimizerCategoryGroup::ALL {
+                        let active = state.category_filter.is_none() && state.group_filter == group;
                         if rtl::button_styled_with_min_width(
                             ui,
                             lang,
                             ButtonVariant::Secondary,
-                            category_label_logical(cat, lang),
-                            state.category_filter == Some(cat),
+                            group.label_logical(lang),
+                            active,
                             true,
                             None,
                             None,
@@ -2506,7 +3333,8 @@ fn render_tweaks_subview(
                         )
                         .clicked()
                         {
-                            state.category_filter = Some(cat);
+                            state.group_filter = group;
+                            state.category_filter = None;
                         }
                     }
                 });
@@ -2514,6 +3342,33 @@ fn render_tweaks_subview(
         });
 
     ui.add_space(8.0);
+
+    // Explicit Network Adapter Selector (shown whenever viewing Network category)
+    if state.group_filter == OptimizerCategoryGroup::Network {
+        render_network_adapter_selector_card(ui, state, lang);
+        ui.add_space(8.0);
+    }
+
+    // Security & Protection read-only assurance banner
+    if state.group_filter == OptimizerCategoryGroup::SecurityProtection {
+        subcard_frame(false)
+            .stroke(egui::Stroke::new(1.0, Palette::ACCENT_EMERALD))
+            .show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Protected Windows security, Defender, BitLocker, Update, licensing, Group Policy, and sandbox isolation items are shown read-only for full transparency and are never modified.",
+                            "تُعرض عناصر أمان ويندوز وDefender وBitLocker والتحديثات والتراخيص وسياسات المجموعة وعزل الحماية للقراءة فقط للشفافية الكاملة ولا يتم تعديلها مطلقاً.",
+                        ),
+                        Palette::ACCENT_EMERALD,
+                    );
+                });
+            });
+        ui.add_space(8.0);
+    }
 
     // 2. Build filtered display items (merging power.balanced + power.performance into ONE Power Plan card!)
     let empty_scan = Scan::new();
@@ -2525,13 +3380,25 @@ fn render_tweaks_subview(
         query: &state.search_query,
     };
     let mut rows = cards(&state.catalog, scan_ref, &state.selections, &filter);
-    if show_real_only {
+
+    let viewing_protected_group = state.group_filter == OptimizerCategoryGroup::SecurityProtection;
+    if state.category_filter.is_none() {
+        rows.retain(|c| state.group_filter.matches_definition(c.definition));
+    }
+    if show_real_only && !viewing_protected_group {
         rows.retain(|c| has_production_adapter(&c.definition.id));
     }
+
     // Check if the unified Power Plan card should be included
     let q_lower = state.search_query.trim().to_ascii_lowercase();
-    let power_matches_cat =
-        state.category_filter.is_none() || state.category_filter == Some(Category::Power);
+    let power_matches_group = if let Some(cat) = state.category_filter {
+        cat == Category::Power
+    } else {
+        matches!(
+            state.group_filter,
+            OptimizerCategoryGroup::All | OptimizerCategoryGroup::CpuPower
+        )
+    };
     let power_matches_query = q_lower.is_empty()
         || "power plan balanced high performance طاقة متوازن أداء عال".contains(&q_lower)
         || rows.iter().any(|c| {
@@ -2540,7 +3407,7 @@ fn render_tweaks_subview(
                 "power.balanced" | "power.performance"
             )
         });
-    let include_unified_power = power_matches_cat && power_matches_query;
+    let include_unified_power = power_matches_group && power_matches_query;
 
     // Remove separate power.balanced / power.performance entries so Power Plan is NEVER two independent switches
     rows.retain(|c| {
@@ -2552,23 +3419,32 @@ fn render_tweaks_subview(
 
     rows.sort_by_key(|c| {
         let tier = if has_production_adapter(&c.definition.id) {
-            0u8
+            if is_hardware_validation_required(&c.definition.id) {
+                1u8
+            } else {
+                0u8
+            }
         } else if is_simulation_rehearsal_supported(&c.definition.id) {
-            1u8
-        } else if c.definition.class == Class::Informational {
             2u8
-        } else {
+        } else if c.definition.class == Class::Informational {
             3u8
+        } else {
+            4u8
         };
         let cat_ord = match c.definition.category {
             Category::Gaming => 0u8,
             Category::Power => 1,
-            Category::Visual => 2,
-            Category::Services => 3,
-            Category::Tasks => 4,
-            Category::Privacy => 5,
-            Category::Startup => 6,
-            _ => 7,
+            Category::CPU => 2,
+            Category::Visual => 3,
+            Category::Network => 4,
+            Category::Storage => 5,
+            Category::Memory => 6,
+            Category::GPU => 7,
+            Category::Services => 8,
+            Category::Tasks => 9,
+            Category::Privacy => 10,
+            Category::Startup => 11,
+            _ => 12,
         };
         (tier, cat_ord, c.definition.id.as_str())
     });
@@ -2587,10 +3463,22 @@ fn render_tweaks_subview(
     } else {
         rows.len()
     };
-    let count_line = if show_real_only {
+    let count_line = if viewing_protected_group {
         if lang == Language::Arabic {
             format!(
-                "التحسينات المتاحة: {} بطاقة ({} إعدادات ويندوز قابلة للاسترداد)",
+                "عناصر الأمان والحماية المقفلة: {} عنصر (للقراءة فقط)",
+                display_cards.len()
+            )
+        } else {
+            format!(
+                "Protected security & system entries: {} items (read-only)",
+                display_cards.len()
+            )
+        }
+    } else if show_real_only {
+        if lang == Language::Arabic {
+            format!(
+                "التحسينات المتاحة: {} بطاقة ({} إعداد ويندوز قابل للاسترداد)",
                 display_cards.len(),
                 implemented_count
             )
@@ -2642,8 +3530,10 @@ fn render_tweaks_subview(
         // 3. Responsive 1 / 2 / 3 Column Card Layout with independent vertical columns (zero overlap on expand!)
         let cols = optimizer_grid_columns(ui.available_width());
         let mut toggle_action: Option<(String, Option<bool>)> = None;
+        let mut typed_action: Option<(String, Option<String>)> = None;
         let mut power_plan_action: Option<&'static str> = None;
         let mut expand_toggle: Option<String> = None;
+        let mut jump_to_network = false;
 
         let mut buckets: Vec<Vec<usize>> = (0..cols).map(|_| Vec::new()).collect();
         for idx in 0..display_cards.len() {
@@ -2670,17 +3560,35 @@ fn render_tweaks_subview(
                         );
                     }
                     DisplayCard::SingleTweak(card) => {
-                        render_single_tweak_card(
-                            ui,
-                            card,
-                            state.scan.as_ref(),
-                            state.is_scanning(),
-                            state.expanded_details.contains(&card.definition.id),
-                            lang,
-                            adv_view,
-                            &mut toggle_action,
-                            &mut expand_toggle,
-                        );
+                        if is_multi_state_tweak(&card.definition.id) {
+                            render_multi_state_tweak_card(
+                                ui,
+                                card,
+                                state,
+                                lang,
+                                adv_view,
+                                &mut typed_action,
+                                &mut expand_toggle,
+                                &mut jump_to_network,
+                            );
+                        } else {
+                            render_single_tweak_card(
+                                ui,
+                                card,
+                                state.scan.as_ref(),
+                                state.is_scanning(),
+                                state.expanded_details.contains(&card.definition.id),
+                                state
+                                    .typed_selections
+                                    .get(&card.definition.id)
+                                    .map(String::as_str),
+                                lang,
+                                adv_view,
+                                &mut toggle_action,
+                                &mut typed_action,
+                                &mut expand_toggle,
+                            );
+                        }
                     }
                 }
                 ui.add_space(8.0);
@@ -2701,17 +3609,35 @@ fn render_tweaks_subview(
                                 );
                             }
                             DisplayCard::SingleTweak(card) => {
-                                render_single_tweak_card(
-                                    col_ui,
-                                    card,
-                                    state.scan.as_ref(),
-                                    state.is_scanning(),
-                                    state.expanded_details.contains(&card.definition.id),
-                                    lang,
-                                    adv_view,
-                                    &mut toggle_action,
-                                    &mut expand_toggle,
-                                );
+                                if is_multi_state_tweak(&card.definition.id) {
+                                    render_multi_state_tweak_card(
+                                        col_ui,
+                                        card,
+                                        state,
+                                        lang,
+                                        adv_view,
+                                        &mut typed_action,
+                                        &mut expand_toggle,
+                                        &mut jump_to_network,
+                                    );
+                                } else {
+                                    render_single_tweak_card(
+                                        col_ui,
+                                        card,
+                                        state.scan.as_ref(),
+                                        state.is_scanning(),
+                                        state.expanded_details.contains(&card.definition.id),
+                                        state
+                                            .typed_selections
+                                            .get(&card.definition.id)
+                                            .map(String::as_str),
+                                        lang,
+                                        adv_view,
+                                        &mut toggle_action,
+                                        &mut typed_action,
+                                        &mut expand_toggle,
+                                    );
+                                }
                             }
                         }
                         col_ui.add_space(8.0);
@@ -2725,6 +3651,7 @@ fn render_tweaks_subview(
         }
         if let Some((id, desired)) = toggle_action {
             state.confirm_apply_live = false;
+            state.typed_selections.remove(&id);
             match desired {
                 Some(v) => {
                     state.selections.insert(id, v);
@@ -2734,10 +3661,26 @@ fn render_tweaks_subview(
                 }
             }
         }
+        if let Some((id, spec_opt)) = typed_action {
+            state.confirm_apply_live = false;
+            state.selections.remove(&id);
+            match spec_opt {
+                Some(v) => {
+                    state.typed_selections.insert(id, v);
+                }
+                None => {
+                    state.typed_selections.remove(&id);
+                }
+            }
+        }
         if let Some(id) = expand_toggle {
             if !state.expanded_details.remove(&id) {
                 state.expanded_details.insert(id);
             }
+        }
+        if jump_to_network {
+            state.group_filter = OptimizerCategoryGroup::Network;
+            state.category_filter = None;
         }
     }
 
@@ -2960,6 +3903,687 @@ fn render_unified_power_plan_card(
         });
 }
 
+fn render_network_adapter_selector_card(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    let adapters = state
+        .scan
+        .as_ref()
+        .map(discovered_network_adapters)
+        .unwrap_or_default();
+
+    card_frame()
+        .stroke(egui::Stroke::new(
+            1.1,
+            if state.selected_nic_guid.is_some() {
+                Palette::BORDER_STRONG
+            } else {
+                Palette::ACCENT_AMBER
+            },
+        ))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Target Network Adapter (Explicit Selection Required)",
+                            "محوّل الشبكة المستهدف (يتطلب اختياراً صريحاً)",
+                        ),
+                        Palette::TEXT_PRIMARY,
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Warn,
+                        tr_logical(
+                            lang,
+                            "Hardware Validation Required",
+                            "يتطلب تحققاً على العتاد",
+                        ),
+                    );
+                    if state.selected_nic_guid.is_some()
+                        && rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Clear Adapter", "إلغاء اختيار المحوّل"),
+                            false,
+                            true,
+                            None,
+                            None,
+                            Some(104.0),
+                        )
+                        .clicked()
+                    {
+                        state.select_network_adapter(None);
+                    }
+                });
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "PC Detective X never auto-modifies your first network adapter. Choose one specific adapter below before staging NIC advanced properties or per-adapter TCP settings (TCP settings apply to TCP traffic only; NIC changes briefly drop the link for 2–5 seconds).",
+                        "لا يعدّل PC Detective X محوّل الشبكة الأول تلقائياً أبداً. اختر محوّلاً محدداً أدناه قبل تجهيز خصائص محوّل الشبكة أو إعدادات TCP (إعدادات TCP تخص حركة TCP فقط، وتغيير خصائص المحوّل يقطع الاتصال 2–5 ثوانٍ).",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+                ui.add_space(6.0);
+
+                if state.scan.is_none() {
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Waiting for system state scan to discover network adapters…",
+                            "بانتظار اكتمال فحص النظام لاكتشاف محوّلات الشبكة…",
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                } else if adapters.is_empty() {
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "No configurable Windows network adapters were reported by this scan.",
+                            "لم يرصد هذا الفحص أي محوّلات شبكة قابلة للتهيئة في ويندوز.",
+                        ),
+                        Palette::ACCENT_AMBER,
+                    );
+                } else {
+                    let mut chosen: Option<String> = None;
+                    for adapter in &adapters {
+                        let is_selected = state
+                            .selected_nic_guid
+                            .as_deref()
+                            .is_some_and(|g| g == adapter.guid_compact);
+                        subcard_frame(is_selected).show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    rtl::pill(
+                                        ui,
+                                        lang,
+                                        adapter.kind_tone(),
+                                        adapter.kind_label(lang),
+                                    );
+                                    rtl::strong(ui, lang, &adapter.name, Palette::TEXT_PRIMARY);
+                                    if !adapter.description.is_empty()
+                                        && adapter.description != adapter.name
+                                    {
+                                        rtl::small(
+                                            ui,
+                                            lang,
+                                            &adapter.description,
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                    }
+                                    if !adapter.status.is_empty() {
+                                        let st = if adapter.link_speed.is_empty() {
+                                            adapter.status.clone()
+                                        } else {
+                                            format!("{} • {}", adapter.status, adapter.link_speed)
+                                        };
+                                        rtl::small(ui, lang, &st, Palette::TEXT_MUTED);
+                                    }
+                                    let btn_lbl = if is_selected {
+                                        tr_logical(lang, "Selected", "محدّد")
+                                    } else {
+                                        tr_logical(lang, "Select Adapter", "اختيار المحوّل")
+                                    };
+                                    if rtl::button_styled_with_min_width(
+                                        ui,
+                                        lang,
+                                        if is_selected {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        },
+                                        btn_lbl,
+                                        is_selected,
+                                        true,
+                                        None,
+                                        None,
+                                        Some(96.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        chosen = Some(adapter.guid_compact.clone());
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if let Some(g) = chosen {
+                        state.select_network_adapter(Some(&g));
+                    }
+                }
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_multi_state_tweak_card(
+    ui: &mut Ui,
+    card: &pcdx_optimizer::Card<'_>,
+    state: &OptimizerUiState,
+    lang: Language,
+    adv_view: bool,
+    typed_action: &mut Option<(String, Option<String>)>,
+    expand_toggle: &mut Option<String>,
+    jump_to_network: &mut bool,
+) {
+    let def = card.definition;
+    let id = def.id.as_str();
+    let plain_meta = optimizer_tweak_meta::plain_meta_for(id);
+    let title = plain_tweak_title(def, lang);
+    let expanded = state.expanded_details.contains(id);
+    let is_hw_val = is_hardware_validation_required(id);
+    let is_tcp = matches!(id, TCP_NODELAY_RESOURCE | TCP_ACK_FREQUENCY_RESOURCE);
+    let is_nic = nic_property_spec(id).is_some();
+
+    let scan_opt = state.scan.as_ref();
+    let selected_guid = state.selected_nic_guid.as_deref();
+
+    // Determine effective resource key (bare ID for HKLM/CPU; `<base>.<32hex>` for NIC/TCP)
+    let resource_key: Option<String> = if is_tcp {
+        selected_guid.and_then(|g| make_tcp_interface_resource_id(id, g))
+    } else if is_nic {
+        selected_guid.and_then(|g| make_nic_property_resource_id(id, g))
+    } else {
+        Some(id.to_owned())
+    };
+
+    let staged_val = resource_key
+        .as_deref()
+        .and_then(|rk| state.typed_selections.get(rk))
+        .map(String::as_str);
+
+    // Build `(spec_value, display_label)` options and determine current verified state
+    let mut options: Vec<(String, String)> = Vec::new();
+    let mut current_spec: Option<String> = None;
+    let current_label: String;
+    let mut unavailable_reason: Option<String> = None;
+
+    if state.is_scanning() && scan_opt.is_none() {
+        current_label = tr_logical(lang, "Checking…", "جارٍ الفحص…").to_owned();
+        unavailable_reason = Some(
+            tr_logical(
+                lang,
+                "Waiting for system state check to finish…",
+                "بانتظار اكتمال فحص حالة النظام…",
+            )
+            .to_owned(),
+        );
+    } else if let Some(scan) = scan_opt {
+        if is_tcp {
+            if let Some(guid) = selected_guid {
+                let cur = parse_tcp_value_for_guid(scan, id, guid);
+                current_spec = Some(
+                    cur.map(|n| n.to_string())
+                        .unwrap_or_else(|| "absent".into()),
+                );
+                current_label = match cur {
+                    None => tr_logical(
+                        lang,
+                        "Windows Default (Unset)",
+                        "افتراضي ويندوز (غير مضبوط)",
+                    )
+                    .to_owned(),
+                    Some(v) => format!(
+                        "{}: {v}",
+                        tr_logical(lang, "Configured value", "القيمة الحالية")
+                    ),
+                };
+                if id == TCP_NODELAY_RESOURCE {
+                    options = vec![
+                        (
+                            "absent".into(),
+                            tr_logical(lang, "Default (Unset)", "افتراضي").to_owned(),
+                        ),
+                        (
+                            "0".into(),
+                            tr_logical(lang, "Off (0)", "إيقاف (0)").to_owned(),
+                        ),
+                        (
+                            "1".into(),
+                            tr_logical(lang, "NoDelay (1)", "بلا تأخير (1)").to_owned(),
+                        ),
+                    ];
+                } else {
+                    options = vec![
+                        (
+                            "absent".into(),
+                            tr_logical(lang, "Default (Unset)", "افتراضي").to_owned(),
+                        ),
+                        (
+                            "1".into(),
+                            tr_logical(lang, "Immediate (1)", "فوري (1)").to_owned(),
+                        ),
+                        (
+                            "2".into(),
+                            tr_logical(lang, "Standard (2)", "قياسي (2)").to_owned(),
+                        ),
+                    ];
+                }
+            } else {
+                current_label =
+                    tr_logical(lang, "No adapter selected", "لم يُحدّد محوّل شبكة").to_owned();
+                unavailable_reason = Some(
+                    tr_logical(
+                        lang,
+                        "Select a specific network adapter above first.",
+                        "اختر محوّل شبكة محدداً من الأعلى أولاً.",
+                    )
+                    .to_owned(),
+                );
+            }
+        } else if is_nic {
+            if let Some(guid) = selected_guid {
+                if let Some(info) = driver_nic_property_info(scan, id, guid) {
+                    let kw = info.registry_keyword.clone();
+                    current_spec = Some(format!("{kw}:{}", info.current_registry_value));
+                    current_label = if info.current_display_value.is_empty() {
+                        info.current_registry_value.clone()
+                    } else {
+                        info.current_display_value.clone()
+                    };
+                    for (rv, dv) in info.valid_options {
+                        options.push((format!("{kw}:{rv}"), dv));
+                    }
+                } else {
+                    current_label =
+                        tr_logical(lang, "Not supported by driver", "غير مدعوم بالتعريف")
+                            .to_owned();
+                    unavailable_reason = Some(
+                        tr_logical(
+                            lang,
+                            "Not exposed by the selected adapter's driver.",
+                            "غير متوفر في تعريف محوّل الشبكة المحدد.",
+                        )
+                        .to_owned(),
+                    );
+                }
+            } else {
+                current_label =
+                    tr_logical(lang, "No adapter selected", "لم يُحدّد محوّل شبكة").to_owned();
+                unavailable_reason = Some(
+                    tr_logical(
+                        lang,
+                        "Select a specific network adapter above first.",
+                        "اختر محوّل شبكة محدداً من الأعلى أولاً.",
+                    )
+                    .to_owned(),
+                );
+            }
+        } else if id == CPU_AC_MAXIMUM_RESOURCE {
+            if let Some(pct) = parse_cpu_ac_max_from_obs(&card.observed) {
+                current_spec = Some(pct.to_string());
+                current_label = format!("{pct}%");
+                options = vec![
+                    (
+                        "100".into(),
+                        tr_logical(lang, "100% (Turbo)", "100% (توربو)").to_owned(),
+                    ),
+                    (
+                        "99".into(),
+                        tr_logical(lang, "99% (No Turbo)", "99% (بلا توربو)").to_owned(),
+                    ),
+                    ("95".into(), "95%".to_owned()),
+                    ("90".into(), "90%".to_owned()),
+                ];
+            } else {
+                current_label = tr_logical(lang, "Unavailable", "غير متاح").to_owned();
+                unavailable_reason = Some(
+                    tr_logical(
+                        lang,
+                        "Current processor power limit could not be verified.",
+                        "تعذّر التحقق من حد أداء المعالج الحالي.",
+                    )
+                    .to_owned(),
+                );
+            }
+        } else {
+            // HKLM multi-state registry settings (stock Absent/Unavailable is still valid!)
+            if matches!(
+                card.observed.status,
+                Status::PolicyControlled | Status::AccessDenied | Status::Unsupported
+            ) {
+                current_label = tr_logical(lang, "Unavailable", "غير متاح").to_owned();
+                unavailable_reason = Some(
+                    tr_logical(
+                        lang,
+                        "Restricted by policy, permissions, or Windows version.",
+                        "مقيّد بسياسة النظام أو الصلاحيات أو إصدار ويندوز.",
+                    )
+                    .to_owned(),
+                );
+            } else {
+                let cur = parse_dword_from_obs(&card.observed);
+                current_spec = Some(
+                    cur.map(|n| n.to_string())
+                        .unwrap_or_else(|| "absent".into()),
+                );
+                current_label = match (id, cur) {
+                    (REG_NETWORK_THROTTLING_RESOURCE, None) => {
+                        tr_logical(lang, "Windows Default (Unset / 10)", "افتراضي ويندوز (10)")
+                            .to_owned()
+                    }
+                    (REG_NETWORK_THROTTLING_RESOURCE, Some(10)) => {
+                        tr_logical(lang, "Windows Default (10)", "افتراضي ويندوز (10)").to_owned()
+                    }
+                    (REG_NETWORK_THROTTLING_RESOURCE, Some(20)) => {
+                        tr_logical(lang, "Relaxed (20)", "مخفّف (20)").to_owned()
+                    }
+                    (REG_NETWORK_THROTTLING_RESOURCE, Some(u32::MAX)) => {
+                        tr_logical(lang, "Disabled", "معطّل").to_owned()
+                    }
+                    (REG_POWER_THROTTLING_OFF_RESOURCE, None) => {
+                        tr_logical(lang, "Windows Default (Active)", "افتراضي ويندوز (مفعّل)")
+                            .to_owned()
+                    }
+                    (REG_POWER_THROTTLING_OFF_RESOURCE, Some(0)) => {
+                        tr_logical(lang, "Power Throttling ON", "خفض الطاقة مفعّل").to_owned()
+                    }
+                    (REG_POWER_THROTTLING_OFF_RESOURCE, Some(1)) => {
+                        tr_logical(lang, "Power Throttling Disabled", "خفض الطاقة معطّل").to_owned()
+                    }
+                    (REG_WIN32_PRIORITY_RESOURCE, Some(v)) => {
+                        format_typed_target_label(id, &v.to_string(), lang)
+                    }
+                    (REG_ENABLE_PREFETCHER_RESOURCE, Some(v)) => {
+                        format_typed_target_label(id, &v.to_string(), lang)
+                    }
+                    (_, Some(v)) => format!("{v}"),
+                    (_, None) => {
+                        tr_logical(lang, "Windows Default (Unset)", "افتراضي ويندوز").to_owned()
+                    }
+                };
+                options = match id {
+                    REG_NETWORK_THROTTLING_RESOURCE => vec![
+                        (
+                            "10".into(),
+                            tr_logical(lang, "Default (10)", "افتراضي (10)").to_owned(),
+                        ),
+                        (
+                            "20".into(),
+                            tr_logical(lang, "Relaxed (20)", "مخفّف (20)").to_owned(),
+                        ),
+                        (
+                            "4294967295".into(),
+                            tr_logical(lang, "Disabled", "معطّل").to_owned(),
+                        ),
+                    ],
+                    REG_POWER_THROTTLING_OFF_RESOURCE => {
+                        let def_spec = if cur.is_none() { "absent" } else { "0" };
+                        vec![
+                            (
+                                def_spec.into(),
+                                tr_logical(lang, "Windows Default", "افتراضي ويندوز").to_owned(),
+                            ),
+                            (
+                                "1".into(),
+                                tr_logical(lang, "Disable Throttling", "تعطيل خفض الطاقة")
+                                    .to_owned(),
+                            ),
+                        ]
+                    }
+                    REG_WIN32_PRIORITY_RESOURCE => vec![
+                        (
+                            "2".into(),
+                            tr_logical(lang, "Default (2)", "افتراضي (2)").to_owned(),
+                        ),
+                        (
+                            "38".into(),
+                            tr_logical(lang, "Short Var (38)", "قصير متغير (38)").to_owned(),
+                        ),
+                        (
+                            "40".into(),
+                            tr_logical(lang, "Short Fix (40)", "قصير ثابت (40)").to_owned(),
+                        ),
+                        (
+                            "22".into(),
+                            tr_logical(lang, "Long Var (22)", "طويل متغير (22)").to_owned(),
+                        ),
+                        (
+                            "24".into(),
+                            tr_logical(lang, "Balanced (24)", "متوازن (24)").to_owned(),
+                        ),
+                    ],
+                    REG_ENABLE_PREFETCHER_RESOURCE => vec![
+                        (
+                            "0".into(),
+                            tr_logical(lang, "Off (0)", "معطّل (0)").to_owned(),
+                        ),
+                        (
+                            "1".into(),
+                            tr_logical(lang, "Apps (1)", "التطبيقات (1)").to_owned(),
+                        ),
+                        (
+                            "2".into(),
+                            tr_logical(lang, "Boot (2)", "الإقلاع (2)").to_owned(),
+                        ),
+                        (
+                            "3".into(),
+                            tr_logical(lang, "Both (3)", "الاثنان (3)").to_owned(),
+                        ),
+                    ],
+                    _ => Vec::new(),
+                };
+            }
+        }
+    } else {
+        current_label = tr_logical(lang, "Not checked yet", "لم يُفحص بعد").to_owned();
+        unavailable_reason = Some(
+            tr_logical(
+                lang,
+                "System state has not been verified yet. Click Refresh System State.",
+                "لم يتم التحقق من حالة النظام بعد. اضغط «تحديث حالة النظام».",
+            )
+            .to_owned(),
+        );
+    }
+
+    let is_pending = staged_val.is_some_and(|sv| current_spec.as_deref() != Some(sv));
+    let active_spec = staged_val.or(current_spec.as_deref());
+
+    let card_stroke = if is_pending {
+        egui::Stroke::new(1.3, Palette::BORDER_STRONG)
+    } else {
+        egui::Stroke::new(1.0, Palette::BORDER_SUBTLE)
+    };
+    let card_fill = if is_pending {
+        Color32::from_rgb(24, 20, 38)
+    } else {
+        Palette::BG_CARD
+    };
+
+    card_frame()
+        .fill(card_fill)
+        .stroke(card_stroke)
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
+                    if is_pending {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Info,
+                            tr_logical(lang, "Pending", "معلّق"),
+                        );
+                    } else if is_hw_val {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Hardware Validation", "تحقق على العتاد"),
+                        );
+                    }
+                    if unavailable_reason.is_some() && !state.is_scanning() {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Unavailable", "غير متاح"),
+                        );
+                    }
+                });
+
+                let short_desc = if let Some(m) = plain_meta {
+                    m.short(lang)
+                } else {
+                    match lang {
+                        Language::English => def.explanation.en.as_str(),
+                        Language::Arabic => def.explanation.ar.as_str(),
+                    }
+                };
+                ui.add_space(3.0);
+                rtl::small(ui, lang, short_desc, Palette::TEXT_MUTED);
+
+                ui.add_space(2.0);
+                let cur_line = if lang == Language::Arabic {
+                    format!("الحالة الحالية: {current_label}")
+                } else {
+                    format!("Current: {current_label}")
+                };
+                rtl::small(
+                    ui,
+                    lang,
+                    &cur_line,
+                    if unavailable_reason.is_some() {
+                        Palette::ACCENT_AMBER
+                    } else {
+                        Palette::TEXT_SECONDARY
+                    },
+                );
+                if let Some(ref reason) = unavailable_reason {
+                    rtl::small(ui, lang, reason, Palette::ACCENT_AMBER);
+                }
+
+                ui.add_space(8.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if !options.is_empty() && unavailable_reason.is_none() {
+                        if let Some(ref rk) = resource_key {
+                            for (opt_spec, opt_label) in &options {
+                                let selected = active_spec
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(opt_spec));
+                                if rtl::segmented_option(
+                                    ui,
+                                    lang,
+                                    opt_label,
+                                    selected,
+                                    true,
+                                    Some(tr_logical(
+                                        lang,
+                                        "Stages this setting only — Windows is not modified until you click Apply Changes.",
+                                        "يجهّز هذا الإعداد فقط — لا يُعدّل ويندوز إلا عند الضغط على «تطبيق التغييرات».",
+                                    )),
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    let next = if current_spec
+                                        .as_deref()
+                                        .is_some_and(|c| c.eq_ignore_ascii_case(opt_spec))
+                                    {
+                                        None
+                                    } else {
+                                        Some(opt_spec.clone())
+                                    };
+                                    *typed_action = Some((rk.clone(), next));
+                                }
+                            }
+                        }
+                    } else if (is_tcp || is_nic)
+                        && selected_guid.is_none()
+                        && state.group_filter != OptimizerCategoryGroup::Network
+                        && rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Choose Adapter", "اختيار المحوّل"),
+                            false,
+                            true,
+                            None,
+                            None,
+                            Some(112.0),
+                        )
+                        .clicked()
+                    {
+                        *jump_to_network = true;
+                    }
+
+                    let det_lbl = if expanded {
+                        tr_logical(lang, "Details -", "التفاصيل -")
+                    } else {
+                        tr_logical(lang, "Details +", "التفاصيل +")
+                    };
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        det_lbl,
+                        expanded,
+                        true,
+                        None,
+                        None,
+                        Some(76.0),
+                    )
+                    .clicked()
+                    {
+                        *expand_toggle = Some(def.id.clone());
+                    }
+                });
+
+                if expanded {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let pending_text = if is_pending {
+                        staged_val.map(|sv| {
+                            let rk_ref = resource_key.as_deref().unwrap_or(id);
+                            format_typed_target_label(rk_ref, sv, lang)
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(m) = plain_meta {
+                        render_plain_meta_details(
+                            ui,
+                            lang,
+                            &m,
+                            &current_label,
+                            pending_text.as_deref(),
+                            unavailable_reason.as_deref(),
+                        );
+                    }
+                    if adv_view {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        let rk_dbg = resource_key.as_deref().unwrap_or(id);
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "Technical • ID: {} | Resource: {} | Target: {} | Recovery: {}",
+                                def.id, rk_dbg, def.target, def.recovery
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
+                }
+            });
+        });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_single_tweak_card(
     ui: &mut Ui,
@@ -2967,12 +4591,21 @@ fn render_single_tweak_card(
     scan_opt: Option<&Scan>,
     is_scanning: bool,
     expanded: bool,
+    staged_typed: Option<&str>,
     lang: Language,
     adv_view: bool,
     toggle_action: &mut Option<(String, Option<bool>)>,
+    typed_action: &mut Option<(String, Option<String>)>,
     expand_toggle: &mut Option<String>,
 ) {
     let def = card.definition;
+    let is_prod_svc = is_any_production_service(&def.id);
+    let svc_snapshot = if is_prod_svc {
+        UiServiceSnapshot::from_obs(&card.observed)
+    } else {
+        None
+    };
+    let higher_impact = is_prod_svc && is_higher_impact_service(&def.id);
     let plain_meta = optimizer_tweak_meta::plain_meta_for(&def.id);
     let title = plain_tweak_title(def, lang);
     let (plain_state, current_state_label) =
@@ -2985,7 +4618,12 @@ fn render_single_tweak_card(
                 explicit_bool,
                 is_default_absent,
             } => {
-                let shown = card.desired.unwrap_or(*display_on);
+                let shown = if let Some(ts) = staged_typed {
+                    let (mode, _) = parse_service_spec_parts(ts);
+                    mode != "disabled"
+                } else {
+                    card.desired.unwrap_or(*display_on)
+                };
                 (true, shown, *explicit_bool, *is_default_absent, None)
             }
             PlainToggleState::Checking => (
@@ -3007,7 +4645,16 @@ fn render_single_tweak_card(
             }
         };
 
-    let is_pending = card.desired.is_some_and(|want| explicit_bool != Some(want));
+    let is_pending = if let Some(ts) = staged_typed {
+        if let Some(cur) = svc_snapshot {
+            let (want_mode, stop_now) = parse_service_spec_parts(ts);
+            cur.start_mode != want_mode || (stop_now && cur.running)
+        } else {
+            true
+        }
+    } else {
+        card.desired.is_some_and(|want| explicit_bool != Some(want))
+    };
 
     let card_stroke = if is_pending {
         egui::Stroke::new(1.3, Palette::BORDER_STRONG)
@@ -3026,7 +4673,7 @@ fn render_single_tweak_card(
         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
-                // Header row: Name + relevant status badge ONLY (Pending / Unavailable / Checking)
+                // Header row: Name + relevant status badge ONLY (Pending / Higher Impact / Protected / Unavailable)
                 rtl::row_wrapped(ui, lang, |ui| {
                     rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
                     if is_pending {
@@ -3035,6 +4682,13 @@ fn render_single_tweak_card(
                             lang,
                             SeverityTone::Info,
                             tr_logical(lang, "Pending", "معلّق"),
+                        );
+                    } else if higher_impact && toggle_enabled {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Higher Impact", "تأثير مرتفع"),
                         );
                     } else if matches!(plain_state, PlainToggleState::Unavailable(_)) {
                         rtl::pill(
@@ -3075,20 +4729,18 @@ fn render_single_tweak_card(
                 ui.add_space(3.0);
                 rtl::small(ui, lang, short_desc, Palette::TEXT_MUTED);
 
-                // If unavailable with a clear reason, surface it cleanly in 1 line
+                // Service startup + live running status line, or unavailable reason
                 if let Some(ref reason) = unavailable_reason {
                     if matches!(plain_state, PlainToggleState::Unavailable(_)) {
                         ui.add_space(3.0);
                         rtl::small(ui, lang, reason, Palette::ACCENT_AMBER);
                     }
+                } else if is_prod_svc {
+                    ui.add_space(2.0);
+                    rtl::small(ui, lang, &current_state_label, Palette::TEXT_SECONDARY);
                 } else if is_default_absent && !is_pending {
                     ui.add_space(2.0);
-                    rtl::small(
-                        ui,
-                        lang,
-                        &current_state_label,
-                        Palette::TEXT_MUTED,
-                    );
+                    rtl::small(ui, lang, &current_state_label, Palette::TEXT_MUTED);
                 }
 
                 ui.add_space(8.0);
@@ -3111,12 +4763,29 @@ fn render_single_tweak_card(
                     );
                     if toggled {
                         let next_val = !checked;
-                        let next_selection = if explicit_bool == Some(next_val) {
-                            None
+                        if is_prod_svc {
+                            if explicit_bool == Some(next_val) {
+                                *typed_action = Some((def.id.clone(), None));
+                            } else if !next_val {
+                                // Higher-impact services default to Startup-Only (:keep) for safety!
+                                let spec = if higher_impact {
+                                    "disabled:keep"
+                                } else {
+                                    "disabled:stop"
+                                };
+                                *typed_action = Some((def.id.clone(), Some(spec.to_owned())));
+                            } else {
+                                *typed_action =
+                                    Some((def.id.clone(), Some("manual:keep".to_owned())));
+                            }
                         } else {
-                            Some(next_val)
-                        };
-                        *toggle_action = Some((def.id.clone(), next_selection));
+                            let next_selection = if explicit_bool == Some(next_val) {
+                                None
+                            } else {
+                                Some(next_val)
+                            };
+                            *toggle_action = Some((def.id.clone(), next_selection));
+                        }
                     }
 
                     let det_lbl = if expanded {
@@ -3141,22 +4810,132 @@ fn render_single_tweak_card(
                     }
                 });
 
-                // Collapsible Plain-Language Details Drawer (+ Technical block strictly in Advanced View)
+                // Collapsible Plain-Language Details Drawer (+ 4-mode Service controls + Technical block in Advanced View)
                 if expanded {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
 
-                    let pending_text = if is_pending {
-                        card.desired.map(|want| {
-                            if want {
-                                tr_logical(lang, "Will change to Enabled (ON)", "سيتغيّر إلى مفعّل (تشغيل)")
-                                    .to_owned()
-                            } else {
-                                tr_logical(lang, "Will change to Disabled (OFF)", "سيتغيّر إلى معطّل (إيقاف)")
-                                    .to_owned()
+                    // 4-Mode Service Startup Selector + Startup-Only vs Stop Running toggle
+                    if is_prod_svc && toggle_enabled {
+                        if let Some(cur_svc) = svc_snapshot {
+                            let (active_mode, active_stop) = staged_typed
+                                .map(parse_service_spec_parts)
+                                .unwrap_or((cur_svc.start_mode, false));
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Startup Mode (4 modes):",
+                                    "نمط بدء التشغيل (4 أوضاع):",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                            ui.add_space(3.0);
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                for mode_key in ["auto", "auto-delayed", "manual", "disabled"] {
+                                    let is_cur_btn = active_mode == mode_key;
+                                    if rtl::segmented_option(
+                                        ui,
+                                        lang,
+                                        service_mode_label(mode_key, lang),
+                                        is_cur_btn,
+                                        true,
+                                        None,
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        let keep_stop =
+                                            mode_key == "disabled" && active_stop;
+                                        let next_spec = if cur_svc.start_mode == mode_key
+                                            && (!keep_stop || !cur_svc.running)
+                                        {
+                                            None
+                                        } else {
+                                            Some(format!(
+                                                "{mode_key}:{}",
+                                                if keep_stop { "stop" } else { "keep" }
+                                            ))
+                                        };
+                                        *typed_action = Some((def.id.clone(), next_spec));
+                                    }
+                                }
+                            });
+                            if cur_svc.running {
+                                ui.add_space(4.0);
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    if rtl::segmented_option(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "Startup only (safer)",
+                                            "بدء التشغيل فقط (أكثر أماناً)",
+                                        ),
+                                        !active_stop,
+                                        true,
+                                        None,
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        let next_spec = if cur_svc.start_mode == active_mode {
+                                            None
+                                        } else {
+                                            Some(format!("{active_mode}:keep"))
+                                        };
+                                        *typed_action = Some((def.id.clone(), next_spec));
+                                    }
+                                    if rtl::segmented_option(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "Also stop running service",
+                                            "إيقاف الخدمة فوراً أيضاً",
+                                        ),
+                                        active_stop,
+                                        true,
+                                        None,
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        *typed_action = Some((
+                                            def.id.clone(),
+                                            Some(format!("{active_mode}:stop")),
+                                        ));
+                                    }
+                                });
                             }
-                        })
+                            ui.add_space(6.0);
+                        }
+                    }
+
+                    let pending_text = if is_pending {
+                        if let Some(ts) = staged_typed {
+                            Some(format_typed_target_label(&def.id, ts, lang))
+                        } else {
+                            card.desired.map(|want| {
+                                if want {
+                                    tr_logical(
+                                        lang,
+                                        "Will change to Enabled (ON)",
+                                        "سيتغيّر إلى مفعّل (تشغيل)",
+                                    )
+                                    .to_owned()
+                                } else {
+                                    tr_logical(
+                                        lang,
+                                        "Will change to Disabled (OFF)",
+                                        "سيتغيّر إلى معطّل (إيقاف)",
+                                    )
+                                    .to_owned()
+                                }
+                            })
+                        }
                     } else {
                         None
                     };
@@ -3348,17 +5127,18 @@ fn render_plain_meta_details(
 ///
 /// Displays pending count, `Reset Selections`, prominent purple `Apply Changes` button
 /// (disabled with explicit visible reason whenever blocked), rich Pre-Apply confirmation
-/// (including auto-included linked Windows dependencies like `GameDVR_Enabled`), and
-/// verified Post-Apply outcome summary.
+/// (including auto-included linked Windows dependencies like `GameDVR_Enabled`, service
+/// stop disclosures, network reset notices, and restart notes), and verified Post-Apply summary.
 pub fn render_optimizer_apply_bar(
     ui: &mut Ui,
     state: &mut OptimizerUiState,
     lang: Language,
     _adv_view: bool,
 ) {
-    let live_staged = state.effective_live_pending_changes();
-    let auto_deps = OptimizerUiState::dependent_auto_included_changes(&live_staged);
-    let total_staged = state.selections.len();
+    let live_staged_specs = state.effective_live_pending_spec_entries();
+    let live_staged_bools = state.effective_live_pending_changes();
+    let auto_deps = OptimizerUiState::dependent_auto_included_changes(&live_staged_bools);
+    let total_staged = state.selections.len() + state.typed_selections.len();
     let busy = state.live_recovery.is_busy();
     let worker_ok = state.live_recovery.worker_verified();
     let recovery_ready = state.is_live_recovery_ready();
@@ -3386,7 +5166,7 @@ pub fn render_optimizer_apply_bar(
             "Blocked by Gaming Safety Gate — close active games or anti-cheat before applying.",
             "محجوب بواسطة بوابة أمان الألعاب — أغلق الألعاب أو برامج الحماية قبل التطبيق.",
         ))
-    } else if live_staged.is_empty() {
+    } else if live_staged_specs.is_empty() {
         Some(tr_logical(
             lang,
             "Toggle any optimization above to stage pending changes.",
@@ -3501,7 +5281,7 @@ pub fn render_optimizer_apply_bar(
         }
 
         // Pre-Apply Confirmation Card (plain-language list + auto-included linked changes + recovery guarantees)
-        if state.confirm_apply_live && !live_staged.is_empty() {
+        if state.confirm_apply_live && !live_staged_specs.is_empty() {
             subcard_frame(true)
                 .fill(Color32::from_rgb(24, 19, 39))
                 .stroke(egui::Stroke::new(1.2, Palette::BORDER_STRONG))
@@ -3519,30 +5299,51 @@ pub fn render_optimizer_apply_bar(
                         );
                         ui.add_space(4.0);
                         let mut needs_signout = false;
-                        for (id, desired) in &live_staged {
+                        let mut needs_restart = false;
+                        let mut warns_network = false;
+                        for (id, val_spec) in &live_staged_specs {
+                            let base_id = parse_tcp_interface_resource(id)
+                                .map(|(b, _, _)| b)
+                                .or_else(|| parse_nic_property_resource(id).map(|(b, _, _, _)| b))
+                                .unwrap_or(id.as_str());
+                            if let Some(def) = state.catalog.get(base_id) {
+                                if def.impact.sign_out {
+                                    needs_signout = true;
+                                }
+                                if def.impact.restart {
+                                    needs_restart = true;
+                                }
+                                if def.impact.network {
+                                    warns_network = true;
+                                }
+                            }
                             let name = if id == "power.balanced" {
-                                tr_logical(lang, "Windows Power Plan -> Balanced", "خطة طاقة ويندوز ← متوازن")
-                                    .to_owned()
+                                tr_logical(
+                                    lang,
+                                    "• Windows Power Plan -> Balanced",
+                                    "• خطة طاقة ويندوز ← متوازن",
+                                )
+                                .to_owned()
                             } else if id == "power.performance" {
                                 tr_logical(
                                     lang,
-                                    "Windows Power Plan -> High Performance",
-                                    "خطة طاقة ويندوز ← أداء عالٍ",
+                                    "• Windows Power Plan -> High Performance",
+                                    "• خطة طاقة ويندوز ← أداء عالٍ",
                                 )
                                 .to_owned()
                             } else {
                                 let title = state
                                     .catalog
-                                    .get(id)
+                                    .get(base_id)
                                     .map(|d| plain_tweak_title(d, lang))
-                                    .unwrap_or(id.as_str());
-                                if state.catalog.get(id).is_some_and(|d| d.impact.sign_out) {
-                                    needs_signout = true;
-                                }
-                                let target_lbl = if *desired {
-                                    tr_logical(lang, "Enabled (ON)", "مفعّل (تشغيل)")
+                                    .unwrap_or(base_id);
+                                let target_lbl = if val_spec == "1" && !is_multi_state_tweak(base_id)
+                                {
+                                    tr_logical(lang, "Enabled (ON)", "مفعّل (تشغيل)").to_owned()
+                                } else if val_spec == "0" && !is_multi_state_tweak(base_id) {
+                                    tr_logical(lang, "Disabled (OFF)", "معطّل (إيقاف)").to_owned()
                                 } else {
-                                    tr_logical(lang, "Disabled (OFF)", "معطّل (إيقاف)")
+                                    format_typed_target_label(id, val_spec, lang)
                                 };
                                 if lang == Language::Arabic {
                                     format!("• {title} ← {target_lbl}")
@@ -3586,7 +5387,30 @@ pub fn render_optimizer_apply_bar(
                             ),
                             Palette::ACCENT_EMERALD,
                         );
-                        if needs_signout {
+                        if warns_network {
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Network notice: Selected network or adapter changes may briefly interrupt connectivity (2–5s) when applied.",
+                                    "تنبيه الشبكة: قد تؤدي تغييرات الشبكة أو المحوّل المحددة إلى انقطاع مؤقت للاتصال (2–5 ثوانٍ) أثناء التطبيق.",
+                                ),
+                                Palette::ACCENT_AMBER,
+                            );
+                        }
+                        if needs_restart {
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Restart notice: Some selected Windows system settings require a PC restart to take full effect.",
+                                    "ملاحظة إعادة التشغيل: تتطلب بعض إعدادات النظام المحددة إعادة تشغيل الجهاز لسريان مفعولها بالكامل.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                        } else if needs_signout {
                             rtl::small(
                                 ui,
                                 lang,
@@ -3613,9 +5437,9 @@ pub fn render_optimizer_apply_bar(
                             )
                             .clicked()
                             {
-                                let spec: String = live_staged
+                                let spec: String = live_staged_specs
                                     .iter()
-                                    .map(|(id, on)| format!("{id}={}", if *on { 1 } else { 0 }))
+                                    .map(|(id, val)| format!("{id}={val}"))
                                     .collect::<Vec<_>>()
                                     .join(",");
                                 state.confirm_apply_live = false;
@@ -3644,7 +5468,7 @@ pub fn render_optimizer_apply_bar(
 
         // Main Persistent Footer Strip: Pending count + Reset Selections + Apply Changes
         rtl::row_wrapped(ui, lang, |ui| {
-            let count = live_staged.len();
+            let count = live_staged_specs.len();
             let pending_label = if count == 0 {
                 tr_logical(lang, "0 pending changes", "0 تغييرات معلّقة").to_owned()
             } else if lang == Language::Arabic {
@@ -3686,9 +5510,7 @@ pub fn render_optimizer_apply_bar(
             )
             .clicked()
             {
-                state.selections.clear();
-                state.confirm_apply_live = false;
-                state.sim_error = None;
+                state.clear_all_selections();
             }
 
             let apply_label = if busy && state.live_recovery.active_op() == Some("apply") {
@@ -3721,7 +5543,7 @@ pub fn render_optimizer_apply_bar(
                     ui,
                     lang,
                     reason,
-                    if !live_staged.is_empty() && !recovery_ready {
+                    if !live_staged_specs.is_empty() && !recovery_ready {
                         Palette::ACCENT_AMBER
                     } else {
                         Palette::TEXT_MUTED
