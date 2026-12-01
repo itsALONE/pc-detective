@@ -50,7 +50,7 @@ pub enum HkcuDwordState {
     Present(u32),
 }
 
-/// All 26 catalog tweak IDs backed by a real, reversible production execution path.
+/// All catalog tweak IDs backed by a real, reversible production execution path.
 pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
     VISUAL_ANIMATION_RESOURCE,
     GAMING_MODE_RESOURCE,
@@ -60,18 +60,58 @@ pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
     STARTUP_PCDX_RESOURCE,
     POWER_BALANCED_ID,
     POWER_PERFORMANCE_ID,
-    "svc.wsearch",
-    "svc.sysmain",
+    // --- 50 Production Windows Services (48 fixed + 2 dynamically resolved per-user templates) ---
+    "svc.ajrouter",
+    "svc.appvclient",
+    "svc.bluetoothuserservice",
+    "svc.btagservice",
+    "svc.bthavctpsvc",
+    "svc.bthserv",
+    "svc.cscservice",
     "svc.diagtrack",
-    "svc.mapsbroker",
-    "svc.retaildemo",
+    "svc.dialogblockingservice",
+    "svc.dmwappushservice",
+    "svc.dps",
+    "svc.dusmsvc",
     "svc.fax",
-    "svc.wmpnetworksvc",
+    "svc.jhi-service",
+    "svc.lanmanserver",
+    "svc.mapsbroker",
+    "svc.nettcpportsharing",
+    "svc.nvdisplay-containerlocalsystem",
+    "svc.pcasvc",
+    "svc.rasman",
+    "svc.remoteaccess",
+    "svc.remoteregistry",
+    "svc.retaildemo",
+    "svc.sessionenv",
+    "svc.shpamsvc",
     "svc.spooler",
+    "svc.ssdpsrv",
+    "svc.ssh-agent",
+    "svc.sysmain",
+    "svc.tabletinputservice",
+    "svc.tapisrv",
+    "svc.termservice",
+    "svc.trkwks",
+    "svc.tzautoupdate",
+    "svc.uevagentservice",
+    "svc.umrdpservice",
+    "svc.wdiservicehost",
+    "svc.wdisystemhost",
+    "svc.wersvc",
+    "svc.wisvc",
+    "svc.wlansvc",
+    "svc.wmiregistrationservice",
+    "svc.wmpnetworksvc",
+    "svc.wpnuserservice",
+    "svc.wsearch",
+    "svc.wwansvc",
     "svc.xblauthmanager",
     "svc.xblgamesave",
     "svc.xboxgipsvc",
     "svc.xboxnetapisvc",
+    // --- Scheduled Tasks ---
     "task.dmclient",
     "task.dmclientonscenariodownload",
     "task.mapstoasttask",
@@ -93,25 +133,99 @@ pub fn is_user_scoped_resource(id: &str) -> bool {
             | APPCAPTURE_ENABLED_RESOURCE
             | PRIVACY_ADVERTISING_RESOURCE
             | STARTUP_PCDX_RESOURCE
+            | "svc.bluetoothuserservice"
+            | "svc.wpnuserservice"
     )
 }
 
+/// Fixed Windows service names (48 non-security/non-isolation optional & higher-impact services).
+/// Permanently excludes protected security/isolation services (`WinDefend`, `WdNisSvc`, `BDESVC`,
+/// `uhssvc`, `Netlogon`, `MsKeyboardFilter`, `Intel(R) Platform License Manager Service`,
+/// `CodexSandboxService.OpenAI.Codex`).
 pub fn service_name_for_resource(id: &str) -> Option<&'static str> {
     match id {
-        "svc.wsearch" => Some("WSearch"),
-        "svc.sysmain" => Some("SysMain"),
+        "svc.ajrouter" => Some("AJRouter"),
+        "svc.appvclient" => Some("AppVClient"),
+        "svc.btagservice" => Some("BTAGService"),
+        "svc.bthavctpsvc" => Some("BthAvctpSvc"),
+        "svc.bthserv" => Some("bthserv"),
+        "svc.cscservice" => Some("CscService"),
         "svc.diagtrack" => Some("DiagTrack"),
-        "svc.mapsbroker" => Some("MapsBroker"),
-        "svc.retaildemo" => Some("RetailDemo"),
+        "svc.dialogblockingservice" => Some("DialogBlockingService"),
+        "svc.dmwappushservice" => Some("dmwappushservice"),
+        "svc.dps" => Some("DPS"),
+        "svc.dusmsvc" => Some("DusmSvc"),
         "svc.fax" => Some("Fax"),
-        "svc.wmpnetworksvc" => Some("WMPNetworkSvc"),
+        "svc.jhi-service" => Some("jhi_service"),
+        "svc.lanmanserver" => Some("LanmanServer"),
+        "svc.mapsbroker" => Some("MapsBroker"),
+        "svc.nettcpportsharing" => Some("NetTcpPortSharing"),
+        "svc.nvdisplay-containerlocalsystem" => Some("NVDisplay.ContainerLocalSystem"),
+        "svc.pcasvc" => Some("PcaSvc"),
+        "svc.rasman" => Some("RasMan"),
+        "svc.remoteaccess" => Some("RemoteAccess"),
+        "svc.remoteregistry" => Some("RemoteRegistry"),
+        "svc.retaildemo" => Some("RetailDemo"),
+        "svc.sessionenv" => Some("SessionEnv"),
+        "svc.shpamsvc" => Some("shpamsvc"),
         "svc.spooler" => Some("Spooler"),
+        "svc.ssdpsrv" => Some("SSDPSRV"),
+        "svc.ssh-agent" => Some("ssh-agent"),
+        "svc.sysmain" => Some("SysMain"),
+        "svc.tabletinputservice" => Some("TabletInputService"),
+        "svc.tapisrv" => Some("TapiSrv"),
+        "svc.termservice" => Some("TermService"),
+        "svc.trkwks" => Some("TrkWks"),
+        "svc.tzautoupdate" => Some("tzautoupdate"),
+        "svc.uevagentservice" => Some("UevAgentService"),
+        "svc.umrdpservice" => Some("UmRdpService"),
+        "svc.wdiservicehost" => Some("WdiServiceHost"),
+        "svc.wdisystemhost" => Some("WdiSystemHost"),
+        "svc.wersvc" => Some("WerSvc"),
+        "svc.wisvc" => Some("wisvc"),
+        "svc.wlansvc" => Some("WlanSvc"),
+        "svc.wmiregistrationservice" => Some("WMIRegistrationService"),
+        "svc.wmpnetworksvc" => Some("WMPNetworkSvc"),
+        "svc.wsearch" => Some("WSearch"),
+        "svc.wwansvc" => Some("WwanSvc"),
         "svc.xblauthmanager" => Some("XblAuthManager"),
         "svc.xblgamesave" => Some("XblGameSave"),
         "svc.xboxgipsvc" => Some("XboxGipSvc"),
         "svc.xboxnetapisvc" => Some("XboxNetApiSvc"),
         _ => None,
     }
+}
+
+/// Dynamic per-user Windows service prefixes (discovered dynamically via SCM — never hardcoded).
+pub fn dynamic_service_prefix_for_resource(id: &str) -> Option<&'static str> {
+    match id {
+        "svc.bluetoothuserservice" => Some("BluetoothUserService_"),
+        "svc.wpnuserservice" => Some("WpnUserService_"),
+        _ => None,
+    }
+}
+
+pub fn is_any_production_service(id: &str) -> bool {
+    service_name_for_resource(id).is_some() || dynamic_service_prefix_for_resource(id).is_some()
+}
+
+/// Validates a dynamically resolved Windows per-user service instance name (`<prefix><hex_luid>`).
+pub fn is_valid_dynamic_service_instance(prefix: &str, candidate: &str) -> bool {
+    if candidate.len() <= prefix.len() || candidate.len() > prefix.len() + 16 {
+        return false;
+    }
+    let (head, tail) = candidate.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix)
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns true for Remote Desktop services that must never be disabled/stopped inside an active RDP session.
+pub fn is_rdp_session_service(id: &str) -> bool {
+    matches!(
+        id,
+        "svc.termservice" | "svc.sessionenv" | "svc.umrdpservice"
+    )
 }
 
 pub fn task_path_for_resource(id: &str) -> Option<&'static str> {
@@ -178,7 +292,7 @@ pub fn is_adapter_resource_id(id: &str) -> bool {
         || id == STARTUP_PCDX_RESOURCE
         || id == POWER_ACTIVE_SCHEME_RESOURCE
         || hkcu_dword_spec(id).is_some()
-        || service_name_for_resource(id).is_some()
+        || is_any_production_service(id)
         || task_path_for_resource(id).is_some()
 }
 
@@ -327,9 +441,34 @@ impl ServiceSnapshot {
             self.runtime.as_str()
         )
     }
+
+    pub fn with_instance(self, instance: &str) -> String {
+        format!(
+            "instance={};startup={};delayed={};runtime={}",
+            instance.trim(),
+            self.start_mode.as_str(),
+            self.delayed_auto,
+            self.runtime.as_str()
+        )
+    }
+
+    pub fn parse_with_instance(raw: &str) -> Option<(String, Self)> {
+        let mut instance = None;
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("instance") {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        instance = Some(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        Some((instance?, Self::parse(raw)?))
+    }
 }
 
-/// Abstract OS backend for all 25 canonical real Windows resources so every tweak is
+/// Abstract OS backend for all canonical real Windows resources so every tweak is
 /// deterministically unit-testable with a mock backend and backed by direct Win32 calls in production.
 pub trait RealTweakBackend {
     fn read_animation(&self) -> Result<(bool, bool), String>;
@@ -367,6 +506,20 @@ pub trait RealTweakBackend {
 
     fn read_service(&self, service_name: &str) -> Result<ServiceSnapshot, String>;
     fn write_service(&mut self, service_name: &str, target: ServiceSnapshot) -> Result<(), String>;
+    /// Dynamically resolves a per-user Windows service (`BluetoothUserService_<hex>`, `WpnUserService_<hex>`).
+    fn resolve_dynamic_service(&self, prefix: &str) -> Result<String, String> {
+        Err(format!(
+            "No active per-user service instance found matching '{prefix}*'"
+        ))
+    }
+    /// Lists currently RUNNING services that depend on `service_name` (used to refuse unsafe stops).
+    fn list_active_dependent_services(&self, _service_name: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// Returns true when the current interactive session is a Remote Desktop (RDP) session.
+    fn is_current_session_rdp(&self) -> bool {
+        false
+    }
 
     fn read_scheduled_task(&self, task_path: &str) -> Result<bool, String>;
     fn write_scheduled_task(&mut self, task_path: &str, enabled: bool) -> Result<(), String>;
@@ -458,6 +611,24 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
             return match self.backend.read_service(svc) {
                 Ok(snap) => AdapterRead::Observed {
                     value: Some(Value::Text(snap.to_snapshot_string())),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some(prefix) = dynamic_service_prefix_for_resource(key) {
+            let instance = match self.backend.resolve_dynamic_service(prefix) {
+                Ok(inst) if is_valid_dynamic_service_instance(prefix, &inst) => inst,
+                Ok(bad) => {
+                    return AdapterRead::Error(format!(
+                        "Resolved service '{bad}' failed strict dynamic instance validation for '{prefix}'"
+                    ));
+                }
+                Err(e) => return AdapterRead::Error(e),
+            };
+            return match self.backend.read_service(&instance) {
+                Ok(snap) => AdapterRead::Observed {
+                    value: Some(Value::Text(snap.with_instance(&instance))),
                     policy_controlled: false,
                 },
                 Err(e) => AdapterRead::Error(e),
@@ -562,7 +733,62 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
             };
             let snap = ServiceSnapshot::parse(raw)
                 .ok_or_else(|| format!("Invalid service snapshot '{raw}' for '{key}'"))?;
+            if is_rdp_session_service(key)
+                && self.backend.is_current_session_rdp()
+                && (snap.start_mode == ServiceStartMode::Disabled
+                    || snap.runtime == ServiceRuntimeState::Stopped)
+            {
+                return Err(format!(
+                    "Refusing to disable or stop '{svc}' during an active Remote Desktop session / تم رفض تعطيل أو إيقاف '{svc}' أثناء جلسة سطح مكتب بعيد نشطة"
+                ));
+            }
+            if snap.runtime == ServiceRuntimeState::Stopped {
+                let current = self.backend.read_service(svc)?;
+                if current.runtime == ServiceRuntimeState::Running {
+                    let active_deps = self.backend.list_active_dependent_services(svc)?;
+                    if !active_deps.is_empty() {
+                        return Err(format!(
+                            "Cannot stop '{svc}' while dependent service(s) are running ({}); stop dependent services first or choose Startup-Only mode / لا يمكن إيقاف '{svc}' أثناء تشغيل الخدمات المعتمدة عليها ({})",
+                            active_deps.join(", "),
+                            active_deps.join(", ")
+                        ));
+                    }
+                }
+            }
             return self.backend.write_service(svc, snap);
+        }
+        if let Some(prefix) = dynamic_service_prefix_for_resource(key) {
+            let Some(Value::Text(raw)) = desired else {
+                return Err(format!(
+                    "Dynamic service '{key}' requires a structured snapshot"
+                ));
+            };
+            let (instance, snap) = if let Some(parsed) = ServiceSnapshot::parse_with_instance(raw) {
+                parsed
+            } else {
+                let resolved = self.backend.resolve_dynamic_service(prefix)?;
+                let parsed = ServiceSnapshot::parse(raw)
+                    .ok_or_else(|| format!("Invalid service snapshot '{raw}' for '{key}'"))?;
+                (resolved, parsed)
+            };
+            if !is_valid_dynamic_service_instance(prefix, &instance) {
+                return Err(format!(
+                    "Refusing invalid dynamic service instance '{instance}' for '{prefix}' / تم رفض اسم الخدمة الديناميكية غير الصالح"
+                ));
+            }
+            if snap.runtime == ServiceRuntimeState::Stopped {
+                let current = self.backend.read_service(&instance)?;
+                if current.runtime == ServiceRuntimeState::Running {
+                    let active_deps = self.backend.list_active_dependent_services(&instance)?;
+                    if !active_deps.is_empty() {
+                        return Err(format!(
+                            "Cannot stop '{instance}' while dependent service(s) are running ({}) / لا يمكن إيقاف '{instance}' أثناء تشغيل خدمات تعتمد عليها",
+                            active_deps.join(", ")
+                        ));
+                    }
+                }
+            }
+            return self.backend.write_service(&instance, snap);
         }
         if let Some(task_path) = task_path_for_resource(key) {
             let Some(Value::Bool(enabled)) = desired else {
@@ -690,9 +916,11 @@ pub mod win32 {
     const SPIF_SENDCHANGE: u32 = 0x0002;
 
     const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x0004;
     const SERVICE_QUERY_CONFIG: u32 = 0x0001;
     const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
     const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_ENUMERATE_DEPENDENTS: u32 = 0x0008;
     const SERVICE_START: u32 = 0x0010;
     const SERVICE_STOP: u32 = 0x0020;
     const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
@@ -701,9 +929,15 @@ pub mod win32 {
     const SERVICE_DISABLED: u32 = 4;
     const SERVICE_CONFIG_DELAYED_AUTO_START_INFO: u32 = 3;
     const SC_STATUS_PROCESS_INFO: u32 = 0;
+    const SC_ENUM_PROCESS_INFO: u32 = 0;
     const SERVICE_CONTROL_STOP: u32 = 1;
     const SERVICE_STOPPED: u32 = 1;
     const SERVICE_RUNNING: u32 = 4;
+    const SERVICE_ACTIVE: u32 = 1;
+    const SERVICE_STATE_ALL: u32 = 3;
+    const SERVICE_WIN32: u32 = 0x0030;
+    const ERROR_MORE_DATA: u32 = 234;
+    const SM_REMOTESESSION: i32 = 0x1000;
 
     #[repr(C)]
     struct AnimationInfo {
@@ -753,6 +987,20 @@ pub mod win32 {
         dw_wait_hint: u32,
     }
 
+    #[repr(C)]
+    struct EnumServiceStatusW {
+        lp_service_name: *mut u16,
+        lp_display_name: *mut u16,
+        service_status: ServiceStatus,
+    }
+
+    #[repr(C)]
+    struct EnumServiceStatusProcessW {
+        lp_service_name: *mut u16,
+        lp_display_name: *mut u16,
+        service_status_process: ServiceStatusProcess,
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn SystemParametersInfoW(
@@ -761,6 +1009,7 @@ pub mod win32 {
             pv_param: *mut c_void,
             f_win_ini: u32,
         ) -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -864,10 +1113,41 @@ pub mod win32 {
             num_service_args: u32,
             service_arg_vectors: *const *const u16,
         ) -> i32;
+        fn EnumDependentServicesW(
+            service: isize,
+            service_state: u32,
+            services: *mut c_void,
+            buf_size: u32,
+            bytes_needed: *mut u32,
+            services_returned: *mut u32,
+        ) -> i32;
+        fn EnumServicesStatusExW(
+            sc_manager: isize,
+            info_level: u32,
+            service_type: u32,
+            service_state: u32,
+            services: *mut u8,
+            buf_size: u32,
+            bytes_needed: *mut u32,
+            services_returned: *mut u32,
+            resume_handle: *mut u32,
+            group_name: *const u16,
+        ) -> i32;
     }
 
     fn wide_z(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 512 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
     }
 
     struct ScHandle(isize);
@@ -1615,6 +1895,173 @@ pub mod win32 {
             Ok(())
         }
 
+        fn resolve_dynamic_service(&self, prefix: &str) -> Result<String, String> {
+            let scm = unsafe {
+                OpenSCManagerW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
+                )
+            };
+            if scm == 0 {
+                return Err(format!(
+                    "OpenSCManagerW(enumerate) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _scm_guard = ScHandle(scm);
+            let mut needed: u32 = 0;
+            let mut returned: u32 = 0;
+            let mut resume: u32 = 0;
+            let _ = unsafe {
+                EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_STATE_ALL,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut needed,
+                    &mut returned,
+                    &mut resume,
+                    std::ptr::null(),
+                )
+            };
+            if needed == 0 || needed > 4 * 1024 * 1024 {
+                return Err(format!(
+                    "Unable to enumerate services for dynamic prefix '{prefix}'"
+                ));
+            }
+            let mut buf = vec![0u8; needed as usize];
+            resume = 0;
+            let ok = unsafe {
+                EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_STATE_ALL,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut needed,
+                    &mut returned,
+                    &mut resume,
+                    std::ptr::null(),
+                )
+            };
+            if ok == 0 {
+                let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+                if code != ERROR_MORE_DATA {
+                    return Err(format!("EnumServicesStatusExW failed: {code}"));
+                }
+            }
+            let entries = unsafe {
+                std::slice::from_raw_parts(
+                    buf.as_ptr().cast::<EnumServiceStatusProcessW>(),
+                    returned as usize,
+                )
+            };
+            let mut matches: Vec<String> = entries
+                .iter()
+                .map(|e| unsafe { wide_ptr_to_string(e.lp_service_name) })
+                .filter(|name| is_valid_dynamic_service_instance(prefix, name))
+                .collect();
+            matches.sort();
+            matches.dedup();
+            match matches.len() {
+                0 => Err(format!(
+                    "No active per-user service instance found matching '{prefix}*'"
+                )),
+                1 => Ok(matches.remove(0)),
+                _ => Err(format!(
+                    "Multiple per-user service instances found for '{prefix}*' ({}); refusing ambiguous write",
+                    matches.join(", ")
+                )),
+            }
+        }
+
+        fn list_active_dependent_services(
+            &self,
+            service_name: &str,
+        ) -> Result<Vec<String>, String> {
+            let scm =
+                unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+            if scm == 0 {
+                return Err(format!(
+                    "OpenSCManagerW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _scm_guard = ScHandle(scm);
+            let name_w = wide_z(service_name);
+            let svc = unsafe {
+                OpenServiceW(
+                    scm,
+                    name_w.as_ptr(),
+                    SERVICE_ENUMERATE_DEPENDENTS | SERVICE_QUERY_STATUS,
+                )
+            };
+            if svc == 0 {
+                return Err(format!(
+                    "OpenServiceW('{service_name}', dependents) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _svc_guard = ScHandle(svc);
+            let mut needed: u32 = 0;
+            let mut returned: u32 = 0;
+            let ok0 = unsafe {
+                EnumDependentServicesW(
+                    svc,
+                    SERVICE_ACTIVE,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut needed,
+                    &mut returned,
+                )
+            };
+            if ok0 != 0 || needed == 0 {
+                return Ok(Vec::new());
+            }
+            let err_code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+            if err_code != ERROR_MORE_DATA || needed > 262_144 {
+                return Err(format!(
+                    "EnumDependentServicesW size probe failed for '{service_name}': {err_code}"
+                ));
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = unsafe {
+                EnumDependentServicesW(
+                    svc,
+                    SERVICE_ACTIVE,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len() as u32,
+                    &mut needed,
+                    &mut returned,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "EnumDependentServicesW failed for '{service_name}': {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let entries = unsafe {
+                std::slice::from_raw_parts(
+                    buf.as_ptr().cast::<EnumServiceStatusW>(),
+                    returned as usize,
+                )
+            };
+            Ok(entries
+                .iter()
+                .map(|e| unsafe { wide_ptr_to_string(e.lp_service_name) })
+                .filter(|s| !s.is_empty())
+                .collect())
+        }
+
+        fn is_current_session_rdp(&self) -> bool {
+            unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+        }
+
         fn read_scheduled_task(&self, task_path: &str) -> Result<bool, String> {
             let exe = system32_exe("schtasks.exe")?;
             let out = Command::new(exe)
@@ -1671,6 +2118,8 @@ mod tests {
         active_power: String,
         installed_powers: BTreeSet<String>,
         services: BTreeMap<String, ServiceSnapshot>,
+        active_dependents: BTreeMap<String, Vec<String>>,
+        rdp_session: bool,
         tasks: BTreeMap<String, bool>,
     }
 
@@ -1727,6 +2176,8 @@ mod tests {
                 active_power: "11111111-2222-3333-4444-555555555555".into(),
                 installed_powers,
                 services,
+                active_dependents: BTreeMap::new(),
+                rdp_session: false,
                 tasks,
             }
         }
@@ -1847,6 +2298,33 @@ mod tests {
         ) -> Result<(), String> {
             self.services.insert(service_name.into(), target);
             Ok(())
+        }
+        fn resolve_dynamic_service(&self, prefix: &str) -> Result<String, String> {
+            let mut hits: Vec<String> = self
+                .services
+                .keys()
+                .filter(|k| is_valid_dynamic_service_instance(prefix, k))
+                .cloned()
+                .collect();
+            hits.sort();
+            match hits.len() {
+                0 => Err(format!("No dynamic service matching '{prefix}*'")),
+                1 => Ok(hits.remove(0)),
+                _ => Err(format!("Ambiguous dynamic services for '{prefix}*'")),
+            }
+        }
+        fn list_active_dependent_services(
+            &self,
+            service_name: &str,
+        ) -> Result<Vec<String>, String> {
+            Ok(self
+                .active_dependents
+                .get(service_name)
+                .cloned()
+                .unwrap_or_default())
+        }
+        fn is_current_session_rdp(&self) -> bool {
+            self.rdp_session
         }
         fn read_scheduled_task(&self, task_path: &str) -> Result<bool, String> {
             self.tasks
@@ -2155,6 +2633,186 @@ mod tests {
             adapter.backend().existing_keys.contains(adv_subkey),
             "Pre-existing empty AdvertisingInfo key (AbsentValue) must be preserved on rollback"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expanded_services_dynamic_discovery_startup_only_dependents_rdp_and_protected_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx_batch2_svc_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = SecretKey32::from_bytes([0x6Bu8; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let mut backend = MockRealTweakBackend::seeded();
+        backend.services.insert(
+            "BluetoothUserService_9a8b7c".into(),
+            ServiceSnapshot {
+                start_mode: ServiceStartMode::Manual,
+                delayed_auto: false,
+                runtime: ServiceRuntimeState::Running,
+            },
+        );
+        backend.services.insert(
+            "NVDisplay.ContainerLocalSystem".into(),
+            ServiceSnapshot {
+                start_mode: ServiceStartMode::Auto,
+                delayed_auto: false,
+                runtime: ServiceRuntimeState::Running,
+            },
+        );
+        backend.services.insert(
+            "bthserv".into(),
+            ServiceSnapshot {
+                start_mode: ServiceStartMode::Manual,
+                delayed_auto: false,
+                runtime: ServiceRuntimeState::Running,
+            },
+        );
+        backend.services.insert(
+            "TermService".into(),
+            ServiceSnapshot {
+                start_mode: ServiceStartMode::Manual,
+                delayed_auto: false,
+                runtime: ServiceRuntimeState::Running,
+            },
+        );
+        backend
+            .active_dependents
+            .insert("bthserv".into(), vec!["BTAGService".into()]);
+        backend.rdp_session = true;
+
+        let mut adapter = WindowsRealTweaksAdapter::writable(backend);
+
+        // 1. All 8 security/isolation/licensing services are strictly refused
+        for protected in [
+            "svc.windefend",
+            "svc.wdnissvc",
+            "svc.bdesvc",
+            "svc.uhssvc",
+            "svc.netlogon",
+            "svc.mskeyboardfilter",
+            "svc.intel-r-platform-license-manager-service",
+            "svc.codexsandboxservice-openai-codex",
+        ] {
+            assert!(!is_production_real_tweak(protected));
+            assert!(matches!(
+                adapter.read(&ResourceId::new(protected).unwrap()),
+                AdapterRead::Unsupported(_)
+            ));
+        }
+
+        // 2. Active RDP session refuses disabling or stopping TermService
+        assert!(adapter
+            .apply(
+                &ResourceId::new("svc.termservice").unwrap(),
+                &Some(Value::Text(
+                    ServiceSnapshot::DISABLED_STOPPED.to_snapshot_string()
+                ))
+            )
+            .is_err());
+
+        // 3. Stopping bthserv while BTAGService is running MUST fail closed without force-stopping!
+        assert!(adapter
+            .apply(
+                &ResourceId::new("svc.bthserv").unwrap(),
+                &Some(Value::Text(
+                    ServiceSnapshot::DISABLED_STOPPED.to_snapshot_string()
+                ))
+            )
+            .is_err());
+
+        // 4. Startup-Only mode on bthserv (keeps runtime=Running!) SUCCEEDS even with active dependent,
+        //    and dynamic BluetoothUserService_9a8b7c resolves without hardcoding _37f77 & rolls back cleanly!
+        let startup_only_bth = ServiceSnapshot {
+            start_mode: ServiceStartMode::Disabled,
+            delayed_auto: false,
+            runtime: ServiceRuntimeState::Running,
+        };
+        let dyn_disabled =
+            ServiceSnapshot::DISABLED_STOPPED.with_instance("BluetoothUserService_9a8b7c");
+        let rp = RestorePointVerification {
+            previous_max_sequence: 0,
+            sequence_number: 1,
+            description: "PC Detective X V7 [PCDX-V7-B2]".into(),
+            unique_marker: "PCDX-V7-B2".into(),
+            created_at_utc: "2026-12-01T23:00:00Z".into(),
+            verified: true,
+        };
+        let tx = engine
+            .apply_transaction(
+                "b".repeat(64),
+                "S-1-5-21-1-2-3-1001".into(),
+                None,
+                rp,
+                vec![
+                    Change {
+                        id: ResourceId::new("svc.bthserv").unwrap(),
+                        desired: Some(Value::Text(startup_only_bth.to_snapshot_string())),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new("svc.bluetoothuserservice").unwrap(),
+                        desired: Some(Value::Text(dyn_disabled)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new("svc.nvdisplay-containerlocalsystem").unwrap(),
+                        desired: Some(Value::Text(
+                            ServiceSnapshot {
+                                start_mode: ServiceStartMode::Manual,
+                                delayed_auto: false,
+                                runtime: ServiceRuntimeState::Running,
+                            }
+                            .to_snapshot_string(),
+                        )),
+                        requires: vec![],
+                    },
+                ],
+                &mut adapter,
+            )
+            .unwrap();
+        assert_eq!(
+            adapter.backend().services["bthserv"].start_mode,
+            ServiceStartMode::Disabled
+        );
+        assert_eq!(
+            adapter.backend().services["bthserv"].runtime,
+            ServiceRuntimeState::Running
+        );
+        assert_eq!(
+            adapter.backend().services["BluetoothUserService_9a8b7c"],
+            ServiceSnapshot::DISABLED_STOPPED
+        );
+
+        // Exact rollback restores every startup type, delayed flag, and running state!
+        engine.rollback_transaction(tx, &[], &mut adapter).unwrap();
+        assert_eq!(
+            adapter.backend().services["bthserv"].start_mode,
+            ServiceStartMode::Manual
+        );
+        assert_eq!(
+            adapter.backend().services["BluetoothUserService_9a8b7c"].runtime,
+            ServiceRuntimeState::Running
+        );
+        assert_eq!(
+            adapter.backend().services["NVDisplay.ContainerLocalSystem"].start_mode,
+            ServiceStartMode::Auto
+        );
+
+        // 5. Invalid/injected dynamic instance names are strictly rejected
+        assert!(!is_valid_dynamic_service_instance(
+            "BluetoothUserService_",
+            "BluetoothUserService_37f77;calc"
+        ));
+        assert!(!is_valid_dynamic_service_instance(
+            "BluetoothUserService_",
+            "WinDefend"
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
