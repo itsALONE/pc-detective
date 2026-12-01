@@ -42,8 +42,8 @@ use crate::ui::screens_game::{
 };
 use crate::ui::screens_optimizer::{
     render_optimizer_apply_bar, render_optimizer_screen_with_context, render_optimizer_sidebar,
-    render_recovery_screen, render_recovery_sidebar, OptimizerHostContext, OptimizerSubView,
-    OptimizerUiState,
+    render_recovery_screen, render_recovery_sidebar, OptimizerCategoryGroup, OptimizerHostContext,
+    OptimizerSubView, OptimizerUiState,
 };
 use crate::ui::theme::{
     card_frame, responsive_cols, section_spacer, sidebar_width_mode, subcard_frame, ButtonVariant,
@@ -556,6 +556,11 @@ impl PcDetectiveApp {
         if let Ok(exp_spec) = std::env::var("PCDX_OPTIMIZER_EXPAND_TWEAK") {
             for id in exp_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 optimizer_ui.expanded_details.insert(id.to_owned());
+            }
+        }
+        if let Ok(group_raw) = std::env::var("PCDX_OPTIMIZER_GROUP") {
+            if let Some(group) = OptimizerCategoryGroup::from_arg(&group_raw) {
+                optimizer_ui.group_filter = group;
             }
         }
         if std::env::var("PCDX_OPTIMIZER_CONFIRM_APPLY")

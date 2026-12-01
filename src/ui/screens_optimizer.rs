@@ -301,6 +301,27 @@ impl OptimizerCategoryGroup {
         }
     }
 
+    pub fn from_arg(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "all-tweaks" => Some(Self::All),
+            "gaming" => Some(Self::Gaming),
+            "services" => Some(Self::Services),
+            "tasks" | "scheduled-tasks" => Some(Self::ScheduledTasks),
+            "network" => Some(Self::Network),
+            "cpu" | "power" | "cpu-power" => Some(Self::CpuPower),
+            "gpu" | "nvidia" | "gpu-nvidia" => Some(Self::GpuNvidia),
+            "memory" => Some(Self::Memory),
+            "storage" => Some(Self::Storage),
+            "bluetooth" => Some(Self::Bluetooth),
+            "remote" | "remote-access" => Some(Self::RemoteAccess),
+            "background" | "startup" | "background-startup" => Some(Self::BackgroundStartup),
+            "privacy" => Some(Self::Privacy),
+            "features" | "windows-features" => Some(Self::WindowsFeatures),
+            "security" | "protected" | "security-protection" => Some(Self::SecurityProtection),
+            _ => None,
+        }
+    }
+
     /// Returns true if a catalog definition belongs to this UI category group.
     pub fn matches_definition(self, def: &Definition) -> bool {
         if self == Self::All {
