@@ -22,10 +22,33 @@ use egui_plot::{Bar, BarChart, Legend, Plot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BenchmarkViewTab {
+    #[default]
+    GameplayFps,
+    SystemResources,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemResourceSnapshot {
+    pub captured_at_utc: String,
+    pub process_count: u32,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    pub running_services: Option<usize>,
+    pub ram_used_mb: Option<u64>,
+    pub ram_total_mb: Option<u64>,
+    pub cpu_pct: Option<f32>,
+    pub disk_io_mbps: Option<f64>,
+}
+
 pub struct OptimizerBenchmarkUiState {
     pub store: BenchmarkStore,
     pub library: BenchmarkLibraryState,
     pub store_warning: Option<BenchmarkStoreWarning>,
+    pub active_tab: BenchmarkViewTab,
+    pub system_before: Option<SystemResourceSnapshot>,
+    pub system_after: Option<SystemResourceSnapshot>,
     pub selected_baseline_ids: BTreeSet<String>,
     pub selected_candidate_ids: BTreeSet<String>,
     /// Optional test-injected runs (strictly flagged `is_synthetic_fixture` when used in tests).
@@ -50,6 +73,9 @@ impl OptimizerBenchmarkUiState {
             store,
             library,
             store_warning,
+            active_tab: BenchmarkViewTab::GameplayFps,
+            system_before: None,
+            system_after: None,
             selected_baseline_ids,
             selected_candidate_ids: BTreeSet::new(),
             injected_runs_for_test: Vec::new(),
@@ -223,44 +249,73 @@ pub fn render_benchmark_subview(
         .map(|r| (r.session_id.clone(), r.clone()))
         .collect();
 
-    // 0. Header & Honesty Card
+    // 0. Mode Switcher (Gameplay FPS via PresentMon vs System Resources) + Honesty Card
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
             rtl::row_wrapped(ui, lang, |ui| {
                 rtl::subheading(
                     ui,
                     lang,
-                    tr_logical(
-                        lang,
-                        "Before & After Performance Benchmark (PresentMon 2.6.0)",
-                        "قياس ومقارنة الأداء قبل وبعد التحسين (PresentMon 2.6.0)",
-                    ),
-                    Palette::ACCENT_CYAN,
+                    tr_logical(lang, "Before & After Comparison", "مقارنة الأداء قبل وبعد"),
+                    Palette::ACCENT_PURPLE_SOFT,
                 );
-                rtl::pill(
+                if rtl::segmented_option(
                     ui,
                     lang,
-                    SeverityTone::Info,
-                    tr_logical(
+                    tr_logical(lang, "Gameplay FPS (PresentMon)", "أداء الألعاب FPS (PresentMon)"),
+                    state.benchmark.active_tab == BenchmarkViewTab::GameplayFps,
+                    true,
+                    Some(tr_logical(
                         lang,
-                        "A/A NOISE & PAIRED A/B",
-                        "معايرة ضجيج A/A وتحليل A/B المزدوج",
-                    ),
-                );
-            });
-            ui.add_space(4.0);
-            rtl::label_colored(
-                ui,
-                lang,
-                tr_logical(
+                        "Compare real recorded PresentMon game sessions (Avg FPS, 1% Low, 0.1% Low, frame times).",
+                        "مقارنة جلسات PresentMon الفعلية للألعاب (متوسط الإطارات، أدنى 1%، أدنى 0.1%، وزمن الإطار).",
+                    )),
+                    None,
+                )
+                .clicked()
+                {
+                    state.benchmark.active_tab = BenchmarkViewTab::GameplayFps;
+                }
+                if rtl::segmented_option(
+                    ui,
                     lang,
-                    "Reuses your recorded PresentMon game sessions and canonical FPS/frame-time math. Select 1+ Baseline (Before) runs and 1+ Candidate (After) runs. Missing conditions are disclosed honestly; reducing process count is strictly contextual and never claims FPS improvement.",
-                    "يعيد استخدام جلسات PresentMon المسجّلة ومعادلات الإطارات المعتمدة. اختر جلسة أساس (قبل) أو أكثر وجلسة مقارنة (بعد) أو أكثر. تُعرض البيانات الناقصة بوضوح، وعدد عمليات الخلفية مؤشر سياقي فقط لا يثبت تحسّن الأداء.",
+                    tr_logical(lang, "System Resources", "موارد النظام"),
+                    state.benchmark.active_tab == BenchmarkViewTab::SystemResources,
+                    true,
+                    Some(tr_logical(
+                        lang,
+                        "Compare real Windows overhead (processes, threads, handles, services, RAM, CPU, disk) — separate from gameplay FPS.",
+                        "مقارنة حمل ويندوز الفعلي (العمليات، الخيوط، المقابض، الخدمات، الذاكرة، المعالج، القرص) بشكل منفصل عن FPS.",
+                    )),
+                    None,
+                )
+                .clicked()
+                {
+                    state.benchmark.active_tab = BenchmarkViewTab::SystemResources;
+                }
+            });
+            ui.add_space(5.0);
+            let note = match state.benchmark.active_tab {
+                BenchmarkViewTab::GameplayFps => tr_logical(
+                    lang,
+                    "Reuses your recorded PresentMon 2.6.0 game sessions and canonical FPS/frame-time math. Select 1+ Baseline (Before) runs and 1+ Candidate (After) runs. Missing conditions are disclosed honestly; reducing process count is strictly contextual and never claims FPS improvement.",
+                    "يعيد استخدام جلسات PresentMon 2.6.0 المسجّلة ومعادلات الإطارات المعتمدة. اختر جلسة أساس (قبل) أو أكثر وجلسة مقارنة (بعد) أو أكثر. تُعرض البيانات الناقصة بوضوح، وعدد عمليات الخلفية مؤشر سياقي فقط لا يثبت تحسّن FPS.",
                 ),
-                Palette::TEXT_SECONDARY,
-            );
+                BenchmarkViewTab::SystemResources => tr_logical(
+                    lang,
+                    "Measures Windows background overhead (processes, threads, handles, running services, RAM, CPU, and disk activity) before and after optimizations. System resource changes are strictly separate from gameplay FPS — never fabricated.",
+                    "يقيس حمل ويندوز في الخلفية (العمليات، الخيوط، المقابض، الخدمات النشطة، الذاكرة، المعالج، ونشاط القرص) قبل وبعد التحسينات. تغييرات موارد النظام منفصلة تماماً عن إطارات اللعب FPS ولا يتم اختلاق أي أرقام.",
+                ),
+            };
+            rtl::label_colored(ui, lang, note, Palette::TEXT_SECONDARY);
         });
     });
+
+    if state.benchmark.active_tab == BenchmarkViewTab::SystemResources {
+        ui.add_space(8.0);
+        render_system_resource_comparison(ui, state, lang, host);
+        return;
+    }
 
     if let Some(ref warn) = state.benchmark.store_warning.clone() {
         ui.add_space(6.0);
@@ -1117,4 +1172,252 @@ fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, 
                 });
         });
     });
+}
+
+fn capture_live_system_snapshot(
+    state: &OptimizerUiState,
+    host: &OptimizerHostContext<'_>,
+) -> SystemResourceSnapshot {
+    let (mut process_count, mut thread_count, mut handle_count) = (0u32, 0u32, 0u32);
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+        let mut perf = PERFORMANCE_INFORMATION {
+            cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetPerformanceInfo(&mut perf, perf.cb) }.is_ok() {
+            process_count = perf.ProcessCount;
+            thread_count = perf.ThreadCount;
+            handle_count = perf.HandleCount;
+        }
+    }
+    let running_services = state
+        .scan
+        .as_ref()
+        .and_then(|s| s.get("services"))
+        .map(|obs| {
+            obs.rows
+                .iter()
+                .filter(|r| r.detail.contains("runtime=Running"))
+                .count()
+        });
+    let ram_used_mb = host.latest_frame.map(|f| f.memory.in_use_physical_mb);
+    let ram_total_mb = host.latest_frame.map(|f| f.memory.total_physical_mb);
+    let cpu_pct = host.latest_frame.map(|f| f.cpu_total_pct);
+    let disk_io_mbps = host
+        .latest_frame
+        .map(|f| f.disk_total_read_mbps + f.disk_total_write_mbps);
+    SystemResourceSnapshot {
+        captured_at_utc: chrono::Utc::now()
+            .format("%Y-%m-%d %H:%M:%S UTC")
+            .to_string(),
+        process_count,
+        thread_count,
+        handle_count,
+        running_services,
+        ram_used_mb,
+        ram_total_mb,
+        cpu_pct,
+        disk_io_mbps,
+    }
+}
+
+fn render_system_resource_comparison(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    host: &OptimizerHostContext<'_>,
+) {
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::strong(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "On-Demand System Resource Snapshot Comparison",
+                        "مقارنة لقطات موارد النظام عند الطلب",
+                    ),
+                    Palette::TEXT_PRIMARY,
+                );
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(lang, "Capture Before Snapshot", "حفظ لقطة قبل التحسين"),
+                    false,
+                    true,
+                    None,
+                    None,
+                    Some(160.0),
+                )
+                .clicked()
+                {
+                    state.benchmark.system_before = Some(capture_live_system_snapshot(state, host));
+                }
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(lang, "Capture After Snapshot", "حفظ لقطة بعد التحسين"),
+                    false,
+                    state.benchmark.system_before.is_some(),
+                    None,
+                    Some(tr_logical(
+                        lang,
+                        "Capture a Before snapshot first.",
+                        "احفظ لقطة «قبل التحسين» أولاً.",
+                    )),
+                    Some(156.0),
+                )
+                .clicked()
+                {
+                    state.benchmark.system_after = Some(capture_live_system_snapshot(state, host));
+                }
+                if (state.benchmark.system_before.is_some()
+                    || state.benchmark.system_after.is_some())
+                    && rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, "Clear", "مسح"),
+                        false,
+                        true,
+                        None,
+                        None,
+                        Some(64.0),
+                    )
+                    .clicked()
+                {
+                    state.benchmark.system_before = None;
+                    state.benchmark.system_after = None;
+                }
+            });
+
+            ui.add_space(6.0);
+            rtl::small(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Tip: Keep the same apps open and let Windows settle idle for 60 seconds before each capture for fair comparisons. For gameplay FPS, switch to Gameplay FPS (PresentMon) above.",
+                    "نصيحة: حافظ على نفس البرامج المفتوحة واترك ويندوز مستقراً لمدة 60 ثانية قبل كل لقطة لمقارنة عادلة. لقياس إطارات اللعب FPS، انتقل إلى «أداء الألعاب FPS (PresentMon)» أعلاه.",
+                ),
+                Palette::TEXT_MUTED,
+            );
+
+            ui.add_space(8.0);
+            match (&state.benchmark.system_before, &state.benchmark.system_after) {
+                (None, _) => {
+                    subcard_frame(false).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::label_colored(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "No system snapshot captured yet. Click 'Capture Before Snapshot' before applying tweaks, then 'Capture After Snapshot' afterward to compare real Windows processes, threads, handles, running services, RAM, and CPU.",
+                                    "لم يتم حفظ لقطة نظام بعد. اضغط «حفظ لقطة قبل التحسين» قبل تطبيق التغييرات، ثم «حفظ لقطة بعد التحسين» بعدها لمقارنة العمليات والخيوط والمقابض والخدمات والذاكرة والمعالج.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                        });
+                    });
+                }
+                (Some(before), None) => {
+                    subcard_frame(true).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            let hdr = if lang == Language::Arabic {
+                                format!("لقطة قبل التحسين محفوظة ({}) — طبّق تحسيناتك ثم التقط لقطة «بعد التحسين».", before.captured_at_utc)
+                            } else {
+                                format!("Before snapshot captured ({}) — apply tweaks, then click Capture After Snapshot.", before.captured_at_utc)
+                            };
+                            rtl::strong(ui, lang, &hdr, Palette::ACCENT_PURPLE_SOFT);
+                            ui.add_space(4.0);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Processes", "العمليات"), Some(before.process_count as f64), None, "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Threads", "الخيوط"), Some(before.thread_count as f64), None, "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Handles", "المقابض"), Some(before.handle_count as f64), None, "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Running Services", "الخدمات النشطة"), before.running_services.map(|v| v as f64), None, "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "RAM In Use", "الذاكرة المستخدمة"), before.ram_used_mb.map(|v| v as f64), None, " MB", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "CPU Usage", "استخدام المعالج"), before.cpu_pct.map(f64::from), None, "%", true);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Disk Activity", "نشاط القرص"), before.disk_io_mbps, None, " MB/s", true);
+                        });
+                    });
+                }
+                (Some(before), Some(after)) => {
+                    subcard_frame(true).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            let hdr = if lang == Language::Arabic {
+                                format!("المقارنة الفعلية: قبل ({}) ← بعد ({})", before.captured_at_utc, after.captured_at_utc)
+                            } else {
+                                format!("Measured System Comparison: Before ({}) -> After ({})", before.captured_at_utc, after.captured_at_utc)
+                            };
+                            rtl::strong(ui, lang, &hdr, Palette::ACCENT_EMERALD);
+                            ui.add_space(6.0);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Processes", "العمليات"), Some(before.process_count as f64), Some(after.process_count as f64), "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Threads", "الخيوط"), Some(before.thread_count as f64), Some(after.thread_count as f64), "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Handles", "المقابض"), Some(before.handle_count as f64), Some(after.handle_count as f64), "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Running Services", "الخدمات النشطة"), before.running_services.map(|v| v as f64), after.running_services.map(|v| v as f64), "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "RAM In Use", "الذاكرة المستخدمة"), before.ram_used_mb.map(|v| v as f64), after.ram_used_mb.map(|v| v as f64), " MB", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "CPU Usage", "استخدام المعالج"), before.cpu_pct.map(f64::from), after.cpu_pct.map(f64::from), "%", true);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Disk Activity", "نشاط القرص"), before.disk_io_mbps, after.disk_io_mbps, " MB/s", true);
+                        });
+                    });
+                }
+            }
+        });
+    });
+}
+
+fn render_system_metric_row(
+    ui: &mut Ui,
+    lang: Language,
+    name: &str,
+    before: Option<f64>,
+    after: Option<f64>,
+    unit: &str,
+    decimal: bool,
+) {
+    let fmt = |v: Option<f64>| match v {
+        Some(x) if decimal => format!("{x:.2}{unit}"),
+        Some(x) => format!("{x:.0}{unit}"),
+        None => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+    };
+    let delta_text = match (before, after) {
+        (Some(b), Some(a)) => {
+            let d = a - b;
+            if decimal {
+                format!("{d:+.2}{unit}")
+            } else {
+                format!("{d:+.0}{unit}")
+            }
+        }
+        _ => "—".to_owned(),
+    };
+    let delta_tone = match (before, after) {
+        (Some(b), Some(a)) if a < b - 0.01 => SeverityTone::Ok,
+        (Some(b), Some(a)) if a > b + 0.01 => SeverityTone::Warn,
+        _ => SeverityTone::Neutral,
+    };
+    rtl::row_wrapped(ui, lang, |ui| {
+        rtl::strong(ui, lang, name, Palette::TEXT_PRIMARY);
+        let summary = if after.is_some() {
+            if lang == Language::Arabic {
+                format!("قبل: {} • بعد: {}", fmt(before), fmt(after))
+            } else {
+                format!("Before: {} • After: {}", fmt(before), fmt(after))
+            }
+        } else if lang == Language::Arabic {
+            format!("قبل: {}", fmt(before))
+        } else {
+            format!("Before: {}", fmt(before))
+        };
+        rtl::small(ui, lang, &summary, Palette::TEXT_SECONDARY);
+        if after.is_some() {
+            rtl::pill(ui, lang, delta_tone, &delta_text);
+        }
+    });
+    ui.add_space(3.0);
 }

@@ -34,16 +34,20 @@ if (-not (Test-Path -LiteralPath $CaptureWin)) { throw "Missing $CaptureWin" }
 . $GameSafety
 
 $matrix = @(
-    @{ name = '01_detective_dashboard_en_2560x1440.png'; args = '--lang en --area detective --tab 1'; w = 2560; h = 1440; desc = 'Detective main dashboard (EN, 2560x1440)' },
-    @{ name = '02_detective_dashboard_ar_1920x1080.png'; args = '--lang ar --area detective --tab 1'; w = 1920; h = 1080; desc = 'Detective main dashboard (AR RTL, 1920x1080)' },
-    @{ name = '03_optimizer_tweaks_en_1920x1080.png';    args = '--lang en --area optimizer --optimizer-view tweaks'; w = 1920; h = 1080; wait_secs = 10; desc = 'Optimizer tweaks & support badges (EN, 1920x1080)' },
-    @{ name = '04_optimizer_tweaks_ar_1366x768.png';     args = '--lang ar --area optimizer --optimizer-view tweaks'; w = 1366; h = 768;  wait_secs = 10; desc = 'Optimizer tweaks & RTL overflow audit (AR RTL, 1366x768)' },
-    @{ name = '05_optimizer_review_en_1920x1080.png';    args = '--lang en --area optimizer --optimizer-view review'; w = 1920; h = 1080; wait_secs = 10; desc = 'Optimizer Dry Run & simulation review (EN, 1920x1080)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=on' } },
-    @{ name = '06_optimizer_review_ar_2560x1440.png';    args = '--lang ar --area optimizer --optimizer-view review'; w = 2560; h = 1440; wait_secs = 10; desc = 'Optimizer Dry Run & simulation review (AR RTL, 2560x1440)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=on' } },
-    @{ name = '07_optimizer_benchmark_en_1920x1080.png'; args = '--lang en --area optimizer --optimizer-view benchmark'; w = 1920; h = 1080; desc = 'Before & After Benchmark view (EN, 1920x1080)' },
-    @{ name = '08_recovery_main_en_2560x1440.png';       args = '--lang en --area recovery'; w = 2560; h = 1440; desc = 'Recovery main screen & System Restore integration (EN, 2560x1440)' },
-    @{ name = '09_recovery_main_ar_1920x1080.png';       args = '--lang ar --area recovery'; w = 1920; h = 1080; desc = 'Recovery main screen & System Restore integration (AR RTL, 1920x1080)' },
-    @{ name = '10_recovery_main_ar_1366x768.png';        args = '--lang ar --area recovery'; w = 1366; h = 768;  desc = 'Recovery screen compact layout & RTL check (AR RTL, 1366x768)' }
+    @{ name = '01_detective_dashboard_en_2560x1440.png';       args = '--lang en --area detective --tab 1'; w = 2560; h = 1440; desc = 'Detective main dashboard (EN, 2560x1440)' },
+    @{ name = '02_detective_dashboard_ar_1920x1080.png';       args = '--lang ar --area detective --tab 1'; w = 1920; h = 1080; desc = 'Detective main dashboard (AR RTL, 1920x1080)' },
+    @{ name = '03_optimizer_tweaks_en_1024x768.png';           args = '--lang en --area optimizer --optimizer-view tweaks'; w = 1024; h = 768;  wait_secs = 8; desc = 'Optimizer Simple View 1-col narrow (EN, 1024x768)' },
+    @{ name = '04_optimizer_tweaks_ar_1366x768.png';           args = '--lang ar --area optimizer --optimizer-view tweaks'; w = 1366; h = 768;  wait_secs = 8; desc = 'Optimizer Simple View 2-col RTL (AR RTL, 1366x768)' },
+    @{ name = '05_optimizer_tweaks_en_1920x1080.png';          args = '--lang en --area optimizer --optimizer-view tweaks'; w = 1920; h = 1080; wait_secs = 8; desc = 'Optimizer Simple View 2-col desktop (EN, 1920x1080)' },
+    @{ name = '06_optimizer_tweaks_en_2560x1440.png';          args = '--lang en --area optimizer --optimizer-view tweaks'; w = 2560; h = 1440; wait_secs = 8; desc = 'Optimizer Simple View 3-col wide (EN, 2560x1440)' },
+    @{ name = '07_optimizer_tweaks_ar_2560x1440.png';          args = '--lang ar --area optimizer --optimizer-view tweaks'; w = 2560; h = 1440; wait_secs = 8; desc = 'Optimizer Simple View 3-col wide RTL (AR RTL, 2560x1440)' },
+    @{ name = '08_optimizer_tweaks_en_3840x2160.png';          args = '--lang en --area optimizer --optimizer-view tweaks'; w = 3840; h = 2160; wait_secs = 8; desc = 'Optimizer Simple View 3-col 4K (EN, 3840x2160)' },
+    @{ name = '09_optimizer_pending_details_en_1920x1080.png'; args = '--lang en --area optimizer --optimizer-view tweaks'; w = 1920; h = 1080; wait_secs = 8; desc = 'Optimizer pending warning, expanded Details & GameDVR confirmation (EN, 1920x1080)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=off,reg.appcaptureenabled=off'; PCDX_OPTIMIZER_EXPAND_TWEAK = 'power.plan,reg.appcaptureenabled'; PCDX_OPTIMIZER_CONFIRM_APPLY = '1' } },
+    @{ name = '10_optimizer_pending_details_ar_1920x1080.png'; args = '--lang ar --area optimizer --optimizer-view tweaks'; w = 1920; h = 1080; wait_secs = 8; desc = 'Optimizer pending warning, expanded Details & GameDVR confirmation (AR RTL, 1920x1080)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=off,reg.appcaptureenabled=off'; PCDX_OPTIMIZER_EXPAND_TWEAK = 'power.plan,reg.appcaptureenabled'; PCDX_OPTIMIZER_CONFIRM_APPLY = '1' } },
+    @{ name = '11_optimizer_recovery_open_en_2560x1440.png';   args = '--lang en --area recovery'; w = 2560; h = 1440; wait_secs = 8; desc = 'Merged Optimizer with Advanced Recovery expanded (EN, 2560x1440)' },
+    @{ name = '12_optimizer_recovery_open_ar_1366x768.png';    args = '--lang ar --area recovery'; w = 1366; h = 768;  wait_secs = 8; desc = 'Merged Optimizer with Advanced Recovery expanded RTL (AR RTL, 1366x768)' },
+    @{ name = '13_optimizer_benchmark_en_1920x1080.png';       args = '--lang en --area optimizer --optimizer-view benchmark'; w = 1920; h = 1080; wait_secs = 5; desc = 'Before & After Benchmark view (EN, 1920x1080)' },
+    @{ name = '14_optimizer_review_en_1920x1080.png';          args = '--lang en --area optimizer --optimizer-view review'; w = 1920; h = 1080; wait_secs = 8; desc = 'Optimizer Dry Run & simulation review (EN, 1920x1080)'; env = @{ PCDX_OPTIMIZER_PREVIEW_SELECT = 'visual.animation=on' } }
 )
 
 $activeGames = @(Find-ActiveGamesOrAntiCheat)

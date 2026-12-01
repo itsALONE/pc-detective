@@ -394,6 +394,228 @@ pub fn btn_primary(ui: &mut Ui, lang: Language, logical: &str, tooltip: Option<&
     )
 }
 
+/// Modern rounded pill toggle switch with a single dynamic ON/OFF label.
+///
+/// - Enabled ON: purple track (`#8B5CF6`) + white circular thumb.
+/// - Enabled OFF: dark-gray track + white circular thumb.
+/// - Disabled: muted track + dimmed thumb, non-interactive with optional disabled reason tooltip.
+/// - Keyboard accessible (`Space` / `Enter` when focused) with visible focus ring.
+/// - Zero continuous animations or background repaint requests.
+#[allow(clippy::too_many_arguments)]
+pub fn toggle_switch(
+    ui: &mut Ui,
+    lang: Language,
+    checked: bool,
+    enabled: bool,
+    is_pending: bool,
+    tooltip: Option<&str>,
+    disabled_reason: Option<&str>,
+) -> (bool, Response) {
+    let pill_w = 44.0_f32;
+    let pill_h = 24.0_f32;
+    let state_text = if checked {
+        match lang {
+            Language::English => "ON",
+            Language::Arabic => "تشغيل",
+        }
+    } else {
+        match lang {
+            Language::English => "OFF",
+            Language::Arabic => "إيقاف",
+        }
+    };
+    let label_min_w = match lang {
+        Language::English => 28.0_f32,
+        Language::Arabic => 38.0_f32,
+    };
+    let gap = 7.0_f32;
+    let total_w = pill_w + gap + label_min_w;
+    let desired_size = egui::vec2(total_w, pill_h.max(26.0));
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (outer_rect, mut resp) = ui.allocate_exact_size(desired_size, sense);
+
+    let key_activated = enabled
+        && resp.has_focus()
+        && ui
+            .ctx()
+            .input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
+    let toggled = enabled && (resp.clicked() || key_activated);
+
+    if enabled && resp.hovered() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(outer_rect) {
+        let painter = ui.painter();
+        let pill_y = outer_rect.center().y - pill_h * 0.5;
+        let (pill_rect, label_rect) = match lang {
+            Language::English => (
+                egui::Rect::from_min_size(
+                    egui::pos2(outer_rect.left(), pill_y),
+                    egui::vec2(pill_w, pill_h),
+                ),
+                egui::Rect::from_min_max(
+                    egui::pos2(outer_rect.left() + pill_w + gap, outer_rect.top()),
+                    outer_rect.max,
+                ),
+            ),
+            Language::Arabic => (
+                egui::Rect::from_min_size(
+                    egui::pos2(outer_rect.right() - pill_w, pill_y),
+                    egui::vec2(pill_w, pill_h),
+                ),
+                egui::Rect::from_min_max(
+                    outer_rect.min,
+                    egui::pos2(outer_rect.right() - pill_w - gap, outer_rect.bottom()),
+                ),
+            ),
+        };
+
+        let radius = pill_h * 0.5;
+        let (track_fill, track_stroke, thumb_fill, label_color) = if !enabled {
+            (
+                Color32::from_rgb(28, 28, 39),
+                Stroke::new(1.0, Color32::from_rgb(48, 48, 66)),
+                Color32::from_rgb(122, 126, 148),
+                Palette::TEXT_MUTED,
+            )
+        } else if checked {
+            let fill = if resp.hovered() {
+                Color32::from_rgb(155, 114, 250)
+            } else {
+                Palette::ACCENT_PURPLE
+            };
+            let stroke = if is_pending {
+                Stroke::new(1.5, Palette::ACCENT_PURPLE_SOFT)
+            } else {
+                Stroke::new(1.0, Color32::from_rgb(167, 139, 250))
+            };
+            (fill, stroke, Color32::WHITE, Palette::ACCENT_PURPLE_SOFT)
+        } else {
+            let fill = if resp.hovered() {
+                Color32::from_rgb(56, 56, 78)
+            } else {
+                Color32::from_rgb(44, 44, 62)
+            };
+            let stroke = if is_pending {
+                Stroke::new(1.5, Palette::ACCENT_PURPLE_SOFT)
+            } else {
+                Stroke::new(1.0, Color32::from_rgb(70, 70, 96))
+            };
+            (fill, stroke, Color32::WHITE, Palette::TEXT_SECONDARY)
+        };
+
+        painter.rect(pill_rect, Rounding::same(radius), track_fill, track_stroke);
+
+        let thumb_margin = 3.0_f32;
+        let thumb_radius = (pill_h * 0.5) - thumb_margin;
+        let thumb_x = match (lang, checked) {
+            (Language::English, false) | (Language::Arabic, true) => {
+                pill_rect.left() + thumb_margin + thumb_radius
+            }
+            (Language::English, true) | (Language::Arabic, false) => {
+                pill_rect.right() - thumb_margin - thumb_radius
+            }
+        };
+        painter.circle_filled(
+            egui::pos2(thumb_x, pill_rect.center().y),
+            thumb_radius,
+            thumb_fill,
+        );
+
+        if resp.has_focus() {
+            painter.rect_stroke(
+                pill_rect.expand(2.0),
+                Rounding::same(radius + 2.0),
+                Stroke::new(1.8, Palette::ACCENT_PURPLE_SOFT),
+            );
+        }
+
+        let shaped_lbl = visual_str(lang, state_text);
+        let font_id = TextStyle::Small.resolve(ui.style());
+        let (align, anchor) = match lang {
+            Language::English => (
+                egui::Align2::LEFT_CENTER,
+                egui::pos2(label_rect.left(), label_rect.center().y),
+            ),
+            Language::Arabic => (
+                egui::Align2::RIGHT_CENTER,
+                egui::pos2(label_rect.right(), label_rect.center().y),
+            ),
+        };
+        painter.text(anchor, align, shaped_lbl, font_id, label_color);
+    }
+
+    if enabled {
+        if let Some(tip) = tooltip {
+            resp = resp.on_hover_text(rich(lang, tip));
+        }
+    } else if let Some(reason) = disabled_reason {
+        resp = resp.on_disabled_hover_text(rich(lang, reason));
+    }
+
+    (toggled, resp)
+}
+
+/// Compact single-selection pill option used for mutually exclusive controls (e.g., Power Plan).
+pub fn segmented_option(
+    ui: &mut Ui,
+    lang: Language,
+    logical_label: &str,
+    active: bool,
+    enabled: bool,
+    tooltip: Option<&str>,
+    disabled_reason: Option<&str>,
+) -> Response {
+    let shaped = visual_str(lang, logical_label);
+    let (fill, stroke, text_col) = if !enabled {
+        (
+            Color32::from_rgb(20, 20, 29),
+            Stroke::new(1.0, Color32::from_rgb(42, 42, 58)),
+            Palette::TEXT_MUTED,
+        )
+    } else if active {
+        (
+            Palette::ACCENT_PURPLE,
+            Stroke::new(1.2, Palette::ACCENT_PURPLE_SOFT),
+            Color32::WHITE,
+        )
+    } else {
+        (
+            Color32::from_rgb(30, 30, 44),
+            Stroke::new(1.0, Color32::from_rgb(56, 56, 78)),
+            Palette::TEXT_SECONDARY,
+        )
+    };
+    let rt = if active {
+        RichText::new(shaped).color(text_col).strong().size(12.5)
+    } else {
+        RichText::new(shaped).color(text_col).size(12.5)
+    };
+    let btn = egui::Button::new(rt)
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(14.0))
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .min_size(egui::vec2(88.0, 28.0));
+    let mut resp = ui.add_enabled(enabled, btn);
+    if enabled && resp.hovered() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if enabled {
+        if let Some(tip) = tooltip {
+            resp = resp.on_hover_text(rich(lang, tip));
+        }
+    } else if let Some(reason) = disabled_reason {
+        resp = resp.on_disabled_hover_text(rich(lang, reason));
+    }
+    resp
+}
+
 pub fn btn_secondary(
     ui: &mut Ui,
     lang: Language,

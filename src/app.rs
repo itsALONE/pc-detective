@@ -41,8 +41,9 @@ use crate::ui::screens_game::{
     GameDetectiveState, GameSubPage,
 };
 use crate::ui::screens_optimizer::{
-    render_optimizer_screen_with_context, render_optimizer_sidebar, render_recovery_screen,
-    render_recovery_sidebar, OptimizerHostContext, OptimizerSubView, OptimizerUiState,
+    render_optimizer_apply_bar, render_optimizer_screen_with_context, render_optimizer_sidebar,
+    render_recovery_screen, render_recovery_sidebar, OptimizerHostContext, OptimizerSubView,
+    OptimizerUiState,
 };
 use crate::ui::theme::{
     card_frame, responsive_cols, section_spacer, sidebar_width_mode, subcard_frame, ButtonVariant,
@@ -552,11 +553,36 @@ impl PcDetectiveApp {
                 }
             }
         }
+        if let Ok(exp_spec) = std::env::var("PCDX_OPTIMIZER_EXPAND_TWEAK") {
+            for id in exp_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                optimizer_ui.expanded_details.insert(id.to_owned());
+            }
+        }
+        if std::env::var("PCDX_OPTIMIZER_CONFIRM_APPLY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        {
+            optimizer_ui.set_confirm_apply_for_preview(true);
+        }
+        if std::env::var("PCDX_OPTIMIZER_RECOVERY_OPEN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        {
+            optimizer_ui.open_recovery_drawer();
+        }
+
+        let requested_area = parse_cli_or_env_area().unwrap_or(AppArea::Detective);
+        let initial_area = if requested_area == AppArea::Recovery {
+            optimizer_ui.open_recovery_drawer();
+            AppArea::Optimizer
+        } else {
+            requested_area
+        };
 
         let mut app = Self {
             last_saved_settings,
             settings,
-            active_area: parse_cli_or_env_area().unwrap_or(AppArea::Detective),
+            active_area: initial_area,
             active_tab: parse_cli_or_env_tab().unwrap_or(ScreenTab::CommandCenter),
             optimizer_ui,
             channels,
@@ -2864,26 +2890,96 @@ impl PcDetectiveApp {
                     );
 
                     ui.separator();
-                    for area in AppArea::ALL {
-                        let selected = self.active_area == area;
-                        if rtl::button_styled_with_min_width(
+                    let detective_selected = self.active_area == AppArea::Detective
+                        && self.active_tab != ScreenTab::SettingsAndPerformance;
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        AppArea::Detective.label_logical(lang),
+                        detective_selected,
+                        true,
+                        Some(AppArea::Detective.tooltip_logical(lang)),
+                        None,
+                        Some(58.0),
+                    )
+                    .clicked()
+                    {
+                        if self.active_area != AppArea::Detective {
+                            self.optimizer_ui.release_transient_caches();
+                        }
+                        self.active_area = AppArea::Detective;
+                        if self.active_tab == ScreenTab::SettingsAndPerformance {
+                            self.active_tab = ScreenTab::CommandCenter;
+                        }
+                    }
+
+                    let optimizer_selected =
+                        matches!(self.active_area, AppArea::Optimizer | AppArea::Recovery);
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        AppArea::Optimizer.label_logical(lang),
+                        optimizer_selected,
+                        true,
+                        Some(AppArea::Optimizer.tooltip_logical(lang)),
+                        None,
+                        Some(62.0),
+                    )
+                    .clicked()
+                    {
+                        self.active_area = AppArea::Optimizer;
+                    }
+
+                    let settings_selected = self.active_area == AppArea::Detective
+                        && self.active_tab == ScreenTab::SettingsAndPerformance;
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Tab,
+                        tr_logical(lang, "Settings", "الإعدادات"),
+                        settings_selected,
+                        true,
+                        Some(tr_logical(
+                            lang,
+                            "Language, display density, sampling, and safety settings",
+                            "اللغة وكثافة العرض وإعدادات المراقبة والسلامة",
+                        )),
+                        None,
+                        Some(58.0),
+                    )
+                    .clicked()
+                    {
+                        if self.active_area != AppArea::Detective {
+                            self.optimizer_ui.release_transient_caches();
+                        }
+                        self.active_area = AppArea::Detective;
+                        self.active_tab = ScreenTab::SettingsAndPerformance;
+                    }
+
+                    if self.active_area != AppArea::Optimizer
+                        && (!adv_view || ctx.screen_rect().width() >= 1520.0)
+                        && rtl::button_styled_with_min_width(
                             ui,
                             lang,
-                            ButtonVariant::Tab,
-                            area.label_logical(lang),
-                            selected,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Recovery", "الاسترداد"),
+                            false,
                             true,
-                            Some(area.tooltip_logical(lang)),
+                            Some(tr_logical(
+                                lang,
+                                "Open integrated Recovery & Windows System Restore tools immediately",
+                                "فتح أدوات الاسترداد المدمجة واستعادة نظام ويندوز فوراً",
+                            )),
                             None,
-                            Some(58.0),
+                            Some(64.0),
                         )
                         .clicked()
-                        {
-                            if self.active_area != area && area == AppArea::Detective {
-                                self.optimizer_ui.release_transient_caches();
-                            }
-                            self.active_area = area;
-                        }
+                    {
+                        self.active_area = AppArea::Optimizer;
+                        self.optimizer_ui.sub_view = OptimizerSubView::Tweaks;
+                        self.optimizer_ui.open_recovery_drawer();
                     }
 
                     if self.active_tab != ScreenTab::GamePerformanceDetective {
@@ -3157,6 +3253,21 @@ impl PcDetectiveApp {
             self.cached_timeline_frames = None;
         }
 
+        // Persistent Sticky Bottom Apply Changes Bar for Optimizer -> Tweaks
+        if self.active_area == AppArea::Optimizer
+            && self.optimizer_ui.sub_view == OptimizerSubView::Tweaks
+        {
+            let apply_bar_frame = egui::Frame::side_top_panel(&ctx.style())
+                .fill(Color32::from_rgb(15, 15, 22))
+                .stroke(egui::Stroke::new(1.0, Palette::BORDER_SUBTLE))
+                .inner_margin(egui::Margin::symmetric(14.0, 9.0));
+            egui::TopBottomPanel::bottom("optimizer_sticky_apply_bar")
+                .frame(apply_bar_frame)
+                .show(ctx, |ui| {
+                    render_optimizer_apply_bar(ui, &mut self.optimizer_ui, lang, adv_view);
+                });
+        }
+
         // Main Content Area (Detective 15 Tabs | Optimizer | Recovery)
         let central_frame = egui::Frame::central_panel(&ctx.style()).fill(Palette::BG_CANVAS);
         egui::CentralPanel::default()
@@ -3185,6 +3296,8 @@ impl PcDetectiveApp {
                             inventory: self.inventory.as_ref(),
                             latest_network: self.network_history.back(),
                             last_ping: self.ping_history.back(),
+                            view_mode: self.settings.view_mode,
+                            apply_bar_pinned_externally: true,
                         };
                         render_optimizer_screen_with_context(
                             ui,

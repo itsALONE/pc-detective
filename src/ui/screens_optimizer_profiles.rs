@@ -1201,8 +1201,8 @@ fn render_profile_inspector_column(ui: &mut Ui, state: &mut OptimizerUiState, la
                     lang,
                     tr_logical(
                         lang,
-                        "This profile has 0 tweak entries. Select tweaks in Tweaks (145) and click 'Save Current Tweaks Into Profile'.",
-                        "هذا الملف لا يحتوي على أي اختيارات بعد. اختر تحسينات من شاشة التحسينات (145) ثم اضغط «حفظ اختيارات التحسين الحالية هنا».",
+                        "This profile has 0 tweak entries. Select tweaks in Tweaks and click 'Save Current Tweaks Into Profile'.",
+                        "هذا الملف لا يحتوي على أي اختيارات بعد. اختر تحسينات من شاشة التحسينات ثم اضغط «حفظ اختيارات التحسين الحالية هنا».",
                     ),
                     Palette::TEXT_MUTED,
                 );

@@ -5,9 +5,12 @@
 **Latest Verified Host Release QA (`8/8 PASS`):** `R6_2` at `ccddbe60db6ccfdd6dd5b39cb54d688c2dcc4392` (Run `24e0c3ba416a4c31b7c54191b9c61fc1`)  
 - `PCDetectiveX-7.0.0-rc1-Setup.exe` SHA-256: `4D5883D4A6A2945F94E16AAA7BB41A5C6E55F57028A2178F8092FBC62E9C680C`  
 - `PCDX_V7_GUEST_ACCEPTANCE_R6_2.iso` SHA-256: `6C7D5A4D0D03C6EE8EE63ECB63404F36459B35BBC2F1556530B34EA365AF04BE`  
-**Latest Source Fix Commit (Pending Post-Gaming `R6_3` Build):** `9bda16e27bdf36470cc1786d6eeb1ac9bda8c2f2` (`GameDVR`/`AppCaptureEnabled` OS coupling fix, `privacy.advertising` safe `AbsentKey` rollback fix, Win32 `SPI_GETANIMATION` verification fix)  
+**Latest Verified Source Changes (Pending Post-Gaming `R6_3` Build):**
+- `9bda16e27bdf36470cc1786d6eeb1ac9bda8c2f2`: `GameDVR`/`AppCaptureEnabled` OS coupling fix, `privacy.advertising` safe `AbsentKey` rollback fix, Win32 `SPI_GETANIMATION` verification fix.
+- **Final Optimizer & Recovery UI Redesign (verified 2026-12-01):** Merged compact top-of-Optimizer Recovery panel (7 explicit states, recovery-first inline warning, always-accessible emergency tools), modern single pill toggle switch (`#8B5CF6` purple / dark-gray, keyboard accessible, LTR + RTL, zero animation overhead), unified single-selection Power Plan card (`Balanced` vs `High Performance`), responsive 1/2/3-column grid (`1024x768`, `1366x768`, `1920x1080`, `2560x1440`, `3840x2160`), zero-clutter Simple View defaulting to the 26 implemented tweaks (with full 145-entry catalog in Advanced View), curated plain-language bilingual Details metadata, sticky bottom `Apply Changes` bar with auto-included `GameDVR_Enabled` dependency disclosure & post-apply outcome breakdown, simplified top/sidebar navigation (no duplicate tabs or categories), Before & After Gameplay FPS (PresentMon 2.6.0 — verified present & runnable on `QA10`) + separate System Resources comparison, and virtual printer filtering in `optimizer/src/inspect.ps1`.
+- **Live Visual Verification (`QA10` Windows 10 Light Mode `AppsUseLightTheme=1`):** 8/8 EN + AR RTL captures exported to `dist/V7_LATEST_UI_SCREENSHOTS/redesign_qa10_preview/` (`71.9–75.1 MB` WS RAM, `429–433` handles, `16–19` threads, 0 crashes, 0 light-mode split).
 **Protected Original VM:** `PCDX-WIN11-TEST` (`State=Off`, `01_CLEAN_WIN11`) — **UNTOUCHED**  
-**Release Gate Status:** **NO-GO** (pending post-gaming `R6_3` build/rerun, `VM-13` Safe Mode Minimal via VMConnect, `QA11` interactive desktop acceptance via VMConnect, controlled benchmarks on both OSes, and EV/OV Authenticode code signing).
+**Release Gate Status:** **NO-GO** (pending post-gaming `R6_3` Host Release QA/ISO build & rerun, `VM-13` Safe Mode Minimal via VMConnect, `QA11` interactive desktop acceptance via VMConnect, controlled fixed-memory benchmarks on both OSes, and EV/OV Authenticode code signing).
 
 ---
 

@@ -10,7 +10,7 @@
 //! - Supports Arabic RTL and English LTR across 1280x800 and 2560x1440 viewports.
 
 use crate::collectors::TelemetryFrame;
-use crate::settings::Language;
+use crate::settings::{Language, UiViewMode};
 use crate::storage::game_sessions::GameSessionStore;
 use crate::ui::i18n::tr_logical;
 use crate::ui::rtl;
@@ -18,8 +18,7 @@ use crate::ui::screens_optimizer_benchmark::{render_benchmark_subview, Optimizer
 use crate::ui::screens_optimizer_health::{render_health_check_subview, OptimizerHealthUiState};
 use crate::ui::screens_optimizer_profiles::{render_profiles_subview, OptimizerProfilesUiState};
 use crate::ui::theme::{
-    card_frame, compact_row_frame, responsive_cols, subcard_frame, ButtonVariant, Palette,
-    SeverityTone,
+    card_frame, responsive_cols, subcard_frame, ButtonVariant, Palette, SeverityTone,
 };
 use crate::windows::{
     network::{NetworkTelemetrySample, PingTestResult},
@@ -38,7 +37,7 @@ use pcdx_optimizer::adapters::{
 };
 use pcdx_optimizer::{
     cards,
-    catalog::{catalog, Catalog, Category, Class, Definition, Scope},
+    catalog::{catalog, Catalog, Category, Class, Definition},
     detective::{investigate, DetectiveReport, FindingKind},
     hardware::{detect, HardwareProfile},
     preview,
@@ -59,9 +58,11 @@ use std::{
     path::PathBuf,
 };
 
+#[path = "optimizer_tweak_meta.rs"]
+mod optimizer_tweak_meta;
 #[path = "recovery_controls.rs"]
 mod recovery_controls;
-pub use recovery_controls::format_uac_launch_error;
+pub use recovery_controls::{format_uac_launch_error, ApplyOutcomeSummary, RecoveryUiState};
 
 /// Read-only live diagnostic references passed from `PcDetectiveApp` to Optimizer sub-views
 /// (zero per-frame cloning, zero writes).
@@ -73,6 +74,23 @@ pub struct OptimizerHostContext<'a> {
     pub inventory: Option<&'a HardwareInventory>,
     pub latest_network: Option<&'a NetworkTelemetrySample>,
     pub last_ping: Option<&'a PingTestResult>,
+    pub view_mode: UiViewMode,
+    /// When `true`, `PcDetectiveApp` pins `render_optimizer_apply_bar` in `TopBottomPanel::bottom`.
+    pub apply_bar_pinned_externally: bool,
+}
+
+/// Computes responsive multi-column tweak card count from actual `ui.available_width()`.
+/// - Narrow (`< 880 px`, e.g. `1024x768` with sidebar) -> 1 column
+/// - Desktop (`880..1760 px`, e.g. `1366x768` and `1920x1080`) -> 2 columns
+/// - Wide (`>= 1760 px`, e.g. `2560x1440` and `3840x2160`) -> 3 columns
+pub fn optimizer_grid_columns(available_width: f32) -> usize {
+    if available_width >= 1760.0 {
+        3
+    } else if available_width >= 880.0 {
+        2
+    } else {
+        1
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -98,22 +116,35 @@ impl OptimizerSubView {
         OptimizerSubView::Review,
     ];
 
+    pub const PRIMARY: [OptimizerSubView; 4] = [
+        OptimizerSubView::Tweaks,
+        OptimizerSubView::Profiles,
+        OptimizerSubView::Benchmark,
+        OptimizerSubView::HealthCheck,
+    ];
+
+    pub const ADVANCED_TOOLS: [OptimizerSubView; 3] = [
+        OptimizerSubView::Hardware,
+        OptimizerSubView::Detective,
+        OptimizerSubView::Review,
+    ];
+
     pub const fn label_logical(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (Self::Tweaks, Language::English) => "Tweaks (145)",
-            (Self::Tweaks, Language::Arabic) => "التحسينات (145)",
+            (Self::Tweaks, Language::English) => "Tweaks",
+            (Self::Tweaks, Language::Arabic) => "التحسينات",
             (Self::Profiles, Language::English) => "Gaming Profiles",
             (Self::Profiles, Language::Arabic) => "ملفات الألعاب",
             (Self::Benchmark, Language::English) => "Before & After",
             (Self::Benchmark, Language::Arabic) => "قبل وبعد الأداء",
             (Self::HealthCheck, Language::English) => "Health Check",
             (Self::HealthCheck, Language::Arabic) => "فحص السلامة",
-            (Self::Hardware, Language::English) => "Smart Hardware",
-            (Self::Hardware, Language::Arabic) => "كشف العتاد الذكي",
+            (Self::Hardware, Language::English) => "Hardware",
+            (Self::Hardware, Language::Arabic) => "العتاد",
             (Self::Detective, Language::English) => "Tweak Detective",
             (Self::Detective, Language::Arabic) => "محقق التعديلات",
             (Self::Review, Language::English) => "Dry Run & Review",
-            (Self::Review, Language::Arabic) => "المعاينة الجافة والمراجعة",
+            (Self::Review, Language::Arabic) => "المعاينة والمراجعة",
         }
     }
 
@@ -1172,7 +1203,7 @@ impl OptimizerUiState {
             status_filter: None,
             detective_kind_filter: None,
             search_query: String::new(),
-            only_real_tweaks: false,
+            only_real_tweaks: true,
             confirm_apply_live: false,
             selections: Selection::new(),
             expanded_details: BTreeSet::new(),
@@ -1193,6 +1224,94 @@ impl OptimizerUiState {
             benchmark,
             health,
             disable_auto_scan_for_test: false,
+        }
+    }
+
+    pub fn open_recovery_drawer(&mut self) {
+        self.live_recovery.advanced_open = true;
+    }
+
+    pub fn is_live_recovery_ready(&self) -> bool {
+        self.live_recovery
+            .is_recovery_ready(self.host_recovery_status.as_ref())
+    }
+
+    pub fn set_confirm_apply_for_preview(&mut self, open: bool) {
+        self.confirm_apply_live = open;
+    }
+
+    /// Returns the actual live production tweaks staged by the user that would change
+    /// Windows from its currently verified state (eliminating no-op unchanged entries when
+    /// a verified scan is present).
+    pub fn effective_live_pending_changes(&self) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        for (id, &desired) in &self.selections {
+            if !has_production_adapter(id) {
+                continue;
+            }
+            if let (Some(scan), Some(def)) = (self.scan.as_ref(), self.catalog.get(id)) {
+                if matches!(id.as_str(), "power.balanced" | "power.performance") {
+                    if !desired {
+                        continue;
+                    }
+                    if let Ok(schemes) = PowerSchemes::from_scan(scan) {
+                        let target_guid = if id == "power.balanced" {
+                            power_scheme::BALANCED
+                        } else {
+                            power_scheme::PERFORMANCE
+                        };
+                        if schemes.active().eq_ignore_ascii_case(target_guid) {
+                            continue;
+                        }
+                    }
+                } else {
+                    let obs = pcdx_optimizer::scan::observe(def, scan);
+                    if let Some(cur) = verified_explicit_bool(def, &obs, scan) {
+                        if cur == desired {
+                            continue;
+                        }
+                    }
+                }
+            }
+            out.push((id.clone(), desired));
+        }
+        out
+    }
+
+    /// Computes linked OS settings that the worker will auto-include so the confirmation dialog
+    /// discloses them transparently before UAC (matches `plan_apply_changes` in `interactive.rs`).
+    pub fn dependent_auto_included_changes(staged: &[(String, bool)]) -> Vec<(String, bool)> {
+        let mut auto = Vec::new();
+        let appcap = staged
+            .iter()
+            .find(|(id, _)| id == "reg.appcaptureenabled")
+            .map(|(_, v)| *v);
+        let has_gamedvr = staged.iter().any(|(id, _)| id == "reg.gamedvr-enabled");
+        if let Some(target) = appcap {
+            if !has_gamedvr {
+                auto.push(("reg.gamedvr-enabled".to_owned(), target));
+            }
+        }
+        auto
+    }
+
+    /// Stages or unstages a single mutually exclusive Windows power plan (`power.balanced` or
+    /// `power.performance`). Selecting the currently active Windows plan clears any pending change.
+    pub fn select_power_plan(&mut self, target_id: &str) {
+        self.confirm_apply_live = false;
+        self.selections.remove("power.balanced");
+        self.selections.remove("power.performance");
+        let target_guid = if target_id == "power.balanced" {
+            power_scheme::BALANCED
+        } else {
+            power_scheme::PERFORMANCE
+        };
+        let already_active = self.scan.as_ref().is_some_and(|scan| {
+            PowerSchemes::from_scan(scan)
+                .is_ok_and(|p| p.active().eq_ignore_ascii_case(target_guid))
+        });
+        if !already_active {
+            self.selections.insert(target_id.to_owned(), true);
         }
     }
 
@@ -1744,7 +1863,8 @@ impl OptimizerUiState {
     }
 }
 
-/// Render the Optimizer sidebar (sub-views + 15 tweak categories with counts).
+/// Render the simplified Optimizer sidebar: primary workspaces + grouped Advanced Tools
+/// (zero duplicated categories — categories live once cleanly in the Tweaks filter bar).
 pub fn render_optimizer_sidebar(
     ui: &mut Ui,
     state: &mut OptimizerUiState,
@@ -1752,28 +1872,30 @@ pub fn render_optimizer_sidebar(
     compact: bool,
     btn_w: f32,
 ) {
+    let icon_code = |view: OptimizerSubView| match view {
+        OptimizerSubView::Tweaks => "TW",
+        OptimizerSubView::Profiles => "PR",
+        OptimizerSubView::Benchmark => "BA",
+        OptimizerSubView::HealthCheck => "HC",
+        OptimizerSubView::Hardware => "HW",
+        OptimizerSubView::Detective => "TD",
+        OptimizerSubView::Review => "DR",
+    };
+
     if !compact {
         rtl::small(
             ui,
             lang,
-            tr_logical(lang, "OPTIMIZER WORKSPACE", "مساحة المحسّن"),
-            Palette::ACCENT_TEAL,
+            tr_logical(lang, "OPTIMIZER", "المحسّن"),
+            Palette::ACCENT_PURPLE_SOFT,
         );
         ui.add_space(4.0);
     }
 
-    for view in OptimizerSubView::ALL {
+    for view in OptimizerSubView::PRIMARY {
         let active = state.sub_view == view;
         let label = if compact {
-            match view {
-                OptimizerSubView::Tweaks => "TW",
-                OptimizerSubView::Profiles => "PR",
-                OptimizerSubView::Benchmark => "BM",
-                OptimizerSubView::HealthCheck => "HC",
-                OptimizerSubView::Hardware => "HW",
-                OptimizerSubView::Detective => "TD",
-                OptimizerSubView::Review => "DR",
-            }
+            icon_code(view)
         } else {
             view.label_logical(lang)
         };
@@ -1795,106 +1917,54 @@ pub fn render_optimizer_sidebar(
         }
     }
 
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
     if !compact {
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
         rtl::small(
             ui,
             lang,
-            tr_logical(lang, "TWEAK CATEGORIES (15)", "فئات التحسينات (15)"),
+            tr_logical(lang, "ADVANCED TOOLS", "الأدوات المتقدمة"),
             Palette::TEXT_MUTED,
         );
         ui.add_space(2.0);
+    }
 
-        let all_label = if lang == Language::Arabic {
-            format!("الكل ({})", state.catalog.len())
+    for view in OptimizerSubView::ADVANCED_TOOLS {
+        let active = state.sub_view == view;
+        let label = if compact {
+            icon_code(view)
         } else {
-            format!("All Categories ({})", state.catalog.len())
+            view.label_logical(lang)
         };
+        let tip = compact.then(|| view.label_logical(lang));
         if rtl::button_styled_with_min_width(
             ui,
             lang,
             ButtonVariant::Navigation,
-            &all_label,
-            state.sub_view == OptimizerSubView::Tweaks && state.category_filter.is_none(),
+            label,
+            active,
             true,
-            None,
+            tip,
             None,
             Some(btn_w),
         )
         .clicked()
         {
-            state.sub_view = OptimizerSubView::Tweaks;
-            state.category_filter = None;
-        }
-
-        for cat in ALL_CATEGORIES {
-            let count = state.catalog.values().filter(|d| d.category == cat).count();
-            let sel_in_cat = state
-                .selections
-                .keys()
-                .filter(|id| state.catalog.get(*id).is_some_and(|d| d.category == cat))
-                .count();
-            let base = category_label_logical(cat, lang);
-            let label = if sel_in_cat > 0 {
-                format!("{base} ({count}) • {sel_in_cat}")
-            } else {
-                format!("{base} ({count})")
-            };
-            if rtl::button_styled_with_min_width(
-                ui,
-                lang,
-                ButtonVariant::Navigation,
-                &label,
-                state.sub_view == OptimizerSubView::Tweaks && state.category_filter == Some(cat),
-                true,
-                None,
-                None,
-                Some(btn_w),
-            )
-            .clicked()
-            {
-                state.sub_view = OptimizerSubView::Tweaks;
-                state.category_filter = Some(cat);
-            }
+            state.sub_view = view;
         }
     }
-}
 
-/// Render the Recovery sidebar.
-pub fn render_recovery_sidebar(
-    ui: &mut Ui,
-    state: &mut OptimizerUiState,
-    lang: Language,
-    compact: bool,
-    btn_w: f32,
-) {
-    if !compact {
-        rtl::small(
-            ui,
-            lang,
-            tr_logical(lang, "RECOVERY & ROLLBACK", "الاسترداد والتراجع"),
-            Palette::ACCENT_TEAL,
-        );
-        ui.add_space(4.0);
-        rtl::small(
-            ui,
-            lang,
-            tr_logical(
-                lang,
-                "Windows restore points and protected PCDX transactions.",
-                "نقاط استعادة ويندوز ومعاملات PCDX المحمية.",
-            ),
-            Palette::TEXT_MUTED,
-        );
-        ui.add_space(8.0);
-    }
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
 
     let refresh_lbl = if compact {
         "RF"
+    } else if state.is_scanning() {
+        tr_logical(lang, "Checking…", "جارٍ الفحص…")
     } else {
-        tr_logical(lang, "Refresh Recovery Status", "تحديث حالة الاسترداد")
+        tr_logical(lang, "Refresh System State", "تحديث حالة النظام")
     };
     if rtl::button_styled_with_min_width(
         ui,
@@ -1902,44 +1972,53 @@ pub fn render_recovery_sidebar(
         ButtonVariant::Secondary,
         refresh_lbl,
         false,
-        !state.is_probing_recovery(),
-        None,
+        !state.is_scanning(),
+        Some(tr_logical(
+            lang,
+            "Re-reads current Windows settings safely without changing anything (F5)",
+            "يعيد قراءة إعدادات ويندوز الحالية بأمان دون أي تعديل (F5)",
+        )),
         None,
         Some(btn_w),
     )
     .clicked()
     {
+        state.trigger_async_readonly_scan();
         state.trigger_async_recovery_probe();
+    }
+
+    if !compact {
+        if let Some(ref ts) = state.scan_timestamp_utc {
+            ui.add_space(4.0);
+            let msg = if lang == Language::Arabic {
+                format!("آخر فحص: {ts}")
+            } else {
+                format!("Checked: {ts}")
+            };
+            rtl::small(ui, lang, &msg, Palette::TEXT_MUTED);
+        }
+        let pending_n = state.effective_live_pending_changes().len();
+        if pending_n > 0 {
+            ui.add_space(4.0);
+            let badge = if lang == Language::Arabic {
+                format!("تغييرات معلّقة: {pending_n}")
+            } else {
+                format!("Pending changes: {pending_n}")
+            };
+            rtl::pill(ui, lang, SeverityTone::Info, &badge);
+        }
     }
 }
 
-fn render_simulation_safety_banner(ui: &mut Ui, lang: Language) {
-    card_frame()
-        .fill(Color32::from_rgb(17, 16, 26))
-        .stroke(egui::Stroke::new(1.0, Palette::BORDER_STRONG))
-        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-        .show(ui, |ui| {
-            rtl::card_scope(ui, lang, |ui| {
-                rtl::row_wrapped(ui, lang, |ui| {
-                    rtl::pill(
-                        ui,
-                        lang,
-                        SeverityTone::Info,
-                        tr_logical(lang, "SAFE REVERSIBLE OPTIMIZER", "محسّن آمن قابل للاسترداد"),
-                    );
-                    rtl::small(
-                        ui,
-                        lang,
-                        tr_logical(
-                            lang,
-                            "Toggles only stage pending changes. Clicking Apply Changes requires UAC, creates a Windows Restore Point, and saves exact original values.",
-                            "الأزرار تجهّز التغييرات فقط دون تعديل فوري. عند الضغط على «تطبيق التغييرات» يُطلب UAC وتُنشأ نقطة استعادة وتُحفظ القيم الأصلية بدقة.",
-                        ),
-                        Palette::TEXT_SECONDARY,
-                    );
-                });
-            });
-        });
+/// Render the legacy Recovery sidebar (kept for `--area recovery` and headless test compatibility).
+pub fn render_recovery_sidebar(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    compact: bool,
+    btn_w: f32,
+) {
+    render_optimizer_sidebar(ui, state, lang, compact, btn_w);
 }
 
 /// Main entry point for the Optimizer workspace (`AppArea::Optimizer`) without live host context
@@ -2001,144 +2080,48 @@ pub fn render_optimizer_screen_with_context(
         }
         if refresh_pressed && !state.is_scanning() && !state.disable_auto_scan_for_test {
             state.trigger_async_readonly_scan();
+            state.trigger_async_recovery_probe();
         }
     }
 
-    render_simulation_safety_banner(ui, lang);
+    let adv_view = host.view_mode == UiViewMode::Advanced;
+    let pending_count = state.effective_live_pending_changes().len();
+
+    // 1. Persistent Compact Integrated Recovery Panel (always at top of Optimizer!)
+    let recovery_completed = state.live_recovery.render_compact_panel(
+        ui,
+        lang,
+        state.host_recovery_status.as_ref(),
+        pending_count,
+        adv_view,
+    );
+    if recovery_completed && !state.disable_auto_scan_for_test {
+        if state
+            .live_recovery
+            .last_apply_outcome()
+            .is_some_and(|o| o.ok)
+        {
+            state.selections.clear();
+            state.confirm_apply_live = false;
+        }
+        state.trigger_async_readonly_scan();
+        state.trigger_async_recovery_probe();
+    }
+
+    if let Some(ref err) = state.scan_error {
+        ui.add_space(6.0);
+        subcard_frame(false).show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::small(ui, lang, err, Palette::ACCENT_ROSE);
+            });
+        });
+    }
+
     ui.add_space(8.0);
 
-    // Top Optimizer Toolbar: Sub-view tabs, Selected counter, Reset, Refresh, Start Optimization Review
-    card_frame().show(ui, |ui| {
-        rtl::card_scope(ui, lang, |ui| {
-            rtl::row_wrapped(ui, lang, |ui| {
-                for view in OptimizerSubView::ALL {
-                    if rtl::button_styled(
-                        ui,
-                        lang,
-                        ButtonVariant::Tab,
-                        view.label_logical(lang),
-                        state.sub_view == view,
-                        true,
-                        None,
-                        None,
-                    )
-                    .clicked()
-                    {
-                        state.sub_view = view;
-                    }
-                }
-
-                ui.separator();
-
-                let sel_count = state.selections.len();
-                let sel_badge = if lang == Language::Arabic {
-                    format!("التغييرات المحددة: {sel_count}")
-                } else {
-                    format!("Selected Changes: {sel_count}")
-                };
-                rtl::pill(
-                    ui,
-                    lang,
-                    if sel_count > 0 {
-                        SeverityTone::Info
-                    } else {
-                        SeverityTone::Neutral
-                    },
-                    &sel_badge,
-                );
-
-                if rtl::button_styled(
-                    ui,
-                    lang,
-                    ButtonVariant::Secondary,
-                    tr_logical(lang, "Reset Selections", "إعادة ضبط الاختيارات"),
-                    false,
-                    sel_count > 0,
-                    None,
-                    None,
-                )
-                .clicked()
-                {
-                    state.selections.clear();
-                    state.sim_error = None;
-                }
-
-                let refresh_text = if state.is_scanning() {
-                    tr_logical(lang, "Scanning (Read-Only)...", "جارٍ الفحص (للقراءة فقط)...")
-                } else {
-                    tr_logical(lang, "Refresh System State", "تحديث حالة النظام")
-                };
-                if rtl::button_styled(
-                    ui,
-                    lang,
-                    ButtonVariant::Secondary,
-                    refresh_text,
-                    false,
-                    !state.is_scanning(),
-                    Some(tr_logical(
-                        lang,
-                        "Run a single-shot read-only Windows scan (zero writes)",
-                        "إجراء فحص واحد للقراءة فقط لحالة ويندوز (دون أي تعديل)",
-                    )),
-                    None,
-                )
-                .clicked()
-                {
-                    state.trigger_async_readonly_scan();
-                }
-
-                if rtl::button_styled(
-                    ui,
-                    lang,
-                    ButtonVariant::Primary,
-                    tr_logical(lang, "Start Optimization Review", "بدء مراجعة التحسين"),
-                    state.sub_view == OptimizerSubView::Review,
-                    true,
-                    Some(tr_logical(
-                        lang,
-                        "Open Dry Run review and simulated execution preview (no real Windows writes)",
-                        "فتح شاشة المعاينة الجافة والمحاكاة المعزولة (دون تعديل فعلي على ويندوز)",
-                    )),
-                    None,
-                )
-                .clicked()
-                {
-                    state.sub_view = OptimizerSubView::Review;
-                }
-            });
-
-            if let Some(ref ts) = state.scan_timestamp_utc {
-                ui.add_space(4.0);
-                let msg = if lang == Language::Arabic {
-                    format!("آخر فحص للقراءة فقط (UTC): {ts} • صفر تعديلات على ويندوز")
-                } else {
-                    format!("Last read-only scan (UTC): {ts} • Zero Windows writes performed")
-                };
-                rtl::small(ui, lang, &msg, Palette::TEXT_MUTED);
-            } else if state.is_scanning() {
-                ui.add_space(4.0);
-                rtl::small(
-                    ui,
-                    lang,
-                    tr_logical(
-                        lang,
-                        "Collecting read-only system state asynchronously without freezing UI...",
-                        "جارٍ جمع حالة النظام للقراءة فقط في الخلفية دون تجميد الواجهة...",
-                    ),
-                    Palette::ACCENT_CYAN,
-                );
-            }
-            if let Some(ref err) = state.scan_error {
-                ui.add_space(4.0);
-                rtl::small(ui, lang, err, Palette::ACCENT_ROSE);
-            }
-        });
-    });
-
-    ui.add_space(10.0);
-
+    // 2. Active Optimizer Workspace View
     match state.sub_view {
-        OptimizerSubView::Tweaks => render_tweaks_subview(ui, state, lang),
+        OptimizerSubView::Tweaks => render_tweaks_subview(ui, state, lang, host),
         OptimizerSubView::Profiles => render_profiles_subview(ui, state, lang),
         OptimizerSubView::Benchmark => render_benchmark_subview(ui, state, lang, host),
         OptimizerSubView::HealthCheck => render_health_check_subview(ui, state, lang, host),
@@ -2148,31 +2131,255 @@ pub fn render_optimizer_screen_with_context(
     }
 }
 
-fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
-    // Poll live UAC apply/undo worker; auto-refresh actual Windows state when finished.
-    if state.live_recovery.poll_job(ui, lang) && !state.disable_auto_scan_for_test {
-        state.selections.clear();
-        state.confirm_apply_live = false;
-        state.trigger_async_readonly_scan();
-        state.trigger_async_recovery_probe();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlainToggleState {
+    Checking,
+    Unavailable(String),
+    Ready {
+        display_on: bool,
+        explicit_bool: Option<bool>,
+        is_default_absent: bool,
+    },
+}
+
+fn verified_explicit_bool(def: &Definition, obs: &Observation, scan: &Scan) -> Option<bool> {
+    if capture_preferences::candidate(&def.id) {
+        return match CaptureValue::from_scan(def, scan).ok()?.current() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        };
+    }
+    if user_preferences::is_candidate(&def.id) {
+        return match UserPreferenceModel::from_scan(def, scan)
+            .ok()?
+            .current_value()
+        {
+            Some(Value::Bool(b)) => Some(b),
+            Some(Value::Integer(0)) => Some(false),
+            Some(Value::Integer(1)) => Some(true),
+            _ => None,
+        };
+    }
+    if service_simulation::is_candidate(&def.id) {
+        let svc = ServiceModel::from_scan(def, scan).ok()?;
+        return Some(svc.current().start_mode != service_simulation::StartMode::Disabled);
+    }
+    if def.id == "gaming.mode" {
+        if obs.status == Status::Known && obs.rows.first().is_some_and(|r| r.detail == "Absent") {
+            return None;
+        }
+        return obs.toggle();
+    }
+    obs.toggle()
+}
+
+fn plain_tweak_title(def: &Definition, lang: Language) -> &str {
+    if let Some(meta) = optimizer_tweak_meta::plain_meta_for(&def.id) {
+        return meta.title(lang);
+    }
+    match lang {
+        Language::English => def.name.en.as_str(),
+        Language::Arabic => def.name.ar.as_str(),
+    }
+}
+
+fn plain_state_for_tweak(
+    def: &Definition,
+    obs: &Observation,
+    scan_opt: Option<&Scan>,
+    is_scanning: bool,
+    lang: Language,
+) -> (PlainToggleState, String) {
+    if is_scanning && scan_opt.is_none() {
+        return (
+            PlainToggleState::Checking,
+            tr_logical(lang, "Checking…", "جارٍ الفحص…").to_owned(),
+        );
+    }
+    let Some(scan) = scan_opt else {
+        return (
+            PlainToggleState::Unavailable(
+                tr_logical(
+                    lang,
+                    "System state has not been verified yet. Click Refresh System State.",
+                    "لم يتم التحقق من حالة النظام بعد. اضغط «تحديث حالة النظام».",
+                )
+                .to_owned(),
+            ),
+            tr_logical(lang, "Not checked yet", "لم يُفحص بعد").to_owned(),
+        );
+    };
+    if def.class == Class::Protected {
+        let reason = tr_logical(
+            lang,
+            "Protected Windows safety setting — cannot be modified.",
+            "إعداد أمان محمي في ويندوز — لا يمكن تعديله.",
+        )
+        .to_owned();
+        return (
+            PlainToggleState::Unavailable(reason),
+            tr_logical(lang, "Protected", "محمي").to_owned(),
+        );
+    }
+    if def.class == Class::Informational {
+        let reason = tr_logical(
+            lang,
+            "Read-only system observation — informational only.",
+            "قراءة لحالة النظام فقط — غير قابل للتعديل.",
+        )
+        .to_owned();
+        return (
+            PlainToggleState::Unavailable(reason),
+            tr_logical(lang, "Read-only", "للقراءة فقط").to_owned(),
+        );
     }
 
-    // 1. Compact Search & Category Filter Bar
+    // Service capability gates (e.g., Xbox app installed, physical printer detected)
+    if service_simulation::is_candidate(&def.id) {
+        if let Err(reason) = ServiceModel::from_scan(def, scan) {
+            let clean = localized_bilingual_text(&reason, lang).to_owned();
+            return (
+                PlainToggleState::Unavailable(clean),
+                tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            );
+        }
+    }
+    if capture_preferences::candidate(&def.id) {
+        if let Err(reason) = CaptureValue::from_scan(def, scan) {
+            let clean = localized_bilingual_text(&reason, lang).to_owned();
+            return (
+                PlainToggleState::Unavailable(clean),
+                tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            );
+        }
+    }
+    if user_preferences::is_candidate(&def.id) {
+        if let Err(reason) = UserPreferenceModel::from_scan(def, scan) {
+            let clean = localized_bilingual_text(&reason, lang).to_owned();
+            return (
+                PlainToggleState::Unavailable(clean),
+                tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            );
+        }
+    }
+
+    if !tweak_card_can_toggle(def, obs, scan) {
+        let reason = match obs.status {
+            Status::PolicyControlled => tr_logical(
+                lang,
+                "Managed by Windows Group Policy on this PC.",
+                "خاضع لسياسة المجموعة في ويندوز على هذا الجهاز.",
+            ),
+            Status::Unsupported => tr_logical(
+                lang,
+                "Not supported on this Windows version or hardware.",
+                "غير مدعوم على إصدار ويندوز أو العتاد الحالي.",
+            ),
+            Status::AccessDenied => tr_logical(
+                lang,
+                "Windows restricted reading this setting under the current user.",
+                "قيّد ويندوز قراءة هذا الإعداد بحساب المستخدم الحالي.",
+            ),
+            Status::Unavailable => tr_logical(
+                lang,
+                "This Windows component is not installed on this PC.",
+                "هذا المكوّن غير مثبت على هذا الجهاز.",
+            ),
+            Status::Unknown => tr_logical(
+                lang,
+                "Current Windows state could not be verified — click Refresh System State.",
+                "تعذّر التحقق من الحالة الحالية — اضغط «تحديث حالة النظام».",
+            ),
+            Status::Known => tr_logical(
+                lang,
+                "This setting requires specialized configuration and cannot be toggled directly.",
+                "يتطلب هذا الإعداد تهيئة متخصصة ولا يمكن تبديله مباشرة.",
+            ),
+        };
+        return (
+            PlainToggleState::Unavailable(reason.to_owned()),
+            tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+        );
+    }
+
+    let explicit = verified_explicit_bool(def, obs, scan);
+    match explicit {
+        Some(true) => (
+            PlainToggleState::Ready {
+                display_on: true,
+                explicit_bool: Some(true),
+                is_default_absent: false,
+            },
+            tr_logical(lang, "Enabled", "مفعّل").to_owned(),
+        ),
+        Some(false) => (
+            PlainToggleState::Ready {
+                display_on: false,
+                explicit_bool: Some(false),
+                is_default_absent: false,
+            },
+            tr_logical(lang, "Disabled", "معطّل").to_owned(),
+        ),
+        None => {
+            // Documented absent registry values: never pretend an absent value is confirmed OFF
+            let default_on = def.id == "gaming.mode";
+            let lbl = if default_on {
+                tr_logical(lang, "Default (Enabled)", "افتراضي (مفعّل)")
+            } else {
+                tr_logical(lang, "Default (Not configured)", "افتراضي (غير مضبوط)")
+            };
+            (
+                PlainToggleState::Ready {
+                    display_on: default_on,
+                    explicit_bool: None,
+                    is_default_absent: true,
+                },
+                lbl.to_owned(),
+            )
+        }
+    }
+}
+
+enum DisplayCard<'a> {
+    UnifiedPowerPlan,
+    SingleTweak(&'a pcdx_optimizer::Card<'a>),
+}
+
+fn render_tweaks_subview(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    host: &OptimizerHostContext<'_>,
+) {
+    let adv_view = host.view_mode == UiViewMode::Advanced;
+    // Simple View defaults strictly to the 26 implemented tweaks; Advanced View lets users switch to Full Catalog (145)
+    let show_real_only = !adv_view || state.only_real_tweaks;
+
+    // 1. Single Search Bar + Single Compact Category Filter Strip (zero duplicate navigation!)
     card_frame()
-        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::row_wrapped(ui, lang, |ui| {
                     let hint = rtl::visual_str(
                         lang,
-                        tr_logical(
-                            lang,
-                            "Search tweaks by name, service, or ID…",
-                            "ابحث في التحسينات بالاسم أو الخدمة أو المعرّف…",
-                        ),
+                        if adv_view {
+                            tr_logical(
+                                lang,
+                                "Search tweaks by name, service, or ID…",
+                                "ابحث في التحسينات بالاسم أو الخدمة أو المعرّف…",
+                            )
+                        } else {
+                            tr_logical(
+                                lang,
+                                "Search Windows optimizations…",
+                                "ابحث في تحسينات ويندوز…",
+                            )
+                        },
                     );
                     ui.add_sized(
-                        [250.0, 28.0],
+                        [260.0, 28.0],
                         TextEdit::singleline(&mut state.search_query).hint_text(hint),
                     );
                     if !state.search_query.is_empty()
@@ -2192,69 +2399,63 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                         state.search_query.clear();
                     }
 
-                    ui.separator();
-
-                    if rtl::button_styled_with_min_width(
-                        ui,
-                        lang,
-                        ButtonVariant::Tab,
-                        tr_logical(lang, "All (145)", "الكل (145)"),
-                        !state.only_real_tweaks && state.class_filter.is_none(),
-                        true,
-                        None,
-                        None,
-                        Some(76.0),
-                    )
-                    .clicked()
-                    {
-                        state.only_real_tweaks = false;
-                        state.class_filter = None;
-                    }
-                    if rtl::button_styled_with_min_width(
-                        ui,
-                        lang,
-                        ButtonVariant::Tab,
-                        tr_logical(lang, "Live Tweaks (26)", "التحسينات الفعلية (26)"),
-                        state.only_real_tweaks,
-                        true,
-                        None,
-                        None,
-                        Some(118.0),
-                    )
-                    .clicked()
-                    {
-                        state.only_real_tweaks = !state.only_real_tweaks;
-                        if state.only_real_tweaks {
+                    if adv_view {
+                        ui.separator();
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Tab,
+                            tr_logical(lang, "Implemented (26)", "المنفّذة فعلياً (26)"),
+                            state.only_real_tweaks,
+                            true,
+                            None,
+                            None,
+                            Some(124.0),
+                        )
+                        .clicked()
+                        {
+                            state.only_real_tweaks = true;
+                            state.class_filter = None;
+                        }
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Tab,
+                            tr_logical(lang, "Full Catalog (145)", "الفهرس الكامل (145)"),
+                            !state.only_real_tweaks,
+                            true,
+                            None,
+                            None,
+                            Some(128.0),
+                        )
+                        .clicked()
+                        {
+                            state.only_real_tweaks = false;
                             state.class_filter = None;
                         }
                     }
                 });
 
-                ui.add_space(5.0);
+                ui.add_space(6.0);
 
-                // Compact Category Chips
-                rtl::row_wrapped(ui, lang, |ui| {
-                    if rtl::button_styled_with_min_width(
-                        ui,
-                        lang,
-                        ButtonVariant::Secondary,
-                        tr_logical(lang, "All Categories", "كل الفئات"),
-                        state.category_filter.is_none(),
-                        true,
-                        None,
-                        None,
-                        Some(84.0),
-                    )
-                    .clicked()
-                    {
-                        state.category_filter = None;
-                    }
-                    for cat in [
+                // Compact Category Filter Chips (only categories present in the active view!)
+                let visible_categories: &[Category] = if show_real_only {
+                    &[
                         Category::Gaming,
-                        Category::Services,
-                        Category::Tasks,
                         Category::Power,
                         Category::Visual,
+                        Category::Services,
+                        Category::Tasks,
+                        Category::Privacy,
+                        Category::Startup,
+                    ]
+                } else {
+                    &[
+                        Category::Gaming,
+                        Category::Power,
+                        Category::Visual,
+                        Category::Services,
+                        Category::Tasks,
                         Category::Privacy,
                         Category::Startup,
                         Category::Network,
@@ -2265,7 +2466,33 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                         Category::Features,
                         Category::Updates,
                         Category::Background,
-                    ] {
+                    ]
+                };
+
+                // Clear stale category filter if switching from Full Catalog to Simple View
+                if let Some(active_cat) = state.category_filter {
+                    if !visible_categories.contains(&active_cat) {
+                        state.category_filter = None;
+                    }
+                }
+
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, "All", "الكل"),
+                        state.category_filter.is_none(),
+                        true,
+                        None,
+                        None,
+                        Some(56.0),
+                    )
+                    .clicked()
+                    {
+                        state.category_filter = None;
+                    }
+                    for &cat in visible_categories {
                         if rtl::button_styled_with_min_width(
                             ui,
                             lang,
@@ -2275,7 +2502,7 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                             true,
                             None,
                             None,
-                            Some(58.0),
+                            Some(64.0),
                         )
                         .clicked()
                         {
@@ -2286,233 +2513,9 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
             });
         });
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
-    // 2. Pending Changes Summary Bar + Single Primary Apply Changes Button + Quick Undo/Restore
-    let live_staged: Vec<(String, bool)> = state
-        .selections
-        .iter()
-        .filter(|(id, _)| has_production_adapter(id))
-        .map(|(id, &v)| (id.clone(), v))
-        .collect();
-    let total_staged = state.selections.len();
-    let busy = state.live_recovery.is_busy();
-    let worker_ok = state.live_recovery.worker_verified();
-
-    card_frame()
-        .fill(if total_staged > 0 {
-            Color32::from_rgb(24, 18, 40)
-        } else {
-            Palette::BG_CARD
-        })
-        .stroke(egui::Stroke::new(
-            1.0,
-            if total_staged > 0 {
-                Palette::BORDER_STRONG
-            } else {
-                Palette::BORDER_SUBTLE
-            },
-        ))
-        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
-        .show(ui, |ui| {
-            rtl::card_scope(ui, lang, |ui| {
-                rtl::row_wrapped(ui, lang, |ui| {
-                    let pending_text = if total_staged == 0 {
-                        tr_logical(
-                            lang,
-                            "No pending changes — toggle tweaks below, then click Apply Changes",
-                            "لا توجد تغييرات معلّقة — اختر التحسينات أدناه ثم اضغط «تطبيق التغييرات»",
-                        )
-                        .to_owned()
-                    } else if lang == Language::Arabic {
-                        format!(
-                            "تغييرات معلّقة: {} ({} فعلية جاهزة للتطبيق) — لم يُعدَّل شيء بعد",
-                            total_staged,
-                            live_staged.len()
-                        )
-                    } else {
-                        format!(
-                            "Pending Changes: {} ({} live ready to apply) — nothing modified yet",
-                            total_staged,
-                            live_staged.len()
-                        )
-                    };
-                    rtl::strong(
-                        ui,
-                        lang,
-                        &pending_text,
-                        if total_staged > 0 {
-                            Palette::ACCENT_PURPLE_SOFT
-                        } else {
-                            Palette::TEXT_SECONDARY
-                        },
-                    );
-
-                    if rtl::button_styled_with_min_width(
-                        ui,
-                        lang,
-                        ButtonVariant::Primary,
-                        tr_logical(lang, "Apply Changes", "تطبيق التغييرات"),
-                        false,
-                        !busy && !live_staged.is_empty() && worker_ok,
-                        Some(if !worker_ok {
-                            tr_logical(
-                                lang,
-                                "Install PC Detective X to Program Files and Prepare Recovery first.",
-                                "ثبّت PC Detective X في Program Files وهيّئ الاسترداد أولاً.",
-                            )
-                        } else {
-                            tr_logical(
-                                lang,
-                                "Applies staged live tweaks via UAC after creating a verified Windows Restore Point.",
-                                "يطبق التحسينات الفعلية المحددة عبر UAC بعد إنشاء نقطة استعادة موثّقة.",
-                            )
-                        }), None, Some(128.0))
-                    .clicked()
-                    {
-                        state.confirm_apply_live = true;
-                    }
-
-                    if rtl::button_styled_with_min_width(
-                        ui,
-                        lang,
-                        ButtonVariant::Secondary,
-                        tr_logical(lang, "Undo Last", "تراجع عن الأخير"),
-                        false,
-                        !busy && worker_ok,
-                        None, None, Some(92.0))
-                    .clicked()
-                    {
-                        state.live_recovery.start_quick_action("last");
-                    }
-
-                    if rtl::button_styled_with_min_width(
-                        ui,
-                        lang,
-                        ButtonVariant::Secondary,
-                        tr_logical(lang, "Restore All", "استعادة الكل"),
-                        false,
-                        !busy && worker_ok,
-                        None, None, Some(92.0))
-                    .clicked()
-                    {
-                        state.live_recovery.start_quick_action("all");
-                    }
-
-                    if total_staged > 0
-                        && rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Secondary,
-                            tr_logical(lang, "Clear", "مسح التحديد"),
-                            false,
-                            !busy,
-                            None, None, Some(64.0))
-                        .clicked()
-                    {
-                        state.selections.clear();
-                        state.confirm_apply_live = false;
-                    }
-                });
-
-                // 1-step inline confirmation before launching UAC apply
-                if state.confirm_apply_live && !live_staged.is_empty() {
-                    ui.add_space(6.0);
-                    let list_preview: String = live_staged
-                        .iter()
-                        .map(|(id, on)| format!("{id}={}", if *on { "ON" } else { "OFF" }))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let confirm_msg = if lang == Language::Arabic {
-                        format!(
-                            "سيتم إنشاء نقطة استعادة وتطبيق {} تغيير عبر UAC: {list_preview}",
-                            live_staged.len()
-                        )
-                    } else {
-                        format!(
-                            "Create a verified Windows Restore Point and apply {} live change(s) via UAC: {list_preview}",
-                            live_staged.len()
-                        )
-                    };
-                    rtl::small(ui, lang, &confirm_msg, Palette::ACCENT_AMBER);
-                    ui.add_space(4.0);
-                    rtl::row_wrapped(ui, lang, |ui| {
-                        if rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Primary,
-                            tr_logical(lang, "Confirm & Apply (UAC)", "تأكيد والتطبيق (UAC)"),
-                            false,
-                            !busy,
-                            None, None, Some(152.0))
-                        .clicked()
-                        {
-                            let spec: String = live_staged
-                                .iter()
-                                .map(|(id, on)| format!("{id}={}", if *on { 1 } else { 0 }))
-                                .collect::<Vec<_>>()
-                                .join(",");
-                            state.confirm_apply_live = false;
-                            state.live_recovery.start_apply(spec);
-                        }
-                        if rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Secondary,
-                            tr_logical(lang, "Cancel", "إلغاء"),
-                            false,
-                            true,
-                            None, None, Some(78.0))
-                        .clicked()
-                        {
-                            state.confirm_apply_live = false;
-                        }
-                    });
-                }
-
-                // Inline live status result banner (if an apply/undo just completed or stopped)
-                let mut dismiss = false;
-                if let Some((ok, msg)) = state.live_recovery.status_banner(lang) {
-                    ui.add_space(5.0);
-                    rtl::row_wrapped(ui, lang, |ui| {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            if ok {
-                                SeverityTone::Ok
-                            } else {
-                                SeverityTone::Critical
-                            },
-                            if ok {
-                                tr_logical(lang, "Applied", "تم بنجاح")
-                            } else {
-                                tr_logical(lang, "Stopped", "توقف")
-                            },
-                        );
-                        rtl::small(ui, lang, msg, Palette::TEXT_PRIMARY);
-                        if rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Secondary,
-                            tr_logical(lang, "Dismiss", "إخفاء"),
-                            false,
-                            true,
-                            None, None, Some(60.0))
-                        .clicked()
-                        {
-                            dismiss = true;
-                        }
-                    });
-                }
-                if dismiss {
-                    state.live_recovery.clear_report();
-                }
-            });
-        });
-
-    ui.add_space(6.0);
-
-    // 3. Build filtered rows (sorting Live Reversible tweaks first for immediate discovery!)
+    // 2. Build filtered display items (merging power.balanced + power.performance into ONE Power Plan card!)
     let empty_scan = Scan::new();
     let scan_ref = state.scan.as_ref().unwrap_or(&empty_scan);
     let filter = Filter {
@@ -2522,9 +2525,31 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
         query: &state.search_query,
     };
     let mut rows = cards(&state.catalog, scan_ref, &state.selections, &filter);
-    if state.only_real_tweaks {
+    if show_real_only {
         rows.retain(|c| has_production_adapter(&c.definition.id));
     }
+    // Check if the unified Power Plan card should be included
+    let q_lower = state.search_query.trim().to_ascii_lowercase();
+    let power_matches_cat =
+        state.category_filter.is_none() || state.category_filter == Some(Category::Power);
+    let power_matches_query = q_lower.is_empty()
+        || "power plan balanced high performance طاقة متوازن أداء عال".contains(&q_lower)
+        || rows.iter().any(|c| {
+            matches!(
+                c.definition.id.as_str(),
+                "power.balanced" | "power.performance"
+            )
+        });
+    let include_unified_power = power_matches_cat && power_matches_query;
+
+    // Remove separate power.balanced / power.performance entries so Power Plan is NEVER two independent switches
+    rows.retain(|c| {
+        !matches!(
+            c.definition.id.as_str(),
+            "power.balanced" | "power.performance"
+        )
+    });
+
     rows.sort_by_key(|c| {
         let tier = if has_production_adapter(&c.definition.id) {
             0u8
@@ -2535,24 +2560,70 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
         } else {
             3u8
         };
-        (tier, c.definition.id.as_str())
+        let cat_ord = match c.definition.category {
+            Category::Gaming => 0u8,
+            Category::Power => 1,
+            Category::Visual => 2,
+            Category::Services => 3,
+            Category::Tasks => 4,
+            Category::Privacy => 5,
+            Category::Startup => 6,
+            _ => 7,
+        };
+        (tier, cat_ord, c.definition.id.as_str())
     });
 
-    let count_line = if lang == Language::Arabic {
+    let mut display_cards: Vec<DisplayCard<'_>> = Vec::with_capacity(rows.len() + 1);
+    if include_unified_power {
+        display_cards.push(DisplayCard::UnifiedPowerPlan);
+    }
+    for card in &rows {
+        display_cards.push(DisplayCard::SingleTweak(card));
+    }
+
+    // Subtle header count line
+    let implemented_count = if include_unified_power {
+        rows.len() + 2
+    } else {
+        rows.len()
+    };
+    let count_line = if show_real_only {
+        if lang == Language::Arabic {
+            format!(
+                "التحسينات المتاحة: {} بطاقة ({} إعدادات ويندوز قابلة للاسترداد)",
+                display_cards.len(),
+                implemented_count
+            )
+        } else {
+            format!(
+                "Showing {} optimization cards ({} reversible Windows settings)",
+                display_cards.len(),
+                implemented_count
+            )
+        }
+    } else if lang == Language::Arabic {
         format!(
-            "المعروض: {} من أصل {} عنصر",
-            rows.len(),
+            "المعروض: {} من أصل {} عنصر في الفهرس الكامل",
+            display_cards.len(),
             state.catalog.len()
         )
     } else {
-        format!("Showing {} of {} tweaks", rows.len(), state.catalog.len())
+        format!(
+            "Showing {} of {} catalog items (Advanced Full Catalog)",
+            display_cards.len(),
+            state.catalog.len()
+        )
     };
-    rtl::card_scope(ui, lang, |ui| {
-        rtl::small(ui, lang, &count_line, Palette::TEXT_MUTED);
-    });
-    ui.add_space(4.0);
+    egui::Frame::none()
+        .inner_margin(egui::Margin::symmetric(6.0, 0.0))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::small(ui, lang, &count_line, Palette::TEXT_MUTED);
+            });
+        });
+    ui.add_space(6.0);
 
-    if rows.is_empty() {
+    if display_cards.is_empty() {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::label_colored(
@@ -2560,121 +2631,268 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                     lang,
                     tr_logical(
                         lang,
-                        "No tweaks match your search or category filter.",
+                        "No optimizations match your search or selected category.",
                         "لا توجد تحسينات تطابق البحث أو الفئة المختارة.",
                     ),
                     Palette::TEXT_MUTED,
                 );
             });
         });
-        return;
-    }
+    } else {
+        // 3. Responsive 1 / 2 / 3 Column Card Layout with independent vertical columns (zero overlap on expand!)
+        let cols = optimizer_grid_columns(ui.available_width());
+        let mut toggle_action: Option<(String, Option<bool>)> = None;
+        let mut power_plan_action: Option<&'static str> = None;
+        let mut expand_toggle: Option<String> = None;
 
-    // 4. Compact Vertical List of Small Horizontal Rows (Name | Actual State | ON/OFF | Details ▾)
-    let mut toggle_action: Option<(String, Option<bool>)> = None;
-    let mut expand_toggle: Option<String> = None;
+        let mut buckets: Vec<Vec<usize>> = (0..cols).map(|_| Vec::new()).collect();
+        for idx in 0..display_cards.len() {
+            let logical_col = idx % cols;
+            let visual_col = if lang == Language::Arabic {
+                cols - 1 - logical_col
+            } else {
+                logical_col
+            };
+            buckets[visual_col].push(idx);
+        }
 
-    for card in &rows {
-        let def = card.definition;
-        let is_staged = card.desired.is_some();
-        let expanded = state.expanded_details.contains(&def.id);
-        let title = match lang {
-            Language::English => def.name.en.as_str(),
-            Language::Arabic => def.name.ar.as_str(),
-        };
-        let (support_lbl, support_tone) = production_support_badge(&def.id, def.class, lang);
-        let obs_label = tweak_card_observed_label(def, &card.observed, scan_ref, lang);
-        let can_toggle = matches!(def.class, Class::Eligible | Class::Conditional)
-            && tweak_card_can_toggle(def, &card.observed, scan_ref);
-
-        compact_row_frame(is_staged).show(ui, |ui| {
-            rtl::card_scope(ui, lang, |ui| {
-                rtl::row_wrapped(ui, lang, |ui| {
-                    // Column 1: Tweak Name + compact support badge
-                    rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
-                    rtl::pill(ui, lang, support_tone, support_lbl);
-
-                    // Column 2: Current Actual State
-                    rtl::pill(ui, lang, status_tone(card.observed.status), &obs_label);
-
-                    // Column 3: Simple ON / OFF Toggle (staged only — NEVER applies on click!)
-                    if can_toggle {
-                        if rtl::button_styled_with_min_width(
+        if cols == 1 {
+            for &idx in &buckets[0] {
+                match &display_cards[idx] {
+                    DisplayCard::UnifiedPowerPlan => {
+                        render_unified_power_plan_card(
                             ui,
+                            state,
                             lang,
-                            ButtonVariant::Secondary,
-                            tr_logical(lang, "ON", "تشغيل"),
-                            card.desired == Some(true),
-                            true,
-                            None,
-                            None,
-                            Some(52.0),
-                        )
-                        .clicked()
-                        {
-                            let next = if card.desired == Some(true) {
-                                None
-                            } else {
-                                Some(true)
-                            };
-                            toggle_action = Some((def.id.clone(), next));
-                        }
-                        if rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Secondary,
-                            tr_logical(lang, "OFF", "إيقاف"),
-                            card.desired == Some(false),
-                            true,
-                            None,
-                            None,
-                            Some(52.0),
-                        )
-                        .clicked()
-                        {
-                            let next = if card.desired == Some(false) {
-                                None
-                            } else {
-                                Some(false)
-                            };
-                            toggle_action = Some((def.id.clone(), next));
-                        }
-                        if is_staged {
-                            rtl::pill(
-                                ui,
-                                lang,
-                                SeverityTone::Info,
-                                if card.desired == Some(true) {
-                                    tr_logical(lang, "Pending: ON", "معلّق: تشغيل")
-                                } else {
-                                    tr_logical(lang, "Pending: OFF", "معلّق: إيقاف")
-                                },
-                            );
-                        }
-                    } else if def.class == Class::Protected {
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(lang, "Protected", "محمي"),
-                            Palette::ACCENT_ROSE,
-                        );
-                    } else if def.class == Class::Informational {
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(lang, "Read-Only", "قراءة فقط"),
-                            Palette::TEXT_MUTED,
-                        );
-                    } else {
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(lang, "Unavailable", "غير متاح"),
-                            Palette::ACCENT_AMBER,
+                            adv_view,
+                            &mut power_plan_action,
+                            &mut expand_toggle,
                         );
                     }
+                    DisplayCard::SingleTweak(card) => {
+                        render_single_tweak_card(
+                            ui,
+                            card,
+                            state.scan.as_ref(),
+                            state.is_scanning(),
+                            state.expanded_details.contains(&card.definition.id),
+                            lang,
+                            adv_view,
+                            &mut toggle_action,
+                            &mut expand_toggle,
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+            }
+        } else {
+            ui.columns(cols, |columns| {
+                for (col_idx, col_ui) in columns.iter_mut().enumerate() {
+                    for &idx in &buckets[col_idx] {
+                        match &display_cards[idx] {
+                            DisplayCard::UnifiedPowerPlan => {
+                                render_unified_power_plan_card(
+                                    col_ui,
+                                    state,
+                                    lang,
+                                    adv_view,
+                                    &mut power_plan_action,
+                                    &mut expand_toggle,
+                                );
+                            }
+                            DisplayCard::SingleTweak(card) => {
+                                render_single_tweak_card(
+                                    col_ui,
+                                    card,
+                                    state.scan.as_ref(),
+                                    state.is_scanning(),
+                                    state.expanded_details.contains(&card.definition.id),
+                                    lang,
+                                    adv_view,
+                                    &mut toggle_action,
+                                    &mut expand_toggle,
+                                );
+                            }
+                        }
+                        col_ui.add_space(8.0);
+                    }
+                }
+            });
+        }
 
-                    // Column 4: Collapsed Details Toggle (ASCII +/- avoids missing font triangle glyphs)
+        if let Some(plan_id) = power_plan_action {
+            state.select_power_plan(plan_id);
+        }
+        if let Some((id, desired)) = toggle_action {
+            state.confirm_apply_live = false;
+            match desired {
+                Some(v) => {
+                    state.selections.insert(id, v);
+                }
+                None => {
+                    state.selections.remove(&id);
+                }
+            }
+        }
+        if let Some(id) = expand_toggle {
+            if !state.expanded_details.remove(&id) {
+                state.expanded_details.insert(id);
+            }
+        }
+    }
+
+    // 4. Inline Apply Changes bar fallback for headless tests that don't mount the pinned bottom panel
+    if !host.apply_bar_pinned_externally {
+        ui.add_space(8.0);
+        render_optimizer_apply_bar(ui, state, lang, adv_view);
+    }
+}
+
+fn render_unified_power_plan_card(
+    ui: &mut Ui,
+    state: &OptimizerUiState,
+    lang: Language,
+    adv_view: bool,
+    power_plan_action: &mut Option<&'static str>,
+    expand_toggle: &mut Option<String>,
+) {
+    const POWER_DETAILS_KEY: &str = "power.plan";
+    let meta = optimizer_tweak_meta::power_plan_meta();
+    let expanded = state.expanded_details.contains(POWER_DETAILS_KEY);
+
+    let schemes = state
+        .scan
+        .as_ref()
+        .and_then(|s| PowerSchemes::from_scan(s).ok());
+    let has_balanced = schemes
+        .as_ref()
+        .is_some_and(|p| p.contains_scheme(power_scheme::BALANCED));
+    let has_perf = schemes
+        .as_ref()
+        .is_some_and(|p| p.contains_scheme(power_scheme::PERFORMANCE));
+    let active_is_balanced = schemes
+        .as_ref()
+        .is_some_and(|p| p.active().eq_ignore_ascii_case(power_scheme::BALANCED));
+    let active_is_perf = schemes
+        .as_ref()
+        .is_some_and(|p| p.active().eq_ignore_ascii_case(power_scheme::PERFORMANCE));
+
+    let staged_balanced = state.selections.get("power.balanced") == Some(&true);
+    let staged_perf = state.selections.get("power.performance") == Some(&true);
+    let is_pending = (staged_balanced && !active_is_balanced) || (staged_perf && !active_is_perf);
+
+    let effective_balanced = if staged_balanced {
+        true
+    } else if staged_perf {
+        false
+    } else {
+        active_is_balanced
+    };
+    let effective_perf = if staged_perf {
+        true
+    } else if staged_balanced {
+        false
+    } else {
+        active_is_perf
+    };
+
+    let current_plan_label = if state.is_scanning() && state.scan.is_none() {
+        tr_logical(lang, "Checking…", "جارٍ الفحص…").to_owned()
+    } else if schemes.is_none() {
+        tr_logical(lang, "Unavailable", "غير متاح").to_owned()
+    } else if active_is_balanced {
+        tr_logical(lang, "Balanced", "متوازن").to_owned()
+    } else if active_is_perf {
+        tr_logical(lang, "High Performance", "أداء عالٍ").to_owned()
+    } else {
+        tr_logical(lang, "Custom Windows Plan", "خطة طاقة مخصصة").to_owned()
+    };
+
+    let card_stroke = if is_pending {
+        egui::Stroke::new(1.3, Palette::BORDER_STRONG)
+    } else {
+        egui::Stroke::new(1.0, Palette::BORDER_SUBTLE)
+    };
+    let card_fill = if is_pending {
+        Color32::from_rgb(24, 20, 38)
+    } else {
+        Palette::BG_CARD
+    };
+
+    card_frame()
+        .fill(card_fill)
+        .stroke(card_stroke)
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(ui, lang, meta.title(lang), Palette::TEXT_PRIMARY);
+                    if is_pending {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Info,
+                            tr_logical(lang, "Pending", "معلّق"),
+                        );
+                    } else if schemes.is_none() && !state.is_scanning() {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Unavailable", "غير متاح"),
+                        );
+                    }
+                });
+                ui.add_space(3.0);
+                rtl::small(ui, lang, meta.short(lang), Palette::TEXT_MUTED);
+                ui.add_space(8.0);
+
+                rtl::row_wrapped(ui, lang, |ui| {
+                    let bal_disabled = tr_logical(
+                        lang,
+                        "Balanced power plan is not installed on this PC.",
+                        "خطة الطاقة «متوازن» غير مثبتة على هذا الجهاز.",
+                    );
+                    let perf_disabled = tr_logical(
+                        lang,
+                        "High Performance power plan is not installed on this PC.",
+                        "خطة «أداء عالٍ» غير مثبتة على هذا الجهاز.",
+                    );
+                    if rtl::segmented_option(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Balanced", "متوازن"),
+                        effective_balanced,
+                        has_balanced,
+                        Some(tr_logical(
+                            lang,
+                            "Stage Balanced Windows power plan (does not apply until Apply Changes).",
+                            "تجهيز خطة الطاقة «متوازن» (لا تُطبّق إلا عند الضغط على تطبيق التغييرات).",
+                        )),
+                        Some(bal_disabled),
+                    )
+                    .clicked()
+                    {
+                        *power_plan_action = Some("power.balanced");
+                    }
+                    if rtl::segmented_option(
+                        ui,
+                        lang,
+                        tr_logical(lang, "High Performance", "أداء عالٍ"),
+                        effective_perf,
+                        has_perf,
+                        Some(tr_logical(
+                            lang,
+                            "Stage High Performance Windows power plan (does not apply until Apply Changes).",
+                            "تجهيز خطة الطاقة «أداء عالٍ» (لا تُطبّق إلا عند الضغط على تطبيق التغييرات).",
+                        )),
+                        Some(perf_disabled),
+                    )
+                    .clicked()
+                    {
+                        *power_plan_action = Some("power.performance");
+                    }
+
                     let det_lbl = if expanded {
                         tr_logical(lang, "Details -", "التفاصيل -")
                     } else {
@@ -2693,110 +2911,825 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                     )
                     .clicked()
                     {
-                        expand_toggle = Some(def.id.clone());
+                        *expand_toggle = Some(POWER_DETAILS_KEY.to_owned());
                     }
                 });
 
-                // Collapsed-by-default Details Drawer
                 if expanded {
-                    ui.add_space(5.0);
+                    ui.add_space(8.0);
                     ui.separator();
-                    ui.add_space(4.0);
-                    let explanation = match lang {
-                        Language::English => def.explanation.en.as_str(),
-                        Language::Arabic => def.explanation.ar.as_str(),
-                    };
-                    let recommendation = match lang {
-                        Language::English => def.recommendation.en.as_str(),
-                        Language::Arabic => def.recommendation.ar.as_str(),
-                    };
-                    rtl::label_colored(ui, lang, explanation, Palette::TEXT_SECONDARY);
-                    let rec_line = if lang == Language::Arabic {
-                        format!("التوصية: {recommendation}")
+                    ui.add_space(6.0);
+                    let pending_str = if is_pending {
+                        Some(if staged_perf {
+                            tr_logical(lang, "Will switch to High Performance", "سيتم التبديل إلى أداء عالٍ")
+                                .to_owned()
+                        } else {
+                            tr_logical(lang, "Will switch to Balanced", "سيتم التبديل إلى متوازن")
+                                .to_owned()
+                        })
                     } else {
-                        format!("Recommendation: {recommendation}")
+                        None
                     };
-                    rtl::small(ui, lang, &rec_line, Palette::ACCENT_PURPLE_SOFT);
-
-                    ui.add_space(4.0);
-                    rtl::row_wrapped(ui, lang, |ui| {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            SeverityTone::Neutral,
-                            category_label_logical(def.category, lang),
-                        );
-                        render_impact_pills(ui, def, lang);
-                        let scope_lbl = match (def.scope, lang) {
-                            (Scope::User, Language::English) => "User Scope",
-                            (Scope::User, Language::Arabic) => "نطاق المستخدم",
-                            (Scope::Machine, Language::English) => "Machine Scope",
-                            (Scope::Machine, Language::Arabic) => "نطاق الجهاز",
-                        };
-                        rtl::pill(ui, lang, SeverityTone::Neutral, scope_lbl);
-                    });
-
-                    if !can_toggle && matches!(def.class, Class::Eligible | Class::Conditional) {
-                        ui.add_space(3.0);
-                        let why = unavailable_reason_text(&card.observed, lang);
-                        rtl::small(ui, lang, &why, Palette::ACCENT_AMBER);
-                    }
-
-                    ui.add_space(3.0);
-                    rtl::small(
+                    render_plain_meta_details(
                         ui,
                         lang,
-                        &format!(
-                            "ID: {} | Target: {} | Recovery: {}",
-                            def.id, def.target, def.recovery
-                        ),
-                        Palette::TEXT_MUTED,
+                        &meta,
+                        &current_plan_label,
+                        pending_str.as_deref(),
+                        None,
                     );
-                    if let Some(ref note) = card.documented_default {
+                    if adv_view {
+                        ui.add_space(5.0);
+                        let active_guid = schemes
+                            .as_ref()
+                            .map(|p| p.active().to_owned())
+                            .unwrap_or_else(|| "unknown".into());
                         rtl::small(
                             ui,
                             lang,
                             &format!(
-                                "Documented Default: {} ({}) — {}",
-                                note.value, note.scope, note.source
+                                "Technical: power.active-scheme | Active GUID: {active_guid} | Balanced: {} | High Performance: {}",
+                                power_scheme::BALANCED,
+                                power_scheme::PERFORMANCE
                             ),
-                            Palette::ACCENT_PURPLE_SOFT,
+                            Palette::TEXT_MUTED,
                         );
                     }
-                    rtl::small(
-                        ui,
-                        lang,
-                        &format!("Reference: {}", def.evidence),
-                        Palette::TEXT_MUTED,
-                    );
                 }
             });
         });
-        ui.add_space(4.0);
-    }
+}
 
-    if let Some((id, desired)) = toggle_action {
-        state.confirm_apply_live = false;
-        match desired {
-            Some(v) => {
-                // Keep Balanced and High Performance mutually exclusive when staged
-                if v && id == "power.performance" {
-                    state.selections.remove("power.balanced");
-                } else if v && id == "power.balanced" {
-                    state.selections.remove("power.performance");
+#[allow(clippy::too_many_arguments)]
+fn render_single_tweak_card(
+    ui: &mut Ui,
+    card: &pcdx_optimizer::Card<'_>,
+    scan_opt: Option<&Scan>,
+    is_scanning: bool,
+    expanded: bool,
+    lang: Language,
+    adv_view: bool,
+    toggle_action: &mut Option<(String, Option<bool>)>,
+    expand_toggle: &mut Option<String>,
+) {
+    let def = card.definition;
+    let plain_meta = optimizer_tweak_meta::plain_meta_for(&def.id);
+    let title = plain_tweak_title(def, lang);
+    let (plain_state, current_state_label) =
+        plain_state_for_tweak(def, &card.observed, scan_opt, is_scanning, lang);
+
+    let (toggle_enabled, checked, explicit_bool, is_default_absent, unavailable_reason) =
+        match &plain_state {
+            PlainToggleState::Ready {
+                display_on,
+                explicit_bool,
+                is_default_absent,
+            } => {
+                let shown = card.desired.unwrap_or(*display_on);
+                (true, shown, *explicit_bool, *is_default_absent, None)
+            }
+            PlainToggleState::Checking => (
+                false,
+                false,
+                None,
+                false,
+                Some(
+                    tr_logical(
+                        lang,
+                        "Waiting for system state check to finish…",
+                        "بانتظار اكتمال فحص حالة النظام…",
+                    )
+                    .to_owned(),
+                ),
+            ),
+            PlainToggleState::Unavailable(reason) => {
+                (false, false, None, false, Some(reason.clone()))
+            }
+        };
+
+    let is_pending = card.desired.is_some_and(|want| explicit_bool != Some(want));
+
+    let card_stroke = if is_pending {
+        egui::Stroke::new(1.3, Palette::BORDER_STRONG)
+    } else {
+        egui::Stroke::new(1.0, Palette::BORDER_SUBTLE)
+    };
+    let card_fill = if is_pending {
+        Color32::from_rgb(24, 20, 38)
+    } else {
+        Palette::BG_CARD
+    };
+
+    card_frame()
+        .fill(card_fill)
+        .stroke(card_stroke)
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                // Header row: Name + relevant status badge ONLY (Pending / Unavailable / Checking)
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
+                    if is_pending {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Info,
+                            tr_logical(lang, "Pending", "معلّق"),
+                        );
+                    } else if matches!(plain_state, PlainToggleState::Unavailable(_)) {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            if def.class == Class::Protected {
+                                SeverityTone::Critical
+                            } else {
+                                SeverityTone::Warn
+                            },
+                            if def.class == Class::Protected {
+                                tr_logical(lang, "Protected", "محمي")
+                            } else if def.class == Class::Informational {
+                                tr_logical(lang, "Read-only", "للقراءة فقط")
+                            } else {
+                                tr_logical(lang, "Unavailable", "غير متاح")
+                            },
+                        );
+                    } else if matches!(plain_state, PlainToggleState::Checking) {
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Checking…", "جارٍ الفحص…"),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
+                });
+
+                // Concise 1-line description (plain language!)
+                let short_desc = if let Some(m) = plain_meta {
+                    m.short(lang)
+                } else {
+                    match lang {
+                        Language::English => def.explanation.en.as_str(),
+                        Language::Arabic => def.explanation.ar.as_str(),
+                    }
+                };
+                ui.add_space(3.0);
+                rtl::small(ui, lang, short_desc, Palette::TEXT_MUTED);
+
+                // If unavailable with a clear reason, surface it cleanly in 1 line
+                if let Some(ref reason) = unavailable_reason {
+                    if matches!(plain_state, PlainToggleState::Unavailable(_)) {
+                        ui.add_space(3.0);
+                        rtl::small(ui, lang, reason, Palette::ACCENT_AMBER);
+                    }
+                } else if is_default_absent && !is_pending {
+                    ui.add_space(2.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        &current_state_label,
+                        Palette::TEXT_MUTED,
+                    );
                 }
-                state.selections.insert(id, v);
-            }
-            None => {
-                state.selections.remove(&id);
-            }
-        }
+
+                ui.add_space(8.0);
+
+                // Controls row: Single Modern Pill Toggle Switch + Details button
+                rtl::row_wrapped(ui, lang, |ui| {
+                    let toggle_tip = tr_logical(
+                        lang,
+                        "Stages this change only — Windows is not modified until you click Apply Changes.",
+                        "يجهّز هذا التغيير فقط — لا يُعدّل ويندوز إلا عند الضغط على «تطبيق التغييرات».",
+                    );
+                    let (toggled, _resp) = rtl::toggle_switch(
+                        ui,
+                        lang,
+                        checked,
+                        toggle_enabled,
+                        is_pending,
+                        Some(toggle_tip),
+                        unavailable_reason.as_deref(),
+                    );
+                    if toggled {
+                        let next_val = !checked;
+                        let next_selection = if explicit_bool == Some(next_val) {
+                            None
+                        } else {
+                            Some(next_val)
+                        };
+                        *toggle_action = Some((def.id.clone(), next_selection));
+                    }
+
+                    let det_lbl = if expanded {
+                        tr_logical(lang, "Details -", "التفاصيل -")
+                    } else {
+                        tr_logical(lang, "Details +", "التفاصيل +")
+                    };
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        det_lbl,
+                        expanded,
+                        true,
+                        None,
+                        None,
+                        Some(76.0),
+                    )
+                    .clicked()
+                    {
+                        *expand_toggle = Some(def.id.clone());
+                    }
+                });
+
+                // Collapsible Plain-Language Details Drawer (+ Technical block strictly in Advanced View)
+                if expanded {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    let pending_text = if is_pending {
+                        card.desired.map(|want| {
+                            if want {
+                                tr_logical(lang, "Will change to Enabled (ON)", "سيتغيّر إلى مفعّل (تشغيل)")
+                                    .to_owned()
+                            } else {
+                                tr_logical(lang, "Will change to Disabled (OFF)", "سيتغيّر إلى معطّل (إيقاف)")
+                                    .to_owned()
+                            }
+                        })
+                    } else {
+                        None
+                    };
+
+                    if let Some(m) = plain_meta {
+                        render_plain_meta_details(
+                            ui,
+                            lang,
+                            &m,
+                            &current_state_label,
+                            pending_text.as_deref(),
+                            unavailable_reason.as_deref(),
+                        );
+                    } else {
+                        let explanation = match lang {
+                            Language::English => def.explanation.en.as_str(),
+                            Language::Arabic => def.explanation.ar.as_str(),
+                        };
+                        let recommendation = match lang {
+                            Language::English => def.recommendation.en.as_str(),
+                            Language::Arabic => def.recommendation.ar.as_str(),
+                        };
+                        render_detail_row(
+                            ui,
+                            lang,
+                            tr_logical(lang, "What it does", "وظيفة الإعداد"),
+                            explanation,
+                            Palette::TEXT_SECONDARY,
+                        );
+                        render_detail_row(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Current state", "الحالة الحالية"),
+                            &current_state_label,
+                            Palette::TEXT_PRIMARY,
+                        );
+                        if let Some(ref p) = pending_text {
+                            render_detail_row(
+                                ui,
+                                lang,
+                                tr_logical(lang, "Pending change", "التغيير المعلّق"),
+                                p,
+                                Palette::ACCENT_PURPLE_SOFT,
+                            );
+                        }
+                        render_detail_row(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Guidance", "التوصية"),
+                            recommendation,
+                            Palette::TEXT_SECONDARY,
+                        );
+                        if let Some(ref why) = unavailable_reason {
+                            render_detail_row(
+                                ui,
+                                lang,
+                                tr_logical(lang, "Availability", "التوفر"),
+                                why,
+                                Palette::ACCENT_AMBER,
+                            );
+                        }
+                    }
+
+                    if adv_view {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        let empty = Scan::new();
+                        let s_ref = scan_opt.unwrap_or(&empty);
+                        let raw_obs = tweak_card_observed_label(def, &card.observed, s_ref, lang);
+                        let (sup_lbl, _) = execution_support_badge(&def.id, def.class, lang);
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "Technical • ID: {} | Support: {sup_lbl} | Target: {} | Observed: {} | Recovery: {}",
+                                def.id, def.target, raw_obs, def.recovery
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                        if let Some(ref note) = card.documented_default {
+                            rtl::small(
+                                ui,
+                                lang,
+                                &format!(
+                                    "Documented Default: {} ({}) — {}",
+                                    note.value, note.scope, note.source
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                        }
+                    }
+                }
+            });
+        });
+}
+
+fn render_detail_row(ui: &mut Ui, lang: Language, label: &str, value: &str, value_color: Color32) {
+    let line = format!("{label}: {value}");
+    rtl::small(ui, lang, &line, value_color);
+    ui.add_space(2.0);
+}
+
+fn render_plain_meta_details(
+    ui: &mut Ui,
+    lang: Language,
+    meta: &optimizer_tweak_meta::TweakPlainMeta,
+    current_state: &str,
+    pending_state: Option<&str>,
+    unavailable_reason: Option<&str>,
+) {
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "What it does", "وظيفة الإعداد"),
+        meta.what(lang),
+        Palette::TEXT_SECONDARY,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "Current state", "الحالة الحالية"),
+        current_state,
+        Palette::TEXT_PRIMARY,
+    );
+    if let Some(pending) = pending_state {
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(lang, "Pending change", "التغيير المعلّق"),
+            pending,
+            Palette::ACCENT_PURPLE_SOFT,
+        );
     }
-    if let Some(id) = expand_toggle {
-        if !state.expanded_details.remove(&id) {
-            state.expanded_details.insert(id);
-        }
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "Gaming & system benefit", "الفائدة المحتملة"),
+        meta.benefit(lang),
+        Palette::ACCENT_EMERALD,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "Trade-offs", "السلبيات المحتملة"),
+        meta.disadvantage(lang),
+        Palette::TEXT_SECONDARY,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "Features affected", "الميزات التي قد تتأثر"),
+        meta.stops_working(lang),
+        Palette::TEXT_SECONDARY,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "Restart / sign-out", "إعادة التشغيل / تسجيل الخروج"),
+        meta.restart(lang),
+        Palette::TEXT_MUTED,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "Compatibility", "التوافق"),
+        meta.compat(lang),
+        Palette::TEXT_MUTED,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "Dependencies", "الاعتماديات"),
+        meta.deps(lang),
+        Palette::TEXT_MUTED,
+    );
+    if let Some(why) = unavailable_reason {
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(lang, "Blocked reason", "سبب عدم التوفر"),
+            why,
+            Palette::ACCENT_AMBER,
+        );
     }
+}
+
+/// Persistent sticky bottom `Apply Changes` bar for the Optimizer Tweaks workspace.
+///
+/// Displays pending count, `Reset Selections`, prominent purple `Apply Changes` button
+/// (disabled with explicit visible reason whenever blocked), rich Pre-Apply confirmation
+/// (including auto-included linked Windows dependencies like `GameDVR_Enabled`), and
+/// verified Post-Apply outcome summary.
+pub fn render_optimizer_apply_bar(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    _adv_view: bool,
+) {
+    let live_staged = state.effective_live_pending_changes();
+    let auto_deps = OptimizerUiState::dependent_auto_included_changes(&live_staged);
+    let total_staged = state.selections.len();
+    let busy = state.live_recovery.is_busy();
+    let worker_ok = state.live_recovery.worker_verified();
+    let recovery_ready = state.is_live_recovery_ready();
+    let gaming_blocked = state
+        .hardware
+        .as_ref()
+        .is_some_and(|h| h.gaming_active == Some(true));
+    let state_unknown = state.scan.is_none() || state.is_scanning();
+
+    let disabled_reason: Option<&str> = if busy {
+        Some(tr_logical(
+            lang,
+            "Another recovery or apply operation is currently in progress.",
+            "هناك عملية تطبيق أو استرداد قيد التنفيذ حالياً.",
+        ))
+    } else if state_unknown {
+        Some(tr_logical(
+            lang,
+            "Waiting for system state check to complete before applying changes.",
+            "بانتظار اكتمال فحص حالة النظام قبل السماح بالتطبيق.",
+        ))
+    } else if gaming_blocked {
+        Some(tr_logical(
+            lang,
+            "Blocked by Gaming Safety Gate — close active games or anti-cheat before applying.",
+            "محجوب بواسطة بوابة أمان الألعاب — أغلق الألعاب أو برامج الحماية قبل التطبيق.",
+        ))
+    } else if live_staged.is_empty() {
+        Some(tr_logical(
+            lang,
+            "Toggle any optimization above to stage pending changes.",
+            "بدّل أي خيار أعلاه لتجهيز تغييرات معلّقة.",
+        ))
+    } else if !worker_ok {
+        Some(tr_logical(
+            lang,
+            "Install PC Detective X in Program Files to enable UAC live changes.",
+            "ثبّت PC Detective X في Program Files لتفعيل التغييرات الفعلية عبر UAC.",
+        ))
+    } else if !recovery_ready {
+        Some(tr_logical(
+            lang,
+            "Prepare Recovery at the top of Optimizer before applying changes.",
+            "اضغط «تهيئة الاسترداد» في أعلى الشاشة قبل تطبيق التغييرات.",
+        ))
+    } else {
+        None
+    };
+
+    let can_apply = disabled_reason.is_none();
+
+    rtl::card_scope(ui, lang, |ui| {
+        // Post-Apply verified outcome summary (if an apply just finished)
+        let mut dismiss_outcome = false;
+        if let Some(outcome) = state.live_recovery.last_apply_outcome() {
+            subcard_frame(outcome.ok).show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            if outcome.ok {
+                                SeverityTone::Ok
+                            } else {
+                                SeverityTone::Critical
+                            },
+                            if outcome.ok {
+                                tr_logical(lang, "Changes Applied", "تم تطبيق التغييرات")
+                            } else {
+                                tr_logical(lang, "Apply Stopped", "توقّف التطبيق")
+                            },
+                        );
+                        if outcome.applied_count > 0 {
+                            let lbl = if lang == Language::Arabic {
+                                format!("تم التعديل: {}", outcome.applied_count)
+                            } else {
+                                format!("Succeeded: {}", outcome.applied_count)
+                            };
+                            rtl::pill(ui, lang, SeverityTone::Ok, &lbl);
+                        }
+                        if outcome.unchanged_count > 0 {
+                            let lbl = if lang == Language::Arabic {
+                                format!("دون تغيير: {}", outcome.unchanged_count)
+                            } else {
+                                format!("Unchanged: {}", outcome.unchanged_count)
+                            };
+                            rtl::pill(ui, lang, SeverityTone::Neutral, &lbl);
+                        }
+                        if outcome.blocked_count > 0 {
+                            let lbl = if lang == Language::Arabic {
+                                format!("محجوب: {}", outcome.blocked_count)
+                            } else {
+                                format!("Blocked: {}", outcome.blocked_count)
+                            };
+                            rtl::pill(ui, lang, SeverityTone::Warn, &lbl);
+                        }
+                        if outcome.failed_count > 0 {
+                            let lbl = if lang == Language::Arabic {
+                                format!("فشل: {}", outcome.failed_count)
+                            } else {
+                                format!("Failed: {}", outcome.failed_count)
+                            };
+                            rtl::pill(ui, lang, SeverityTone::Critical, &lbl);
+                        }
+                        if let Some(rp) = outcome.restore_point_sequence {
+                            let lbl = if lang == Language::Arabic {
+                                format!("نقطة استعادة #{rp}")
+                            } else {
+                                format!("Restore Point #{rp}")
+                            };
+                            rtl::pill(ui, lang, SeverityTone::Info, &lbl);
+                        }
+                        let msg = match lang {
+                            Language::English => outcome.summary_en.as_str(),
+                            Language::Arabic => outcome.summary_ar.as_str(),
+                        };
+                        rtl::small(ui, lang, msg, Palette::TEXT_PRIMARY);
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Dismiss", "إخفاء"),
+                            false,
+                            true,
+                            None,
+                            None,
+                            Some(64.0),
+                        )
+                        .clicked()
+                        {
+                            dismiss_outcome = true;
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+        if dismiss_outcome {
+            state.live_recovery.clear_apply_outcome();
+        }
+
+        // Pre-Apply Confirmation Card (plain-language list + auto-included linked changes + recovery guarantees)
+        if state.confirm_apply_live && !live_staged.is_empty() {
+            subcard_frame(true)
+                .fill(Color32::from_rgb(24, 19, 39))
+                .stroke(egui::Stroke::new(1.2, Palette::BORDER_STRONG))
+                .show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Review & Confirm Windows Changes",
+                                "مراجعة وتأكيد تغييرات ويندوز",
+                            ),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        ui.add_space(4.0);
+                        let mut needs_signout = false;
+                        for (id, desired) in &live_staged {
+                            let name = if id == "power.balanced" {
+                                tr_logical(lang, "Windows Power Plan -> Balanced", "خطة طاقة ويندوز ← متوازن")
+                                    .to_owned()
+                            } else if id == "power.performance" {
+                                tr_logical(
+                                    lang,
+                                    "Windows Power Plan -> High Performance",
+                                    "خطة طاقة ويندوز ← أداء عالٍ",
+                                )
+                                .to_owned()
+                            } else {
+                                let title = state
+                                    .catalog
+                                    .get(id)
+                                    .map(|d| plain_tweak_title(d, lang))
+                                    .unwrap_or(id.as_str());
+                                if state.catalog.get(id).is_some_and(|d| d.impact.sign_out) {
+                                    needs_signout = true;
+                                }
+                                let target_lbl = if *desired {
+                                    tr_logical(lang, "Enabled (ON)", "مفعّل (تشغيل)")
+                                } else {
+                                    tr_logical(lang, "Disabled (OFF)", "معطّل (إيقاف)")
+                                };
+                                if lang == Language::Arabic {
+                                    format!("• {title} ← {target_lbl}")
+                                } else {
+                                    format!("• {title} -> {target_lbl}")
+                                }
+                            };
+                            rtl::small(ui, lang, &name, Palette::TEXT_SECONDARY);
+                        }
+                        for (dep_id, dep_val) in &auto_deps {
+                            let dep_title = state
+                                .catalog
+                                .get(dep_id)
+                                .map(|d| plain_tweak_title(d, lang))
+                                .unwrap_or(dep_id.as_str());
+                            let target_lbl = if *dep_val {
+                                tr_logical(lang, "Enabled (ON)", "مفعّل (تشغيل)")
+                            } else {
+                                tr_logical(lang, "Disabled (OFF)", "معطّل (إيقاف)")
+                            };
+                            let dep_msg = if lang == Language::Arabic {
+                                format!(
+                                    "• إعداد مرتبط مضاف تلقائياً: {dep_title} ← {target_lbl} (يربط ويندوز هذين الإعدادين وتُستعاد كلاهما معاً عند التراجع)"
+                                )
+                            } else {
+                                format!(
+                                    "• Auto-included linked setting: {dep_title} -> {target_lbl} (coupled by Windows; both are saved and restored together)"
+                                )
+                            };
+                            rtl::small(ui, lang, &dep_msg, Palette::ACCENT_AMBER);
+                        }
+
+                        ui.add_space(4.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Safety steps: Administrator approval (UAC) -> Fresh Windows Restore Point -> Encrypted rollback snapshot saved before any change.",
+                                "خطوات الأمان: موافقة المسؤول (UAC) ← إنشاء نقطة استعادة جديدة في ويندوز ← حفظ نسخة استرداد مشفّرة قبل أي تعديل.",
+                            ),
+                            Palette::ACCENT_EMERALD,
+                        );
+                        if needs_signout {
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Note: Some selected capture settings take full effect after restarting your game or signing out.",
+                                    "ملاحظة: بعض إعدادات التسجيل المحددة تسري بالكامل بعد إعادة تشغيل اللعبة أو تسجيل الخروج.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                        }
+                        ui.add_space(6.0);
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Primary,
+                                tr_logical(lang, "Confirm & Apply (UAC)", "تأكيد والتطبيق (UAC)"),
+                                false,
+                                can_apply,
+                                None,
+                                disabled_reason,
+                                Some(164.0),
+                            )
+                            .clicked()
+                            {
+                                let spec: String = live_staged
+                                    .iter()
+                                    .map(|(id, on)| format!("{id}={}", if *on { 1 } else { 0 }))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                state.confirm_apply_live = false;
+                                state.live_recovery.start_apply(spec);
+                            }
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, "Cancel", "إلغاء"),
+                                false,
+                                true,
+                                None,
+                                None,
+                                Some(84.0),
+                            )
+                            .clicked()
+                            {
+                                state.confirm_apply_live = false;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        // Main Persistent Footer Strip: Pending count + Reset Selections + Apply Changes
+        rtl::row_wrapped(ui, lang, |ui| {
+            let count = live_staged.len();
+            let pending_label = if count == 0 {
+                tr_logical(lang, "0 pending changes", "0 تغييرات معلّقة").to_owned()
+            } else if lang == Language::Arabic {
+                format!("{count} تغيير معلّق (لم يُعدَّل ويندوز بعد)")
+            } else if count == 1 {
+                "1 pending change (not applied yet)".to_owned()
+            } else {
+                format!("{count} pending changes (not applied yet)")
+            };
+            rtl::pill(
+                ui,
+                lang,
+                if count > 0 {
+                    SeverityTone::Info
+                } else {
+                    SeverityTone::Neutral
+                },
+                &pending_label,
+            );
+            if !auto_deps.is_empty() {
+                let dep_badge = if lang == Language::Arabic {
+                    format!("+ {} إعداد مرتبط", auto_deps.len())
+                } else {
+                    format!("+ {} linked setting", auto_deps.len())
+                };
+                rtl::pill(ui, lang, SeverityTone::Warn, &dep_badge);
+            }
+
+            if rtl::button_styled_with_min_width(
+                ui,
+                lang,
+                ButtonVariant::Secondary,
+                tr_logical(lang, "Reset Selections", "إعادة ضبط الاختيارات"),
+                false,
+                total_staged > 0 && !busy,
+                None,
+                None,
+                Some(126.0),
+            )
+            .clicked()
+            {
+                state.selections.clear();
+                state.confirm_apply_live = false;
+                state.sim_error = None;
+            }
+
+            let apply_label = if busy && state.live_recovery.active_op() == Some("apply") {
+                tr_logical(lang, "Applying…", "جارٍ التطبيق…")
+            } else {
+                tr_logical(lang, "Apply Changes", "تطبيق التغييرات")
+            };
+            if rtl::button_styled_with_min_width(
+                ui,
+                lang,
+                ButtonVariant::Primary,
+                apply_label,
+                state.confirm_apply_live,
+                can_apply,
+                Some(tr_logical(
+                    lang,
+                    "Review your pending changes, create a Windows Restore Point, and apply safely via UAC.",
+                    "مراجعة التغييرات المعلّقة وإنشاء نقطة استعادة وتطبيقها بأمان عبر UAC.",
+                )),
+                disabled_reason,
+                Some(142.0),
+            )
+            .clicked()
+            {
+                state.confirm_apply_live = !state.confirm_apply_live;
+            }
+
+            if let Some(reason) = disabled_reason {
+                rtl::small(
+                    ui,
+                    lang,
+                    reason,
+                    if !live_staged.is_empty() && !recovery_ready {
+                        Palette::ACCENT_AMBER
+                    } else {
+                        Palette::TEXT_MUTED
+                    },
+                );
+            }
+        });
+    });
 }
 
 fn observed_summary_label(obs: &Observation, lang: Language) -> String {
@@ -2816,82 +3749,6 @@ fn observed_summary_label(obs: &Observation, lang: Language) -> String {
             }
         },
         other => status_label_logical(other, lang).to_string(),
-    }
-}
-
-fn unavailable_reason_text(obs: &Observation, lang: Language) -> String {
-    match obs.status {
-        Status::PolicyControlled => tr_logical(
-            lang,
-            "Disabled — Controlled by Windows Group Policy / MDM",
-            "معطّل — خاضع لسياسة المجموعة في ويندوز",
-        )
-        .to_string(),
-        Status::Unsupported => tr_logical(
-            lang,
-            "Disabled — Unsupported on this Windows build or hardware",
-            "معطّل — غير مدعوم على إصدار ويندوز أو العتاد الحالي",
-        )
-        .to_string(),
-        Status::AccessDenied => tr_logical(
-            lang,
-            "Disabled — Windows denied read inspection under standard user",
-            "معطّل — رفض ويندوز القراءة بصلاحية المستخدم القياسي",
-        )
-        .to_string(),
-        Status::Unavailable => tr_logical(
-            lang,
-            "Disabled — Target not present on this system",
-            "معطّل — المورد غير موجود على هذا الجهاز",
-        )
-        .to_string(),
-        Status::Unknown => tr_logical(
-            lang,
-            "Disabled — Run Refresh System State to inspect actual value",
-            "معطّل — اضغط تحديث حالة النظام لفحص القيمة الفعلية",
-        )
-        .to_string(),
-        Status::Known => tr_logical(
-            lang,
-            "Disabled — Multi-instance or non-binary setting requires typed adapter",
-            "معطّل — خيار متعدد النسخ أو غير منطقي يتطلب محوّلاً متخصصاً",
-        )
-        .to_string(),
-    }
-}
-
-fn render_impact_pills(ui: &mut Ui, def: &Definition, lang: Language) {
-    if def.impact.admin {
-        rtl::pill(
-            ui,
-            lang,
-            SeverityTone::Warn,
-            tr_logical(lang, "Admin UAC", "صلاحية مسؤول"),
-        );
-    }
-    if def.impact.restart {
-        rtl::pill(
-            ui,
-            lang,
-            SeverityTone::Warn,
-            tr_logical(lang, "Restart", "إعادة تشغيل"),
-        );
-    }
-    if def.impact.sign_out {
-        rtl::pill(
-            ui,
-            lang,
-            SeverityTone::Info,
-            tr_logical(lang, "Sign-out", "تسجيل خروج"),
-        );
-    }
-    if def.impact.network {
-        rtl::pill(
-            ui,
-            lang,
-            SeverityTone::Warn,
-            tr_logical(lang, "Network Reset", "انقطاع شبكة مؤقت"),
-        );
     }
 }
 
