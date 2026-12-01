@@ -100,8 +100,8 @@ $TaskMap = [ordered]@{
     'task.dmclientonscenariodownload' = @{ Path = '\Microsoft\Windows\Feedback\Siuf\'; Name = 'DmClientOnScenarioDownload' }
     'task.mapstoasttask'              = @{ Path = '\Microsoft\Windows\Maps\'; Name = 'MapsToastTask' }
     'task.mapsupdatetask'             = @{ Path = '\Microsoft\Windows\Maps\'; Name = 'MapsUpdateTask' }
-    'task.background-synchronization' = @{ Path = '\Microsoft\Windows\SettingSync\'; Name = 'BackgroundUploadTask' }
-    'task.logon-synchronization'      = @{ Path = '\Microsoft\Windows\SettingSync\'; Name = 'NetworkStateChangeTask' }
+    'task.background-synchronization' = @{ Path = '\Microsoft\Windows\Offline Files\'; Name = 'Background Synchronization' }
+    'task.logon-synchronization'      = @{ Path = '\Microsoft\Windows\Offline Files\'; Name = 'Logon Synchronization' }
 }
 
 $PowerGuids = @{
@@ -428,7 +428,7 @@ if ($Mode -eq 'ExecuteVerify') {
     $ecApply = -1; $soA = ''; $seA = ''
     $repApply = [Pcdx26WorkerBridge]::InvokeWorker($workerExe, 'apply', 'recovery', $applySpec, [ref]$ecApply, [ref]$soA, [ref]$seA)
     $afterApply = Get-All26TweaksSnapshot
-    $applyDiffs = Compare-SnapshotsExact -Before $baseline -After $afterApply
+    $applyDiffs = @(Compare-SnapshotsExact -Before $baseline -After $afterApply)
     $rpAfterApply = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop)
 
     $result.apply = [ordered]@{
@@ -452,12 +452,12 @@ if ($Mode -eq 'ExecuteVerify') {
         $rbOut = [Pcdx26WorkerBridge]::InvokeWorker($workerExe, 'last', 'recovery', 'none', [ref]$ecRb, [ref]$soR, [ref]$seR)
     } else {
         $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        $rbOut = (& $emergencyExe restore-all-v2 $StoreDir --confirm-vm-dpapi 2>&1 | Out-String).Trim()
+        $rbOut = (& $emergencyExe restore-all-v2 $StoreDir --confirm-emergency-rollback 2>&1 | Out-String).Trim()
         $ecRb = $LASTEXITCODE
         $ErrorActionPreference = $prevEap
     }
     $afterRollback = Get-All26TweaksSnapshot
-    $rollbackDiffs = Compare-SnapshotsExact -Before $baseline -After $afterRollback
+    $rollbackDiffs = @(Compare-SnapshotsExact -Before $baseline -After $afterRollback)
     $rpAfterRollback = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop)
 
     $dpapiCheck = (& $emergencyExe verify-v2-dpapi $StoreDir --confirm-vm-dpapi | Out-String) | ConvertFrom-Json

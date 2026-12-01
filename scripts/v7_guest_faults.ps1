@@ -65,7 +65,7 @@ if ($Mode -eq 'Faults') {
     # and missing-key fail-closed without silent key regeneration on an isolated clone of the apply store.
     $negStore = Join-Path $attempt 'neg-store'
     New-PrivateDir $negStore
-    Copy-Item -LiteralPath "$runDir\apply\store\*" -Destination $negStore -Force
+    Copy-Item -Path "$runDir\apply\store\*" -Destination $negStore -Force
     $keySd = New-Object Security.AccessControl.FileSecurity
     $keySd.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;BA)(A;;FA;;;SY)')
     Set-Acl -LiteralPath (Join-Path $negStore 'recovery-key.v1.dpapi') -AclObject $keySd

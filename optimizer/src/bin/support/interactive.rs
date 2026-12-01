@@ -414,6 +414,11 @@ fn execute(args: &[String]) -> Result<String, String> {
                         .into(),
                 );
             }
+            // Windows mirrors writes to `AppCaptureEnabled` onto `GameDVR_Enabled` in real time.
+            // Ensure `reg.gamedvr-enabled` always applies BEFORE `reg.appcaptureenabled` (and
+            // therefore rolls back AFTER `reg.appcaptureenabled`) so simultaneous batches never
+            // hit a false self-conflict or leave `GameDVR_Enabled` un-restored.
+            order_apply_changes(&mut changes);
 
             require_clear()?;
             let mut tag = [0u8; 12];
@@ -645,9 +650,39 @@ fn execute(args: &[String]) -> Result<String, String> {
     }
 }
 
+fn order_apply_changes(changes: &mut [Change]) {
+    changes.sort_by_key(|c| {
+        let priority: u8 = match c.id.as_str() {
+            GAMEDVR_ENABLED_RESOURCE => 0,
+            APPCAPTURE_ENABLED_RESOURCE => 2,
+            _ => 1,
+        };
+        (priority, c.id.as_str().to_owned())
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn order_apply_changes_places_gamedvr_before_appcapture() {
+        let mut changes = vec![
+            Change {
+                id: ResourceId::new(APPCAPTURE_ENABLED_RESOURCE).unwrap(),
+                desired: Some(Value::Integer(0)),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new(GAMEDVR_ENABLED_RESOURCE).unwrap(),
+                desired: Some(Value::Integer(0)),
+                requires: vec![],
+            },
+        ];
+        order_apply_changes(&mut changes);
+        assert_eq!(changes[0].id.as_str(), GAMEDVR_ENABLED_RESOURCE);
+        assert_eq!(changes[1].id.as_str(), APPCAPTURE_ENABLED_RESOURCE);
+    }
 
     #[test]
     fn parse_apply_spec_rejects_simultaneous_power_plans_and_unknown_ids() {
