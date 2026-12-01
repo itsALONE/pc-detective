@@ -422,6 +422,18 @@ pub fn tweak_card_observed_label(
             return tr_logical(lang, "Actual: Not Installed", "الفعلي: غير مثبتة").to_owned();
         }
     }
+    if def.id == "gaming.mode" && observed.status == Status::Known {
+        if let Some(row) = observed.rows.first() {
+            if row.detail == "Absent" {
+                return tr_logical(
+                    lang,
+                    "Actual: Default (Absent)",
+                    "الفعلي: افتراضي (غير مضبوط)",
+                )
+                .to_owned();
+            }
+        }
+    }
     if capture_preferences::candidate(&def.id) {
         if let Ok(cap) = CaptureValue::from_scan(def, scan) {
             return match cap.current() {
@@ -2662,11 +2674,11 @@ fn render_tweaks_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                         );
                     }
 
-                    // Column 4: Collapsed Details Toggle
+                    // Column 4: Collapsed Details Toggle (ASCII +/- avoids missing font triangle glyphs)
                     let det_lbl = if expanded {
-                        tr_logical(lang, "Details ▴", "التفاصيل ▴")
+                        tr_logical(lang, "Details -", "التفاصيل -")
                     } else {
-                        tr_logical(lang, "Details ▾", "التفاصيل ▾")
+                        tr_logical(lang, "Details +", "التفاصيل +")
                     };
                     if rtl::button_styled_with_min_width(
                         ui,

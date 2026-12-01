@@ -89,7 +89,10 @@ if ($hwnd -eq [IntPtr]::Zero) {
 }
 
 if ($ResizeWidth -gt 0 -and $ResizeHeight -gt 0) {
-    [void][PInvoke.Win32Window]::SetWindowPos($hwnd, [IntPtr]::Zero, 40, 40, $ResizeWidth, $ResizeHeight, 0x0004)
+    $primary = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $posX = if ($ResizeWidth + 40 -gt $primary.Width) { $primary.X } else { $primary.X + 40 }
+    $posY = if ($ResizeHeight + 40 -gt $primary.Height) { $primary.Y } else { $primary.Y + 40 }
+    [void][PInvoke.Win32Window]::SetWindowPos($hwnd, [IntPtr]::Zero, $posX, $posY, $ResizeWidth, $ResizeHeight, 0x0004)
     Start-Sleep -Milliseconds $WaitMs
 }
 
