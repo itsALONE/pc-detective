@@ -33,6 +33,13 @@ pub const POWER_BALANCED_ID: &str = "power.balanced";
 pub const POWER_PERFORMANCE_ID: &str = "power.performance";
 pub const POWER_BALANCED_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 pub const POWER_PERFORMANCE_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+pub const REG_NETWORK_THROTTLING_RESOURCE: &str = "reg.networkthrottlingindex";
+pub const REG_POWER_THROTTLING_OFF_RESOURCE: &str = "reg.powerthrottlingoff";
+pub const REG_WIN32_PRIORITY_RESOURCE: &str = "reg.win32priorityseparation";
+pub const REG_ENABLE_PREFETCHER_RESOURCE: &str = "reg.enableprefetcher";
+pub const CPU_AC_MAXIMUM_RESOURCE: &str = "cpu.ac-maximum";
+pub const TCP_NODELAY_RESOURCE: &str = "tcp.tcpnodelay";
+pub const TCP_ACK_FREQUENCY_RESOURCE: &str = "tcp.tcpackfrequency";
 
 /// Sentinel stored in recovery snapshots when an HKCU DWORD's parent registry key
 /// did not exist at all prior to optimization (`AbsentKey`), distinct from `None`
@@ -60,6 +67,13 @@ pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
     STARTUP_PCDX_RESOURCE,
     POWER_BALANCED_ID,
     POWER_PERFORMANCE_ID,
+    REG_NETWORK_THROTTLING_RESOURCE,
+    REG_POWER_THROTTLING_OFF_RESOURCE,
+    REG_WIN32_PRIORITY_RESOURCE,
+    REG_ENABLE_PREFETCHER_RESOURCE,
+    CPU_AC_MAXIMUM_RESOURCE,
+    TCP_NODELAY_RESOURCE,
+    TCP_ACK_FREQUENCY_RESOURCE,
     // --- 50 Production Windows Services (48 fixed + 2 dynamically resolved per-user templates) ---
     "svc.ajrouter",
     "svc.appvclient",
@@ -401,11 +415,99 @@ fn hkcu_dword_spec(id: &str) -> Option<HkcuDwordSpec> {
     }
 }
 
+struct HklmDwordSpec {
+    subkey: &'static str,
+    value_name: &'static str,
+}
+
+fn hklm_dword_spec(id: &str) -> Option<HklmDwordSpec> {
+    match id {
+        REG_NETWORK_THROTTLING_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+            value_name: "NetworkThrottlingIndex",
+        }),
+        REG_POWER_THROTTLING_OFF_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+            value_name: "PowerThrottlingOff",
+        }),
+        REG_WIN32_PRIORITY_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SYSTEM\CurrentControlSet\Control\PriorityControl",
+            value_name: "Win32PrioritySeparation",
+        }),
+        REG_ENABLE_PREFETCHER_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
+            value_name: "EnablePrefetcher",
+        }),
+        _ => None,
+    }
+}
+
+/// Normalizes a Windows interface GUID (`{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` or 32 hex chars)
+/// into a canonical lowercase 32-hex compact string (rejecting all-zero or malformed GUIDs).
+pub fn normalize_guid_compact(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('{').trim_end_matches('}');
+    let compact: String = trimmed
+        .bytes()
+        .filter(|&b| b != b'-')
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect();
+    if compact.len() != 32
+        || !compact.bytes().all(|b| b.is_ascii_hexdigit())
+        || compact.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    Some(compact)
+}
+
+/// Formats a compact 32-hex GUID into `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` uppercase Windows form.
+pub fn format_guid_braced(compact32: &str) -> Option<String> {
+    let norm = normalize_guid_compact(compact32)?;
+    let up = norm.to_ascii_uppercase();
+    Some(format!(
+        "{{{}-{}-{}-{}-{}}}",
+        &up[0..8],
+        &up[8..12],
+        &up[12..16],
+        &up[16..20],
+        &up[20..32]
+    ))
+}
+
+/// Parses a per-interface TCP resource ID (`tcp.tcpnodelay.<32hex>` or `tcp.tcpackfrequency.<32hex>`).
+/// Returns `(base_catalog_id, value_name, braced_windows_guid)`.
+pub fn parse_tcp_interface_resource(id: &str) -> Option<(&'static str, &'static str, String)> {
+    let (base, value_name, suffix) = if let Some(rest) = id.strip_prefix("tcp.tcpnodelay.") {
+        (TCP_NODELAY_RESOURCE, "TCPNoDelay", rest)
+    } else if let Some(rest) = id.strip_prefix("tcp.tcpackfrequency.") {
+        (TCP_ACK_FREQUENCY_RESOURCE, "TcpAckFrequency", rest)
+    } else {
+        return None;
+    };
+    if suffix.len() != 32 {
+        return None;
+    }
+    let braced = format_guid_braced(suffix)?;
+    Some((base, value_name, braced))
+}
+
+/// Builds a strictly bounded (`<= 52` chars) per-interface TCP `ResourceId` string.
+pub fn make_tcp_interface_resource_id(base_id: &str, interface_guid: &str) -> Option<String> {
+    if !matches!(base_id, TCP_NODELAY_RESOURCE | TCP_ACK_FREQUENCY_RESOURCE) {
+        return None;
+    }
+    let compact = normalize_guid_compact(interface_guid)?;
+    Some(format!("{base_id}.{compact}"))
+}
+
 pub fn is_adapter_resource_id(id: &str) -> bool {
     id == VISUAL_ANIMATION_RESOURCE
         || id == STARTUP_PCDX_RESOURCE
         || id == POWER_ACTIVE_SCHEME_RESOURCE
+        || id == CPU_AC_MAXIMUM_RESOURCE
         || hkcu_dword_spec(id).is_some()
+        || hklm_dword_spec(id).is_some()
+        || parse_tcp_interface_resource(id).is_some()
         || is_any_production_service(id)
         || is_any_production_task(id)
 }
@@ -614,6 +716,32 @@ pub trait RealTweakBackend {
         value: Option<&str>,
     ) -> Result<(), String>;
 
+    fn read_hklm_dword(&self, subkey: &str, value_name: &str) -> Result<HkcuDwordState, String> {
+        let _ = (subkey, value_name);
+        Err("HKLM registry backend unavailable".into())
+    }
+    fn write_hklm_dword(
+        &mut self,
+        subkey: &str,
+        value_name: &str,
+        value: HkcuDwordState,
+    ) -> Result<(), String> {
+        let _ = (subkey, value_name, value);
+        Err("HKLM registry write unavailable".into())
+    }
+    fn hklm_subkey_has_entries(&self, subkey: &str) -> Result<bool, String> {
+        let _ = subkey;
+        Ok(false)
+    }
+
+    fn read_cpu_ac_max_percent(&self) -> Result<u32, String> {
+        Err("CPU AC maximum processor state unavailable".into())
+    }
+    fn write_cpu_ac_max_percent(&mut self, percent: u32) -> Result<(), String> {
+        let _ = percent;
+        Err("CPU AC maximum processor state write unavailable".into())
+    }
+
     fn read_active_power_scheme(&self) -> Result<String, String>;
     fn power_scheme_installed(&self, guid: &str) -> Result<bool, String>;
     fn set_active_power_scheme(&mut self, guid: &str) -> Result<(), String>;
@@ -703,6 +831,50 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                         policy_controlled,
                     }
                 }
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some(spec) = hklm_dword_spec(key) {
+            return match self.backend.read_hklm_dword(spec.subkey, spec.value_name) {
+                Ok(state) => {
+                    let value = match state {
+                        HkcuDwordState::AbsentKey => Some(Value::Text(ABSENT_KEY_SENTINEL.into())),
+                        HkcuDwordState::AbsentValue => None,
+                        HkcuDwordState::Present(v) => Some(Value::Integer(i64::from(v))),
+                    };
+                    AdapterRead::Observed {
+                        value,
+                        policy_controlled: false,
+                    }
+                }
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if key == CPU_AC_MAXIMUM_RESOURCE {
+            return match self.backend.read_cpu_ac_max_percent() {
+                Ok(pct) => AdapterRead::Observed {
+                    value: Some(Value::Integer(i64::from(pct))),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some((_, val_name, guid_braced)) = parse_tcp_interface_resource(key) {
+            let subkey = format!(
+                r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid_braced}"
+            );
+            return match self.backend.read_hklm_dword(&subkey, val_name) {
+                Ok(HkcuDwordState::AbsentKey) => AdapterRead::Unsupported(format!(
+                    "Network interface '{guid_braced}' does not exist in Windows TCPIP registry"
+                )),
+                Ok(HkcuDwordState::AbsentValue) => AdapterRead::Observed {
+                    value: None,
+                    policy_controlled: false,
+                },
+                Ok(HkcuDwordState::Present(v)) => AdapterRead::Observed {
+                    value: Some(Value::Integer(i64::from(v))),
+                    policy_controlled: false,
+                },
                 Err(e) => AdapterRead::Error(e),
             };
         }
@@ -827,6 +999,64 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
             return self
                 .backend
                 .write_hkcu_dword(spec.subkey, spec.value_name, target);
+        }
+        if let Some(spec) = hklm_dword_spec(key) {
+            let target = match desired {
+                None => HkcuDwordState::AbsentValue,
+                Some(Value::Text(s)) if s == ABSENT_KEY_SENTINEL => HkcuDwordState::AbsentKey,
+                Some(Value::Integer(n)) => {
+                    let v = u32::try_from(*n)
+                        .map_err(|_| format!("Invalid DWORD value {n} for '{key}'"))?;
+                    HkcuDwordState::Present(v)
+                }
+                Some(Value::Bool(b)) => HkcuDwordState::Present(u32::from(*b)),
+                _ => return Err(format!("Expected DWORD or Absent value for '{key}'")),
+            };
+            return self
+                .backend
+                .write_hklm_dword(spec.subkey, spec.value_name, target);
+        }
+        if key == CPU_AC_MAXIMUM_RESOURCE {
+            let Some(Value::Integer(n)) = desired else {
+                return Err("cpu.ac-maximum requires an integer percentage (50..=100)".into());
+            };
+            let pct = u32::try_from(*n).map_err(|_| format!("Invalid CPU percentage {n}"))?;
+            if !(50..=100).contains(&pct) {
+                return Err(format!(
+                    "Refusing unsafe CPU maximum state {pct}% (valid range: 50..=100%)"
+                ));
+            }
+            return self.backend.write_cpu_ac_max_percent(pct);
+        }
+        if let Some((_, val_name, guid_braced)) = parse_tcp_interface_resource(key) {
+            let subkey = format!(
+                r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{guid_braced}"
+            );
+            // SAFETY INVARIANT: Never synthesize a non-existent network interface subkey!
+            if matches!(
+                self.backend.read_hklm_dword(&subkey, val_name)?,
+                HkcuDwordState::AbsentKey
+            ) {
+                return Err(format!(
+                    "Network interface '{guid_braced}' does not exist; refusing TCP registry write"
+                ));
+            }
+            let target = match desired {
+                None => HkcuDwordState::AbsentValue,
+                Some(Value::Integer(n)) => {
+                    let v = u32::try_from(*n)
+                        .map_err(|_| format!("Invalid TCP DWORD value {n} for '{key}'"))?;
+                    if val_name == "TCPNoDelay" && v > 1 {
+                        return Err(format!("TCPNoDelay must be 0 or 1, got {v}"));
+                    }
+                    if val_name == "TcpAckFrequency" && !(1..=255).contains(&v) {
+                        return Err(format!("TcpAckFrequency must be 1..=255, got {v}"));
+                    }
+                    HkcuDwordState::Present(v)
+                }
+                _ => return Err(format!("Expected DWORD or Absent value for '{key}'")),
+            };
+            return self.backend.write_hklm_dword(&subkey, val_name, target);
         }
         if key == STARTUP_PCDX_RESOURCE {
             let target = match desired {
@@ -980,6 +1210,17 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 };
             }
         }
+        if let Some(spec) = hklm_dword_spec(key) {
+            if matches!(expected, Some(Value::Text(s)) if s == ABSENT_KEY_SENTINEL) {
+                return match self.backend.read_hklm_dword(spec.subkey, spec.value_name)? {
+                    HkcuDwordState::AbsentKey => Ok(true),
+                    HkcuDwordState::AbsentValue => {
+                        self.backend.hklm_subkey_has_entries(spec.subkey)
+                    }
+                    HkcuDwordState::Present(_) => Ok(false),
+                };
+            }
+        }
         match self.read(id) {
             AdapterRead::Observed {
                 value,
@@ -1023,6 +1264,27 @@ pub fn parse_scheduled_task_xml_enabled(xml: &str) -> Result<bool, String> {
         }
     }
     Ok(true)
+}
+
+/// Parses `Current AC Power Setting Index: 0x00000064` from `powercfg /query`.
+pub fn parse_powercfg_ac_index_hex(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("ac") && lower.contains("0x") {
+            if let Some(pos) = lower.rfind("0x") {
+                let hex_part: String = lower[pos + 2..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_hexdigit())
+                    .collect();
+                if !hex_part.is_empty() {
+                    if let Ok(v) = u32::from_str_radix(&hex_part, 16) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Extracts the first 36-character GUID from `powercfg.exe` output.
@@ -1767,6 +2029,179 @@ pub mod win32 {
             }
         }
 
+        fn read_hklm_dword(
+            &self,
+            subkey: &str,
+            value_name: &str,
+        ) -> Result<HkcuDwordState, String> {
+            read_reg_dword_state(HKEY_LOCAL_MACHINE, subkey, value_name)
+        }
+
+        fn hklm_subkey_has_entries(&self, subkey: &str) -> Result<bool, String> {
+            let sub_w = wide_z(subkey);
+            let mut hkey: isize = 0;
+            let rc = unsafe {
+                RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, KEY_READ, &mut hkey)
+            };
+            if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+                return Ok(false);
+            }
+            if rc != ERROR_SUCCESS || hkey == 0 {
+                return Err(format!("RegOpenKeyExW(HKLM query) failed: {rc}"));
+            }
+            let _guard = RegKeyHandle(hkey);
+            let (sub_keys, values) = query_reg_key_counts(hkey)?;
+            Ok(sub_keys > 0 || values > 0)
+        }
+
+        fn write_hklm_dword(
+            &mut self,
+            subkey: &str,
+            value_name: &str,
+            value: HkcuDwordState,
+        ) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let sub_w = wide_z(subkey);
+            let name_w = wide_z(value_name);
+            match value {
+                HkcuDwordState::AbsentValue | HkcuDwordState::AbsentKey => {
+                    let remove_empty_key = matches!(value, HkcuDwordState::AbsentKey);
+                    let mut hkey: isize = 0;
+                    let access = if remove_empty_key {
+                        KEY_SET_VALUE | KEY_READ
+                    } else {
+                        KEY_SET_VALUE
+                    };
+                    let rc = unsafe {
+                        RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, access, &mut hkey)
+                    };
+                    if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+                        return Ok(());
+                    }
+                    if rc != ERROR_SUCCESS || hkey == 0 {
+                        return Err(format!("RegOpenKeyExW(HKLM delete) failed: {rc}"));
+                    }
+                    let should_delete_key = {
+                        let _guard = RegKeyHandle(hkey);
+                        let drc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                        if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
+                            return Err(format!("RegDeleteValueW(HKLM) failed: {drc}"));
+                        }
+                        if remove_empty_key {
+                            let (sub_keys, values) = query_reg_key_counts(hkey)?;
+                            sub_keys == 0 && values == 0
+                        } else {
+                            false
+                        }
+                    };
+                    if should_delete_key {
+                        let krc = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub_w.as_ptr()) };
+                        if krc != ERROR_SUCCESS
+                            && krc != ERROR_FILE_NOT_FOUND
+                            && krc != ERROR_PATH_NOT_FOUND
+                        {
+                            return Err(format!("RegDeleteKeyW(HKLM) failed: {krc}"));
+                        }
+                    }
+                    Ok(())
+                }
+                HkcuDwordState::Present(v) => {
+                    let mut hkey: isize = 0;
+                    let mut disp: u32 = 0;
+                    let rc = unsafe {
+                        RegCreateKeyExW(
+                            HKEY_LOCAL_MACHINE,
+                            sub_w.as_ptr(),
+                            0,
+                            std::ptr::null(),
+                            0,
+                            KEY_SET_VALUE,
+                            std::ptr::null(),
+                            &mut hkey,
+                            &mut disp,
+                        )
+                    };
+                    if rc != ERROR_SUCCESS || hkey == 0 {
+                        return Err(format!("RegCreateKeyExW(HKLM) failed: {rc}"));
+                    }
+                    let _guard = RegKeyHandle(hkey);
+                    let bytes = v.to_le_bytes();
+                    let src = unsafe {
+                        RegSetValueExW(
+                            hkey,
+                            name_w.as_ptr(),
+                            0,
+                            REG_DWORD,
+                            bytes.as_ptr(),
+                            bytes.len() as u32,
+                        )
+                    };
+                    if src != ERROR_SUCCESS {
+                        return Err(format!("RegSetValueExW(HKLM DWORD) failed: {src}"));
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn read_cpu_ac_max_percent(&self) -> Result<u32, String> {
+            let exe = system32_exe("powercfg.exe")?;
+            let out = Command::new(exe)
+                .args([
+                    "/query",
+                    "SCHEME_CURRENT",
+                    "SUB_PROCESSOR",
+                    "PROCTHROTTLEMAX",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("powercfg /query PROCTHROTTLEMAX failed: {e}"))?;
+            if !out.status.success() {
+                return Err("powercfg /query PROCTHROTTLEMAX returned non-zero status".into());
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_powercfg_ac_index_hex(&stdout)
+                .ok_or_else(|| "Unable to parse AC PROCTHROTTLEMAX index".into())
+        }
+
+        fn write_cpu_ac_max_percent(&mut self, percent: u32) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            if !(50..=100).contains(&percent) {
+                return Err(format!("Invalid CPU AC max percentage {percent}%"));
+            }
+            let exe = system32_exe("powercfg.exe")?;
+            let val = percent.to_string();
+            let out1 = Command::new(&exe)
+                .args([
+                    "/setacvalueindex",
+                    "SCHEME_CURRENT",
+                    "SUB_PROCESSOR",
+                    "PROCTHROTTLEMAX",
+                    &val,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("powercfg /setacvalueindex failed: {e}"))?;
+            if !out1.status.success() {
+                return Err(format!(
+                    "powercfg /setacvalueindex failed: {}",
+                    String::from_utf8_lossy(&out1.stderr).trim()
+                ));
+            }
+            let out2 = Command::new(&exe)
+                .args(["/setactive", "SCHEME_CURRENT"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("powercfg /setactive SCHEME_CURRENT failed: {e}"))?;
+            if !out2.status.success() {
+                return Err(format!(
+                    "powercfg /setactive SCHEME_CURRENT failed: {}",
+                    String::from_utf8_lossy(&out2.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
+
         fn read_active_power_scheme(&self) -> Result<String, String> {
             let exe = system32_exe("powercfg.exe")?;
             let out = Command::new(exe)
@@ -2301,6 +2736,9 @@ mod tests {
         existing_keys: BTreeSet<String>,
         sibling_entries: BTreeMap<String, BTreeSet<String>>,
         dwords: BTreeMap<(String, String), Option<u32>>,
+        hklm_keys: BTreeSet<String>,
+        hklm_dwords: BTreeMap<(String, String), Option<u32>>,
+        cpu_ac_max: u32,
         policies: BTreeSet<(String, String)>,
         strings: BTreeMap<(String, String), Option<String>>,
         active_power: String,
@@ -2359,6 +2797,9 @@ mod tests {
                 existing_keys,
                 sibling_entries: BTreeMap::new(),
                 dwords: BTreeMap::new(),
+                hklm_keys: BTreeSet::new(),
+                hklm_dwords: BTreeMap::new(),
+                cpu_ac_max: 100,
                 policies: BTreeSet::new(),
                 strings: BTreeMap::new(),
                 active_power: "11111111-2222-3333-4444-555555555555".into(),
@@ -2461,6 +2902,61 @@ mod tests {
                         .insert((subkey.into(), value_name.into()), Some(s.into()));
                 }
             }
+            Ok(())
+        }
+        fn read_hklm_dword(
+            &self,
+            subkey: &str,
+            value_name: &str,
+        ) -> Result<HkcuDwordState, String> {
+            if !self.hklm_keys.contains(subkey) {
+                return Ok(HkcuDwordState::AbsentKey);
+            }
+            match self
+                .hklm_dwords
+                .get(&(subkey.into(), value_name.into()))
+                .copied()
+                .flatten()
+            {
+                Some(v) => Ok(HkcuDwordState::Present(v)),
+                None => Ok(HkcuDwordState::AbsentValue),
+            }
+        }
+        fn hklm_subkey_has_entries(&self, subkey: &str) -> Result<bool, String> {
+            Ok(
+                self.hklm_keys.contains(subkey)
+                    && self.hklm_dwords.keys().any(|(k, _)| k == subkey),
+            )
+        }
+        fn write_hklm_dword(
+            &mut self,
+            subkey: &str,
+            value_name: &str,
+            value: HkcuDwordState,
+        ) -> Result<(), String> {
+            match value {
+                HkcuDwordState::AbsentValue => {
+                    self.hklm_dwords.remove(&(subkey.into(), value_name.into()));
+                }
+                HkcuDwordState::AbsentKey => {
+                    self.hklm_dwords.remove(&(subkey.into(), value_name.into()));
+                    if !self.hklm_subkey_has_entries(subkey)? {
+                        self.hklm_keys.remove(subkey);
+                    }
+                }
+                HkcuDwordState::Present(v) => {
+                    self.hklm_keys.insert(subkey.into());
+                    self.hklm_dwords
+                        .insert((subkey.into(), value_name.into()), Some(v));
+                }
+            }
+            Ok(())
+        }
+        fn read_cpu_ac_max_percent(&self) -> Result<u32, String> {
+            Ok(self.cpu_ac_max)
+        }
+        fn write_cpu_ac_max_percent(&mut self, percent: u32) -> Result<(), String> {
+            self.cpu_ac_max = percent;
             Ok(())
         }
         fn read_active_power_scheme(&self) -> Result<String, String> {
@@ -3117,6 +3613,199 @@ mod tests {
             !adapter.backend().tasks[winsat],
             "Originally disabled WinSAT task must be restored to disabled (false), NOT blindly enabled!"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hklm_registry_cpu_max_and_explicit_per_nic_tcp_apply_and_exact_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx_batch4_reg_tcp_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = SecretKey32::from_bytes([0x8Du8; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let mut backend = MockRealTweakBackend::seeded();
+
+        let sysprof = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+        let prio = r"SYSTEM\CurrentControlSet\Control\PriorityControl";
+        let pref = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+        let pt_key = r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling";
+        let nic_guid = "{AABBCCDD-1122-3344-5566-778899AABBCC}";
+        let nic_subkey =
+            format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{nic_guid}");
+
+        backend.hklm_keys.insert(sysprof.into());
+        backend
+            .hklm_dwords
+            .insert((sysprof.into(), "NetworkThrottlingIndex".into()), Some(10));
+        backend.hklm_keys.insert(prio.into());
+        backend
+            .hklm_dwords
+            .insert((prio.into(), "Win32PrioritySeparation".into()), Some(2));
+        backend.hklm_keys.insert(pref.into());
+        backend
+            .hklm_dwords
+            .insert((pref.into(), "EnablePrefetcher".into()), Some(3));
+        // PowerThrottling key intentionally absent (AbsentKey) -> must be removed on rollback!
+        backend.hklm_keys.insert(nic_subkey.clone());
+
+        let mut adapter = WindowsRealTweaksAdapter::writable(backend);
+
+        // Protected Group Policy registry keys remain strictly excluded
+        for pol in [
+            "reg.allowgamedvr",
+            "reg.allowtelemetry",
+            "reg.excludewudriversinqualityupdate",
+            "background.policy",
+        ] {
+            assert!(!is_production_real_tweak(pol));
+            assert!(matches!(
+                adapter.read(&ResourceId::new(pol).unwrap()),
+                AdapterRead::Unsupported(_)
+            ));
+        }
+
+        // Non-existent interface GUID is rejected fail-closed (never creates bogus interface keys!)
+        let missing_tcp = make_tcp_interface_resource_id(
+            TCP_NODELAY_RESOURCE,
+            "{99999999-9999-9999-9999-999999999999}",
+        )
+        .unwrap();
+        assert!(matches!(
+            adapter.read(&ResourceId::new(&missing_tcp).unwrap()),
+            AdapterRead::Unsupported(_)
+        ));
+        assert!(adapter
+            .apply(
+                &ResourceId::new(&missing_tcp).unwrap(),
+                &Some(Value::Integer(1))
+            )
+            .is_err());
+
+        // Unsafe CPU cap (<50%) rejected fail-closed
+        assert!(adapter
+            .apply(
+                &ResourceId::new(CPU_AC_MAXIMUM_RESOURCE).unwrap(),
+                &Some(Value::Integer(10))
+            )
+            .is_err());
+
+        let tcp_nodelay_id =
+            make_tcp_interface_resource_id(TCP_NODELAY_RESOURCE, nic_guid).unwrap();
+        let tcp_ack_id =
+            make_tcp_interface_resource_id(TCP_ACK_FREQUENCY_RESOURCE, nic_guid).unwrap();
+
+        let rp = RestorePointVerification {
+            previous_max_sequence: 0,
+            sequence_number: 1,
+            description: "PC Detective X V7 [PCDX-V7-B4]".into(),
+            unique_marker: "PCDX-V7-B4".into(),
+            created_at_utc: "2026-12-01T23:10:00Z".into(),
+            verified: true,
+        };
+        let tx = engine
+            .apply_transaction(
+                "d".repeat(64),
+                "S-1-5-21-1-2-3-1001".into(),
+                None,
+                rp,
+                vec![
+                    Change {
+                        id: ResourceId::new(REG_NETWORK_THROTTLING_RESOURCE).unwrap(),
+                        desired: Some(Value::Integer(i64::from(u32::MAX))),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new(REG_POWER_THROTTLING_OFF_RESOURCE).unwrap(),
+                        desired: Some(Value::Integer(1)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new(REG_WIN32_PRIORITY_RESOURCE).unwrap(),
+                        desired: Some(Value::Integer(38)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new(REG_ENABLE_PREFETCHER_RESOURCE).unwrap(),
+                        desired: Some(Value::Integer(0)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new(CPU_AC_MAXIMUM_RESOURCE).unwrap(),
+                        desired: Some(Value::Integer(99)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new(&tcp_nodelay_id).unwrap(),
+                        desired: Some(Value::Integer(1)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new(&tcp_ack_id).unwrap(),
+                        desired: Some(Value::Integer(1)),
+                        requires: vec![],
+                    },
+                ],
+                &mut adapter,
+            )
+            .unwrap();
+
+        assert_eq!(
+            adapter
+                .backend()
+                .hklm_dwords
+                .get(&(sysprof.into(), "NetworkThrottlingIndex".into())),
+            Some(&Some(u32::MAX))
+        );
+        assert!(adapter.backend().hklm_keys.contains(pt_key));
+        assert_eq!(adapter.backend().cpu_ac_max, 99);
+        assert_eq!(
+            adapter
+                .backend()
+                .hklm_dwords
+                .get(&(nic_subkey.clone(), "TCPNoDelay".into())),
+            Some(&Some(1))
+        );
+
+        engine.rollback_transaction(tx, &[], &mut adapter).unwrap();
+        assert_eq!(
+            adapter
+                .backend()
+                .hklm_dwords
+                .get(&(sysprof.into(), "NetworkThrottlingIndex".into())),
+            Some(&Some(10))
+        );
+        assert!(
+            !adapter.backend().hklm_keys.contains(pt_key),
+            "Originally AbsentKey PowerThrottling must be cleanly removed on rollback"
+        );
+        assert_eq!(
+            adapter
+                .backend()
+                .hklm_dwords
+                .get(&(prio.into(), "Win32PrioritySeparation".into())),
+            Some(&Some(2))
+        );
+        assert_eq!(
+            adapter
+                .backend()
+                .hklm_dwords
+                .get(&(pref.into(), "EnablePrefetcher".into())),
+            Some(&Some(3))
+        );
+        assert_eq!(adapter.backend().cpu_ac_max, 100);
+        assert!(!adapter
+            .backend()
+            .hklm_dwords
+            .contains_key(&(nic_subkey.clone(), "TCPNoDelay".into())));
+        assert!(!adapter
+            .backend()
+            .hklm_dwords
+            .contains_key(&(nic_subkey, "TcpAckFrequency".into())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
