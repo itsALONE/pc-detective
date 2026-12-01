@@ -111,13 +111,31 @@ pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
     "svc.xblgamesave",
     "svc.xboxgipsvc",
     "svc.xboxnetapisvc",
-    // --- Scheduled Tasks ---
+    // --- 24 Production Scheduled Tasks (22 fixed + 2 dynamic Brave GUID tasks) ---
+    "task.machinecore",
+    "task.machineua",
+    "task.marebackup",
+    "task.microsoft-compatibility-appraiser",
+    "task.programdataupdater",
+    "task.startupapptask",
+    "task.pre-staged-app-cleanup",
+    "task.consolidator",
+    "task.usbceip",
     "task.dmclient",
     "task.dmclientonscenariodownload",
+    "task.property-definition-sync",
+    "task.uninstallation",
+    "task.winsat",
     "task.mapstoasttask",
     "task.mapsupdatetask",
     "task.background-synchronization",
     "task.logon-synchronization",
+    "task.sqm-tasks",
+    "task.analyzesystem",
+    "task.hybriddrivecacheprepopulate",
+    "task.hybriddrivecacherebalance",
+    "task.hiveuploadtask",
+    "task.queuereporting",
 ];
 
 pub fn is_production_real_tweak(id: &str) -> bool {
@@ -230,10 +248,34 @@ pub fn is_rdp_session_service(id: &str) -> bool {
 
 pub fn task_path_for_resource(id: &str) -> Option<&'static str> {
     match id {
+        "task.marebackup" => Some(r"\Microsoft\Windows\Application Experience\MareBackup"),
+        "task.microsoft-compatibility-appraiser" => {
+            Some(r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser")
+        }
+        "task.programdataupdater" => {
+            Some(r"\Microsoft\Windows\Application Experience\ProgramDataUpdater")
+        }
+        "task.startupapptask" => Some(r"\Microsoft\Windows\Application Experience\StartupAppTask"),
+        "task.pre-staged-app-cleanup" => {
+            Some(r"\Microsoft\Windows\AppxDeploymentClient\Pre-staged app cleanup")
+        }
+        "task.consolidator" => {
+            Some(r"\Microsoft\Windows\Customer Experience Improvement Program\Consolidator")
+        }
+        "task.usbceip" => {
+            Some(r"\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip")
+        }
         "task.dmclient" => Some(r"\Microsoft\Windows\Feedback\Siuf\DmClient"),
         "task.dmclientonscenariodownload" => {
             Some(r"\Microsoft\Windows\Feedback\Siuf\DmClientOnScenarioDownload")
         }
+        "task.property-definition-sync" => {
+            Some(r"\Microsoft\Windows\File Classification Infrastructure\Property Definition Sync")
+        }
+        "task.uninstallation" => {
+            Some(r"\Microsoft\Windows\LanguageComponentsInstaller\Uninstallation")
+        }
+        "task.winsat" => Some(r"\Microsoft\Windows\Maintenance\WinSAT"),
         "task.mapstoasttask" => Some(r"\Microsoft\Windows\Maps\MapsToastTask"),
         "task.mapsupdatetask" => Some(r"\Microsoft\Windows\Maps\MapsUpdateTask"),
         "task.background-synchronization" => {
@@ -242,8 +284,80 @@ pub fn task_path_for_resource(id: &str) -> Option<&'static str> {
         "task.logon-synchronization" => {
             Some(r"\Microsoft\Windows\Offline Files\Logon Synchronization")
         }
+        "task.sqm-tasks" => Some(r"\Microsoft\Windows\PI\Sqm-Tasks"),
+        "task.analyzesystem" => {
+            Some(r"\Microsoft\Windows\Power Efficiency Diagnostics\AnalyzeSystem")
+        }
+        "task.hybriddrivecacheprepopulate" => {
+            Some(r"\Microsoft\Windows\Sysmain\HybridDriveCachePrepopulate")
+        }
+        "task.hybriddrivecacherebalance" => {
+            Some(r"\Microsoft\Windows\Sysmain\HybridDriveCacheRebalance")
+        }
+        "task.hiveuploadtask" => Some(r"\Microsoft\Windows\User Profile Service\HiveUploadTask"),
+        "task.queuereporting" => Some(r"\Microsoft\Windows\Windows Error Reporting\QueueReporting"),
         _ => None,
     }
+}
+
+/// Dynamic root-folder GUID task prefixes (e.g. Brave auto-update tasks — never hardcoded GUIDs).
+pub fn dynamic_task_prefix_for_resource(id: &str) -> Option<&'static str> {
+    match id {
+        "task.machinecore" => Some(r"\BraveSoftwareUpdateTaskMachineCore"),
+        "task.machineua" => Some(r"\BraveSoftwareUpdateTaskMachineUA"),
+        _ => None,
+    }
+}
+
+pub fn is_any_production_task(id: &str) -> bool {
+    task_path_for_resource(id).is_some() || dynamic_task_prefix_for_resource(id).is_some()
+}
+
+/// Validates a dynamically resolved root task matching `<prefix>{<36-char-guid>}` with zero wildcards.
+pub fn is_valid_dynamic_task_path(prefix: &str, candidate: &str) -> bool {
+    if candidate.len() != prefix.len() + 38 {
+        return false;
+    }
+    let (head, tail) = candidate.split_at(prefix.len());
+    if !head.eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    if !tail.starts_with('{') || !tail.ends_with('}') {
+        return false;
+    }
+    let guid = &tail[1..tail.len() - 1];
+    is_valid_power_guid(guid)
+}
+
+pub fn format_dynamic_task_snapshot(path: &str, enabled: bool) -> String {
+    format!("path={};enabled={}", path.trim(), enabled)
+}
+
+pub fn parse_dynamic_task_snapshot(raw: &str) -> Option<(String, bool)> {
+    let mut path = None;
+    let mut enabled = None;
+    for part in raw.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "path" => {
+                let p = v.trim();
+                if !p.is_empty() {
+                    path = Some(p.to_owned());
+                }
+            }
+            "enabled" => {
+                enabled = match v.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" => Some(true),
+                    "false" | "0" => Some(false),
+                    _ => return None,
+                };
+            }
+            _ => {}
+        }
+    }
+    Some((path?, enabled?))
 }
 
 struct HkcuDwordSpec {
@@ -293,7 +407,7 @@ pub fn is_adapter_resource_id(id: &str) -> bool {
         || id == POWER_ACTIVE_SCHEME_RESOURCE
         || hkcu_dword_spec(id).is_some()
         || is_any_production_service(id)
-        || task_path_for_resource(id).is_some()
+        || is_any_production_task(id)
 }
 
 pub fn is_valid_power_guid(id: &str) -> bool {
@@ -523,6 +637,12 @@ pub trait RealTweakBackend {
 
     fn read_scheduled_task(&self, task_path: &str) -> Result<bool, String>;
     fn write_scheduled_task(&mut self, task_path: &str, enabled: bool) -> Result<(), String>;
+    /// Dynamically discovers a root-folder GUID task (e.g. `\BraveSoftwareUpdateTaskMachineCore{...}`).
+    fn resolve_dynamic_task(&self, prefix: &str) -> Result<String, String> {
+        Err(format!(
+            "No scheduled task found matching '{prefix}{{GUID}}'"
+        ))
+    }
 }
 
 /// Unified `ResourceAdapter` covering all 25 canonical production resources.
@@ -638,6 +758,24 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
             return match self.backend.read_scheduled_task(task_path) {
                 Ok(enabled) => AdapterRead::Observed {
                     value: Some(Value::Bool(enabled)),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some(prefix) = dynamic_task_prefix_for_resource(key) {
+            let path = match self.backend.resolve_dynamic_task(prefix) {
+                Ok(p) if is_valid_dynamic_task_path(prefix, &p) => p,
+                Ok(bad) => {
+                    return AdapterRead::Error(format!(
+                        "Resolved task path '{bad}' failed strict GUID validation for '{prefix}'"
+                    ));
+                }
+                Err(e) => return AdapterRead::Error(e),
+            };
+            return match self.backend.read_scheduled_task(&path) {
+                Ok(enabled) => AdapterRead::Observed {
+                    value: Some(Value::Text(format_dynamic_task_snapshot(&path, enabled))),
                     policy_controlled: false,
                 },
                 Err(e) => AdapterRead::Error(e),
@@ -797,6 +935,24 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 ));
             };
             return self.backend.write_scheduled_task(task_path, *enabled);
+        }
+        if let Some(prefix) = dynamic_task_prefix_for_resource(key) {
+            let (path, enabled) = match desired {
+                Some(Value::Text(raw)) => parse_dynamic_task_snapshot(raw)
+                    .ok_or_else(|| format!("Invalid dynamic task snapshot '{raw}' for '{key}'"))?,
+                Some(Value::Bool(en)) => (self.backend.resolve_dynamic_task(prefix)?, *en),
+                _ => {
+                    return Err(format!(
+                        "Dynamic scheduled task '{key}' requires a boolean or structured task snapshot"
+                    ));
+                }
+            };
+            if !is_valid_dynamic_task_path(prefix, &path) {
+                return Err(format!(
+                    "Refusing invalid dynamic scheduled task path '{path}' for '{prefix}'"
+                ));
+            }
+            return self.backend.write_scheduled_task(&path, enabled);
         }
         Err(format!(
             "Refusing write to non-allowlisted resource '{key}'"
@@ -2095,6 +2251,38 @@ pub mod win32 {
             }
             Ok(())
         }
+
+        fn resolve_dynamic_task(&self, prefix: &str) -> Result<String, String> {
+            let exe = system32_exe("schtasks.exe")?;
+            let out = Command::new(exe)
+                .args(["/Query", "/FO", "CSV", "/NH"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("schtasks /Query failed: {e}"))?;
+            if !out.status.success() {
+                return Err("schtasks /Query returned non-zero status".into());
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut hits: Vec<String> = stdout
+                .lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim();
+                    let first = trimmed.strip_prefix('"')?.split('"').next()?;
+                    is_valid_dynamic_task_path(prefix, first).then(|| first.to_owned())
+                })
+                .collect();
+            hits.sort();
+            hits.dedup();
+            match hits.len() {
+                0 => Err(format!(
+                    "No scheduled task installed matching '{prefix}{{GUID}}'"
+                )),
+                1 => Ok(hits.remove(0)),
+                _ => Err(format!(
+                    "Multiple scheduled tasks matched '{prefix}{{GUID}}'; refusing ambiguous write"
+                )),
+            }
+        }
     }
 }
 
@@ -2335,6 +2523,20 @@ mod tests {
         fn write_scheduled_task(&mut self, task_path: &str, enabled: bool) -> Result<(), String> {
             self.tasks.insert(task_path.into(), enabled);
             Ok(())
+        }
+        fn resolve_dynamic_task(&self, prefix: &str) -> Result<String, String> {
+            let mut hits: Vec<String> = self
+                .tasks
+                .keys()
+                .filter(|k| is_valid_dynamic_task_path(prefix, k))
+                .cloned()
+                .collect();
+            hits.sort();
+            match hits.len() {
+                0 => Err(format!("No dynamic task for '{prefix}'")),
+                1 => Ok(hits.remove(0)),
+                _ => Err(format!("Ambiguous dynamic tasks for '{prefix}'")),
+            }
         }
     }
 
@@ -2813,6 +3015,108 @@ mod tests {
             "BluetoothUserService_",
             "WinDefend"
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expanded_scheduled_tasks_dynamic_brave_guid_exact_rollback_and_protected_refusal() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx_batch3_task_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = SecretKey32::from_bytes([0x7Cu8; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let mut backend = MockRealTweakBackend::seeded();
+        let brave_path =
+            r"\BraveSoftwareUpdateTaskMachineCore{11112222-3333-4444-5555-666677778888}";
+        let appraiser =
+            r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser";
+        let winsat = r"\Microsoft\Windows\Maintenance\WinSAT";
+        backend.tasks.insert(brave_path.into(), true);
+        backend.tasks.insert(appraiser.into(), true);
+        backend.tasks.insert(winsat.into(), false); // originally disabled -> verify exact false preserved!
+        let mut adapter = WindowsRealTweaksAdapter::writable(backend);
+
+        // Protected security/licensing/update tasks are strictly rejected
+        for prot in [
+            "task.license-validation",
+            "task.performremediation",
+            "task.policyconverter",
+            "task.verifiedpublishercertstorecheck",
+            "task.schedule-work",
+            "task.runfullmemorydiagnostic",
+        ] {
+            assert!(!is_production_real_tweak(prot));
+            assert!(matches!(
+                adapter.read(&ResourceId::new(prot).unwrap()),
+                AdapterRead::Unsupported(_)
+            ));
+        }
+
+        // Strict GUID validation rejects wildcards and non-GUID suffixes
+        assert!(is_valid_dynamic_task_path(
+            r"\BraveSoftwareUpdateTaskMachineCore",
+            brave_path
+        ));
+        assert!(!is_valid_dynamic_task_path(
+            r"\BraveSoftwareUpdateTaskMachineCore",
+            r"\BraveSoftwareUpdateTaskMachineCore*"
+        ));
+        assert!(!is_valid_dynamic_task_path(
+            r"\BraveSoftwareUpdateTaskMachineCore",
+            r"\BraveSoftwareUpdateTaskMachineCore{not-a-guid}"
+        ));
+
+        let rp = RestorePointVerification {
+            previous_max_sequence: 0,
+            sequence_number: 1,
+            description: "PC Detective X V7 [PCDX-V7-B3]".into(),
+            unique_marker: "PCDX-V7-B3".into(),
+            created_at_utc: "2026-12-01T23:05:00Z".into(),
+            verified: true,
+        };
+        let tx = engine
+            .apply_transaction(
+                "c".repeat(64),
+                "S-1-5-21-1-2-3-1001".into(),
+                None,
+                rp,
+                vec![
+                    Change {
+                        id: ResourceId::new("task.machinecore").unwrap(),
+                        desired: Some(Value::Text(format_dynamic_task_snapshot(brave_path, false))),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new("task.microsoft-compatibility-appraiser").unwrap(),
+                        desired: Some(Value::Bool(false)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: ResourceId::new("task.winsat").unwrap(),
+                        desired: Some(Value::Bool(true)),
+                        requires: vec![],
+                    },
+                ],
+                &mut adapter,
+            )
+            .unwrap();
+
+        assert!(!adapter.backend().tasks[brave_path]);
+        assert!(!adapter.backend().tasks[appraiser]);
+        assert!(adapter.backend().tasks[winsat]);
+
+        engine.rollback_transaction(tx, &[], &mut adapter).unwrap();
+        assert!(adapter.backend().tasks[brave_path]);
+        assert!(adapter.backend().tasks[appraiser]);
+        assert!(
+            !adapter.backend().tasks[winsat],
+            "Originally disabled WinSAT task must be restored to disabled (false), NOT blindly enabled!"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
