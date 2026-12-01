@@ -941,6 +941,13 @@ impl RecoveryEngine {
             .ok_or(Error::Invalid("unknown transaction"))
     }
 
+    pub fn transaction_resources(&self, tx: u64) -> Result<Vec<ResourceId>> {
+        self.history
+            .get(&tx)
+            .map(|t| t.snapshots.iter().map(|s| s.change.id.clone()).collect())
+            .ok_or(Error::Invalid("unknown transaction"))
+    }
+
     /// Interactive bulk actions require a nonempty, exact set reviewed for this revision.
     pub fn restore_all_scope(&self) -> Option<RestoreAllScope> {
         let transactions: Vec<_> = self
@@ -1317,6 +1324,10 @@ impl InspectedJournal {
 
     pub fn metadata(&self, tx: u64) -> Result<&TransactionMetadata> {
         self.0.metadata(tx)
+    }
+
+    pub fn transaction_resources(&self, tx: u64) -> Result<Vec<ResourceId>> {
+        self.0.transaction_resources(tx)
     }
 
     pub fn transactions(&self) -> Vec<(u64, TransactionState)> {

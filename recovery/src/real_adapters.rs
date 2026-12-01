@@ -1,0 +1,1865 @@
+//! Production Win32 Resource Adapters for PC Detective X V7.
+//!
+//! Shared between the elevated interactive worker (`pcdx-optimizer-worker.exe`) and the
+//! standalone offline Emergency Recovery CLI (`pcdx-emergency-recovery.exe`) so every
+//! real tweak applied through `RecoveryEngine` is 100% verifiable and reversible both
+//! inside the GUI and offline / in Windows Safe Mode.
+//!
+//! Security invariants:
+//! - Strictly allowlisted to 26 documented, safe, non-core Windows tweaks (25 canonical
+//!   recovery resources, since `power.balanced` and `power.performance` both target the
+//!   canonical `power.active-scheme` GUID resource).
+//! - Permanently refuses all Protected OS, Defender, BitLocker, Windows Update, Networking,
+//!   Wi-Fi/Ethernet, Remote Desktop, Group Policy, and dynamic `_*` service templates.
+//! - Every write verifies the gaming/anti-cheat safety gate (`gaming::require_clear()`) and
+//!   refuses policy-controlled resources.
+//! - Every original value is captured faithfully (including `None` for originally `Absent`
+//!   HKCU registry values, exact `StartType` + `DelayedAutoStart` + `Running`/`Stopped`
+//!   for SCM services, and exact prior active power plan GUID including OEM/custom plans).
+
+use crate::{
+    engine::{AdapterRead, ResourceAdapter},
+    ResourceId, Value,
+};
+
+pub const VISUAL_ANIMATION_RESOURCE: &str = "visual.animation";
+pub const GAMING_MODE_RESOURCE: &str = "gaming.mode";
+pub const GAMEDVR_ENABLED_RESOURCE: &str = "reg.gamedvr-enabled";
+pub const APPCAPTURE_ENABLED_RESOURCE: &str = "reg.appcaptureenabled";
+pub const PRIVACY_ADVERTISING_RESOURCE: &str = "privacy.advertising";
+pub const STARTUP_PCDX_RESOURCE: &str = "startup.pcdx";
+pub const POWER_ACTIVE_SCHEME_RESOURCE: &str = "power.active-scheme";
+pub const POWER_BALANCED_ID: &str = "power.balanced";
+pub const POWER_PERFORMANCE_ID: &str = "power.performance";
+pub const POWER_BALANCED_GUID: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
+pub const POWER_PERFORMANCE_GUID: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+
+/// All 26 catalog tweak IDs backed by a real, reversible production execution path.
+pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
+    VISUAL_ANIMATION_RESOURCE,
+    GAMING_MODE_RESOURCE,
+    GAMEDVR_ENABLED_RESOURCE,
+    APPCAPTURE_ENABLED_RESOURCE,
+    PRIVACY_ADVERTISING_RESOURCE,
+    STARTUP_PCDX_RESOURCE,
+    POWER_BALANCED_ID,
+    POWER_PERFORMANCE_ID,
+    "svc.wsearch",
+    "svc.sysmain",
+    "svc.diagtrack",
+    "svc.mapsbroker",
+    "svc.retaildemo",
+    "svc.fax",
+    "svc.wmpnetworksvc",
+    "svc.spooler",
+    "svc.xblauthmanager",
+    "svc.xblgamesave",
+    "svc.xboxgipsvc",
+    "svc.xboxnetapisvc",
+    "task.dmclient",
+    "task.dmclientonscenariodownload",
+    "task.mapstoasttask",
+    "task.mapsupdatetask",
+    "task.background-synchronization",
+    "task.logon-synchronization",
+];
+
+pub fn is_production_real_tweak(id: &str) -> bool {
+    PRODUCTION_REAL_TWEAK_IDS.contains(&id)
+}
+
+pub fn is_user_scoped_resource(id: &str) -> bool {
+    matches!(
+        id,
+        VISUAL_ANIMATION_RESOURCE
+            | GAMING_MODE_RESOURCE
+            | GAMEDVR_ENABLED_RESOURCE
+            | APPCAPTURE_ENABLED_RESOURCE
+            | PRIVACY_ADVERTISING_RESOURCE
+            | STARTUP_PCDX_RESOURCE
+    )
+}
+
+pub fn service_name_for_resource(id: &str) -> Option<&'static str> {
+    match id {
+        "svc.wsearch" => Some("WSearch"),
+        "svc.sysmain" => Some("SysMain"),
+        "svc.diagtrack" => Some("DiagTrack"),
+        "svc.mapsbroker" => Some("MapsBroker"),
+        "svc.retaildemo" => Some("RetailDemo"),
+        "svc.fax" => Some("Fax"),
+        "svc.wmpnetworksvc" => Some("WMPNetworkSvc"),
+        "svc.spooler" => Some("Spooler"),
+        "svc.xblauthmanager" => Some("XblAuthManager"),
+        "svc.xblgamesave" => Some("XblGameSave"),
+        "svc.xboxgipsvc" => Some("XboxGipSvc"),
+        "svc.xboxnetapisvc" => Some("XboxNetApiSvc"),
+        _ => None,
+    }
+}
+
+pub fn task_path_for_resource(id: &str) -> Option<&'static str> {
+    match id {
+        "task.dmclient" => Some(r"\Microsoft\Windows\Feedback\Siuf\DmClient"),
+        "task.dmclientonscenariodownload" => {
+            Some(r"\Microsoft\Windows\Feedback\Siuf\DmClientOnScenarioDownload")
+        }
+        "task.mapstoasttask" => Some(r"\Microsoft\Windows\Maps\MapsToastTask"),
+        "task.mapsupdatetask" => Some(r"\Microsoft\Windows\Maps\MapsUpdateTask"),
+        "task.background-synchronization" => {
+            Some(r"\Microsoft\Windows\Offline Files\Background Synchronization")
+        }
+        "task.logon-synchronization" => {
+            Some(r"\Microsoft\Windows\Offline Files\Logon Synchronization")
+        }
+        _ => None,
+    }
+}
+
+struct HkcuDwordSpec {
+    subkey: &'static str,
+    value_name: &'static str,
+    policy: Option<(&'static str, &'static str)>,
+}
+
+fn hkcu_dword_spec(id: &str) -> Option<HkcuDwordSpec> {
+    match id {
+        GAMING_MODE_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\GameBar",
+            value_name: "AutoGameModeEnabled",
+            policy: None,
+        }),
+        GAMEDVR_ENABLED_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"System\GameConfigStore",
+            value_name: "GameDVR_Enabled",
+            policy: Some((
+                r"SOFTWARE\Policies\Microsoft\Windows\GameDVR",
+                "AllowGameDVR",
+            )),
+        }),
+        APPCAPTURE_ENABLED_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+            value_name: "AppCaptureEnabled",
+            policy: Some((
+                r"SOFTWARE\Policies\Microsoft\Windows\GameDVR",
+                "AllowGameDVR",
+            )),
+        }),
+        PRIVACY_ADVERTISING_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo",
+            value_name: "Enabled",
+            policy: Some((
+                r"SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo",
+                "DisabledByGroupPolicy",
+            )),
+        }),
+        _ => None,
+    }
+}
+
+pub fn is_adapter_resource_id(id: &str) -> bool {
+    id == VISUAL_ANIMATION_RESOURCE
+        || id == STARTUP_PCDX_RESOURCE
+        || id == POWER_ACTIVE_SCHEME_RESOURCE
+        || hkcu_dword_spec(id).is_some()
+        || service_name_for_resource(id).is_some()
+        || task_path_for_resource(id).is_some()
+}
+
+pub fn is_valid_power_guid(id: &str) -> bool {
+    id != "00000000-0000-0000-0000-000000000000"
+        && id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+pub fn is_safe_startup_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '&' | '|' | ';' | '>' | '<' | '`' | '$'))
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "wscript",
+        "cscript",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "certutil",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    lower.contains("pc-detective-x.exe")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceStartMode {
+    Auto,
+    Manual,
+    Disabled,
+}
+
+impl ServiceStartMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => Some(Self::Auto),
+            "manual" => Some(Self::Manual),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Manual => "Manual",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceRuntimeState {
+    Running,
+    Stopped,
+}
+
+impl ServiceRuntimeState {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" => Some(Self::Running),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Stopped => "Stopped",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceSnapshot {
+    pub start_mode: ServiceStartMode,
+    pub delayed_auto: bool,
+    pub runtime: ServiceRuntimeState,
+}
+
+impl ServiceSnapshot {
+    pub const DISABLED_STOPPED: Self = Self {
+        start_mode: ServiceStartMode::Disabled,
+        delayed_auto: false,
+        runtime: ServiceRuntimeState::Stopped,
+    };
+
+    pub const MANUAL_STOPPED: Self = Self {
+        start_mode: ServiceStartMode::Manual,
+        delayed_auto: false,
+        runtime: ServiceRuntimeState::Stopped,
+    };
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut start_mode = None;
+        let mut delayed_auto = false;
+        let mut runtime = None;
+        for part in raw.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            match k.trim().to_ascii_lowercase().as_str() {
+                "startup" => start_mode = ServiceStartMode::parse(v),
+                "delayed" => {
+                    delayed_auto = match v.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" => true,
+                        "false" | "0" | "" => false,
+                        _ => return None,
+                    };
+                }
+                "runtime" => runtime = ServiceRuntimeState::parse(v),
+                _ => {}
+            }
+        }
+        Some(Self {
+            start_mode: start_mode?,
+            delayed_auto,
+            runtime: runtime?,
+        })
+    }
+
+    pub fn to_snapshot_string(self) -> String {
+        format!(
+            "startup={};delayed={};runtime={}",
+            self.start_mode.as_str(),
+            self.delayed_auto,
+            self.runtime.as_str()
+        )
+    }
+}
+
+/// Abstract OS backend for all 25 canonical real Windows resources so every tweak is
+/// deterministically unit-testable with a mock backend and backed by direct Win32 calls in production.
+pub trait RealTweakBackend {
+    fn read_animation(&self) -> Result<(bool, bool), String>;
+    fn write_animation(&mut self, enabled: bool) -> Result<(), String>;
+
+    fn read_hkcu_dword(
+        &self,
+        subkey: &str,
+        value_name: &str,
+        policy: Option<(&str, &str)>,
+    ) -> Result<(Option<u32>, bool), String>;
+    fn write_hkcu_dword(
+        &mut self,
+        subkey: &str,
+        value_name: &str,
+        value: Option<u32>,
+    ) -> Result<(), String>;
+
+    fn read_hkcu_string(&self, subkey: &str, value_name: &str) -> Result<Option<String>, String>;
+    fn write_hkcu_string(
+        &mut self,
+        subkey: &str,
+        value_name: &str,
+        value: Option<&str>,
+    ) -> Result<(), String>;
+
+    fn read_active_power_scheme(&self) -> Result<String, String>;
+    fn power_scheme_installed(&self, guid: &str) -> Result<bool, String>;
+    fn set_active_power_scheme(&mut self, guid: &str) -> Result<(), String>;
+
+    fn read_service(&self, service_name: &str) -> Result<ServiceSnapshot, String>;
+    fn write_service(&mut self, service_name: &str, target: ServiceSnapshot) -> Result<(), String>;
+
+    fn read_scheduled_task(&self, task_path: &str) -> Result<bool, String>;
+    fn write_scheduled_task(&mut self, task_path: &str, enabled: bool) -> Result<(), String>;
+}
+
+/// Unified `ResourceAdapter` covering all 25 canonical production resources.
+pub struct WindowsRealTweaksAdapter<B: RealTweakBackend> {
+    backend: B,
+    allow_write: bool,
+}
+
+impl<B: RealTweakBackend> WindowsRealTweaksAdapter<B> {
+    pub fn read_only(backend: B) -> Self {
+        Self {
+            backend,
+            allow_write: false,
+        }
+    }
+
+    pub fn writable(backend: B) -> Self {
+        Self {
+            backend,
+            allow_write: true,
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+}
+
+impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
+    fn read(&self, id: &ResourceId) -> AdapterRead {
+        let key = id.as_str();
+        if key == VISUAL_ANIMATION_RESOURCE {
+            return match self.backend.read_animation() {
+                Ok((enabled, policy_controlled)) => AdapterRead::Observed {
+                    value: Some(Value::Bool(enabled)),
+                    policy_controlled,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some(spec) = hkcu_dword_spec(key) {
+            return match self
+                .backend
+                .read_hkcu_dword(spec.subkey, spec.value_name, spec.policy)
+            {
+                Ok((val, policy_controlled)) => AdapterRead::Observed {
+                    value: val.map(|v| Value::Integer(i64::from(v))),
+                    policy_controlled,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if key == STARTUP_PCDX_RESOURCE {
+            return match self.backend.read_hkcu_string(
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                "PCDetectiveX",
+            ) {
+                Ok(val) => AdapterRead::Observed {
+                    value: val.map(Value::Text),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if key == POWER_ACTIVE_SCHEME_RESOURCE {
+            return match self.backend.read_active_power_scheme() {
+                Ok(guid) => AdapterRead::Observed {
+                    value: Some(Value::Text(guid.to_ascii_lowercase())),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some(svc) = service_name_for_resource(key) {
+            return match self.backend.read_service(svc) {
+                Ok(snap) => AdapterRead::Observed {
+                    value: Some(Value::Text(snap.to_snapshot_string())),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some(task_path) = task_path_for_resource(key) {
+            return match self.backend.read_scheduled_task(task_path) {
+                Ok(enabled) => AdapterRead::Observed {
+                    value: Some(Value::Bool(enabled)),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        AdapterRead::Unsupported(format!(
+            "Resource '{key}' is not in the verified production allowlist"
+        ))
+    }
+
+    fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+        if !self.allow_write {
+            return Err("Adapter is in read-only mode / المحوّل في وضع القراءة فقط".into());
+        }
+        let key = id.as_str();
+        if key == VISUAL_ANIMATION_RESOURCE {
+            let (_, policy) = self.backend.read_animation()?;
+            if policy {
+                return Err(
+                    "Window animation is policy-controlled / حركة النوافذ خاضعة لسياسة النظام"
+                        .into(),
+                );
+            }
+            let Some(Value::Bool(enabled)) = desired else {
+                return Err("visual.animation requires a boolean value".into());
+            };
+            return self.backend.write_animation(*enabled);
+        }
+        if let Some(spec) = hkcu_dword_spec(key) {
+            let (_, policy) =
+                self.backend
+                    .read_hkcu_dword(spec.subkey, spec.value_name, spec.policy)?;
+            if policy {
+                return Err(format!(
+                    "Resource '{key}' is controlled by Group Policy / الإعداد محكوم بسياسة المجموعة"
+                ));
+            }
+            let target = match desired {
+                None => None,
+                Some(Value::Integer(n)) => {
+                    let v = u32::try_from(*n)
+                        .map_err(|_| format!("Invalid DWORD value {n} for '{key}'"))?;
+                    Some(v)
+                }
+                Some(Value::Bool(b)) => Some(u32::from(*b)),
+                _ => return Err(format!("Expected DWORD or Absent value for '{key}'")),
+            };
+            return self
+                .backend
+                .write_hkcu_dword(spec.subkey, spec.value_name, target);
+        }
+        if key == STARTUP_PCDX_RESOURCE {
+            let target = match desired {
+                None => None,
+                Some(Value::Text(cmd)) => {
+                    if !is_safe_startup_command(cmd) {
+                        return Err(
+                            "Startup command rejected by safety validator / تم رفض مسار بدء التشغيل غير الآمن"
+                                .into(),
+                        );
+                    }
+                    Some(cmd.as_str())
+                }
+                _ => return Err("startup.pcdx requires a validated string path or Absent".into()),
+            };
+            return self.backend.write_hkcu_string(
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                "PCDetectiveX",
+                target,
+            );
+        }
+        if key == POWER_ACTIVE_SCHEME_RESOURCE {
+            let Some(Value::Text(guid)) = desired else {
+                return Err("power.active-scheme requires a power plan GUID".into());
+            };
+            let norm = guid.trim().to_ascii_lowercase();
+            if !is_valid_power_guid(&norm) {
+                return Err(format!("Invalid power plan GUID '{guid}'"));
+            }
+            if !self.backend.power_scheme_installed(&norm)? {
+                return Err(format!(
+                    "Power plan '{norm}' is not installed on this Windows system / خطة الطاقة غير مثبّتة على هذا الجهاز"
+                ));
+            }
+            return self.backend.set_active_power_scheme(&norm);
+        }
+        if let Some(svc) = service_name_for_resource(key) {
+            let Some(Value::Text(raw)) = desired else {
+                return Err(format!(
+                    "Service '{key}' requires a structured ServiceSnapshot"
+                ));
+            };
+            let snap = ServiceSnapshot::parse(raw)
+                .ok_or_else(|| format!("Invalid service snapshot '{raw}' for '{key}'"))?;
+            return self.backend.write_service(svc, snap);
+        }
+        if let Some(task_path) = task_path_for_resource(key) {
+            let Some(Value::Bool(enabled)) = desired else {
+                return Err(format!(
+                    "Scheduled task '{key}' requires a boolean Enabled flag"
+                ));
+            };
+            return self.backend.write_scheduled_task(task_path, *enabled);
+        }
+        Err(format!(
+            "Refusing write to non-allowlisted resource '{key}'"
+        ))
+    }
+}
+
+/// Parses `schtasks.exe /Query /TN <path> /XML` output in a 100% locale-independent way.
+/// According to the Windows Task Scheduler XML schema, `<Enabled>` inside `<Settings>`
+/// defaults to `true` when omitted, and is `false` only when `<Enabled>false</Enabled>` appears.
+pub fn parse_scheduled_task_xml_enabled(xml: &str) -> Result<bool, String> {
+    let lower = xml.to_ascii_lowercase();
+    if !lower.contains("<task") {
+        return Err("Invalid Task Scheduler XML response".into());
+    }
+    if let Some(settings_start) = lower.find("<settings>") {
+        if let Some(rel_end) = lower[settings_start..].find("</settings>") {
+            let settings = &lower[settings_start..settings_start + rel_end];
+            if let Some(en_start) = settings.find("<enabled>") {
+                if let Some(en_end) = settings[en_start..].find("</enabled>") {
+                    let val = settings[en_start + "<enabled>".len()..en_start + en_end].trim();
+                    return match val {
+                        "true" => Ok(true),
+                        "false" => Ok(false),
+                        other => Err(format!(
+                            "Unexpected Task Scheduler <Enabled> value: {other}"
+                        )),
+                    };
+                }
+            }
+            return Ok(true);
+        }
+    }
+    Ok(true)
+}
+
+/// Extracts the first 36-character GUID from `powercfg.exe` output.
+pub fn extract_first_guid(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 36 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 36 {
+        if let Ok(candidate) = std::str::from_utf8(&bytes[i..i + 36]) {
+            let norm = candidate.to_ascii_lowercase();
+            if is_valid_power_guid(&norm) {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub mod win32 {
+    use super::*;
+    use std::{
+        ffi::c_void,
+        os::windows::process::CommandExt,
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PATH_NOT_FOUND: i32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
+    const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+
+    const SPI_GETANIMATION: u32 = 0x0048;
+    const SPI_SETANIMATION: u32 = 0x0049;
+    const SPIF_UPDATEINIFILE: u32 = 0x0001;
+    const SPIF_SENDCHANGE: u32 = 0x0002;
+
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+    const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_START: u32 = 0x0010;
+    const SERVICE_STOP: u32 = 0x0020;
+    const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
+    const SERVICE_AUTO_START: u32 = 2;
+    const SERVICE_DEMAND_START: u32 = 3;
+    const SERVICE_DISABLED: u32 = 4;
+    const SERVICE_CONFIG_DELAYED_AUTO_START_INFO: u32 = 3;
+    const SC_STATUS_PROCESS_INFO: u32 = 0;
+    const SERVICE_CONTROL_STOP: u32 = 1;
+    const SERVICE_STOPPED: u32 = 1;
+    const SERVICE_RUNNING: u32 = 4;
+
+    #[repr(C)]
+    struct AnimationInfo {
+        cb_size: u32,
+        i_min_animate: i32,
+    }
+
+    #[repr(C)]
+    struct QueryServiceConfigWData {
+        dw_service_type: u32,
+        dw_start_type: u32,
+        dw_error_control: u32,
+        lp_binary_path_name: *mut u16,
+        lp_load_order_group: *mut u16,
+        dw_tag_id: u32,
+        lp_dependencies: *mut u16,
+        lp_service_start_name: *mut u16,
+        lp_display_name: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ServiceDelayedAutoStartInfo {
+        f_delayed_autostart: i32,
+    }
+
+    #[repr(C)]
+    struct ServiceStatusProcess {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+        dw_process_id: u32,
+        dw_service_flags: u32,
+    }
+
+    #[repr(C)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(
+            ui_action: u32,
+            ui_param: u32,
+            pv_param: *mut c_void,
+            f_win_ini: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+
+        fn OpenSCManagerW(
+            machine_name: *const u16,
+            database_name: *const u16,
+            desired_access: u32,
+        ) -> isize;
+        fn OpenServiceW(sc_manager: isize, service_name: *const u16, desired_access: u32) -> isize;
+        fn CloseServiceHandle(sc_object: isize) -> i32;
+        fn QueryServiceConfigW(
+            service: isize,
+            service_config: *mut c_void,
+            buf_size: u32,
+            bytes_needed: *mut u32,
+        ) -> i32;
+        fn QueryServiceConfig2W(
+            service: isize,
+            info_level: u32,
+            buffer: *mut u8,
+            buf_size: u32,
+            bytes_needed: *mut u32,
+        ) -> i32;
+        fn QueryServiceStatusEx(
+            service: isize,
+            info_level: u32,
+            buffer: *mut u8,
+            buf_size: u32,
+            bytes_needed: *mut u32,
+        ) -> i32;
+        fn ChangeServiceConfigW(
+            service: isize,
+            service_type: u32,
+            start_type: u32,
+            error_control: u32,
+            binary_path: *const u16,
+            load_order_group: *const u16,
+            tag_id: *mut u32,
+            dependencies: *const u16,
+            service_start_name: *const u16,
+            password: *const u16,
+            display_name: *const u16,
+        ) -> i32;
+        fn ChangeServiceConfig2W(service: isize, info_level: u32, info: *const c_void) -> i32;
+        fn ControlService(service: isize, control: u32, service_status: *mut ServiceStatus) -> i32;
+        fn StartServiceW(
+            service: isize,
+            num_service_args: u32,
+            service_arg_vectors: *const *const u16,
+        ) -> i32;
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    struct ScHandle(isize);
+    impl Drop for ScHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct RegKeyHandle(isize);
+    impl Drop for RegKeyHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn system32_exe(name: &str) -> Result<std::path::PathBuf, String> {
+        let root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .unwrap_or_else(|| r"C:\Windows".into());
+        let p = std::path::PathBuf::from(root).join("System32").join(name);
+        if !p.is_file() {
+            return Err(format!("System executable missing: {}", p.display()));
+        }
+        Ok(p)
+    }
+
+    fn read_reg_dword(root: isize, subkey: &str, name: &str) -> Result<Option<u32>, String> {
+        let sub_w = wide_z(subkey);
+        let name_w = wide_z(name);
+        let mut hkey: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc != ERROR_SUCCESS || hkey == 0 {
+            return Err(format!("Registry open failed ({subkey}): {rc}"));
+        }
+        let _guard = RegKeyHandle(hkey);
+        let mut val_type: u32 = 0;
+        let mut buf = [0u8; 4];
+        let mut len: u32 = 4;
+        let qrc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut val_type,
+                buf.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        if qrc == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if qrc != ERROR_SUCCESS {
+            return Err(format!("Registry query failed ({subkey}|{name}): {qrc}"));
+        }
+        if val_type != REG_DWORD || len != 4 {
+            return Err(format!(
+                "Unexpected registry value type {val_type} for {subkey}|{name}"
+            ));
+        }
+        Ok(Some(u32::from_le_bytes(buf)))
+    }
+
+    fn query_service_runtime(svc_handle: isize) -> Result<u32, String> {
+        let mut ssp = ServiceStatusProcess {
+            dw_service_type: 0,
+            dw_current_state: 0,
+            dw_controls_accepted: 0,
+            dw_win32_exit_code: 0,
+            dw_service_specific_exit_code: 0,
+            dw_check_point: 0,
+            dw_wait_hint: 0,
+            dw_process_id: 0,
+            dw_service_flags: 0,
+        };
+        let mut needed: u32 = 0;
+        let ok = unsafe {
+            QueryServiceStatusEx(
+                svc_handle,
+                SC_STATUS_PROCESS_INFO,
+                (&mut ssp as *mut ServiceStatusProcess).cast::<u8>(),
+                std::mem::size_of::<ServiceStatusProcess>() as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "QueryServiceStatusEx failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(ssp.dw_current_state)
+    }
+
+    /// Production Win32 backend implementing `RealTweakBackend` with strict gaming-gate checks.
+    pub struct Win32RealTweakBackend {
+        allow_write: bool,
+    }
+
+    impl Win32RealTweakBackend {
+        pub fn read_only() -> Self {
+            Self { allow_write: false }
+        }
+
+        pub fn for_authorized_production_write() -> Self {
+            Self { allow_write: true }
+        }
+
+        fn ensure_write_permitted(&self) -> Result<(), String> {
+            if !self.allow_write {
+                return Err("Win32 backend is read-only".into());
+            }
+            crate::gaming::require_clear()
+        }
+    }
+
+    impl RealTweakBackend for Win32RealTweakBackend {
+        fn read_animation(&self) -> Result<(bool, bool), String> {
+            let mut info = AnimationInfo {
+                cb_size: std::mem::size_of::<AnimationInfo>() as u32,
+                i_min_animate: 0,
+            };
+            let ok = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETANIMATION,
+                    info.cb_size,
+                    (&mut info as *mut AnimationInfo).cast::<c_void>(),
+                    0,
+                )
+            };
+            if ok == 0 {
+                return Err("SystemParametersInfoW(SPI_GETANIMATION) failed".into());
+            }
+            let policy = crate::animation_policy::animation_policy_controlled()?;
+            Ok((info.i_min_animate != 0, policy))
+        }
+
+        fn write_animation(&mut self, enabled: bool) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let mut info = AnimationInfo {
+                cb_size: std::mem::size_of::<AnimationInfo>() as u32,
+                i_min_animate: i32::from(enabled),
+            };
+            let ok = unsafe {
+                SystemParametersInfoW(
+                    SPI_SETANIMATION,
+                    info.cb_size,
+                    (&mut info as *mut AnimationInfo).cast::<c_void>(),
+                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+                )
+            };
+            if ok == 0 {
+                return Err("SystemParametersInfoW(SPI_SETANIMATION) failed".into());
+            }
+            Ok(())
+        }
+
+        fn read_hkcu_dword(
+            &self,
+            subkey: &str,
+            value_name: &str,
+            policy: Option<(&str, &str)>,
+        ) -> Result<(Option<u32>, bool), String> {
+            let policy_controlled = match policy {
+                Some((p_sub, p_val)) => read_reg_dword(HKEY_LOCAL_MACHINE, p_sub, p_val)?.is_some(),
+                None => false,
+            };
+            let val = read_reg_dword(HKEY_CURRENT_USER, subkey, value_name)?;
+            Ok((val, policy_controlled))
+        }
+
+        fn write_hkcu_dword(
+            &mut self,
+            subkey: &str,
+            value_name: &str,
+            value: Option<u32>,
+        ) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let sub_w = wide_z(subkey);
+            let name_w = wide_z(value_name);
+            match value {
+                None => {
+                    let mut hkey: isize = 0;
+                    let rc = unsafe {
+                        RegOpenKeyExW(
+                            HKEY_CURRENT_USER,
+                            sub_w.as_ptr(),
+                            0,
+                            KEY_SET_VALUE,
+                            &mut hkey,
+                        )
+                    };
+                    if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+                        return Ok(());
+                    }
+                    if rc != ERROR_SUCCESS || hkey == 0 {
+                        return Err(format!("RegOpenKeyExW(delete) failed: {rc}"));
+                    }
+                    let _guard = RegKeyHandle(hkey);
+                    let drc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                    if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
+                        return Err(format!("RegDeleteValueW failed: {drc}"));
+                    }
+                    Ok(())
+                }
+                Some(v) => {
+                    let mut hkey: isize = 0;
+                    let mut disp: u32 = 0;
+                    let rc = unsafe {
+                        RegCreateKeyExW(
+                            HKEY_CURRENT_USER,
+                            sub_w.as_ptr(),
+                            0,
+                            std::ptr::null(),
+                            0,
+                            KEY_SET_VALUE,
+                            std::ptr::null(),
+                            &mut hkey,
+                            &mut disp,
+                        )
+                    };
+                    if rc != ERROR_SUCCESS || hkey == 0 {
+                        return Err(format!("RegCreateKeyExW failed: {rc}"));
+                    }
+                    let _guard = RegKeyHandle(hkey);
+                    let bytes = v.to_le_bytes();
+                    let src = unsafe {
+                        RegSetValueExW(
+                            hkey,
+                            name_w.as_ptr(),
+                            0,
+                            REG_DWORD,
+                            bytes.as_ptr(),
+                            bytes.len() as u32,
+                        )
+                    };
+                    if src != ERROR_SUCCESS {
+                        return Err(format!("RegSetValueExW(DWORD) failed: {src}"));
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn read_hkcu_string(
+            &self,
+            subkey: &str,
+            value_name: &str,
+        ) -> Result<Option<String>, String> {
+            let sub_w = wide_z(subkey);
+            let name_w = wide_z(value_name);
+            let mut hkey: isize = 0;
+            let rc =
+                unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+            if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+                return Ok(None);
+            }
+            if rc != ERROR_SUCCESS || hkey == 0 {
+                return Err(format!("Registry open failed ({subkey}): {rc}"));
+            }
+            let _guard = RegKeyHandle(hkey);
+            let mut val_type: u32 = 0;
+            let mut byte_len: u32 = 0;
+            let q1 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    name_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    std::ptr::null_mut(),
+                    &mut byte_len,
+                )
+            };
+            if q1 == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if q1 != ERROR_SUCCESS {
+                return Err(format!("RegQueryValueExW(size) failed: {q1}"));
+            }
+            if val_type != REG_SZ {
+                return Err(format!("Expected REG_SZ, got type {val_type}"));
+            }
+            if byte_len > 4096 {
+                return Err("Registry string exceeds safety limit".into());
+            }
+            let mut buf = vec![0u8; byte_len as usize];
+            let q2 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    name_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    buf.as_mut_ptr(),
+                    &mut byte_len,
+                )
+            };
+            if q2 != ERROR_SUCCESS {
+                return Err(format!("RegQueryValueExW(data) failed: {q2}"));
+            }
+            let wide: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&ch| ch != 0)
+                .collect();
+            Ok(Some(String::from_utf16_lossy(&wide)))
+        }
+
+        fn write_hkcu_string(
+            &mut self,
+            subkey: &str,
+            value_name: &str,
+            value: Option<&str>,
+        ) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let sub_w = wide_z(subkey);
+            let name_w = wide_z(value_name);
+            match value {
+                None => {
+                    let mut hkey: isize = 0;
+                    let rc = unsafe {
+                        RegOpenKeyExW(
+                            HKEY_CURRENT_USER,
+                            sub_w.as_ptr(),
+                            0,
+                            KEY_SET_VALUE,
+                            &mut hkey,
+                        )
+                    };
+                    if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+                        return Ok(());
+                    }
+                    if rc != ERROR_SUCCESS || hkey == 0 {
+                        return Err(format!("RegOpenKeyExW(delete str) failed: {rc}"));
+                    }
+                    let _guard = RegKeyHandle(hkey);
+                    let drc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
+                    if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
+                        return Err(format!("RegDeleteValueW(str) failed: {drc}"));
+                    }
+                    Ok(())
+                }
+                Some(s) => {
+                    let mut hkey: isize = 0;
+                    let mut disp: u32 = 0;
+                    let rc = unsafe {
+                        RegCreateKeyExW(
+                            HKEY_CURRENT_USER,
+                            sub_w.as_ptr(),
+                            0,
+                            std::ptr::null(),
+                            0,
+                            KEY_SET_VALUE,
+                            std::ptr::null(),
+                            &mut hkey,
+                            &mut disp,
+                        )
+                    };
+                    if rc != ERROR_SUCCESS || hkey == 0 {
+                        return Err(format!("RegCreateKeyExW(str) failed: {rc}"));
+                    }
+                    let _guard = RegKeyHandle(hkey);
+                    let wide = wide_z(s);
+                    let bytes: Vec<u8> = wide.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let src = unsafe {
+                        RegSetValueExW(
+                            hkey,
+                            name_w.as_ptr(),
+                            0,
+                            REG_SZ,
+                            bytes.as_ptr(),
+                            bytes.len() as u32,
+                        )
+                    };
+                    if src != ERROR_SUCCESS {
+                        return Err(format!("RegSetValueExW(REG_SZ) failed: {src}"));
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        fn read_active_power_scheme(&self) -> Result<String, String> {
+            let exe = system32_exe("powercfg.exe")?;
+            let out = Command::new(exe)
+                .args(["/getactivescheme"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("powercfg /getactivescheme failed: {e}"))?;
+            if !out.status.success() {
+                return Err("powercfg /getactivescheme returned non-zero status".into());
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            extract_first_guid(&stdout)
+                .ok_or_else(|| "Unable to parse active power plan GUID".into())
+        }
+
+        fn power_scheme_installed(&self, guid: &str) -> Result<bool, String> {
+            let norm = guid.trim().to_ascii_lowercase();
+            let exe = system32_exe("powercfg.exe")?;
+            let out = Command::new(exe)
+                .args(["/list"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("powercfg /list failed: {e}"))?;
+            if !out.status.success() {
+                return Err("powercfg /list returned non-zero status".into());
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            Ok(stdout.contains(&norm))
+        }
+
+        fn set_active_power_scheme(&mut self, guid: &str) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let norm = guid.trim().to_ascii_lowercase();
+            if !is_valid_power_guid(&norm) {
+                return Err("Invalid power plan GUID".into());
+            }
+            let exe = system32_exe("powercfg.exe")?;
+            let out = Command::new(exe)
+                .args(["/setactive", &norm])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("powercfg /setactive failed: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "powercfg /setactive failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
+
+        fn read_service(&self, service_name: &str) -> Result<ServiceSnapshot, String> {
+            let scm =
+                unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+            if scm == 0 {
+                return Err(format!(
+                    "OpenSCManagerW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _scm_guard = ScHandle(scm);
+            let name_w = wide_z(service_name);
+            let svc = unsafe {
+                OpenServiceW(
+                    scm,
+                    name_w.as_ptr(),
+                    SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS,
+                )
+            };
+            if svc == 0 {
+                return Err(format!(
+                    "Service '{service_name}' unavailable or access denied: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _svc_guard = ScHandle(svc);
+
+            let mut needed: u32 = 0;
+            let _ = unsafe { QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut needed) };
+            let err_code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+            if err_code != ERROR_INSUFFICIENT_BUFFER || needed == 0 || needed > 65_536 {
+                return Err(format!(
+                    "QueryServiceConfigW size probe failed for '{service_name}': {err_code}"
+                ));
+            }
+            let mut buf = vec![0u8; needed as usize];
+            let ok = unsafe {
+                QueryServiceConfigW(
+                    svc,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len() as u32,
+                    &mut needed,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "QueryServiceConfigW failed for '{service_name}': {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let cfg = unsafe { &*(buf.as_ptr().cast::<QueryServiceConfigWData>()) };
+            let start_mode = match cfg.dw_start_type {
+                SERVICE_AUTO_START => ServiceStartMode::Auto,
+                SERVICE_DEMAND_START => ServiceStartMode::Manual,
+                SERVICE_DISABLED => ServiceStartMode::Disabled,
+                other => {
+                    return Err(format!(
+                        "Refusing unsupported boot/system service StartType={other} for '{service_name}'"
+                    ));
+                }
+            };
+
+            let mut delayed_info = ServiceDelayedAutoStartInfo {
+                f_delayed_autostart: 0,
+            };
+            let mut delayed_needed: u32 = 0;
+            let delayed_ok = unsafe {
+                QueryServiceConfig2W(
+                    svc,
+                    SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                    (&mut delayed_info as *mut ServiceDelayedAutoStartInfo).cast::<u8>(),
+                    std::mem::size_of::<ServiceDelayedAutoStartInfo>() as u32,
+                    &mut delayed_needed,
+                )
+            };
+            let delayed_auto = start_mode == ServiceStartMode::Auto
+                && delayed_ok != 0
+                && delayed_info.f_delayed_autostart != 0;
+
+            let state = query_service_runtime(svc)?;
+            let runtime = match state {
+                SERVICE_RUNNING => ServiceRuntimeState::Running,
+                SERVICE_STOPPED => ServiceRuntimeState::Stopped,
+                other => {
+                    return Err(format!(
+                        "Service '{service_name}' is in transient state ({other}); retry when settled"
+                    ));
+                }
+            };
+
+            Ok(ServiceSnapshot {
+                start_mode,
+                delayed_auto,
+                runtime,
+            })
+        }
+
+        fn write_service(
+            &mut self,
+            service_name: &str,
+            target: ServiceSnapshot,
+        ) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let scm =
+                unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+            if scm == 0 {
+                return Err(format!(
+                    "OpenSCManagerW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _scm_guard = ScHandle(scm);
+            let name_w = wide_z(service_name);
+            let svc = unsafe {
+                OpenServiceW(
+                    scm,
+                    name_w.as_ptr(),
+                    SERVICE_QUERY_CONFIG
+                        | SERVICE_CHANGE_CONFIG
+                        | SERVICE_QUERY_STATUS
+                        | SERVICE_STOP
+                        | SERVICE_START,
+                )
+            };
+            if svc == 0 {
+                return Err(format!(
+                    "OpenServiceW('{service_name}') failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _svc_guard = ScHandle(svc);
+
+            let desired_start = match target.start_mode {
+                ServiceStartMode::Auto => SERVICE_AUTO_START,
+                ServiceStartMode::Manual => SERVICE_DEMAND_START,
+                ServiceStartMode::Disabled => SERVICE_DISABLED,
+            };
+            let changed = unsafe {
+                ChangeServiceConfigW(
+                    svc,
+                    SERVICE_NO_CHANGE,
+                    desired_start,
+                    SERVICE_NO_CHANGE,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if changed == 0 {
+                return Err(format!(
+                    "ChangeServiceConfigW('{service_name}') failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+
+            if target.start_mode == ServiceStartMode::Auto {
+                let info = ServiceDelayedAutoStartInfo {
+                    f_delayed_autostart: i32::from(target.delayed_auto),
+                };
+                let _ = unsafe {
+                    ChangeServiceConfig2W(
+                        svc,
+                        SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                        (&info as *const ServiceDelayedAutoStartInfo).cast::<c_void>(),
+                    )
+                };
+            }
+
+            let cur_state = query_service_runtime(svc)?;
+            match target.runtime {
+                ServiceRuntimeState::Stopped if cur_state != SERVICE_STOPPED => {
+                    let mut st = ServiceStatus {
+                        dw_service_type: 0,
+                        dw_current_state: 0,
+                        dw_controls_accepted: 0,
+                        dw_win32_exit_code: 0,
+                        dw_service_specific_exit_code: 0,
+                        dw_check_point: 0,
+                        dw_wait_hint: 0,
+                    };
+                    let ok = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
+                    if ok == 0 {
+                        let code =
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+                        if code != ERROR_SERVICE_NOT_ACTIVE {
+                            return Err(format!(
+                                "ControlService(STOP, '{service_name}') failed: {code}"
+                            ));
+                        }
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while Instant::now() < deadline {
+                        if query_service_runtime(svc)? == SERVICE_STOPPED {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    if query_service_runtime(svc)? != SERVICE_STOPPED {
+                        return Err(format!(
+                            "Timed out waiting for service '{service_name}' to stop"
+                        ));
+                    }
+                }
+                ServiceRuntimeState::Running if cur_state != SERVICE_RUNNING => {
+                    let ok = unsafe { StartServiceW(svc, 0, std::ptr::null()) };
+                    if ok == 0 {
+                        let code =
+                            std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+                        if code != ERROR_SERVICE_ALREADY_RUNNING {
+                            return Err(format!("StartServiceW('{service_name}') failed: {code}"));
+                        }
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while Instant::now() < deadline {
+                        if query_service_runtime(svc)? == SERVICE_RUNNING {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    if query_service_runtime(svc)? != SERVICE_RUNNING {
+                        return Err(format!(
+                            "Timed out waiting for service '{service_name}' to start"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn read_scheduled_task(&self, task_path: &str) -> Result<bool, String> {
+            let exe = system32_exe("schtasks.exe")?;
+            let out = Command::new(exe)
+                .args(["/Query", "/TN", task_path, "/XML"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("schtasks /Query failed for '{task_path}': {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Scheduled task '{task_path}' unavailable or access denied"
+                ));
+            }
+            let xml = String::from_utf8_lossy(&out.stdout);
+            parse_scheduled_task_xml_enabled(&xml)
+        }
+
+        fn write_scheduled_task(&mut self, task_path: &str, enabled: bool) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let exe = system32_exe("schtasks.exe")?;
+            let flag = if enabled { "/ENABLE" } else { "/DISABLE" };
+            let out = Command::new(exe)
+                .args(["/Change", "/TN", task_path, flag])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("schtasks /Change failed for '{task_path}': {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "schtasks /Change failed for '{task_path}': {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        crypto::SecretKey32, engine::RecoveryEngine, restore_point::RestorePointVerification,
+        Change, TransactionState,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct MockRealTweakBackend {
+        animation: bool,
+        animation_policy: bool,
+        dwords: BTreeMap<(String, String), Option<u32>>,
+        policies: BTreeSet<(String, String)>,
+        strings: BTreeMap<(String, String), Option<String>>,
+        active_power: String,
+        installed_powers: BTreeSet<String>,
+        services: BTreeMap<String, ServiceSnapshot>,
+        tasks: BTreeMap<String, bool>,
+    }
+
+    impl MockRealTweakBackend {
+        fn seeded() -> Self {
+            let mut installed_powers = BTreeSet::new();
+            installed_powers.insert(POWER_BALANCED_GUID.into());
+            installed_powers.insert(POWER_PERFORMANCE_GUID.into());
+            installed_powers.insert("11111111-2222-3333-4444-555555555555".into());
+
+            let mut services = BTreeMap::new();
+            services.insert(
+                "WSearch".into(),
+                ServiceSnapshot {
+                    start_mode: ServiceStartMode::Auto,
+                    delayed_auto: true,
+                    runtime: ServiceRuntimeState::Running,
+                },
+            );
+            services.insert(
+                "SysMain".into(),
+                ServiceSnapshot {
+                    start_mode: ServiceStartMode::Auto,
+                    delayed_auto: false,
+                    runtime: ServiceRuntimeState::Running,
+                },
+            );
+            services.insert(
+                "DiagTrack".into(),
+                ServiceSnapshot {
+                    start_mode: ServiceStartMode::Auto,
+                    delayed_auto: false,
+                    runtime: ServiceRuntimeState::Running,
+                },
+            );
+
+            let mut tasks = BTreeMap::new();
+            tasks.insert(r"\Microsoft\Windows\Feedback\Siuf\DmClient".into(), true);
+            tasks.insert(r"\Microsoft\Windows\Maps\MapsToastTask".into(), true);
+
+            Self {
+                animation: true,
+                animation_policy: false,
+                dwords: BTreeMap::new(),
+                policies: BTreeSet::new(),
+                strings: BTreeMap::new(),
+                active_power: "11111111-2222-3333-4444-555555555555".into(),
+                installed_powers,
+                services,
+                tasks,
+            }
+        }
+    }
+
+    impl RealTweakBackend for MockRealTweakBackend {
+        fn read_animation(&self) -> Result<(bool, bool), String> {
+            Ok((self.animation, self.animation_policy))
+        }
+        fn write_animation(&mut self, enabled: bool) -> Result<(), String> {
+            self.animation = enabled;
+            Ok(())
+        }
+        fn read_hkcu_dword(
+            &self,
+            subkey: &str,
+            value_name: &str,
+            policy: Option<(&str, &str)>,
+        ) -> Result<(Option<u32>, bool), String> {
+            let p = policy.is_some_and(|(s, v)| self.policies.contains(&(s.into(), v.into())));
+            let val = self
+                .dwords
+                .get(&(subkey.into(), value_name.into()))
+                .copied()
+                .flatten();
+            Ok((val, p))
+        }
+        fn write_hkcu_dword(
+            &mut self,
+            subkey: &str,
+            value_name: &str,
+            value: Option<u32>,
+        ) -> Result<(), String> {
+            match value {
+                None => {
+                    self.dwords.remove(&(subkey.into(), value_name.into()));
+                }
+                Some(v) => {
+                    self.dwords
+                        .insert((subkey.into(), value_name.into()), Some(v));
+                }
+            }
+            Ok(())
+        }
+        fn read_hkcu_string(
+            &self,
+            subkey: &str,
+            value_name: &str,
+        ) -> Result<Option<String>, String> {
+            Ok(self
+                .strings
+                .get(&(subkey.into(), value_name.into()))
+                .cloned()
+                .flatten())
+        }
+        fn write_hkcu_string(
+            &mut self,
+            subkey: &str,
+            value_name: &str,
+            value: Option<&str>,
+        ) -> Result<(), String> {
+            match value {
+                None => {
+                    self.strings.remove(&(subkey.into(), value_name.into()));
+                }
+                Some(s) => {
+                    self.strings
+                        .insert((subkey.into(), value_name.into()), Some(s.into()));
+                }
+            }
+            Ok(())
+        }
+        fn read_active_power_scheme(&self) -> Result<String, String> {
+            Ok(self.active_power.clone())
+        }
+        fn power_scheme_installed(&self, guid: &str) -> Result<bool, String> {
+            Ok(self.installed_powers.contains(guid))
+        }
+        fn set_active_power_scheme(&mut self, guid: &str) -> Result<(), String> {
+            self.active_power = guid.into();
+            Ok(())
+        }
+        fn read_service(&self, service_name: &str) -> Result<ServiceSnapshot, String> {
+            self.services
+                .get(service_name)
+                .copied()
+                .ok_or_else(|| format!("missing service {service_name}"))
+        }
+        fn write_service(
+            &mut self,
+            service_name: &str,
+            target: ServiceSnapshot,
+        ) -> Result<(), String> {
+            self.services.insert(service_name.into(), target);
+            Ok(())
+        }
+        fn read_scheduled_task(&self, task_path: &str) -> Result<bool, String> {
+            self.tasks
+                .get(task_path)
+                .copied()
+                .ok_or_else(|| format!("missing task {task_path}"))
+        }
+        fn write_scheduled_task(&mut self, task_path: &str, enabled: bool) -> Result<(), String> {
+            self.tasks.insert(task_path.into(), enabled);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn full_apply_verify_and_exact_rollback_across_all_real_tweak_families() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-real-adapters-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let key = SecretKey32::from_bytes([0x42; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let mut adapter = WindowsRealTweaksAdapter::writable(MockRealTweakBackend::seeded());
+
+        let changes = vec![
+            Change {
+                id: ResourceId::new(VISUAL_ANIMATION_RESOURCE).unwrap(),
+                desired: Some(Value::Bool(false)),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new(GAMING_MODE_RESOURCE).unwrap(),
+                desired: Some(Value::Integer(1)),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new(GAMEDVR_ENABLED_RESOURCE).unwrap(),
+                desired: Some(Value::Integer(0)),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new(PRIVACY_ADVERTISING_RESOURCE).unwrap(),
+                desired: Some(Value::Integer(0)),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new(STARTUP_PCDX_RESOURCE).unwrap(),
+                desired: Some(Value::Text(
+                    r#""C:\Program Files\PC Detective X\pc-detective-x.exe" --minimized"#.into(),
+                )),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).unwrap(),
+                desired: Some(Value::Text(POWER_PERFORMANCE_GUID.into())),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new("svc.wsearch").unwrap(),
+                desired: Some(Value::Text(
+                    ServiceSnapshot::DISABLED_STOPPED.to_snapshot_string(),
+                )),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new("task.dmclient").unwrap(),
+                desired: Some(Value::Bool(false)),
+                requires: vec![],
+            },
+        ];
+
+        let rp = RestorePointVerification {
+            verified: true,
+            sequence_number: 1,
+            previous_max_sequence: 0,
+            unique_marker: "tx-test-marker".into(),
+            description: "PCDX-TEST-RP [tx-test-marker]".into(),
+            created_at_utc: "2026-12-01T10:00:00Z".into(),
+        };
+        let tx = engine
+            .apply_transaction(
+                "a".repeat(64),
+                "S-1-5-21-1000-2000-3000-1001".into(),
+                None,
+                rp,
+                changes,
+                &mut adapter,
+            )
+            .unwrap();
+        assert_eq!(engine.state(tx).unwrap(), TransactionState::Committed);
+
+        // Verify live post-apply state across all 6 tweak families
+        assert!(!adapter.backend().animation);
+        assert_eq!(
+            adapter.backend().dwords.get(&(
+                r"Software\Microsoft\GameBar".into(),
+                "AutoGameModeEnabled".into()
+            )),
+            Some(&Some(1))
+        );
+        assert_eq!(adapter.backend().active_power, POWER_PERFORMANCE_GUID);
+        assert_eq!(
+            adapter.backend().services["WSearch"],
+            ServiceSnapshot::DISABLED_STOPPED
+        );
+        assert!(!adapter.backend().tasks[r"\Microsoft\Windows\Feedback\Siuf\DmClient"]);
+
+        // Rollback must restore exact original values, including deleting originally Absent keys,
+        // restoring custom OEM power scheme GUID, and restoring DelayedAuto+Running service!
+        engine.rollback_transaction(tx, &[], &mut adapter).unwrap();
+        assert_eq!(engine.state(tx).unwrap(), TransactionState::RolledBack);
+        assert!(adapter.backend().animation);
+        assert!(!adapter.backend().dwords.contains_key(&(
+            r"Software\Microsoft\GameBar".into(),
+            "AutoGameModeEnabled".into()
+        )));
+        assert!(!adapter.backend().strings.contains_key(&(
+            r"Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            "PCDetectiveX".into()
+        )));
+        assert_eq!(
+            adapter.backend().active_power,
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(
+            adapter.backend().services["WSearch"],
+            ServiceSnapshot {
+                start_mode: ServiceStartMode::Auto,
+                delayed_auto: true,
+                runtime: ServiceRuntimeState::Running,
+            }
+        );
+        assert!(adapter.backend().tasks[r"\Microsoft\Windows\Feedback\Siuf\DmClient"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_protected_resources_group_policy_and_unsafe_startup_commands() {
+        let mut backend = MockRealTweakBackend::seeded();
+        backend.policies.insert((
+            r"SOFTWARE\Policies\Microsoft\Windows\GameDVR".into(),
+            "AllowGameDVR".into(),
+        ));
+        let mut adapter = WindowsRealTweaksAdapter::writable(backend);
+
+        // Protected Defender service is strictly rejected
+        let defender = ResourceId::new("svc.windefend").unwrap();
+        assert!(matches!(
+            adapter.read(&defender),
+            AdapterRead::Unsupported(_)
+        ));
+        assert!(adapter
+            .apply(
+                &defender,
+                &Some(Value::Text(
+                    "startup=Disabled;delayed=false;runtime=Stopped".into()
+                ))
+            )
+            .is_err());
+
+        // Group Policy controlled GameDVR is strictly rejected
+        let gdvr = ResourceId::new(GAMEDVR_ENABLED_RESOURCE).unwrap();
+        assert!(matches!(
+            adapter.read(&gdvr),
+            AdapterRead::Observed {
+                policy_controlled: true,
+                ..
+            }
+        ));
+        assert!(adapter.apply(&gdvr, &Some(Value::Integer(0))).is_err());
+
+        // LOLBin startup command is strictly rejected
+        let startup = ResourceId::new(STARTUP_PCDX_RESOURCE).unwrap();
+        assert!(adapter
+            .apply(
+                &startup,
+                &Some(Value::Text("cmd.exe /c pc-detective-x.exe".into()))
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn task_xml_parser_is_locale_independent() {
+        assert_eq!(
+            parse_scheduled_task_xml_enabled(
+                "<Task><Settings><Enabled>false</Enabled></Settings></Task>"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            parse_scheduled_task_xml_enabled(
+                "<Task><Settings><Enabled>true</Enabled></Settings></Task>"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_scheduled_task_xml_enabled(
+                "<Task><Settings><Hidden>true</Hidden></Settings></Task>"
+            ),
+            Ok(true)
+        );
+    }
+}

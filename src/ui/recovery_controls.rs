@@ -3,57 +3,53 @@ use pcdx_optimizer::{
     host_acceptance::preflight_host_canary_read_only, worker::verify_recovery_binary,
 };
 
-const ACTIONS: &[(&str, &str, &str)] = &[
-    (
-        "windows",
-        "Open Windows System Restore",
-        "فتح استعادة النظام في ويندوز",
-    ),
+const ADVANCED_ACTIONS: &[(&str, &str, &str)] = &[
     (
         "points",
-        "List points as administrator",
-        "عرض نقاط الاستعادة بصلاحية المسؤول",
+        "List restore points (Admin)",
+        "عرض نقاط الاستعادة (مسؤول)",
     ),
-    (
-        "point",
-        "Create verified restore point",
-        "إنشاء نقطة استعادة والتحقق منها",
-    ),
+    ("point", "Create restore point", "إنشاء نقطة استعادة"),
     (
         "history",
         "Inspect protected journal",
-        "عرض المعاملات في السجل المحمي",
+        "فحص سجل الاسترداد المحمي",
     ),
-    ("last", "Undo last optimization", "التراجع عن آخر تحسين"),
     (
         "selected",
-        "Restore selected tweak",
-        "استعادة التعديل المحدد",
+        "Restore transaction #",
+        "استعادة المعاملة المحددة",
     ),
-    ("all", "Restore all PCDX tweaks", "استعادة جميع تعديلات PCDX"),
     (
         "preflight",
-        "Inspect visual.animation preflight",
-        "فحص متطلبات اختبار حركة النوافذ",
+        "Check animation preflight",
+        "فحص متطلبات اختبار الحركة",
     ),
     (
         "canary",
-        "Run visual.animation acceptance",
-        "تنفيذ اختبار استرداد حركة النوافذ",
+        "Run animation acceptance test",
+        "تنفيذ اختبار استرداد الحركة",
     ),
 ];
 
 struct OperationReport {
+    op: String,
+    summary_en: String,
+    summary_ar: String,
     detail: String,
+    ok: bool,
     canary_preflight: Option<bool>,
+    prepared_ok: bool,
 }
 
 pub(super) struct Controls {
     confirm: Option<&'static str>,
     job: Option<Receiver<Result<OperationReport, String>>>,
-    report: Option<String>,
+    summary: Option<(String, String)>,
+    report_detail: Option<String>,
     report_ok: Option<bool>,
     worker_boundary: Option<Result<(), String>>,
+    prepared_in_session: bool,
     canary_store: bool,
     tx: u64,
     preflight_seen: bool,
@@ -64,9 +60,11 @@ impl Default for Controls {
         Self {
             confirm: None,
             job: None,
-            report: None,
+            summary: None,
+            report_detail: None,
             report_ok: None,
             worker_boundary: None,
+            prepared_in_session: false,
             canary_store: false,
             tx: 1,
             preflight_seen: false,
@@ -94,54 +92,130 @@ pub(super) fn check_worker_install_boundary() -> Result<(), String> {
     verify_recovery_binary(&exe, pin)
 }
 
+fn is_installed_in_program_files() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_ascii_lowercase()))
+        .is_some_and(|s| s.contains(r"\program files\pc detective x\"))
+}
+
+fn summarize_worker_json(op: &str, raw: &str) -> (bool, String, String) {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+        if val.get("recovery_required").and_then(|v| v.as_bool()) == Some(true) {
+            return (
+                false,
+                "Recovery store requires attention before continuing.".into(),
+                "مخزن الاسترداد يتطلب معالجة قبل المتابعة.".into(),
+            );
+        }
+        if op == "prepare" && val.get("ready").and_then(|v| v.as_bool()) == Some(true) {
+            let seq = val
+                .get("restore_point_sequence")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            return (
+                true,
+                format!("Recovery is ready. Restore point #{seq} was created and verified."),
+                format!("الاسترداد جاهز الآن. تم إنشاء نقطة الاستعادة #{seq} والتحقق منها."),
+            );
+        }
+        if op == "apply" {
+            let count = val
+                .get("applied_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let tx_id = val.get("tx_id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let seq = val
+                .get("restore_point_sequence")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            return (
+                true,
+                format!(
+                    "Applied {count} setting(s) cleanly (Transaction #{tx_id}, Restore Point #{seq})."
+                ),
+                format!(
+                    "تم تطبيق {count} إعداد بنجاح (المعاملة #{tx_id}، نقطة الاستعادة #{seq})."
+                ),
+            );
+        }
+        if op == "preflight" {
+            let ready = val
+                .get("ready_for_explicit_approval")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return if ready {
+                (
+                    true,
+                    "Animation preflight checks passed.".into(),
+                    "اجتاز فحص متطلبات اختبار الحركة بنجاح.".into(),
+                )
+            } else {
+                (
+                    false,
+                    "Animation preflight reported unmet requirements (see Advanced Diagnostics)."
+                        .into(),
+                    "فحص متطلبات الحركة رصد شروطاً غير مكتملة (راجع التشخيص المتقدم).".into(),
+                )
+            };
+        }
+        if op == "point" {
+            let seq = val
+                .get("sequence_number")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            return (
+                true,
+                format!("Windows restore point #{seq} created and verified."),
+                format!("تم إنشاء نقطة الاستعادة #{seq} والتحقق منها."),
+            );
+        }
+        if op == "all" {
+            return (
+                true,
+                "All recorded PC Detective X settings have been restored.".into(),
+                "تمت استعادة جميع إعدادات PC Detective X المسجلة.".into(),
+            );
+        }
+    }
+    let clean_en = localized_multiline_bilingual_text(raw, Language::English);
+    let clean_ar = localized_multiline_bilingual_text(raw, Language::Arabic);
+    (true, clean_en, clean_ar)
+}
+
 impl Controls {
     pub(super) fn set_worker_boundary(&mut self, result: Option<Result<(), String>>) {
         self.worker_boundary = result;
     }
 
-    pub(super) fn render(&mut self, ui: &mut Ui, lang: Language) {
-        rtl::row_wrapped(ui, lang, |ui| match &self.worker_boundary {
-            None => {
-                rtl::small(
-                    ui,
-                    lang,
-                    tr_logical(lang, "Checking protected worker…", "جارٍ فحص العامل المحمي…"),
-                    Palette::TEXT_MUTED,
-                );
-            }
-            Some(Ok(())) => {
-                rtl::pill(
-                    ui,
-                    lang,
-                    SeverityTone::Ok,
-                    tr_logical(
-                        lang,
-                        "Protected Worker Verified (UAC Ready)",
-                        "العامل المحمي موثّق (جاهز لـ UAC)",
-                    ),
-                );
-            }
-            Some(Err(reason)) => {
-                rtl::pill(
-                    ui,
-                    lang,
-                    SeverityTone::Warn,
-                    tr_logical(
-                        lang,
-                        "Portable / Dev Location — Install to Protected Program Files for UAC Actions",
-                        "تشغيل محمول/تطويري — يلزم التثبيت في Program Files المحمي لأوامر UAC",
-                    ),
-                );
-                rtl::small(
-                    ui,
-                    lang,
-                    localized_bilingual_text(reason, lang),
-                    Palette::TEXT_MUTED,
-                );
-            }
-        });
-        ui.add_space(4.0);
+    pub(super) fn is_busy(&self) -> bool {
+        self.job.is_some()
+    }
 
+    pub(super) fn worker_verified(&self) -> bool {
+        matches!(self.worker_boundary, Some(Ok(())))
+    }
+
+    pub(super) fn is_recovery_ready(&self, host: Option<&HostRecoveryReadOnlyStatus>) -> bool {
+        if !self.worker_verified() {
+            return false;
+        }
+        if self.prepared_in_session {
+            return true;
+        }
+        host.is_some_and(|h| {
+            let prot_ok = matches!(
+                &h.protection,
+                Ok(info) if info.availability == SystemRestoreAvailability::Available
+            );
+            prot_ok && h.key_file_exists && h.journal_file_exists && h.seal_file_exists
+        })
+    }
+
+    /// Polls any background UAC/worker job. Returns `true` when a mutating job completes so the
+    /// parent UI can automatically refresh live system state & recovery readiness.
+    pub(super) fn poll_job(&mut self, ui: &Ui, lang: Language) -> bool {
+        let mut should_refresh = false;
         if let Some(rx) = &self.job {
             match rx.try_recv() {
                 Ok(result) => {
@@ -150,16 +224,23 @@ impl Controls {
                             if let Some(ready) = report.canary_preflight {
                                 self.preflight_seen = ready;
                             }
-                            self.report_ok = Some(true);
-                            self.report = Some(report.detail);
+                            if report.prepared_ok {
+                                self.prepared_in_session = true;
+                            }
+                            should_refresh = matches!(
+                                report.op.as_str(),
+                                "prepare" | "apply" | "last" | "selected" | "all" | "point"
+                            );
+                            self.report_ok = Some(report.ok);
+                            self.summary = Some((report.summary_en, report.summary_ar));
+                            self.report_detail = Some(report.detail);
                         }
                         Err(e) => {
                             self.report_ok = Some(false);
-                            self.report = Some(format!(
-                                "{}: {}",
-                                tr_logical(lang, "Stopped", "توقفت العملية"),
-                                localized_multiline_bilingual_text(&e, lang)
-                            ));
+                            let en = localized_multiline_bilingual_text(&e, Language::English);
+                            let ar = localized_multiline_bilingual_text(&e, Language::Arabic);
+                            self.summary = Some((en, ar));
+                            self.report_detail = Some(localized_multiline_bilingual_text(&e, lang));
                         }
                     }
                     self.job = None;
@@ -169,190 +250,377 @@ impl Controls {
                     .request_repaint_after(std::time::Duration::from_millis(200)),
                 Err(_) => {
                     self.report_ok = Some(false);
-                    self.report = Some("Recovery task interrupted / انقطع عمل الاسترداد".into());
+                    self.summary = Some((
+                        "Operation was interrupted before completing.".into(),
+                        "انقطعت العملية قبل اكتمالها.".into(),
+                    ));
+                    self.report_detail = None;
                     self.job = None;
                 }
             }
         }
-        let busy = self.job.is_some();
-        if busy {
-            rtl::small(
-                ui,
-                lang,
-                tr_logical(lang, "Operation in progress", "العملية قيد التنفيذ"),
-                Palette::TEXT_MUTED,
-            );
-        }
-        ui.add_enabled_ui(!busy && self.confirm.is_none(), |ui| {
-            rtl::row_wrapped(ui, lang, |ui| {
-                if rtl::selectable(
+        should_refresh
+    }
+
+    pub(super) fn status_banner(&self, lang: Language) -> Option<(bool, &str)> {
+        let ok = self.report_ok?;
+        let (en, ar) = self.summary.as_ref()?;
+        Some((
+            ok,
+            match lang {
+                Language::English => en.as_str(),
+                Language::Arabic => ar.as_str(),
+            },
+        ))
+    }
+
+    pub(super) fn clear_report(&mut self) {
+        self.summary = None;
+        self.report_detail = None;
+        self.report_ok = None;
+    }
+
+    pub(super) fn start_apply(&mut self, spec: String) {
+        self.start_with_arg("apply", "recovery", spec);
+    }
+
+    pub(super) fn start_quick_action(&mut self, op: &'static str) {
+        let store = if op == "canary" { "canary" } else { "recovery" };
+        self.start_with_arg(op, store, self.tx.to_string());
+    }
+
+    pub(super) fn render_simplified(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        host: Option<&HostRecoveryReadOnlyStatus>,
+    ) -> bool {
+        let mut request_refresh = self.poll_job(ui, lang);
+        let busy = self.is_busy();
+        let ready = self.is_recovery_ready(host);
+
+        // 1. Clean Readiness Status Pill + Short Explanation
+        let (status_tone, status_label, explanation) = match &self.worker_boundary {
+            None => (
+                SeverityTone::Info,
+                tr_logical(lang, "Checking Recovery…", "جارٍ فحص حالة الاسترداد…"),
+                tr_logical(
+                    lang,
+                    "Verifying protected recovery components on this PC.",
+                    "جارٍ التحقق من مكونات الاسترداد المحمية على هذا الجهاز.",
+                ),
+            ),
+            Some(Err(_)) if is_installed_in_program_files() => (
+                SeverityTone::Critical,
+                tr_logical(
+                    lang,
+                    "Worker Integrity Issue — Repair Setup Required",
+                    "مشكلة تحقق في العامل المحمي — يلزم إصلاح التثبيت",
+                ),
+                tr_logical(
+                    lang,
+                    "The protected worker in Program Files failed security verification. Run PC Detective X Setup (Repair) before making system changes.",
+                    "فشل التحقق الأمني للعامل المحمي داخل Program Files. شغّل مثبّت PC Detective X (إصلاح) قبل إجراء أي تغييرات.",
+                ),
+            ),
+            Some(Err(_)) => (
+                SeverityTone::Warn,
+                tr_logical(
+                    lang,
+                    "Install Required for Live Changes",
+                    "يلزم التثبيت في Program Files لتطبيق التغييرات الفعلية",
+                ),
+                tr_logical(
+                    lang,
+                    "Running from a portable or build folder. Install PC Detective X into Program Files to enable UAC recovery and live tweaks.",
+                    "يتم التشغيل من مجلد محمول أو تطويري. ثبّت PC Detective X داخل Program Files لتفعيل الاسترداد والتحسينات الفعلية.",
+                ),
+            ),
+            Some(Ok(())) if ready => (
+                SeverityTone::Ok,
+                tr_logical(lang, "Recovery Ready", "الاسترداد جاهز"),
+                tr_logical(
+                    lang,
+                    "Every applied tweak creates a Windows restore point and saves exact original settings so you can undo safely at any time.",
+                    "كل تحسين يتم تطبيقه ينشئ نقطة استعادة ويحفظ القيم الأصلية بدقة لتتمكن من التراجع بأمان في أي وقت.",
+                ),
+            ),
+            Some(Ok(())) => (
+                SeverityTone::Warn,
+                tr_logical(lang, "Setup Needed", "يتطلب تهيئة الاسترداد"),
+                tr_logical(
+                    lang,
+                    "Prepare Recovery once to initialize protected storage and verify Windows System Restore before applying real tweaks.",
+                    "اضغط «تهيئة الاسترداد» مرة واحدة لإنشاء المخزن المحمي والتحقق من استعادة النظام قبل تطبيق التحسينات الفعلية.",
+                ),
+            ),
+        };
+
+        rtl::row_wrapped(ui, lang, |ui| {
+            rtl::pill(ui, lang, status_tone, status_label);
+            if busy {
+                rtl::pill(
                     ui,
                     lang,
-                    !self.canary_store,
-                    tr_logical(lang, "PCDX recovery journal", "سجل استرداد PCDX"),
-                )
-                .clicked()
-                {
-                    self.canary_store = false;
-                }
-                if rtl::selectable(
-                    ui,
-                    lang,
-                    self.canary_store,
-                    tr_logical(lang, "Animation test journal", "سجل اختبار حركة النوافذ"),
-                )
-                .clicked()
-                {
-                    self.canary_store = true;
-                }
-                rtl::label(
-                    ui,
-                    lang,
+                    SeverityTone::Info,
                     tr_logical(
                         lang,
-                        "Selected resource: visual.animation · Transaction #",
-                        "التعديل المحدد: حركة النوافذ · رقم المعاملة",
+                        "Working… (Check UAC prompt)",
+                        "جارٍ التنفيذ… (تحقق من نافذة UAC)",
                     ),
                 );
-                ui.add(egui::DragValue::new(&mut self.tx).range(1..=u64::MAX));
-            });
+            }
+        });
+        ui.add_space(4.0);
+        rtl::label_colored(ui, lang, explanation, Palette::TEXT_SECONDARY);
+        ui.add_space(10.0);
+
+        // 2. Primary Action Button + Simple Restore Controls
+        ui.add_enabled_ui(!busy && self.confirm.is_none(), |ui| {
             rtl::row_wrapped(ui, lang, |ui| {
-                for &(op, en, ar) in ACTIONS {
-                    let enabled = match op {
-                        "canary" => self.preflight_seen,
-                        "selected" => self.tx >= 1,
-                        _ => true,
-                    };
-                    if rtl::button_styled(
-                        ui,
+                let prepare_label = if ready {
+                    tr_logical(lang, "Re-verify Recovery", "إعادة التحقق من الاسترداد")
+                } else {
+                    tr_logical(lang, "Prepare Recovery", "تهيئة الاسترداد")
+                };
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    prepare_label,
+                    false,
+                    self.worker_verified(),
+                    Some(tr_logical(
                         lang,
-                        ButtonVariant::Secondary,
-                        tr_logical(lang, en, ar),
-                        false,
-                        enabled,
-                        None,
-                        None,
-                    )
-                    .clicked()
-                    {
-                        if matches!(op, "windows" | "preflight") {
-                            self.start(op);
-                        } else {
-                            self.confirm = Some(op);
-                        }
-                    }
+                        "Initializes protected recovery storage and creates a verified Windows restore point (requires UAC).",
+                        "يهيّئ مخزن الاسترداد المحمي وينشئ نقطة استعادة موثّقة في ويندوز (يتطلب UAC).",
+                    )), None, Some(156.0))
+                .clicked()
+                {
+                    self.start_with_arg("prepare", "recovery", "0".into());
+                }
+
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    tr_logical(lang, "Undo Last Change", "التراجع عن آخر تغيير"),
+                    false,
+                    self.worker_verified(),
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    self.confirm = Some("last");
+                }
+
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    tr_logical(lang, "Restore All Settings", "استعادة جميع الإعدادات"),
+                    false,
+                    self.worker_verified(),
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    self.confirm = Some("all");
+                }
+
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    tr_logical(lang, "Windows System Restore", "استعادة نظام ويندوز"),
+                    false,
+                    true,
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    self.start_with_arg("windows", "recovery", "0".into());
                 }
             });
         });
+
+        // Inline confirmation strip for restore / destructive actions
         if let Some(op) = self.confirm {
-            let (_, en, ar) = ACTIONS
-                .iter()
-                .find(|a| a.0 == op)
-                .expect("fixed recovery action");
-            rtl::small(
-                ui,
-                lang,
-                &format!(
-                    "{} — {}",
-                    tr_logical(lang, en, ar),
-                    tr_logical(
-                        lang,
-                        "Continue with Windows administrator approval?",
-                        "هل تريد المتابعة بتفويض مسؤول ويندوز؟"
-                    )
-                ),
-                Palette::ACCENT_AMBER,
-            );
-            if matches!(op, "last" | "all" | "selected" | "history") {
-                let journal = if self.canary_store {
-                    tr_logical(lang, "Animation test journal", "سجل اختبار حركة النوافذ")
-                } else {
-                    tr_logical(lang, "PCDX recovery journal", "سجل استرداد PCDX")
-                };
-                rtl::label(ui, lang, journal);
-                if op == "selected" {
-                    rtl::label(
-                        ui,
-                        lang,
-                        &format!(
-                            "{} #{} · visual.animation",
-                            tr_logical(lang, "Transaction", "المعاملة"),
-                            self.tx
-                        ),
-                    );
-                }
-                if op == "all" {
-                    rtl::label(
-                        ui,
-                        lang,
-                        tr_logical(
-                            lang,
-                            "Roll back active transactions in this journal, newest first.",
-                            "سيبدأ التراجع من أحدث معاملة نشطة في هذا السجل.",
-                        ),
-                    );
-                }
-            }
-            if op == "canary" {
-                rtl::small(ui,lang,tr_logical(lang,"Creates a restore point, changes window animation and tests undo, conflict and independent recovery.","ينشئ نقطة استعادة ويغيّر حركة النوافذ ويختبر التراجع والتعارض والاسترداد المستقل."),Palette::ACCENT_AMBER);
-            }
-            if matches!(self.worker_boundary, Some(Err(_))) {
-                rtl::small(
-                    ui,
-                    lang,
-                    tr_logical(
-                        lang,
-                        "Note: Running from a portable/dev folder. Privileged UAC commands fail closed until installed in protected C:\\Program Files\\PC Detective X.",
-                        "ملاحظة: يتم التشغيل من مجلد محمول/تطويري. تُحجب أوامر UAC المصعّدة تلقائياً حتى التثبيت داخل C:\\Program Files\\PC Detective X المحمي.",
-                    ),
-                    Palette::ACCENT_ROSE,
-                );
-            }
-            rtl::row_wrapped(ui, lang, |ui| {
-                if rtl::button(ui, lang, tr_logical(lang, "Confirm", "تأكيد")).clicked() {
-                    self.confirm = None;
-                    self.start(op);
-                }
-                if rtl::button(ui, lang, tr_logical(lang, "Cancel", "إلغاء")).clicked() {
-                    self.confirm = None;
-                }
-            });
-        }
-        let mut clear_report = false;
-        if let Some(report) = &self.report {
-            let formatted = localized_multiline_bilingual_text(report, lang);
-            let tone = match self.report_ok {
-                Some(true) => SeverityTone::Ok,
-                Some(false) => SeverityTone::Critical,
-                None => SeverityTone::Neutral,
-            };
             ui.add_space(6.0);
             subcard_frame(true).show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    let prompt = match op {
+                        "last" => tr_logical(
+                            lang,
+                            "Undo the most recent optimization using administrator approval (UAC)?",
+                            "هل تريد التراجع عن آخر تحسين باستخدام تفويض المسؤول (UAC)؟",
+                        ),
+                        "all" => tr_logical(
+                            lang,
+                            "Restore all recorded PC Detective X settings back to their exact original values?",
+                            "هل تريد استعادة جميع إعدادات PC Detective X المسجلة إلى قيمها الأصلية؟",
+                        ),
+                        "selected" => tr_logical(
+                            lang,
+                            "Restore the selected transaction number back to its original values?",
+                            "هل تريد استعادة المعاملة المحددة إلى قيمها الأصلية؟",
+                        ),
+                        "canary" => tr_logical(
+                            lang,
+                            "Run the live window-animation acceptance & rollback test (creates a restore point)?",
+                            "هل تريد تنفيذ اختبار حركة النوافذ الفعلي والتحقق من التراجع؟",
+                        ),
+                        _ => tr_logical(
+                            lang,
+                            "Continue this administrator recovery action?",
+                            "هل تريد المتابعة بصلاحية مسؤول ويندوز؟",
+                        ),
+                    };
+                    rtl::small(ui, lang, prompt, Palette::ACCENT_AMBER);
+                    ui.add_space(4.0);
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Primary,
+                            tr_logical(lang, "Confirm", "تأكيد"),
+                            false,
+                            true,
+                            None, None, Some(92.0))
+                        .clicked()
+                        {
+                            self.confirm = None;
+                            let store = if self.canary_store || op == "canary" {
+                                "canary"
+                            } else {
+                                "recovery"
+                            };
+                            self.start_with_arg(op, store, self.tx.to_string());
+                        }
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Cancel", "إلغاء"),
+                            false,
+                            true,
+                            None, None, Some(92.0))
+                        .clicked()
+                        {
+                            self.confirm = None;
+                        }
+                    });
+                });
+            });
+        }
+
+        // 3. Clean Success or Failure Message Banner (Zero raw JSON on default view!)
+        let mut clear_now = false;
+        if let Some((ok, summary_text)) = self.status_banner(lang) {
+            let tone = if ok {
+                SeverityTone::Ok
+            } else {
+                SeverityTone::Critical
+            };
+            ui.add_space(8.0);
+            subcard_frame(ok).show(ui, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
                     rtl::row_wrapped(ui, lang, |ui| {
                         rtl::pill(
                             ui,
                             lang,
                             tone,
-                            match self.report_ok {
-                                Some(true) => tr_logical(
-                                    lang,
-                                    "Operation Report — Completed",
-                                    "تقرير العملية — اكتملت",
-                                ),
-                                Some(false) => tr_logical(
-                                    lang,
-                                    "Operation Report — Stopped",
-                                    "تقرير العملية — توقفت",
-                                ),
-                                None => tr_logical(lang, "Operation Report", "تقرير العملية"),
+                            if ok {
+                                tr_logical(lang, "Success", "نجحت العملية")
+                            } else {
+                                tr_logical(lang, "Action Needed", "تعذّر الإكمال")
+                            },
+                        );
+                        rtl::label_colored(ui, lang, summary_text, Palette::TEXT_PRIMARY);
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Dismiss", "إخفاء"),
+                            false,
+                            true,
+                            None,
+                            None,
+                            Some(68.0),
+                        )
+                        .clicked()
+                        {
+                            clear_now = true;
+                        }
+                    });
+                });
+            });
+        }
+        if clear_now {
+            self.clear_report();
+        }
+
+        // 4. Optional Collapsed Advanced Diagnostics Section
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new(rtl::rich(
+            lang,
+            tr_logical(lang, "Advanced Diagnostics", "تشخيص متقدم"),
+        ))
+        .default_open(false)
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                if let Some(h) = host {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        let sp_text = match &h.protection {
+                            Ok(info) => format!(
+                                "{}: {:?} ({})",
+                                tr_logical(lang, "System Protection", "حماية النظام"),
+                                info.availability,
+                                info.system_drive
+                            ),
+                            Err(e) => format!(
+                                "{}: {}",
+                                tr_logical(lang, "System Protection", "حماية النظام"),
+                                localized_bilingual_text(e, lang)
+                            ),
+                        };
+                        rtl::pill(ui, lang, SeverityTone::Neutral, &sp_text);
+                        rtl::pill(
+                            ui,
+                            lang,
+                            if h.key_file_exists {
+                                SeverityTone::Ok
+                            } else {
+                                SeverityTone::Neutral
+                            },
+                            if h.key_file_exists {
+                                tr_logical(lang, "DPAPI Key: Present", "مفتاح DPAPI: موجود")
+                            } else {
+                                tr_logical(lang, "DPAPI Key: Not initialized", "مفتاح DPAPI: غير مهيّأ")
+                            },
+                        );
+                        rtl::pill(
+                            ui,
+                            lang,
+                            if h.journal_file_exists && h.seal_file_exists {
+                                SeverityTone::Ok
+                            } else {
+                                SeverityTone::Neutral
+                            },
+                            if h.journal_file_exists && h.seal_file_exists {
+                                tr_logical(lang, "Journal & Seal: Present", "السجل والختم: موجود")
+                            } else {
+                                tr_logical(lang, "Journal & Seal: Not initialized", "السجل والختم: غير مهيّأ")
                             },
                         );
                         if rtl::button_styled(
                             ui,
                             lang,
                             ButtonVariant::Secondary,
-                            tr_logical(lang, "Clear Report", "مسح التقرير"),
+                            tr_logical(lang, "Refresh Status", "تحديث الفحص"),
                             false,
                             true,
                             None,
@@ -360,74 +628,204 @@ impl Controls {
                         )
                         .clicked()
                         {
-                            clear_report = true;
+                            request_refresh = true;
                         }
                     });
-                    egui::CollapsingHeader::new(rtl::rich(
+                    ui.add_space(4.0);
+                    rtl::small(
+                        ui,
                         lang,
-                        tr_logical(lang, "Details", "التفاصيل"),
-                    ))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        rtl::label(ui, lang, &formatted);
+                        &format!(
+                            "Store: C:\\ProgramData\\PCDetectiveX\\Recovery | Checked (UTC): {}",
+                            h.checked_at_utc
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                    if let Ok(points) = &h.restore_points {
+                        if !points.is_empty() {
+                            ui.add_space(4.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(lang, "Recent Restore Points:", "أحدث نقاط الاستعادة:"),
+                                Palette::TEXT_SECONDARY,
+                            );
+                            for p in points.iter().rev().take(5) {
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    &format!(
+                                        "#{}  {}  {}",
+                                        p.sequence_number, p.creation_time, p.description
+                                    ),
+                                    Palette::TEXT_MUTED,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if let Some(Err(reason)) = &self.worker_boundary {
+                    ui.add_space(4.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        &format!(
+                            "Worker boundary: {}",
+                            localized_bilingual_text(reason, lang)
+                        ),
+                        Palette::ACCENT_AMBER,
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.add_enabled_ui(!busy && self.confirm.is_none(), |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        if rtl::selectable(
+                            ui,
+                            lang,
+                            !self.canary_store,
+                            tr_logical(lang, "Production Journal", "السجل الفعلي"),
+                        )
+                        .clicked()
+                        {
+                            self.canary_store = false;
+                        }
+                        if rtl::selectable(
+                            ui,
+                            lang,
+                            self.canary_store,
+                            tr_logical(lang, "Animation Test Journal", "سجل اختبار الحركة"),
+                        )
+                        .clicked()
+                        {
+                            self.canary_store = true;
+                        }
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Transaction #:", "رقم المعاملة:"),
+                            Palette::TEXT_MUTED,
+                        );
+                        ui.add(egui::DragValue::new(&mut self.tx).range(1..=u64::MAX));
+                    });
+                    ui.add_space(4.0);
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        for &(op, en, ar) in ADVANCED_ACTIONS {
+                            let enabled = match op {
+                                "canary" => self.worker_verified() && self.preflight_seen,
+                                "preflight" => true,
+                                _ => self.worker_verified(),
+                            };
+                            if rtl::button_styled(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, en, ar),
+                                false,
+                                enabled,
+                                None,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                if op == "preflight" {
+                                    self.start_with_arg(op, "canary", "0".into());
+                                } else {
+                                    self.confirm = Some(op);
+                                }
+                            }
+                        }
                     });
                 });
+
+                ui.add_space(6.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Offline / Safe Mode CLI: \"C:\\Program Files\\PC Detective X\\pcdx-emergency-recovery.exe\" restore-all-v2 \"C:\\ProgramData\\PCDetectiveX\\Recovery\" --confirm-emergency-rollback",
+                        "أداة الطوارئ (بدون واجهة / الوضع الآمن): \"C:\\Program Files\\PC Detective X\\pcdx-emergency-recovery.exe\" restore-all-v2 \"C:\\ProgramData\\PCDetectiveX\\Recovery\" --confirm-emergency-rollback",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+
+                if let Some(detail) = &self.report_detail {
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new(rtl::rich(
+                        lang,
+                        tr_logical(lang, "Last Operation Technical Output", "المخرجات التقنية لآخر عملية"),
+                    ))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        rtl::small(ui, lang, detail, Palette::TEXT_MUTED);
+                    });
+                }
             });
-        }
-        if clear_report {
-            self.report = None;
-            self.report_ok = None;
-        }
+        });
+
+        request_refresh
     }
 
-    fn start(&mut self, op: &'static str) {
+    fn start_with_arg(&mut self, op: &'static str, store: &'static str, tx_arg: String) {
         if op == "preflight" {
             self.preflight_seen = false;
         }
         let (sender, rx) = crossbeam_channel::bounded(1);
-        let store = if self.canary_store || op == "canary" {
-            "canary"
-        } else {
-            "recovery"
-        };
-        let tx = self.tx;
         match std::thread::Builder::new()
             .name("pcdx-recovery-action".into())
             .spawn(move || {
-                let _ = sender.send(operation_report(op, store, tx));
+                let _ = sender.send(operation_report(op, store, &tx_arg));
             }) {
             Ok(_) => {
                 self.job = Some(rx);
-                self.report = None;
+                self.summary = None;
+                self.report_detail = None;
                 self.report_ok = None;
             }
             Err(e) => {
                 self.report_ok = Some(false);
-                self.report = Some(e.to_string());
+                self.summary = Some((e.to_string(), e.to_string()));
             }
         }
     }
 }
 
-fn operation_report(op: &str, store: &str, tx: u64) -> Result<OperationReport, String> {
+fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationReport, String> {
     if op == "preflight" {
         let dir = PathBuf::from(r"C:\ProgramData\PCDetectiveX\HostCanary_VisualAnimation");
         let pre = preflight_host_canary_read_only(&dir)?;
         let ready = pre.gaming_safety_gate.clear
             && pre.visual_animation_observed.is_some()
             && !pre.visual_animation_policy_controlled;
+        let detail = serde_json::to_string_pretty(&pre).map_err(|e| e.to_string())?;
+        let (ok, summary_en, summary_ar) = summarize_worker_json(op, &detail);
         return Ok(OperationReport {
-            detail: serde_json::to_string_pretty(&pre).map_err(|e| e.to_string())?,
+            op: op.to_owned(),
+            summary_en,
+            summary_ar,
+            detail,
+            ok,
             canary_preflight: Some(ready),
+            prepared_ok: false,
         });
     }
+    let detail = run_action(op, store, tx_arg)?;
+    let (ok, summary_en, summary_ar) = summarize_worker_json(op, &detail);
+    let prepared_ok = op == "prepare" && ok;
     Ok(OperationReport {
-        detail: run_action(op, store, tx)?,
+        op: op.to_owned(),
+        summary_en,
+        summary_ar,
+        detail,
+        ok,
         canary_preflight: None,
+        prepared_ok,
     })
 }
 
-fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
+fn run_action(op: &str, store: &str, tx_arg: &str) -> Result<String, String> {
     if op == "windows" {
         pcdx_recovery::gaming::require_clear()?;
         use windows::{
@@ -488,7 +886,7 @@ fn run_action(op: &str, store: &str, tx: u64) -> Result<String, String> {
         .chain(Some(0))
         .collect();
     let report = pcdx_optimizer::recovery_report::ReportBuffer::create()?;
-    let args: Vec<_> = format!("recovery-ui {op} {sid} {store} {tx} {}", report.token())
+    let args: Vec<_> = format!("recovery-ui {op} {sid} {store} {tx_arg} {}", report.token())
         .encode_utf16()
         .chain(Some(0))
         .collect();

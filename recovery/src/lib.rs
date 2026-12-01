@@ -7,6 +7,7 @@ pub mod engine;
 pub mod gaming;
 pub mod keystore;
 mod log;
+pub mod real_adapters;
 pub mod restore_point;
 use log::Log;
 use serde::{Deserialize, Serialize};

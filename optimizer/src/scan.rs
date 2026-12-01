@@ -134,8 +134,18 @@ pub fn observe(d: &Definition, s: &Scan) -> Observation {
             d.id.as_str(),
             "reg.gamedvr-enabled" | "reg.appcaptureenabled"
         ) && s.get("reg.allowgamedvr").is_some_and(|v| {
-            v.status == Status::Known && v.rows.iter().any(|r| r.enabled == Some(false))
-        }));
+            v.status == Status::Known
+                && v.rows
+                    .iter()
+                    .any(|r| r.detail != "Absent" || r.enabled.is_some())
+        }))
+        || (d.id == "privacy.advertising"
+            && s.get("privacy.advertising.policy").is_some_and(|v| {
+                v.status == Status::Known
+                    && v.rows
+                        .iter()
+                        .any(|r| r.detail != "Absent" || r.enabled.is_some())
+            }));
     Observation {
         status: if policy {
             Status::PolicyControlled

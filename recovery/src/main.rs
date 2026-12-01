@@ -355,6 +355,131 @@ fn verify_v2_dpapi_vm_only(dir: &Path, confirm_flag: bool) -> std::result::Resul
     Ok(())
 }
 
+fn emergency_rollback_v2(
+    dir: &Path,
+    tx_id: Option<u64>,
+    confirm_flag: bool,
+) -> std::result::Result<(), String> {
+    if !confirm_flag {
+        return Err("BLOCKED: emergency v2 rollback requires --confirm-emergency-rollback.".into());
+    }
+    let dpapi = WindowsDpapiProvider::with_explicit_vm_or_production_opt_in();
+    let acl = WindowsStorageAclChecker;
+    if !acl
+        .inspect_storage_acl(dir)
+        .map_err(|e| e.bilingual().en.clone())?
+        .is_restrictive_admin_only()
+    {
+        return Err(
+            "Protected recovery store ACL check failed / فشل فحص صلاحيات مخزن الاسترداد المحمي"
+                .into(),
+        );
+    }
+    pcdx_recovery::gaming::require_clear()?;
+    let identity = std::process::Command::new(r"C:\Windows\System32\whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    let current_sid = if identity.status.success() {
+        String::from_utf8_lossy(&identity.stdout)
+            .trim()
+            .rsplit(',')
+            .next()
+            .map(|v| v.trim_matches('"').to_string())
+    } else {
+        None
+    };
+
+    // Read-only preflight before opening the store for write
+    let restore_scope = {
+        let inspected =
+            RecoveryEngine::inspect_with_keystore(dir, &dpapi, &acl).map_err(|e| e.to_string())?;
+        if let Some(id) = tx_id {
+            let meta = inspected.metadata(id).map_err(|e| e.to_string())?;
+            let has_user_res = inspected
+                .transaction_resources(id)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .any(|r| pcdx_recovery::real_adapters::is_user_scoped_resource(r.as_str()));
+            if has_user_res && current_sid.as_deref() != Some(meta.target_user_sid.as_str()) {
+                return Err(
+                    "Transaction includes per-user settings; run as the same interactive administrator account / تتضمن المعاملة إعدادات مستخدم ويجب تشغيلها بنفس حساب المسؤول التفاعلي"
+                        .into(),
+                );
+            }
+            None
+        } else {
+            let scope = inspected
+                .restore_all_scope()
+                .ok_or("No active transactions to restore / لا توجد معاملات نشطة للاستعادة")?;
+            for id in &scope.transactions {
+                let meta = inspected.metadata(*id).map_err(|e| e.to_string())?;
+                let has_user_res = inspected
+                    .transaction_resources(*id)
+                    .map_err(|e| e.to_string())?
+                    .iter()
+                    .any(|r| pcdx_recovery::real_adapters::is_user_scoped_resource(r.as_str()));
+                if has_user_res && current_sid.as_deref() != Some(meta.target_user_sid.as_str()) {
+                    return Err(
+                        "Journal contains per-user settings for another account; run as that interactive administrator / يحتوي السجل على إعدادات مستخدم لحساب آخر"
+                            .into(),
+                    );
+                }
+            }
+            Some(scope)
+        }
+    };
+
+    pcdx_recovery::gaming::require_clear()?;
+    let mut engine =
+        RecoveryEngine::open_with_keystore(dir, &dpapi, &acl).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let mut adapter = pcdx_recovery::real_adapters::WindowsRealTweaksAdapter::writable(
+        pcdx_recovery::real_adapters::win32::Win32RealTweakBackend::for_authorized_production_write(
+        ),
+    );
+    #[cfg(not(windows))]
+    return Err("Emergency v2 rollback is Windows-only".into());
+
+    #[cfg(windows)]
+    {
+        let out = if let Some(id) = tx_id {
+            engine
+                .rollback_transaction(id, &[], &mut adapter)
+                .map_err(|e| e.to_string())?;
+            serde_json::json!({
+                "mode": "rollback-v2",
+                "tx_id": id,
+                "final_state": format!("{:?}", engine.state(id).map_err(|e| e.to_string())?),
+                "gui_required": false,
+                "new_restore_point_required": false,
+            })
+        } else {
+            let scope = restore_scope.ok_or("Missing restore scope")?;
+            let rows = engine
+                .restore_reviewed_scope(&scope, &mut adapter)
+                .map_err(|e| e.to_string())?;
+            let conflicts = rows
+                .iter()
+                .filter(|r| r.conflict_resource.is_some())
+                .count();
+            serde_json::json!({
+                "mode": "restore-all-v2",
+                "restored_count": rows.len(),
+                "conflict_count": conflicts,
+                "rows": rows,
+                "gui_required": false,
+                "new_restore_point_required": false,
+            })
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        Ok(())
+    }
+}
+
 fn run() -> std::result::Result<(), String> {
     let mut args = std::env::args_os().skip(1);
     let command = args
@@ -387,6 +512,24 @@ fn run() -> std::result::Result<(), String> {
             .is_some_and(|a| a == "--confirm-host-canary-visual-animation")
             && args.len() == 0;
         return host_canary_rollback_visual_animation(&dir, tx_id, confirm);
+    }
+    if command == "rollback-v2" {
+        let tx_id = args
+            .next()
+            .and_then(|s| s.to_str()?.parse::<u64>().ok())
+            .ok_or_else(|| Error::Invalid("expected transaction number").to_string())?;
+        let confirm = args
+            .next()
+            .is_some_and(|a| a == "--confirm-emergency-rollback")
+            && args.len() == 0;
+        return emergency_rollback_v2(&dir, Some(tx_id), confirm);
+    }
+    if command == "restore-all-v2" {
+        let confirm = args
+            .next()
+            .is_some_and(|a| a == "--confirm-emergency-rollback")
+            && args.len() == 0;
+        return emergency_rollback_v2(&dir, None, confirm);
     }
 
     // Backwards-compatible Phase 1 simulator commands

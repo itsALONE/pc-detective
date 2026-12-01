@@ -391,6 +391,13 @@ pub fn plan_service_rehearsal(
         planned.push((rid, model, change));
     }
 
+    let planned_ids: BTreeSet<String> = planned
+        .iter()
+        .map(|(rid, _, _)| rid.as_str().to_owned())
+        .collect();
+    for (_, _, ch) in &mut planned {
+        ch.requires.retain(|req| planned_ids.contains(req.as_str()));
+    }
     if planned.is_empty() {
         return Err("No service state changes / لا توجد تغييرات في حالة الخدمات".into());
     }

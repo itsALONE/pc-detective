@@ -256,28 +256,28 @@ pub fn button_styled_with_min_width(
 
     let (fill, stroke, text_col, strong) = if !enabled {
         (
-            Color32::from_rgb(20, 27, 40),
-            Stroke::new(1.0, Color32::from_rgb(38, 48, 66)),
+            Color32::from_rgb(18, 18, 25),
+            Stroke::new(1.0, Color32::from_rgb(36, 36, 50)),
             Palette::TEXT_MUTED,
             false,
         )
     } else {
         match (variant, selected) {
             (ButtonVariant::Primary, _) => (
-                Color32::from_rgb(10, 128, 158),
-                Stroke::new(1.2, Palette::ACCENT_TEAL),
+                Color32::from_rgb(124, 58, 237),
+                Stroke::new(1.2, Palette::ACCENT_PURPLE_SOFT),
                 Color32::WHITE,
                 true,
             ),
             (ButtonVariant::Secondary, true) => (
                 Palette::BG_ACTIVE,
-                Stroke::new(1.2, Palette::ACCENT_TEAL),
+                Stroke::new(1.2, Palette::ACCENT_PURPLE_SOFT),
                 Color32::WHITE,
                 true,
             ),
             (ButtonVariant::Secondary, false) => (
                 Palette::BG_ELEVATED,
-                Stroke::new(1.0, Color32::from_rgb(55, 76, 112)),
+                Stroke::new(1.0, Color32::from_rgb(54, 52, 78)),
                 Palette::TEXT_PRIMARY,
                 false,
             ),
@@ -288,8 +288,8 @@ pub fn button_styled_with_min_width(
                 true,
             ),
             (ButtonVariant::Navigation, true) => (
-                Color32::from_rgb(14, 88, 114),
-                Stroke::new(1.5, Palette::ACCENT_TEAL),
+                Color32::from_rgb(56, 30, 108),
+                Stroke::new(1.5, Palette::ACCENT_PURPLE_SOFT),
                 Color32::WHITE,
                 true,
             ),
@@ -300,8 +300,8 @@ pub fn button_styled_with_min_width(
                 false,
             ),
             (ButtonVariant::Tab, true) => (
-                Color32::from_rgb(14, 96, 124),
-                Stroke::new(1.5, Palette::ACCENT_TEAL),
+                Color32::from_rgb(59, 31, 114),
+                Stroke::new(1.5, Palette::ACCENT_PURPLE_SOFT),
                 Color32::WHITE,
                 true,
             ),
@@ -313,7 +313,7 @@ pub fn button_styled_with_min_width(
             ),
             (ButtonVariant::Icon, true) => (
                 Palette::BG_ACTIVE,
-                Stroke::new(1.2, Palette::ACCENT_TEAL),
+                Stroke::new(1.2, Palette::ACCENT_PURPLE_SOFT),
                 Color32::WHITE,
                 true,
             ),
@@ -337,14 +337,14 @@ pub fn button_styled_with_min_width(
     if enabled {
         let v = &mut ui.style_mut().visuals;
         v.widgets.hovered.bg_fill = match variant {
-            ButtonVariant::Primary => Color32::from_rgb(14, 152, 186),
+            ButtonVariant::Primary => Color32::from_rgb(139, 92, 246),
             ButtonVariant::Destructive => Color32::from_rgb(112, 30, 46),
             ButtonVariant::Navigation | ButtonVariant::Tab if selected => {
-                Color32::from_rgb(16, 112, 144)
+                Color32::from_rgb(76, 40, 148)
             }
             _ => Palette::BG_HOVER,
         };
-        v.widgets.hovered.bg_stroke = Stroke::new(1.2, Palette::ACCENT_TEAL);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.2, Palette::ACCENT_PURPLE_SOFT);
         v.widgets.active.bg_fill = Palette::BG_SELECTED;
         v.widgets.active.bg_stroke = Stroke::new(1.5, Color32::WHITE);
     }
@@ -649,7 +649,7 @@ pub fn pill(ui: &mut Ui, lang: Language, tone: SeverityTone, logical: &str) {
         };
         ui.painter()
             .rect(rect, rounding, tone.pill_fill(), Stroke::new(1.0, color));
-        let text_pos = egui::pos2(rect.left() + pad_x, rect.top() + pad_y);
+        let text_pos = egui::pos2(rect.left() + pad_x - galley.rect.min.x, rect.top() + pad_y);
         ui.painter().galley(text_pos, galley, color);
     }
 }

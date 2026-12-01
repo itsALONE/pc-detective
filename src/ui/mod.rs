@@ -368,12 +368,12 @@ pub fn configure_workstation_theme_and_fonts(ctx: &Context) {
     let mut visuals = Visuals::dark();
     visuals.panel_fill = Palette::BG_CANVAS;
     visuals.window_fill = Palette::BG_SIDEBAR;
-    visuals.extreme_bg_color = Color32::from_rgb(7, 10, 18);
+    visuals.extreme_bg_color = Color32::from_rgb(6, 6, 9);
     visuals.widgets.noninteractive.bg_fill = Palette::BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Palette::BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Palette::TEXT_SECONDARY);
     visuals.widgets.inactive.bg_fill = Palette::BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 72, 106));
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(52, 50, 74));
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
     visuals.widgets.hovered.bg_fill = Palette::BG_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, Palette::BORDER_STRONG);

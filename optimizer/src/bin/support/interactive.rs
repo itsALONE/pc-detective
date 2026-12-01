@@ -1,15 +1,23 @@
-//! Fixed commands shared by the bilingual Recovery tab and the protected worker.
+//! Fixed commands shared by the bilingual Recovery/Optimizer UI and the protected worker.
 use super::*;
-use pcdx_optimizer::adapters::VisualAnimationAdapter;
 use pcdx_recovery::{
-    engine::RecoveryEngine,
+    engine::{AdapterRead, RecoveryEngine, ResourceAdapter},
     gaming::require_clear,
     keystore::{
         StorageAclChecker, HOST_CANARY_APPROVAL_PHRASE as APPROVAL, HOST_CANARY_ENV_VALUE as TOKEN,
     },
+    real_adapters::{
+        is_production_real_tweak, is_user_scoped_resource, service_name_for_resource,
+        task_path_for_resource, ServiceSnapshot, WindowsRealTweaksAdapter,
+        APPCAPTURE_ENABLED_RESOURCE, GAMEDVR_ENABLED_RESOURCE, GAMING_MODE_RESOURCE,
+        POWER_ACTIVE_SCHEME_RESOURCE, POWER_BALANCED_GUID, POWER_BALANCED_ID,
+        POWER_PERFORMANCE_GUID, POWER_PERFORMANCE_ID, PRIVACY_ADVERTISING_RESOURCE,
+        STARTUP_PCDX_RESOURCE, VISUAL_ANIMATION_RESOURCE,
+    },
     restore_point::{create_verified_restore_point, RestorePointBackend},
-    ResourceId,
+    Change, ResourceId, Value,
 };
+use std::collections::BTreeMap;
 
 pub(super) fn dispatch(args: Vec<String>) -> Result<(), String> {
     let (token, request) = args.split_last().ok_or("Missing report channel")?;
@@ -47,40 +55,121 @@ fn confirm_recovery(message: &str) -> bool {
     }
 }
 
-/// Atomically create only missing directories with a protected ACL. Never re-ACL or
+/// Atomically create only missing directories with a protected admin-only ACL. Never re-ACL or
 /// replace an existing journal. A writable or redirected parent cannot host elevated I/O.
-fn prepare_canary_store() -> Result<(), String> {
-    let script = r#"
+fn prepare_protected_store_dir(leaf_name: &str) -> Result<(), String> {
+    if !matches!(leaf_name, "Recovery" | "HostCanary_VisualAnimation") {
+        return Err("Unsupported protected store directory name".into());
+    }
+    let script = format!(
+        r#"
 $ErrorActionPreference='Stop'
 $env:PSModulePath=Join-Path $PSHOME 'Modules'
 $base=[Environment]::GetFolderPath('CommonApplicationData')
-if ($base -ne $env:ProgramData){throw 'Unexpected ProgramData path'}
-if(([IO.DirectoryInfo]::new($base).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Redirected ProgramData root'}
+if ($base -ne $env:ProgramData){{throw 'Unexpected ProgramData path'}}
+if(([IO.DirectoryInfo]::new($base).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){{throw 'Redirected ProgramData root'}}
 $acl=New-Object System.Security.AccessControl.DirectorySecurity
 $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
-foreach($name in 'PCDetectiveX','HostCanary_VisualAnimation'){
+foreach($name in 'PCDetectiveX','{leaf_name}'){{
     $base=[IO.Path]::Combine($base,$name)
     $d=[IO.DirectoryInfo]::new($base)
-    if(!$d.Exists){$d.Create($acl)}
+    if(!$d.Exists){{$d.Create($acl)}}
     $d.Refresh()
-    if(($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Redirected storage path'}
+    if(($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){{throw 'Redirected storage path'}}
     $a=$d.GetAccessControl()
-    if(-not $a.AreAccessRulesProtected){throw 'Unprotected inherited storage ACL'}
-    if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-32-544','S-1-5-18'){throw 'Untrusted storage owner'}
-    foreach($rule in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
-        if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin 'S-1-5-32-544','S-1-5-18' -and (([int]$rule.FileSystemRights) -band 0x500D0156)){throw 'Writable storage path'}
-    }
-}
-"#;
-    let out = Command::new(pcdx_recovery::gaming::system_powershell()?)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    if(-not $a.AreAccessRulesProtected){{throw 'Unprotected inherited storage ACL'}}
+    if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-32-544','S-1-5-18'){{throw 'Untrusted storage owner'}}
+    foreach($rule in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){{
+        if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin 'S-1-5-32-544','S-1-5-18' -and (([int]$rule.FileSystemRights) -band 0x500D0156)){{throw 'Writable storage path'}}
+    }}
+}}
+"#
+    );
+    let out = pcdx_recovery::gaming::background_powershell()?
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
     }
+}
+
+fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, bool>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "none" {
+        return Err("No optimizer changes selected / لم يتم تحديد أي تغييرات للتطبيق".into());
+    }
+    let mut out = BTreeMap::new();
+    for pair in trimmed.split(',') {
+        let Some((id, val)) = pair.split_once('=') else {
+            return Err("Invalid optimizer change specification / صيغة تغييرات غير صالحة".into());
+        };
+        let id = id.trim();
+        if !is_production_real_tweak(id) {
+            return Err(format!(
+                "Tweak '{id}' is not enabled for live production writes / هذا الخيار غير مفعّل للتنفيذ الفعلي"
+            ));
+        }
+        let desired = match val.trim() {
+            "1" | "true" => true,
+            "0" | "false" => false,
+            _ => return Err(format!("Invalid boolean target for '{id}'")),
+        };
+        if out.insert(id.to_owned(), desired).is_some() {
+            return Err(format!("Duplicate tweak '{id}' in selection"));
+        }
+        if out.len() > 32 {
+            return Err("Selection exceeds maximum batch size".into());
+        }
+    }
+    if out.get(POWER_PERFORMANCE_ID) == Some(&true) && out.get(POWER_BALANCED_ID) == Some(&true) {
+        return Err(
+            "Cannot activate Balanced and High Performance power plans simultaneously / لا يمكن تفعيل خطتي طاقة معاً"
+                .into(),
+        );
+    }
+    Ok(out)
+}
+
+fn check_capability_absent_for_disable(kind: &str) -> Result<(), String> {
+    let script = match kind {
+        "printers" => {
+            "$p=@(Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { $_.DriverName -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax' }); Write-Output $p.Count"
+        }
+        "xbox" => {
+            "$x=@('Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay' | ForEach-Object { Get-AppxPackage -Name $_ -ErrorAction SilentlyContinue }); Write-Output $x.Count"
+        }
+        _ => return Ok(()),
+    };
+    let out = pcdx_recovery::gaming::background_powershell()?
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map_err(|e| format!("Capability probe failed ({kind}): {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Unable to verify '{kind}' safety gate; refusing change / تعذّر التحقق من شرط السلامة ({kind})"
+        ));
+    }
+    let count: usize = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| format!("Unparseable capability probe result for '{kind}'"))?;
+    if count > 0 {
+        return match kind {
+            "printers" => Err(
+                "Physical printer detected — disabling Print Spooler is blocked / تم رصد طابعة فعلية — تم حجب تعطيل خدمة الطباعة"
+                    .into(),
+            ),
+            "xbox" => Err(
+                "Xbox app detected — disabling Xbox services is blocked / تطبيق Xbox مثبت — تم حجب تعطيل خدمات Xbox"
+                    .into(),
+            ),
+            _ => Err("Capability safety gate blocked change".into()),
+        };
+    }
+    Ok(())
 }
 
 fn execute(args: &[String]) -> Result<String, String> {
@@ -110,8 +199,10 @@ fn execute(args: &[String]) -> Result<String, String> {
     require_clear()?;
     if op == "points" {
         let b = WindowsRestorePointBackend::read_only();
-        let info = b.probe_protection().map_err(|e| e.to_string())?;
-        let rows = b.list_restore_points().map_err(|e| e.to_string())?;
+        let info = b.probe_protection().map_err(|e| e.bilingual().en.clone())?;
+        let rows = b
+            .list_restore_points()
+            .map_err(|e| e.bilingual().en.clone())?;
         return serde_json::to_string_pretty(&(info, rows)).map_err(|e| e.to_string());
     }
     if op == "point" {
@@ -132,6 +223,252 @@ fn execute(args: &[String]) -> Result<String, String> {
         .map_err(|e| format!("{}\n{}", e.bilingual().ar, e.bilingual().en))?;
         return serde_json::to_string_pretty(&v).map_err(|e| e.to_string());
     }
+    if op == "prepare" && store == "recovery" {
+        prepare_protected_store_dir("Recovery")?;
+        let acl = WindowsStorageAclChecker;
+        let dpapi = WindowsDpapiProvider::with_explicit_vm_or_production_opt_in();
+        let key_file = dir.join(pcdx_recovery::keystore::KEY_FILE_NAME);
+        let store_id = if key_file.exists() {
+            let inspected = RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl)
+                .map_err(|e| e.to_string())?;
+            inspected.verify_journal().map_err(|e| e.to_string())?;
+            inspected.store_id().to_owned()
+        } else {
+            let created = RecoveryEngine::create_with_keystore(&dir, &dpapi, &acl)
+                .map_err(|e| e.to_string())?;
+            created.store_id().to_owned()
+        };
+        let rp_backend = WindowsRestorePointBackend::read_only();
+        let protection = rp_backend
+            .probe_protection()
+            .map_err(|e| format!("{}\n{}", e.bilingual().ar, e.bilingual().en))?;
+        if protection.protection_enabled != Some(true) {
+            return Err(
+                "Windows System Protection is OFF on drive C:. Enable System Protection in Windows System Properties, then click Prepare Recovery again.\nحماية النظام في ويندوز متوقفة على القرص C:. فعّل حماية النظام من خصائص النظام في ويندوز ثم اضغط «تهيئة الاسترداد» مجدداً."
+                    .into(),
+            );
+        }
+        let mut tag = [0u8; 12];
+        pcdx_recovery::crypto::fill_random(&mut tag).map_err(|e| e.to_string())?;
+        let tag_hex = pcdx_recovery::crypto::sha256_hex(&tag);
+        let unix_secs = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let rp_verify = create_verified_restore_point(
+            &WindowsRestorePointBackend::for_confirmed_restore_point(),
+            &format!("prep-{}", &tag_hex[..16]),
+            &format!("unix:{unix_secs}"),
+        )
+        .map_err(|e| format!("{}\n{}", e.bilingual().ar, e.bilingual().en))?;
+        let out = serde_json::json!({
+            "mode": "prepare-recovery",
+            "ready": true,
+            "store_dir": dir,
+            "store_id": store_id,
+            "system_protection_enabled": true,
+            "restore_point_sequence": rp_verify.sequence_number,
+            "restore_point_description": rp_verify.description,
+        });
+        return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
+    }
+    if op == "apply" && store == "recovery" {
+        let selections = parse_apply_spec(tx)?;
+        if !dir.exists() || !dir.join(pcdx_recovery::keystore::KEY_FILE_NAME).exists() {
+            return Err(
+                "Recovery is not prepared yet. Open Recovery and click 'Prepare Recovery' first.\nالاسترداد غير مهيّأ بعد. افتح قسم الاسترداد واضغط «تهيئة الاسترداد» أولاً."
+                    .into(),
+            );
+        }
+        let acl = WindowsStorageAclChecker;
+        if !acl
+            .inspect_storage_acl(&dir)
+            .map_err(|e| e.bilingual().en.clone())?
+            .is_restrictive_admin_only()
+        {
+            return Err(
+                "Protected recovery storage ACL check failed / فشل فحص صلاحيات مخزن الاسترداد المحمي"
+                    .into(),
+            );
+        }
+        let dpapi = WindowsDpapiProvider::with_explicit_vm_or_production_opt_in();
+        // Verify journal integrity read-only BEFORE creating restore point or touching settings
+        {
+            let inspected = RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl)
+                .map_err(|e| e.to_string())?;
+            inspected.verify_journal().map_err(|e| e.to_string())?;
+        }
+        // Check capability absence gates for spooler/xbox before disabling
+        if selections.get("svc.spooler") == Some(&false) {
+            check_capability_absent_for_disable("printers")?;
+        }
+        if [
+            "svc.xblauthmanager",
+            "svc.xblgamesave",
+            "svc.xboxgipsvc",
+            "svc.xboxnetapisvc",
+        ]
+        .iter()
+        .any(|id| selections.get(*id) == Some(&false))
+        {
+            check_capability_absent_for_disable("xbox")?;
+        }
+
+        let gui_exe = self_exe.with_file_name("pc-detective-x.exe");
+        let startup_cmd = format!("\"{}\" --minimized", gui_exe.display());
+
+        #[cfg(windows)]
+        let mut adapter = WindowsRealTweaksAdapter::writable(
+            pcdx_recovery::real_adapters::win32::Win32RealTweakBackend::for_authorized_production_write(),
+        );
+        #[cfg(not(windows))]
+        return Err("Production apply is Windows-only".into());
+
+        #[cfg(windows)]
+        {
+            let mut changes: Vec<Change> = Vec::new();
+            let mut seen_power = false;
+            for (id, desired_on) in &selections {
+                if id == POWER_PERFORMANCE_ID || id == POWER_BALANCED_ID {
+                    if !*desired_on || seen_power {
+                        continue;
+                    }
+                    seen_power = true;
+                    let target_guid = if id == POWER_PERFORMANCE_ID {
+                        POWER_PERFORMANCE_GUID
+                    } else {
+                        POWER_BALANCED_GUID
+                    };
+                    let rid =
+                        ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).map_err(|e| e.to_string())?;
+                    if let AdapterRead::Observed {
+                        value: Some(Value::Text(cur)),
+                        ..
+                    } = adapter.read(&rid)
+                    {
+                        if cur.eq_ignore_ascii_case(target_guid) {
+                            continue;
+                        }
+                    }
+                    changes.push(Change {
+                        id: rid,
+                        desired: Some(Value::Text(target_guid.to_owned())),
+                        requires: vec![],
+                    });
+                    continue;
+                }
+
+                let rid = ResourceId::new(id).map_err(|e| e.to_string())?;
+                let current_read = adapter.read(&rid);
+                let current_val = match current_read {
+                    AdapterRead::Observed {
+                        policy_controlled: true,
+                        ..
+                    } => {
+                        return Err(format!(
+                            "'{id}' is controlled by Group Policy / «{id}» محكوم بسياسة المجموعة"
+                        ));
+                    }
+                    AdapterRead::Observed { value, .. } => value,
+                    AdapterRead::Unsupported(msg)
+                    | AdapterRead::AccessDenied(msg)
+                    | AdapterRead::Error(msg) => {
+                        return Err(format!("'{id}' unavailable: {msg}"));
+                    }
+                };
+
+                let desired_val: Option<Value> =
+                    if id == VISUAL_ANIMATION_RESOURCE || task_path_for_resource(id).is_some() {
+                        Some(Value::Bool(*desired_on))
+                    } else if matches!(
+                        id.as_str(),
+                        GAMING_MODE_RESOURCE
+                            | GAMEDVR_ENABLED_RESOURCE
+                            | APPCAPTURE_ENABLED_RESOURCE
+                            | PRIVACY_ADVERTISING_RESOURCE
+                    ) {
+                        Some(Value::Integer(i64::from(*desired_on)))
+                    } else if id == STARTUP_PCDX_RESOURCE {
+                        if *desired_on {
+                            Some(Value::Text(startup_cmd.clone()))
+                        } else {
+                            None
+                        }
+                    } else if service_name_for_resource(id).is_some() {
+                        let target_snap = if *desired_on {
+                            ServiceSnapshot::MANUAL_STOPPED
+                        } else {
+                            ServiceSnapshot::DISABLED_STOPPED
+                        };
+                        Some(Value::Text(target_snap.to_snapshot_string()))
+                    } else {
+                        return Err(format!("Unsupported tweak '{id}'"));
+                    };
+
+                if current_val == desired_val {
+                    continue;
+                }
+                changes.push(Change {
+                    id: rid,
+                    desired: desired_val,
+                    requires: vec![],
+                });
+            }
+
+            if changes.is_empty() {
+                return Err(
+                    "All selected tweaks are already in their requested state / جميع الخيارات المحددة في حالتها المطلوبة بالفعل"
+                        .into(),
+                );
+            }
+
+            require_clear()?;
+            let mut tag = [0u8; 12];
+            pcdx_recovery::crypto::fill_random(&mut tag).map_err(|e| e.to_string())?;
+            let tag_hex = pcdx_recovery::crypto::sha256_hex(&tag);
+            let unix_secs = std::time::UNIX_EPOCH
+                .elapsed()
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            let rp = create_verified_restore_point(
+                &WindowsRestorePointBackend::for_confirmed_restore_point(),
+                &format!("opt-{}", &tag_hex[..16]),
+                &format!("unix:{unix_secs}"),
+            )
+            .map_err(|e| format!("{}\n{}", e.bilingual().ar, e.bilingual().en))?;
+
+            let mut engine = RecoveryEngine::open_with_keystore(&dir, &dpapi, &acl)
+                .map_err(|e| e.to_string())?;
+            let applied_ids: Vec<String> =
+                changes.iter().map(|c| c.id.as_str().to_owned()).collect();
+            let plan_digest = pcdx_recovery::crypto::sha256_hex(
+                serde_json::to_string(&changes)
+                    .map_err(|e| e.to_string())?
+                    .as_bytes(),
+            );
+            let rp_seq = rp.sequence_number;
+            let rp_desc = rp.description.clone();
+            let tx_id = engine
+                .apply_transaction(
+                    plan_digest,
+                    sid.to_owned(),
+                    Some(os.worker_process_sid.clone()),
+                    rp,
+                    changes,
+                    &mut adapter,
+                )
+                .map_err(|e| e.to_string())?;
+            let out = serde_json::json!({
+                "mode": "apply-tweaks",
+                "tx_id": tx_id,
+                "applied_count": applied_ids.len(),
+                "resources": applied_ids,
+                "restore_point_sequence": rp_seq,
+                "restore_point_description": rp_desc,
+            });
+            return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
+        }
+    }
     if op == "canary" && store == "canary" {
         let preview = preflight_host_canary_read_only(&dir)?;
         if !preview.gaming_safety_gate.clear
@@ -146,7 +483,7 @@ fn execute(args: &[String]) -> Result<String, String> {
             return Err("Cancelled / أُلغي الاختبار".into());
         }
         require_clear()?;
-        prepare_canary_store()?;
+        prepare_protected_store_dir("HostCanary_VisualAnimation")?;
         let pre = preflight_host_canary_read_only(&dir)?;
         if !pre.ready_for_explicit_approval
             || !pre.store_acl_restrictive_admin_only
@@ -186,12 +523,16 @@ fn execute(args: &[String]) -> Result<String, String> {
         return Err("Unsupported recovery command".into());
     }
     let acl = WindowsStorageAclChecker;
-    let dpapi = WindowsDpapiProvider::for_explicitly_approved_host_canary(
-        HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
-        APPROVAL,
-        TOKEN,
-    )
-    .map_err(|e| format!("{e:?}"))?;
+    let dpapi = if store == "recovery" {
+        WindowsDpapiProvider::with_explicit_vm_or_production_opt_in()
+    } else {
+        WindowsDpapiProvider::for_explicitly_approved_host_canary(
+            HOST_CANARY_VISUAL_ANIMATION_RESOURCE,
+            APPROVAL,
+            TOKEN,
+        )
+        .map_err(|e| e.bilingual().en.clone())?
+    };
     if op == "history" {
         let report =
             pcdx_optimizer::host_acceptance::inspect_protected_journal(&dir, &dpapi, &acl)?;
@@ -204,7 +545,7 @@ fn execute(args: &[String]) -> Result<String, String> {
     }
     if !acl
         .inspect_storage_acl(&dir)
-        .map_err(|e| format!("{e:?}"))?
+        .map_err(|e| e.bilingual().en.clone())?
         .is_restrictive_admin_only()
     {
         return Err("Protected recovery journal unavailable / تعذر فتح سجل الاسترداد المحمي".into());
@@ -212,17 +553,24 @@ fn execute(args: &[String]) -> Result<String, String> {
     // Pre-validate user ownership and explicit interactive confirmation strictly read-only
     // so a cross-user rejection or cancelled "Restore All" prompt NEVER mutates journal/seal files.
     let reviewed_scope = {
-        let inspected = RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl)
-            .map_err(|e| format!("{e:?}"))?;
+        let inspected =
+            RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl).map_err(|e| e.to_string())?;
         for (id, state) in inspected.transactions() {
-            if state != TransactionState::RolledBack
-                && inspected
-                    .metadata(id)
+            if state != TransactionState::RolledBack {
+                let has_user = inspected
+                    .transaction_resources(id)
                     .map_err(|e| e.to_string())?
-                    .target_user_sid
-                    != *sid
-            {
-                return Err("Journal contains another user's active transaction".into());
+                    .iter()
+                    .any(|r| is_user_scoped_resource(r.as_str()));
+                if has_user
+                    && inspected
+                        .metadata(id)
+                        .map_err(|e| e.to_string())?
+                        .target_user_sid
+                        != *sid
+                {
+                    return Err("Journal contains another user's active transaction".into());
+                }
             }
         }
         if op == "all" {
@@ -243,36 +591,47 @@ fn execute(args: &[String]) -> Result<String, String> {
     };
     require_clear()?;
     let mut engine =
-        RecoveryEngine::open_with_keystore(&dir, &dpapi, &acl).map_err(|e| format!("{e:?}"))?;
+        RecoveryEngine::open_with_keystore(&dir, &dpapi, &acl).map_err(|e| e.to_string())?;
     let history = engine.transactions();
     for (id, state) in &history {
-        if *state != TransactionState::RolledBack
-            && engine
-                .metadata(*id)
+        if *state != TransactionState::RolledBack {
+            let has_user = engine
+                .transaction_resources(*id)
                 .map_err(|e| e.to_string())?
-                .target_user_sid
-                != *sid
-        {
-            return Err("Journal contains another user's active transaction".into());
+                .iter()
+                .any(|r| is_user_scoped_resource(r.as_str()));
+            if has_user
+                && engine
+                    .metadata(*id)
+                    .map_err(|e| e.to_string())?
+                    .target_user_sid
+                    != *sid
+            {
+                return Err("Journal contains another user's active transaction".into());
+            }
         }
     }
-    let mut adapter = VisualAnimationAdapter::new(
-        Win32VisualAnimationBackend::with_explicit_host_canary_write(APPROVAL, TOKEN)?,
+    #[cfg(windows)]
+    let mut adapter = WindowsRealTweaksAdapter::writable(
+        pcdx_recovery::real_adapters::win32::Win32RealTweakBackend::for_authorized_production_write(
+        ),
     );
+    #[cfg(not(windows))]
+    return Err("Recovery rollback is Windows-only".into());
+
+    #[cfg(windows)]
     match op.as_str() {
         "last" => engine
             .undo_last_optimization(&mut adapter)
-            .map(|tx| format!("Rolled back / تم التراجع: {tx}"))
+            .map(|tx| format!("Rolled back transaction #{tx} / تم التراجع عن المعاملة #{tx}"))
             .map_err(|e| e.to_string()),
         "selected" => {
             let id = tx.parse::<u64>().map_err(|e| e.to_string())?;
-            let r = ResourceId::new(HOST_CANARY_VISUAL_ANIMATION_RESOURCE)
-                .map_err(|e| e.to_string())?;
             engine
-                .rollback_transaction(id, &[r], &mut adapter)
+                .rollback_transaction(id, &[], &mut adapter)
                 .map_err(|e| e.to_string())?;
             Ok(format!(
-                "TX {id}: visual.animation — restored / تمت الاستعادة"
+                "Transaction #{id} restored / تمت استعادة المعاملة #{id}"
             ))
         }
         "all" => {

@@ -45,7 +45,7 @@ function Read-Value($target, $binary) {
         $enabled = $null
         if ($binary -and $key.GetValueKind($name) -eq 'DWord' -and $v -in 0,1) { $enabled = [bool]$v }
         Row $target "$($key.GetValueKind($name)) $v" $enabled
-    } elseif ($target -in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy') {
+    } elseif ($target -in 'HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy') {
         Row $target 'Absent' $null
     }
 }
@@ -74,7 +74,11 @@ Probe 'brave' {
         }
     }
 }
-Probe 'xbox' { Get-AppxPackage -Name Microsoft.GamingApp | ForEach-Object { Row 'Xbox app' $_.Version } }
+Probe 'xbox' {
+    foreach ($pkg in 'Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay') {
+        Get-AppxPackage -Name $pkg | ForEach-Object { Row $_.Name $_.Version }
+    }
+}
 Probe 'services' { Get-CimInstance Win32_Service | ForEach-Object {
     $enabled = if ($_.StartMode -in 'Auto','Manual','Disabled','Boot','System') { $_.StartMode -ne 'Disabled' }
     Row $_.Name "startup=$($_.StartMode); delayed=$($_.DelayedAutoStart); runtime=$($_.State)" $enabled

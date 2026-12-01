@@ -2,44 +2,46 @@ use crate::diagnostics::EvidenceStatus;
 use crate::settings::Language;
 use egui::{Color32, Margin, Rounding, Stroke, Ui};
 
-/// Workstation dark slate theme color tokens (V6.6)
+/// Workstation obsidian dark & purple theme color tokens (V7)
 pub struct Palette;
 
 impl Palette {
-    pub const BG_CANVAS: Color32 = Color32::from_rgb(10, 14, 23);
-    pub const BG_SIDEBAR: Color32 = Color32::from_rgb(14, 20, 32);
-    pub const BG_CARD: Color32 = Color32::from_rgb(18, 26, 42);
-    pub const BG_CARD_ALT: Color32 = Color32::from_rgb(23, 33, 53);
-    pub const BG_ELEVATED: Color32 = Color32::from_rgb(29, 41, 66);
-    pub const BG_HOVER: Color32 = Color32::from_rgb(35, 50, 80);
-    pub const BG_ACTIVE: Color32 = Color32::from_rgb(18, 65, 84);
-    pub const BG_SELECTED: Color32 = Color32::from_rgb(14, 116, 144);
-    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 52, 80);
-    pub const BORDER_STRONG: Color32 = Color32::from_rgb(34, 211, 238);
+    pub const BG_CANVAS: Color32 = Color32::from_rgb(9, 9, 13);
+    pub const BG_SIDEBAR: Color32 = Color32::from_rgb(14, 14, 20);
+    pub const BG_CARD: Color32 = Color32::from_rgb(19, 19, 27);
+    pub const BG_CARD_ALT: Color32 = Color32::from_rgb(24, 24, 34);
+    pub const BG_ELEVATED: Color32 = Color32::from_rgb(32, 32, 46);
+    pub const BG_HOVER: Color32 = Color32::from_rgb(42, 40, 61);
+    pub const BG_ACTIVE: Color32 = Color32::from_rgb(46, 29, 82);
+    pub const BG_SELECTED: Color32 = Color32::from_rgb(91, 33, 182);
+    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 38, 54);
+    pub const BORDER_STRONG: Color32 = Color32::from_rgb(139, 92, 246);
 
-    pub const ACCENT_CYAN: Color32 = Color32::from_rgb(6, 182, 212);
-    pub const ACCENT_TEAL: Color32 = Color32::from_rgb(34, 211, 238);
-    pub const ACCENT_BLUE: Color32 = Color32::from_rgb(59, 130, 246);
+    pub const ACCENT_PURPLE: Color32 = Color32::from_rgb(139, 92, 246); // #8B5CF6
+    pub const ACCENT_PURPLE_SOFT: Color32 = Color32::from_rgb(167, 139, 250); // #A78BFA
+    pub const ACCENT_CYAN: Color32 = Color32::from_rgb(139, 92, 246);
+    pub const ACCENT_TEAL: Color32 = Color32::from_rgb(167, 139, 250);
+    pub const ACCENT_BLUE: Color32 = Color32::from_rgb(124, 58, 237);
     pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
     pub const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
     pub const ACCENT_ROSE: Color32 = Color32::from_rgb(239, 68, 68);
     pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(168, 85, 247);
     pub const ACCENT_SLATE: Color32 = Color32::from_rgb(148, 163, 184);
 
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249);
+    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 244, 248);
     pub const TEXT_LUMINOUS: Color32 = Color32::WHITE; // #FFFFFF
     pub const TEXT_GLOW_WHITE: Color32 = Color32::from_rgba_premultiplied(30, 32, 34, 34);
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(203, 213, 225);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(203, 206, 220);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(144, 148, 168);
 
-    // V6.7 Minimalist Hardware Gauge Card Tokens
-    pub const GAUGE_CARD_BG: Color32 = Color32::from_rgb(13, 18, 29);
-    pub const GAUGE_CARD_BG_HOVER: Color32 = Color32::from_rgb(18, 26, 42);
-    pub const GAUGE_CARD_BG_ACTIVE: Color32 = Color32::from_rgb(22, 34, 56);
-    pub const GAUGE_TRACK_INACTIVE: Color32 = Color32::from_rgb(27, 38, 56);
-    pub const GAUGE_TRACK_UNAVAILABLE: Color32 = Color32::from_rgb(22, 30, 44);
-    pub const GAUGE_ARC_BLUE_LOW: Color32 = Color32::from_rgb(37, 99, 235);
-    pub const GAUGE_ARC_BLUE_HIGH: Color32 = Color32::from_rgb(56, 189, 248);
+    // V6.7 Minimalist Hardware Gauge Card Tokens (harmonized with Obsidian Purple theme)
+    pub const GAUGE_CARD_BG: Color32 = Color32::from_rgb(16, 16, 23);
+    pub const GAUGE_CARD_BG_HOVER: Color32 = Color32::from_rgb(24, 24, 34);
+    pub const GAUGE_CARD_BG_ACTIVE: Color32 = Color32::from_rgb(33, 27, 52);
+    pub const GAUGE_TRACK_INACTIVE: Color32 = Color32::from_rgb(36, 36, 52);
+    pub const GAUGE_TRACK_UNAVAILABLE: Color32 = Color32::from_rgb(26, 26, 38);
+    pub const GAUGE_ARC_BLUE_LOW: Color32 = Color32::from_rgb(109, 40, 217);
+    pub const GAUGE_ARC_BLUE_HIGH: Color32 = Color32::from_rgb(167, 139, 250);
 
     // V6.9 Adaptive 5-Band Semantic Gauge Tokens
     pub const GAUGE_NORMAL_LOW: Color32 = Color32::from_rgb(2, 132, 199); // #0284C7
@@ -118,7 +120,7 @@ pub fn card_frame() -> egui::Frame {
 pub fn subcard_frame(selected: bool) -> egui::Frame {
     egui::Frame::none()
         .fill(if selected {
-            Color32::from_rgba_unmultiplied(14, 116, 144, 36)
+            Color32::from_rgba_unmultiplied(124, 58, 237, 28)
         } else {
             Palette::BG_CARD_ALT
         })
@@ -131,15 +133,34 @@ pub fn subcard_frame(selected: bool) -> egui::Frame {
             },
         ))
         .rounding(Rounding::same(6.0))
-        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .inner_margin(Margin::symmetric(10.0, 7.0))
+}
+
+pub fn compact_row_frame(selected: bool) -> egui::Frame {
+    egui::Frame::none()
+        .fill(if selected {
+            Color32::from_rgba_unmultiplied(124, 58, 237, 30)
+        } else {
+            Palette::BG_CARD_ALT
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if selected {
+                Palette::BORDER_STRONG
+            } else {
+                Palette::BORDER_SUBTLE
+            },
+        ))
+        .rounding(Rounding::same(6.0))
+        .inner_margin(Margin::symmetric(10.0, 6.0))
 }
 
 pub fn subnav_bar_frame() -> egui::Frame {
     egui::Frame::none()
-        .fill(Color32::from_rgb(20, 30, 48))
+        .fill(Color32::from_rgb(16, 16, 23))
         .stroke(Stroke::new(1.0, Palette::BORDER_SUBTLE))
-        .rounding(Rounding::same(10.0))
-        .inner_margin(Margin::symmetric(8.0, 6.0))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(8.0, 5.0))
 }
 
 pub fn status_strip_frame() -> egui::Frame {

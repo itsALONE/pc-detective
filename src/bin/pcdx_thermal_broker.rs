@@ -281,7 +281,7 @@ mod win_service {
             let now = Instant::now();
             let mut game_active = false;
             let mut pruned_dead = false;
-            if now.duration_since(last_guard_check) >= Duration::from_millis(500) {
+            if now.saturating_duration_since(last_guard_check) >= Duration::from_millis(500) {
                 last_guard_check = now;
                 game_active = !detect_active_games_or_anticheat_all().is_empty();
                 let before = registry.active_client_count();

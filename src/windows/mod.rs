@@ -747,7 +747,7 @@ impl SelfCpuMeter {
     pub fn sample(&mut self, logical_cpus: usize) -> f32 {
         let now = std::time::Instant::now();
         let cpu = self_cpu_time_100ns();
-        let wall_100ns = now.duration_since(self.last_wall).as_nanos() as f64 / 100.0;
+        let wall_100ns = now.saturating_duration_since(self.last_wall).as_nanos() as f64 / 100.0;
         let pct = match (self.last_cpu, cpu) {
             (Some(a), Some(b)) if wall_100ns >= 1_000_000.0 => {
                 ((b.saturating_sub(a)) as f64 / (wall_100ns * logical_cpus.max(1) as f64) * 100.0)

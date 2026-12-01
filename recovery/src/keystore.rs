@@ -280,6 +280,7 @@ impl KeyStore {
         let key_path = dir.join(KEY_FILE_NAME);
         for guard in [
             KEY_FILE_NAME,
+            "recovery-store.v2.meta",
             "recovery-journal.v2",
             "recovery-head.v2.seal",
             "recovery-engine.lock",

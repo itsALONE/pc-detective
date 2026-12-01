@@ -8,7 +8,7 @@ svc.bthavctpsvc	Services	Service	BthAvctpSvc	C	Bluetooth media controls	التح
 svc.bthserv	Services	Service	bthserv	C	Bluetooth pairing	إقران أجهزة بلوتوث	A	bluetooth	-	-
 svc.codexsandboxservice-openai-codex	Services	Service	CodexSandboxService.OpenAI.Codex	P	Codex sandbox isolation	عزل بيئة كودكس	A	-	-	-
 svc.cscservice	Services	Service	CscService	C	Offline network files	ملفات الشبكة دون اتصال	A	-	-	-
-svc.diagtrack	Services	Service	DiagTrack	I	Windows diagnostic telemetry	بيانات تشخيص ويندوز	A	-	-	-
+svc.diagtrack	Services	Service	DiagTrack	C	Windows diagnostic telemetry	بيانات تشخيص ويندوز	A	-	-	-
 svc.dialogblockingservice	Services	Service	DialogBlockingService	I	Kiosk dialog blocking	حجب الحوارات في الأكشاك	A	-	-	-
 svc.dmwappushservice	Services	Service	dmwappushservice	I	Device management messages	رسائل إدارة الأجهزة	A	-	-	-
 svc.dps	Services	Service	DPS	P	Diagnostic policy	سياسة تشخيص الأعطال	A	-	-	-
@@ -26,13 +26,13 @@ svc.pcasvc	Services	Service	PcaSvc	P	Application compatibility assistance	مسا
 svc.rasman	Services	Service	RasMan	P	Dial-up and VPN connections	اتصالات الطلب الهاتفي والشبكة الخاصة	AN	-	-	-
 svc.remoteaccess	Services	Service	RemoteAccess	P	Remote routing and access	التوجيه والوصول عن بعد	AN	-	-	-
 svc.remoteregistry	Services	Service	RemoteRegistry	P	Remote registry administration	إدارة السجل عن بعد	A	-	-	-
-svc.retaildemo	Services	Service	RetailDemo	I	Retail demonstrations	العرض في المتاجر	A	-	-	-
+svc.retaildemo	Services	Service	RetailDemo	C	Retail demonstrations	العرض في المتاجر	A	-	-	-
 svc.sessionenv	Services	Service	SessionEnv	P	Remote Desktop configuration	تهيئة سطح المكتب البعيد	A	-	-	-
 svc.shpamsvc	Services	Service	shpamsvc	I	Shared computer management	إدارة الحاسوب المشترك	A	-	-	-
 svc.spooler	Services	Service	Spooler	C	Printing	الطباعة	A	printers	-	-
 svc.ssdpsrv	Services	Service	SSDPSRV	C	Network device discovery	اكتشاف أجهزة الشبكة	A	-	-	-
 svc.ssh-agent	Services	Service	ssh-agent	C	SSH authentication	مصادقة المفاتيح الآمنة	A	-	-	-
-svc.sysmain	Services	Service	SysMain	I	Application preloading	التحميل المسبق للتطبيقات	A	-	-	-
+svc.sysmain	Services	Service	SysMain	C	Application preloading	التحميل المسبق للتطبيقات	A	-	-	-
 svc.tabletinputservice	Services	Service	TabletInputService	C	Touch keyboard and handwriting	لوحة اللمس والكتابة اليدوية	A	-	-	-
 svc.tapisrv	Services	Service	TapiSrv	I	Telephony	تطبيقات الاتصال الهاتفي	A	-	-	-
 svc.termservice	Services	Service	TermService	P	Remote Desktop sessions	جلسات سطح المكتب البعيد	A	-	-	-
@@ -133,7 +133,7 @@ tcp.tcpnodelay	Network	Tcp	TCPNoDelay	I	TCP send buffering override	تجاوز �
 tcp.tcpackfrequency	Network	Tcp	TcpAckFrequency	I	TCP acknowledgement frequency	تكرار تأكيد الاستلام	ARN	-	-	-
 startup.pcdx	Startup	Startup	PCDetectiveX	C	Launch PC Detective at sign-in	فتح التطبيق عند تسجيل الدخول	-	-	-	-
 background.policy	Background	Registry	HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy|LetAppsRunInBackground	P	Background app policy	سياسة عمل التطبيقات في الخلفية	A	-	-	-
-gaming.mode	Gaming	Registry	HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled	I	Game Mode preference	تفضيل وضع الألعاب	-	-	-	-
+gaming.mode	Gaming	Registry	HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled	C	Game Mode preference	تفضيل وضع الألعاب	-	-	-	-
 cpu.ac-maximum	CPU	Fact	cpu-limit	I	Maximum processor state on AC	حد أداء المعالج عند توصيل الكهرباء	A	-	-	-
 gpu.preference	GPU	Fact	gpu-prefs	I	Per-app graphics preferences	تفضيلات الرسوم لكل تطبيق	-	-	-	-
 memory.pagefile	Memory	Fact	pagefile	I	Automatic page file management	الإدارة التلقائية لملف الترحيل	AR	-	-	-
