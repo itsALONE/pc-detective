@@ -34,8 +34,23 @@ function Resume-Boundary($case) {
     $env:PCDX_QA_CASE=$case
     $env:PCDX_QA_ACTION='resume'
     $name="resume-$case.log"
-    $p=Start-Process -FilePath $testExe -ArgumentList $testArgs -NoNewWindow -PassThru -RedirectStandardOutput "$attempt\$name" -RedirectStandardError "$attempt\$case.err"
-    if (!$p.WaitForExit(90000) -or $p.ExitCode -ne 0 -or [IO.File]::ReadAllText("$attempt\$name") -notmatch "PCDX_VERIFIED $case healed=true restored=true reopened=true") {throw "Missing authenticated recovery proof: $case"}
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $testExe
+    $psi.Arguments = ($testArgs -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $stdoutTask = $p.StandardOutput.ReadToEndAsync()
+    $stderrTask = $p.StandardError.ReadToEndAsync()
+    $exited = $p.WaitForExit(90000)
+    if ($exited) { $p.WaitForExit() }
+    $stdoutText = if ($exited) { $stdoutTask.GetAwaiter().GetResult() } else { '' }
+    $stderrText = if ($exited) { $stderrTask.GetAwaiter().GetResult() } else { '' }
+    [IO.File]::WriteAllText("$attempt\$name", $stdoutText)
+    [IO.File]::WriteAllText("$attempt\$case.err", $stderrText)
+    if (!$exited -or $p.ExitCode -ne 0 -or $stdoutText -notmatch "PCDX_VERIFIED $case healed=true restored=true reopened=true") {throw "Missing authenticated recovery proof: $case"}
     return $name
 }
 if ($Mode -eq 'Faults') {

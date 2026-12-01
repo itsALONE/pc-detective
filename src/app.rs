@@ -2825,7 +2825,12 @@ impl PcDetectiveApp {
         let adv_view = self.settings.view_mode.is_advanced();
 
         // Top Bar: Sidebar Toggle, Brand, View Mode, Safe Mode, Language, & Advanced Controls
-        egui::TopBottomPanel::top("top_header_bar").show(ctx, |ui| {
+        let top_bar_frame = egui::Frame::side_top_panel(&ctx.style())
+            .fill(Palette::BG_SIDEBAR)
+            .stroke(egui::Stroke::new(1.0, Palette::BORDER_SUBTLE));
+        egui::TopBottomPanel::top("top_header_bar")
+            .frame(top_bar_frame)
+            .show(ctx, |ui| {
             ui.add_space(4.0);
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
@@ -3063,7 +3068,10 @@ impl PcDetectiveApp {
                 .max_width(nav_w)
         };
 
-        nav_panel.show(ctx, |ui| {
+        let sidebar_frame = egui::Frame::side_top_panel(&ctx.style())
+            .fill(Palette::BG_SIDEBAR)
+            .stroke(egui::Stroke::new(1.0, Palette::BORDER_SUBTLE));
+        nav_panel.frame(sidebar_frame).show(ctx, |ui| {
             ui.add_space(6.0);
             if !compact {
                 rtl::small(
@@ -3148,7 +3156,10 @@ impl PcDetectiveApp {
         }
 
         // Main Content Area (Detective 15 Tabs | Optimizer | Recovery)
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let central_frame = egui::Frame::central_panel(&ctx.style()).fill(Palette::BG_CANVAS);
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| {
             let mut scroll_area = ScrollArea::vertical().id_salt((
                 "central_panel_scroll",
                 self.active_area,

@@ -113,10 +113,17 @@ fn summarize_worker_json(op: &str, raw: &str) -> (bool, String, String) {
                 .get("restore_point_sequence")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
+            if seq > 0 {
+                return (
+                    true,
+                    format!("Recovery is ready. Restore point #{seq} was created and verified."),
+                    format!("الاسترداد جاهز الآن. تم إنشاء نقطة الاستعادة #{seq} والتحقق منها."),
+                );
+            }
             return (
                 true,
-                format!("Recovery is ready. Restore point #{seq} was created and verified."),
-                format!("الاسترداد جاهز الآن. تم إنشاء نقطة الاستعادة #{seq} والتحقق منها."),
+                "Recovery store is hardened and System Protection is ready. A fresh Windows restore point will be created automatically before Apply.".into(),
+                "تم تأمين مخزن الاسترداد والتحقق من جاهزية حماية النظام. سيتم إنشاء نقطة استعادة جديدة تلقائياً قبل التطبيق.".into(),
             );
         }
         if op == "apply" {
@@ -931,4 +938,28 @@ fn run_action(op: &str, store: &str, tx_arg: &str) -> Result<String, String> {
         }
     }
     report.read()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarize_prepare_without_restore_point_sequence_reports_ready_bilingually() {
+        let raw = r#"{"mode":"prepare-recovery","ready":true,"system_protection_enabled":true,"restore_point_policy":"created_fresh_before_apply"}"#;
+        let (ok, en, ar) = summarize_worker_json("prepare", raw);
+        assert!(ok);
+        assert!(en.contains("System Protection is ready"));
+        assert!(en.contains("fresh Windows restore point"));
+        assert!(ar.contains("تم تأمين مخزن الاسترداد"));
+    }
+
+    #[test]
+    fn summarize_prepare_with_restore_point_sequence_includes_number() {
+        let raw = r#"{"mode":"prepare-recovery","ready":true,"restore_point_sequence":42}"#;
+        let (ok, en, ar) = summarize_worker_json("prepare", raw);
+        assert!(ok);
+        assert!(en.contains("#42"));
+        assert!(ar.contains("#42"));
+    }
 }

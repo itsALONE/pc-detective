@@ -136,7 +136,7 @@ fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, bool>, String> {
 fn check_capability_absent_for_disable(kind: &str) -> Result<(), String> {
     let script = match kind {
         "printers" => {
-            "$p=@(Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { $_.DriverName -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax' }); Write-Output $p.Count"
+            "$p=@(Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { $_.Name -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax' -and $_.DriverName -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|Microsoft Software Printer Driver|OneNote|Fax' }); Write-Output $p.Count"
         }
         "xbox" => {
             "$x=@('Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay' | ForEach-Object { Get-AppxPackage -Name $_ -ErrorAction SilentlyContinue }); Write-Output $x.Count"
@@ -251,27 +251,17 @@ fn execute(args: &[String]) -> Result<String, String> {
                 protection.availability, protection.availability
             ));
         }
-        let mut tag = [0u8; 12];
-        pcdx_recovery::crypto::fill_random(&mut tag).map_err(|e| e.to_string())?;
-        let tag_hex = pcdx_recovery::crypto::sha256_hex(&tag);
-        let unix_secs = std::time::UNIX_EPOCH
-            .elapsed()
-            .map_err(|e| e.to_string())?
-            .as_secs();
-        let rp_verify = create_verified_restore_point(
-            &WindowsRestorePointBackend::for_confirmed_restore_point(),
-            &format!("prep-{}", &tag_hex[..16]),
-            &format!("unix:{unix_secs}"),
-        )
-        .map_err(|e| format!("{}\n{}", e.bilingual().ar, e.bilingual().en))?;
+        // Do NOT consume Windows's 1-per-24-hour System Restore cooldown slot during Prepare;
+        // every `apply` transaction creates and verifies its own fresh restore point right before
+        // modifying Windows settings (and users can still create a manual point via `op == "point"`).
         let out = serde_json::json!({
             "mode": "prepare-recovery",
             "ready": true,
             "store_dir": dir,
             "store_id": store_id,
             "system_protection_enabled": true,
-            "restore_point_sequence": rp_verify.sequence_number,
-            "restore_point_description": rp_verify.description,
+            "system_protection_availability": format!("{:?}", protection.availability),
+            "restore_point_policy": "created_fresh_before_apply",
         });
         return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
     }
@@ -652,5 +642,25 @@ fn execute(args: &[String]) -> Result<String, String> {
             }
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_apply_spec_rejects_simultaneous_power_plans_and_unknown_ids() {
+        let both = parse_apply_spec("power.balanced=1,power.performance=1");
+        assert!(both.is_err());
+
+        let unknown = parse_apply_spec("svc.windefend=0");
+        assert!(unknown.is_err());
+
+        let single_perf = parse_apply_spec("power.performance=1,visual.animation=0,svc.spooler=0")
+            .expect("valid single power plan + safe real tweaks");
+        assert_eq!(single_perf.get("power.performance"), Some(&true));
+        assert_eq!(single_perf.get("visual.animation"), Some(&false));
+        assert_eq!(single_perf.get("svc.spooler"), Some(&false));
     }
 }

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Standard-user builder for the read-only PC DETECTIVE X V7 guest acceptance medium (`PCDX_GUEST_QA`).
 
@@ -52,6 +52,8 @@ $GuestScripts = @(
     'v7_guest_stages.ps1',
     'v7_guest_faults.ps1',
     'v7_guest_optimizer_measure.ps1',
+    'v7_guest_benchmark_compare.ps1',
+    'v7_guest_26_tweak_verify.ps1',
     'v7_guest_review.ps1',
     'v7_vm_installer_acceptance.ps1',
     'v7_vm_acceptance_harness.ps1',

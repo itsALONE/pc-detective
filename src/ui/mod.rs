@@ -386,5 +386,32 @@ pub fn configure_workstation_theme_and_fonts(ctx: &Context) {
     visuals.widgets.hovered.rounding = Rounding::same(7.0);
     visuals.widgets.active.rounding = Rounding::same(7.0);
     style.visuals = visuals;
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style.clone());
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn workstation_theme_stays_obsidian_dark_even_under_light_preference() {
+        let ctx = egui::Context::default();
+        // Simulate Windows Light Mode default before theme configuration
+        ctx.set_theme(egui::ThemePreference::Light);
+        configure_workstation_theme_and_fonts(&ctx);
+
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(ctx.style().visuals.panel_fill, Palette::BG_CANVAS);
+        assert_eq!(ctx.style().visuals.window_fill, Palette::BG_SIDEBAR);
+        assert!(ctx.style().visuals.dark_mode);
+
+        // Even if an OS theme event toggles preference to Light, both slots stay obsidian dark.
+        ctx.set_theme(egui::ThemePreference::Light);
+        assert_eq!(ctx.style().visuals.panel_fill, Palette::BG_CANVAS);
+        assert_eq!(ctx.style().visuals.window_fill, Palette::BG_SIDEBAR);
+        assert!(ctx.style().visuals.dark_mode);
+    }
 }
