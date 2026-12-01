@@ -441,19 +441,54 @@ impl Controls {
             Some(Ok(())) => {
                 if let Some(h) = host {
                     match &h.protection {
-                        Ok(info)
-                            if info.availability != SystemRestoreAvailability::Available =>
-                        {
-                            return (
-                                RecoveryUiState::Unavailable,
-                                tr_logical(
-                                    lang,
-                                    "Windows System Protection or Volume Shadow Copy (VSS) is disabled on C:. Enable System Protection, then click Prepare Recovery.",
-                                    "حماية النظام في ويندوز أو خدمة VSS معطّلة على القرص C:. فعّل حماية النظام ثم اضغط «تهيئة الاسترداد».",
-                                )
-                                .to_owned(),
-                            );
-                        }
+                        Ok(info) => match info.availability {
+                            SystemRestoreAvailability::SystemProtectionDisabled => {
+                                return (
+                                    RecoveryUiState::Unavailable,
+                                    tr_logical(
+                                        lang,
+                                        "Windows System Protection is disabled on C:. Enable System Protection in Windows, then click Prepare Recovery.",
+                                        "حماية النظام في ويندوز معطّلة على القرص C:. فعّل حماية النظام في ويندوز ثم اضغط «تهيئة الاسترداد».",
+                                    )
+                                    .to_owned(),
+                                );
+                            }
+                            SystemRestoreAvailability::ServiceUnavailable => {
+                                return (
+                                    RecoveryUiState::Unavailable,
+                                    tr_logical(
+                                        lang,
+                                        "Volume Shadow Copy (VSS) or System Restore service is disabled or unavailable. Re-enable VSS, then click Prepare Recovery.",
+                                        "خدمة النسخ الاحتياطي للظل (VSS) أو استعادة النظام معطّلة أو غير متاحة. أعد تفعيل VSS ثم اضغط «تهيئة الاسترداد».",
+                                    )
+                                    .to_owned(),
+                                );
+                            }
+                            SystemRestoreAvailability::Unsupported => {
+                                return (
+                                    RecoveryUiState::Unavailable,
+                                    tr_logical(
+                                        lang,
+                                        "Windows System Protection is not supported on this Windows edition.",
+                                        "حماية النظام في ويندوز غير مدعومة على هذا الإصدار من ويندوز.",
+                                    )
+                                    .to_owned(),
+                                );
+                            }
+                            SystemRestoreAvailability::AccessDenied
+                            | SystemRestoreAvailability::Unknown => {
+                                return (
+                                    RecoveryUiState::NotReady,
+                                    tr_logical(
+                                        lang,
+                                        "Click Prepare Recovery once to verify Windows System Protection and initialize protected storage (requires UAC).",
+                                        "اضغط «تهيئة الاسترداد» مرة واحدة للتحقق من حماية النظام وتهيئة المخزن المحمي (يتطلب UAC).",
+                                    )
+                                    .to_owned(),
+                                );
+                            }
+                            SystemRestoreAvailability::Available => {}
+                        },
                         Err(_) => {
                             return (
                                 RecoveryUiState::NotReady,
@@ -465,7 +500,6 @@ impl Controls {
                                 .to_owned(),
                             );
                         }
-                        _ => {}
                     }
                 }
                 (
@@ -1058,28 +1092,35 @@ impl Controls {
                 };
                 rtl::pill(ui, lang, sp_tone, &sp_text);
                 let store_ok = h.key_file_exists && h.journal_file_exists && h.seal_file_exists;
-                rtl::pill(
-                    ui,
-                    lang,
-                    if store_ok {
-                        SeverityTone::Ok
-                    } else {
-                        SeverityTone::Neutral
-                    },
-                    if store_ok {
+                let (store_tone, store_lbl) = if store_ok {
+                    (
+                        SeverityTone::Ok,
                         tr_logical(
                             lang,
                             "Protected Journal: Verified",
                             "سجل الاسترداد المحمي: جاهز",
-                        )
-                    } else {
+                        ),
+                    )
+                } else if h.programdata_dir_exists {
+                    (
+                        SeverityTone::Info,
+                        tr_logical(
+                            lang,
+                            "Protected Journal: Admin-protected (UAC to verify)",
+                            "سجل الاسترداد المحمي: مقفل للمسؤول (يتطلب UAC للتحقق)",
+                        ),
+                    )
+                } else {
+                    (
+                        SeverityTone::Neutral,
                         tr_logical(
                             lang,
                             "Protected Journal: Not initialized",
                             "سجل الاسترداد المحمي: غير مهيّأ",
-                        )
-                    },
-                );
+                        ),
+                    )
+                };
+                rtl::pill(ui, lang, store_tone, store_lbl);
             });
 
             if let Ok(points) = &h.restore_points {
@@ -1495,5 +1536,70 @@ mod tests {
         assert_eq!(out.failed_count, 0);
         assert_eq!(out.tx_id, Some(7));
         assert_eq!(out.restore_point_sequence, Some(19));
+    }
+
+    fn host_status_with_availability(
+        availability: SystemRestoreAvailability,
+    ) -> HostRecoveryReadOnlyStatus {
+        HostRecoveryReadOnlyStatus {
+            checked_at_utc: "2026-12-01T00:00:00Z".into(),
+            protection: Ok(SystemProtectionInfo {
+                availability,
+                system_drive: "C:".into(),
+                protection_enabled: match availability {
+                    SystemRestoreAvailability::Available => Some(true),
+                    SystemRestoreAvailability::SystemProtectionDisabled => Some(false),
+                    _ => None,
+                },
+                frequency_limit_minutes: None,
+                detail: String::new(),
+            }),
+            restore_points: Err("AccessDenied".into()),
+            programdata_dir_exists: false,
+            key_file_exists: false,
+            journal_file_exists: false,
+            seal_file_exists: false,
+        }
+    }
+
+    #[test]
+    fn standard_user_access_denied_probe_maps_to_not_ready_not_unavailable() {
+        let mut c = Controls::default();
+        c.set_worker_boundary(Some(Ok(())));
+
+        let denied = host_status_with_availability(SystemRestoreAvailability::AccessDenied);
+        let (st, msg_en) = c.ui_state(Some(&denied), Language::English);
+        let (st_ar, msg_ar) = c.ui_state(Some(&denied), Language::Arabic);
+        assert_eq!(st, RecoveryUiState::NotReady);
+        assert_eq!(st_ar, RecoveryUiState::NotReady);
+        assert!(
+            !msg_en.contains("disabled"),
+            "must never claim System Protection/VSS is disabled on AccessDenied: {msg_en}"
+        );
+        assert!(msg_en.contains("UAC"));
+        assert!(msg_ar.contains("UAC"));
+
+        let unknown = host_status_with_availability(SystemRestoreAvailability::Unknown);
+        assert_eq!(
+            c.ui_state(Some(&unknown), Language::English).0,
+            RecoveryUiState::NotReady
+        );
+
+        let disabled =
+            host_status_with_availability(SystemRestoreAvailability::SystemProtectionDisabled);
+        let (st_dis, msg_dis) = c.ui_state(Some(&disabled), Language::English);
+        assert_eq!(st_dis, RecoveryUiState::Unavailable);
+        assert!(msg_dis.contains("System Protection is disabled"));
+
+        let vss_off = host_status_with_availability(SystemRestoreAvailability::ServiceUnavailable);
+        let (st_vss, msg_vss) = c.ui_state(Some(&vss_off), Language::English);
+        assert_eq!(st_vss, RecoveryUiState::Unavailable);
+        assert!(msg_vss.contains("VSS"));
+
+        let unsup = host_status_with_availability(SystemRestoreAvailability::Unsupported);
+        assert_eq!(
+            c.ui_state(Some(&unsup), Language::English).0,
+            RecoveryUiState::Unavailable
+        );
     }
 }
