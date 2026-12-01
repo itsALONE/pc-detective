@@ -1,6 +1,23 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
-**V7 LATEST STATE (2026-12-01 — `R6_2` Built & Verified (`8/8 Host QA PASS` at `ccddbe6`, Run `24e0c3ba416a4c31b7c54191b9c61fc1`) + Live Dark-Theme Proof + All 26 Tweaks Verified Live + 5-Min Before/Applied/Recovered Benchmark COMPLETE):**
+**V7 LATEST STATE (2026-12-01 — Post-`R6_2` Fixes Committed at `9bda16e`, Acceptance Matrices & 13 Latest Screenshots Exported, Post-Overwatch `R6_3` Build & Controlled Benchmarks Queued):**
+- **1. Verified Fixes Committed Locally at `9bda16e` (All Rust & PowerShell Tests PASS):**
+  - **GameDVR / `AppCaptureEnabled` OS Coupling Fix (`optimizer/src/bin/support/interactive.rs`):** Empirically proved on live Windows 10 (`QA10`) that writing `AppCaptureEnabled = X` (`0` or `1`) synchronously overwrites `GameDVR_Enabled = X`, while deleting `AppCaptureEnabled` does NOT revert `GameDVR_Enabled`. Implemented `plan_apply_changes(...)` to reject conflicting targets fail-closed, automatically pair `reg.gamedvr-enabled` BEFORE `reg.appcaptureenabled` (with explicit `requires` dependency edge) even when only `reg.appcaptureenabled` is selected, and restore both cleanly on rollback. Covered by 4 unit tests (individual, paired, conflicting, partial failure, external modification conflict).
+  - **`privacy.advertising` Safe `AbsentKey` Rollback Fix (`recovery/src/real_adapters.rs`):** Added `HkcuDwordState::{AbsentKey, AbsentValue, Present(u32)}` + `ABSENT_KEY_SENTINEL` + Win32 `RegQueryInfoKeyW`/`RegDeleteKeyW` so rollback removes an originally absent parent key ONLY when `sub_keys == 0 && values == 0` (preserving unrelated sibling values and pre-existing empty keys). Verified by 27/27 `pcdx-recovery` tests.
+  - **Win32 `SPI_GETANIMATION` & 3-Way Verification (`scripts/v7_guest_benchmark_compare.ps1`):** Replaced cached WinForms `IsMinimizeRestoreAnimationEnabled` with direct Win32 `SystemParametersInfoW(SPI_GETANIMATION)` and added `MutatedAndRestored` / `IntentionallyUnchanged` / `RollbackMismatch` reconciliation.
+  - **Benchmark Variability Root Cause Found:** `QA10` has `DynamicMemoryEnabled = True` (causing `TotalVisibleMemorySize` to balloon between `~2.5 GB` and `8 GB` during the first 5-min run), plus a `7.68 MB/s` background disk burst overlapped the `Applied` window. Do NOT claim RAM/CPU improvement from that run; repeat with controlled idle stability gates and static RAM after gaming ends.
+- **2. Exported Artifacts & Docs:**
+  - Full 28-scenario matrices (Win10 + Win11) + 26-tweak reconciliation: `docs/V7_ACCEPTANCE_MATRIX_STATUS.md`.
+  - 13 latest actual EN & AR screenshots exported for review: `dist/V7_LATEST_UI_SCREENSHOTS/` (3 live Win10 `R6_2` dark-theme captures + 10 host DX12 `R6_2` captures).
+  - Protected VM `PCDX-WIN11-TEST` (`Off`, `01_CLEAN_WIN11`) remains 100% untouched.
+- **3. Currently Deferred ONLY Due to Active Gaming Safety Gate (`Process: Overwatch`) + Unavoidable VMConnect Steps:**
+  - Once `Overwatch` exits (`GAMING_GATE=CLEAR`): build verified `R6_3` (`v7_release_qa.ps1 -Mode Host -GamingEnded` + `PCDX_V7_GUEST_ACCEPTANCE_R6_3.iso`), deploy to `QA10` & `QA11`, rerun live GameDVR/AppCapture (alone + paired + external conflict) + `privacy.advertising` (`AbsentKey` exact match `26/26`) + direct `Faults` (`ExitCode=0`), and repeat the controlled 5-minute Before/Applied/Recovered benchmarks on both OSes.
+  - Unavoidable VMConnect interactions (cannot be automated without bypassing Windows session/SafeBoot boundaries): `VM-13` Safe Mode Minimal on `QA10` & `QA11`, `QA11` interactive desktop sign-in (`SecurityNegatives`, `LiveRecovery`, live 26-tweak apply/rollback, benchmark), and manual UAC wizard/dialog captures (`INST-02`, `INST-06`, `INST-07`, `INST-08`, `VM-03 separate-admin`).
+- **Release Gate Status:** **NO-GO** until `R6_3` verification, controlled benchmarks, VMConnect stages, and EV/OV Authenticode signing complete. Never push Git without explicit user request.
+
+---
+
+**V7 PREVIOUS MILESTONE (2026-12-01 — `R6_2` Built & Verified (`8/8 Host QA PASS` at `ccddbe6`, Run `24e0c3ba416a4c31b7c54191b9c61fc1`) + Live Dark-Theme Proof + All 26 Tweaks Verified Live + First 5-Min Benchmark):**
 - **1. Verified `R6_2` Build (`ccddbe6`) & Artifacts:**
   - Host Release QA (`8/8 PASS`): `target\release-qa\24e0c3ba416a4c31b7c54191b9c61fc1\report.json` (`preflight`, `static`, `offline_probes`, `simulations`, `rust_package`, `installer`, `captures`, `idle` all PASS).
   - Production Setup (`R6_2`): `dist\installer_output\PCDetectiveX-7.0.0-rc1-Setup.exe` (SHA-256 `4D5883D4A6A2945F94E16AAA7BB41A5C6E55F57028A2178F8092FBC62E9C680C`).
