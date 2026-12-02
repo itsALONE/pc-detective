@@ -86,10 +86,27 @@ pub struct ApplyOutcomeSummary {
     pub summary_ar: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedPointRow {
+    sequence_number: u64,
+    description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StructuredReportSummary {
+    RestorePoints(Vec<VerifiedPointRow>),
+    JournalStatus {
+        total: usize,
+        active: usize,
+        rolled_back: usize,
+    },
+}
+
 struct OperationReport {
     op: String,
     summary_en: String,
     summary_ar: String,
+    structured: Option<StructuredReportSummary>,
     detail: String,
     ok: bool,
     canary_preflight: Option<bool>,
@@ -103,6 +120,7 @@ pub(super) struct Controls {
     active_op: Option<&'static str>,
     last_op: Option<String>,
     summary: Option<(String, String)>,
+    structured: Option<StructuredReportSummary>,
     report_detail: Option<String>,
     report_ok: Option<bool>,
     last_apply_outcome: Option<ApplyOutcomeSummary>,
@@ -122,6 +140,7 @@ impl Default for Controls {
             active_op: None,
             last_op: None,
             summary: None,
+            structured: None,
             report_detail: None,
             report_ok: None,
             last_apply_outcome: None,
@@ -135,15 +154,144 @@ impl Default for Controls {
     }
 }
 
-pub fn format_uac_launch_error(hresult_or_code: i32, raw_detail: &str) -> String {
+pub fn format_uac_launch_error(hresult_or_code: i32, _raw_detail: &str) -> String {
     const HRESULT_ERROR_CANCELLED: i32 = -2_147_023_673; // 0x800704C7
     const WIN32_ERROR_CANCELLED: i32 = 1223;
+    const HRESULT_ACCESS_DENIED: i32 = -2_147_024_891; // 0x80070005
+    const WIN32_ACCESS_DENIED: i32 = 5;
     if hresult_or_code == HRESULT_ERROR_CANCELLED || hresult_or_code == WIN32_ERROR_CANCELLED {
         "Administrator approval (UAC) was cancelled — zero system changes were made. / تم إلغاء تفويض المسؤول (UAC) — لم يتم إجراء أي تغيير على النظام."
             .to_string()
+    } else if hresult_or_code == HRESULT_ACCESS_DENIED || hresult_or_code == WIN32_ACCESS_DENIED {
+        "Administrator approval (UAC) failed: Access is denied. / فشل طلب تفويض المسؤول (UAC): تم رفض الوصول."
+            .to_string()
     } else {
-        format!("UAC launch failed: {raw_detail} / فشل طلب تفويض المسؤول (UAC): {raw_detail}")
+        "Administrator approval (UAC) could not be started. / فشل طلب تفويض المسؤول (UAC)."
+            .to_string()
     }
+}
+
+pub(crate) fn looks_like_raw_technical_output(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "s-1-5-21-",
+        "hresult",
+        "0x800",
+        "c:\\programdata\\",
+        "c:\\program files\\",
+        "c:\\windows\\",
+        "powershell",
+        "cmd.exe",
+        "dpapi",
+        "spp=",
+        "\"store_dir\"",
+        "\"tx_id\"",
+        "\"availability\"",
+        "\"dpapi_unseal_ok\"",
+        "stack backtrace",
+        "at line:",
+        "categoryinfo",
+        "fullyqualifiederrorid",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub(crate) fn sanitize_user_facing_error(raw: &str) -> (String, String) {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("same interactive windows administrator account") {
+        return (
+            "Use the same interactive Windows administrator account for UAC".into(),
+            "استخدم نفس حساب مسؤول ويندوز التفاعلي لتفويض UAC".into(),
+        );
+    }
+    if lower.contains("was cancelled")
+        || lower.contains("0x800704c7")
+        || lower.contains("cancelled")
+        || lower.contains("أُلغي")
+        || lower.contains("تم إلغاء")
+    {
+        return (
+            "Administrator approval (UAC) was cancelled — zero system changes were made.".into(),
+            "تم إلغاء تفويض المسؤول (UAC) — لم يتم إجراء أي تغيير على النظام.".into(),
+        );
+    }
+    if lower.contains("game or anti-cheat")
+        || lower.contains("gaming safety gate")
+        || lower.contains("anti-cheat")
+        || lower.contains("مكافحة غش")
+    {
+        return (
+            "Paused while a game or anti-cheat is running. Close it and try again.".into(),
+            "متوقف مؤقتاً أثناء تشغيل لعبة أو نظام مكافحة غش. أغلقه ثم أعد المحاولة.".into(),
+        );
+    }
+    if lower.contains("1440")
+        || lower.contains("cooldown")
+        || lower.contains("already been created")
+        || lower.contains("frequency")
+    {
+        return (
+            "Windows limits new restore points to once every 24 hours. Please try again later."
+                .into(),
+            "يقيّد ويندوز إنشاء نقاط الاستعادة بمرة واحدة كل 24 ساعة. يرجى المحاولة لاحقاً.".into(),
+        );
+    }
+    if lower.contains("systemprotectiondisabled")
+        || lower.contains("serviceunavailable")
+        || lower.contains("system protection or vss is unavailable")
+    {
+        return (
+            "Windows System Protection or VSS is unavailable on drive C:. Enable System Protection in Windows and try again."
+                .into(),
+            "حماية نظام ويندوز أو خدمة VSS غير متاحة على القرص C:. فعّل حماية النظام ثم أعد المحاولة."
+                .into(),
+        );
+    }
+    if lower.contains("conflict") || lower.contains("externally modified") {
+        return (
+            "A setting was changed outside PC Detective X. Restoration stopped safely to avoid overwriting your changes."
+                .into(),
+            "تغيّر أحد الإعدادات خارج البرنامج. توقّفت الاستعادة بأمان لتجنّب الكتابة فوق تغييراتك."
+                .into(),
+        );
+    }
+    if lower.contains("not prepared yet")
+        || lower.contains("no protected recovery journal")
+        || lower.contains("no active transactions")
+    {
+        return (
+            "Recovery is not ready or has no active changes to restore.".into(),
+            "الاسترداد غير مهيّأ بعد أو لا توجد تغييرات نشطة لاستعادتها.".into(),
+        );
+    }
+    if lower.contains("uac launch failed") || lower.contains("could not be started") {
+        return (
+            "Administrator approval (UAC) could not be started.".into(),
+            "تعذّر بدء طلب تفويض المسؤول (UAC).".into(),
+        );
+    }
+    if looks_like_raw_technical_output(raw) || raw.lines().count() > 3 || raw.len() > 260 {
+        return (
+            "The operation could not be completed. Expand Technical Details for diagnostic information."
+                .into(),
+            "تعذّر إكمال العملية. افتح «التفاصيل التقنية» لمعلومات التشخيص.".into(),
+        );
+    }
+    let clean_en = localized_multiline_bilingual_text(raw, Language::English);
+    let clean_ar = localized_multiline_bilingual_text(raw, Language::Arabic);
+    if looks_like_raw_technical_output(&clean_en) || looks_like_raw_technical_output(&clean_ar) {
+        return (
+            "The operation could not be completed. Expand Technical Details for diagnostic information."
+                .into(),
+            "تعذّر إكمال العملية. افتح «التفاصيل التقنية» لمعلومات التشخيص.".into(),
+        );
+    }
+    (clean_en, clean_ar)
 }
 
 pub(super) fn check_worker_install_boundary() -> Result<(), String> {
@@ -186,15 +334,29 @@ fn parse_apply_outcome(raw: &str) -> Option<ApplyOutcomeSummary> {
         .and_then(|v| v.as_u64())
         .filter(|&n| n > 0);
     let ok = failed == 0 && val.get("recovery_required").and_then(|v| v.as_bool()) != Some(true);
-    let summary_en = if let (Some(tx), Some(rp)) = (tx_id, rp_seq) {
-        format!("Applied {applied} setting(s) cleanly (Transaction #{tx}, Restore Point #{rp}).")
-    } else {
-        format!("Applied {applied} setting(s) cleanly.")
+    let summary_en = {
+        let mut parts = vec![format!(
+            "Changes applied successfully — {applied} setting(s) updated."
+        )];
+        if unchanged > 0 {
+            parts.push(format!("{unchanged} setting(s) were already configured."));
+        }
+        if let Some(rp) = rp_seq {
+            parts.push(format!("Restore point #{rp} verified."));
+        }
+        parts.join(" ")
     };
-    let summary_ar = if let (Some(tx), Some(rp)) = (tx_id, rp_seq) {
-        format!("تم تطبيق {applied} إعداد بنجاح (المعاملة #{tx}، نقطة الاستعادة #{rp}).")
-    } else {
-        format!("تم تطبيق {applied} إعداد بنجاح.")
+    let summary_ar = {
+        let mut parts = vec![format!(
+            "تم تطبيق التغييرات بنجاح — تم تحديث {applied} إعداداً."
+        )];
+        if unchanged > 0 {
+            parts.push(format!("{unchanged} إعدادات كانت مهيّأة مسبقاً."));
+        }
+        if let Some(rp) = rp_seq {
+            parts.push(format!("تم التحقق من نقطة الاستعادة #{rp}."));
+        }
+        parts.join(" ")
     };
     Some(ApplyOutcomeSummary {
         ok,
@@ -209,37 +371,202 @@ fn parse_apply_outcome(raw: &str) -> Option<ApplyOutcomeSummary> {
     })
 }
 
-fn summarize_worker_json(op: &str, raw: &str) -> (bool, String, String) {
+fn summarize_worker_json(
+    op: &str,
+    raw: &str,
+) -> (bool, String, String, Option<StructuredReportSummary>) {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
         if val.get("recovery_required").and_then(|v| v.as_bool()) == Some(true) {
             return (
                 false,
-                "Recovery store requires attention before continuing.".into(),
+                "Recovery storage requires attention before continuing.".into(),
                 "مخزن الاسترداد يتطلب معالجة قبل المتابعة.".into(),
+                None,
             );
         }
-        if op == "prepare" && val.get("ready").and_then(|v| v.as_bool()) == Some(true) {
-            let seq = val
-                .get("restore_point_sequence")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if seq > 0 {
+        if op == "prepare" {
+            if val.get("ready").and_then(|v| v.as_bool()) == Some(true) {
+                let seq = val
+                    .get("restore_point_sequence")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                if seq > 0 {
+                    return (
+                        true,
+                        format!(
+                            "Recovery is ready. Restore point #{seq} was created and verified."
+                        ),
+                        format!("الاسترداد جاهز الآن. تم إنشاء نقطة الاستعادة #{seq} والتحقق منها."),
+                        None,
+                    );
+                }
                 return (
                     true,
-                    format!("Recovery is ready. Restore point #{seq} was created and verified."),
-                    format!("الاسترداد جاهز الآن. تم إنشاء نقطة الاستعادة #{seq} والتحقق منها."),
+                    "Recovery preparation completed. System Protection is ready, and a fresh Windows restore point will be created automatically before Apply.".into(),
+                    "اكتملت تهيئة الاسترداد. حماية النظام جاهزة، وسيتم إنشاء نقطة استعادة جديدة تلقائياً قبل التطبيق.".into(),
+                    None,
                 );
             }
             return (
-                true,
-                "Recovery store is hardened and System Protection is ready. A fresh Windows restore point will be created automatically before Apply.".into(),
-                "تم تأمين مخزن الاسترداد والتحقق من جاهزية حماية النظام. سيتم إنشاء نقطة استعادة جديدة تلقائياً قبل التطبيق.".into(),
+                false,
+                "Recovery preparation did not complete. Expand Technical Details for diagnostic information.".into(),
+                "لم تكتمل تهيئة الاسترداد. افتح «التفاصيل التقنية» لمعلومات التشخيص.".into(),
+                None,
             );
         }
         if op == "apply" {
             if let Some(outcome) = parse_apply_outcome(raw) {
-                return (outcome.ok, outcome.summary_en, outcome.summary_ar);
+                return (outcome.ok, outcome.summary_en, outcome.summary_ar, None);
             }
+        }
+        if op == "points" {
+            if let Some(arr) = val.as_array() {
+                if arr.len() == 2 {
+                    let info = &arr[0];
+                    let avail = info
+                        .get("availability")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown");
+                    let enabled =
+                        info.get("protection_enabled").and_then(|v| v.as_bool()) == Some(true);
+                    let rows: Vec<VerifiedPointRow> = arr[1]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    let seq = item.get("sequence_number")?.as_u64()?;
+                                    let desc = item
+                                        .get("description")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Windows Restore Point")
+                                        .trim()
+                                        .to_owned();
+                                    Some(VerifiedPointRow {
+                                        sequence_number: seq,
+                                        description: desc,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if enabled && avail == "Available" {
+                        let (en, ar) = if let Some(latest) = rows.last() {
+                            (
+                                format!(
+                                    "Windows System Protection is enabled — {} restore point(s) verified (latest: #{}).",
+                                    rows.len(),
+                                    latest.sequence_number
+                                ),
+                                format!(
+                                    "حماية نظام ويندوز مفعّلة — تم التحقق من {} نقطة استعادة (الأحدث: #{}).",
+                                    rows.len(),
+                                    latest.sequence_number
+                                ),
+                            )
+                        } else {
+                            (
+                                "Windows System Protection is enabled. No restore points exist yet."
+                                    .into(),
+                                "حماية نظام ويندوز مفعّلة. لا توجد نقاط استعادة محفوظة حالياً."
+                                    .into(),
+                            )
+                        };
+                        return (
+                            true,
+                            en,
+                            ar,
+                            Some(StructuredReportSummary::RestorePoints(rows)),
+                        );
+                    }
+                    return (
+                        false,
+                        "Windows System Protection is not available on drive C:.".into(),
+                        "حماية نظام ويندوز غير متاحة على القرص C:.".into(),
+                        None,
+                    );
+                }
+            }
+        }
+        if op == "history" {
+            let store_exists = val
+                .get("store_exists")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let acl_ok = val
+                .get("acl_restrictive_admin_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let integrity_ok = val
+                .get("integrity_verified")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let txs = val
+                .get("transactions")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let total = val
+                .get("transaction_count")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(txs.len());
+            let rolled_back = txs
+                .iter()
+                .filter(|t| t.get("state").and_then(|s| s.as_str()) == Some("RolledBack"))
+                .count();
+            let active = total.saturating_sub(rolled_back);
+            if !store_exists {
+                return (
+                    false,
+                    "Recovery storage is not initialized yet. Click Prepare Recovery first.".into(),
+                    "مخزن الاسترداد غير مهيّأ بعد. اضغط «تهيئة الاسترداد» أولاً.".into(),
+                    None,
+                );
+            }
+            if acl_ok && integrity_ok {
+                let (en, ar) = if total == 0 {
+                    (
+                        "Recovery storage verified. No optimization changes have been recorded yet."
+                            .into(),
+                        "تم التحقق من مخزن الاسترداد المحمي. لم تُسجَّل أي تعديلات بعد.".into(),
+                    )
+                } else if active == 0 {
+                    (
+                        format!(
+                            "Recovery storage verified — {total} recorded transaction(s); all settings are currently restored."
+                        ),
+                        format!(
+                            "تم التحقق من مخزن الاسترداد المحمي — {total} معاملة مسجلة، وجميع الإعدادات مستعادة حالياً."
+                        ),
+                    )
+                } else {
+                    (
+                        format!(
+                            "Recovery storage verified — {total} recorded transaction(s) ({active} active)."
+                        ),
+                        format!(
+                            "تم التحقق من مخزن الاسترداد المحمي — {total} معاملة مسجلة (منها {active} نشطة)."
+                        ),
+                    )
+                };
+                return (
+                    true,
+                    en,
+                    ar,
+                    Some(StructuredReportSummary::JournalStatus {
+                        total,
+                        active,
+                        rolled_back,
+                    }),
+                );
+            }
+            return (
+                false,
+                "Recovery storage verification failed. Expand Technical Details for diagnostic information.".into(),
+                "فشل التحقق من سلامة مخزن الاسترداد. افتح «التفاصيل التقنية» لمعلومات التشخيص.".into(),
+                None,
+            );
         }
         if op == "preflight" {
             let ready = val
@@ -251,32 +578,69 @@ fn summarize_worker_json(op: &str, raw: &str) -> (bool, String, String) {
                     true,
                     "Animation preflight checks passed.".into(),
                     "اجتاز فحص متطلبات اختبار الحركة بنجاح.".into(),
+                    None,
                 )
             } else {
                 (
                     false,
-                    "Animation preflight reported unmet requirements (see Advanced Recovery)."
-                        .into(),
-                    "فحص متطلبات الحركة رصد شروطاً غير مكتملة (راجع الاسترداد المتقدم).".into(),
+                    "Animation preflight reported unmet requirements. Expand Technical Details for more information.".into(),
+                    "فحص متطلبات الحركة رصد شروطاً غير مكتملة. افتح «التفاصيل التقنية» لمزيد من المعلومات.".into(),
+                    None,
+                )
+            };
+        }
+        if op == "canary" {
+            let passed = val.get("status").and_then(|v| v.as_str()) == Some("PASS")
+                && val
+                    .get("exact_original_state_restored")
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+            return if passed {
+                (
+                    true,
+                    "Window animation verification and exact restoration passed.".into(),
+                    "نجح اختبار التحقق من حركة النوافذ واستعادة الحالة الأصلية بدقة.".into(),
+                    None,
+                )
+            } else {
+                (
+                    false,
+                    "Window animation verification did not pass. Expand Technical Details for diagnostic information.".into(),
+                    "لم ينجح اختبار التحقق من حركة النوافذ. افتح «التفاصيل التقنية» لمعلومات التشخيص.".into(),
+                    None,
                 )
             };
         }
         if op == "point" {
-            let seq = val
-                .get("sequence_number")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            if let Some(seq) = val.get("sequence_number").and_then(|v| v.as_u64()) {
+                return (
+                    true,
+                    format!("Windows restore point #{seq} created and verified."),
+                    format!("تم إنشاء نقطة الاستعادة #{seq} والتحقق منها."),
+                    None,
+                );
+            }
             return (
-                true,
-                format!("Windows restore point #{seq} created and verified."),
-                format!("تم إنشاء نقطة الاستعادة #{seq} والتحقق منها."),
+                false,
+                "Restore point creation could not be verified.".into(),
+                "تعذّر التحقق من إنشاء نقطة الاستعادة.".into(),
+                None,
             );
         }
         if op == "last" {
             return (
                 true,
-                "The most recent optimization was restored to its exact original values.".into(),
-                "تم التراجع عن آخر تحسين واستعادة القيم الأصلية بدقة.".into(),
+                "Original settings restored for the most recent optimization.".into(),
+                "تم التراجع عن آخر تحسين واستعادة الإعدادات الأصلية بدقة.".into(),
+                None,
+            );
+        }
+        if op == "selected" {
+            return (
+                true,
+                "Original settings restored for the selected transaction.".into(),
+                "تمت استعادة الإعدادات الأصلية للمعاملة المحددة.".into(),
+                None,
             );
         }
         if op == "all" {
@@ -284,12 +648,52 @@ fn summarize_worker_json(op: &str, raw: &str) -> (bool, String, String) {
                 true,
                 "All recorded PC Detective X settings have been restored.".into(),
                 "تمت استعادة جميع إعدادات PC Detective X المسجلة.".into(),
+                None,
             );
         }
+        // Never leak raw JSON from any other JSON response into the user-facing banner.
+        return (
+            true,
+            "Recovery check completed. Expand Technical Details if needed.".into(),
+            "اكتمل فحص الاسترداد. يمكنك فتح «التفاصيل التقنية» عند الحاجة.".into(),
+            None,
+        );
+    }
+    if op == "last" {
+        return (
+            true,
+            "Original settings restored for the most recent optimization.".into(),
+            "تم التراجع عن آخر تحسين واستعادة الإعدادات الأصلية بدقة.".into(),
+            None,
+        );
+    }
+    if op == "selected" {
+        return (
+            true,
+            "Original settings restored for the selected transaction.".into(),
+            "تمت استعادة الإعدادات الأصلية للمعاملة المحددة.".into(),
+            None,
+        );
+    }
+    if op == "all" {
+        return (
+            true,
+            "All recorded PC Detective X settings have been restored.".into(),
+            "تمت استعادة جميع إعدادات PC Detective X المسجلة.".into(),
+            None,
+        );
+    }
+    if looks_like_raw_technical_output(raw) {
+        return (
+            true,
+            "Operation completed. Expand Technical Details for diagnostic output.".into(),
+            "اكتملت العملية. افتح «التفاصيل التقنية» لعرض المخرجات التشخيصية.".into(),
+            None,
+        );
     }
     let clean_en = localized_multiline_bilingual_text(raw, Language::English);
     let clean_ar = localized_multiline_bilingual_text(raw, Language::Arabic);
-    (true, clean_en, clean_ar)
+    (true, clean_en, clean_ar, None)
 }
 
 impl Controls {
@@ -541,11 +945,11 @@ impl Controls {
                             self.last_op = Some(report.op);
                             self.report_ok = Some(report.ok);
                             self.summary = Some((report.summary_en, report.summary_ar));
+                            self.structured = report.structured;
                             self.report_detail = Some(report.detail);
                         }
                         Err(e) => {
-                            let en = localized_multiline_bilingual_text(&e, Language::English);
-                            let ar = localized_multiline_bilingual_text(&e, Language::Arabic);
+                            let (en, ar) = sanitize_user_facing_error(&e);
                             if finished_op.as_deref() == Some("apply") {
                                 self.last_apply_outcome = Some(ApplyOutcomeSummary {
                                     ok: false,
@@ -562,6 +966,7 @@ impl Controls {
                             self.last_op = finished_op;
                             self.report_ok = Some(false);
                             self.summary = Some((en, ar));
+                            self.structured = None;
                             self.report_detail = Some(localized_multiline_bilingual_text(&e, lang));
                         }
                     }
@@ -578,6 +983,7 @@ impl Controls {
                         "Operation was interrupted before completing.".into(),
                         "انقطعت العملية قبل اكتمالها.".into(),
                     ));
+                    self.structured = None;
                     self.report_detail = None;
                     self.job = None;
                     self.active_op = None;
@@ -601,6 +1007,7 @@ impl Controls {
 
     pub(super) fn clear_report(&mut self) {
         self.summary = None;
+        self.structured = None;
         self.report_detail = None;
         self.report_ok = None;
         self.last_op = None;
@@ -933,6 +1340,68 @@ impl Controls {
                                             clear_now = true;
                                         }
                                     });
+                                    match &self.structured {
+                                        Some(StructuredReportSummary::RestorePoints(rows))
+                                            if !rows.is_empty() =>
+                                        {
+                                            ui.add_space(4.0);
+                                            for row in rows.iter().rev().take(4) {
+                                                rtl::small(
+                                                    ui,
+                                                    lang,
+                                                    &format!(
+                                                        "• #{}  {}",
+                                                        row.sequence_number, row.description
+                                                    ),
+                                                    Palette::TEXT_SECONDARY,
+                                                );
+                                            }
+                                        }
+                                        Some(StructuredReportSummary::JournalStatus {
+                                            total,
+                                            active,
+                                            rolled_back,
+                                        }) => {
+                                            ui.add_space(4.0);
+                                            rtl::row_wrapped(ui, lang, |ui| {
+                                                rtl::pill(
+                                                    ui,
+                                                    lang,
+                                                    SeverityTone::Info,
+                                                    &if lang == Language::Arabic {
+                                                        format!("المعاملات المسجلة: {total}")
+                                                    } else {
+                                                        format!("Recorded: {total}")
+                                                    },
+                                                );
+                                                rtl::pill(
+                                                    ui,
+                                                    lang,
+                                                    if *active > 0 {
+                                                        SeverityTone::Warn
+                                                    } else {
+                                                        SeverityTone::Ok
+                                                    },
+                                                    &if lang == Language::Arabic {
+                                                        format!("النشطة حالياً: {active}")
+                                                    } else {
+                                                        format!("Active: {active}")
+                                                    },
+                                                );
+                                                rtl::pill(
+                                                    ui,
+                                                    lang,
+                                                    SeverityTone::Neutral,
+                                                    &if lang == Language::Arabic {
+                                                        format!("المستعادة: {rolled_back}")
+                                                    } else {
+                                                        format!("Restored: {rolled_back}")
+                                                    },
+                                                );
+                                            });
+                                        }
+                                        _ => {}
+                                    }
                                 });
                             });
                         }
@@ -1019,8 +1488,8 @@ impl Controls {
             lang,
             tr_logical(
                 lang,
-                "Emergency Safe Mode CLI (works without GUI or restore points): \"C:\\Program Files\\PC Detective X\\pcdx-emergency-recovery.exe\" restore-all-v2 \"C:\\ProgramData\\PCDetectiveX\\Recovery\" --confirm-emergency-rollback",
-                "أداة الطوارئ للوضع الآمن (تعمل دون واجهة أو نقاط استعادة): \"C:\\Program Files\\PC Detective X\\pcdx-emergency-recovery.exe\" restore-all-v2 \"C:\\ProgramData\\PCDetectiveX\\Recovery\" --confirm-emergency-rollback",
+                "Emergency offline recovery remains available even in Windows Safe Mode without the desktop app.",
+                "يبقى الاسترداد الطارئ دون واجهة متاحاً حتى في الوضع الآمن لويندوز.",
             ),
             Palette::TEXT_MUTED,
         );
@@ -1145,37 +1614,25 @@ impl Controls {
                     }
                 }
             }
-
-            if adv_view {
-                ui.add_space(4.0);
-                rtl::small(
-                    ui,
-                    lang,
-                    &format!(
-                        "Store: C:\\ProgramData\\PCDetectiveX\\Recovery | Key: {} | Journal: {} | Seal: {} | Checked (UTC): {}",
-                        h.key_file_exists,
-                        h.journal_file_exists,
-                        h.seal_file_exists,
-                        h.checked_at_utc
-                    ),
-                    Palette::TEXT_MUTED,
-                );
-            }
         }
 
         if adv_view {
             if let Some(Err(reason)) = &self.worker_boundary {
                 ui.add_space(4.0);
+                let (en, ar) = sanitize_user_facing_error(reason);
                 rtl::small(
                     ui,
                     lang,
-                    localized_bilingual_text(reason, lang),
+                    match lang {
+                        Language::English => &en,
+                        Language::Arabic => &ar,
+                    },
                     Palette::ACCENT_AMBER,
                 );
             }
         }
 
-        // Advanced Diagnostic Worker Controls (exposed in Advanced View or inside collapsible diagnostics)
+        // Advanced Diagnostic Worker Controls (exposed in Advanced View)
         if adv_view {
             ui.add_space(6.0);
             ui.add_enabled_ui(!busy && self.confirm.is_none(), |ui| {
@@ -1239,21 +1696,54 @@ impl Controls {
             });
         }
 
-        if let Some(detail) = &self.report_detail {
-            ui.add_space(6.0);
-            egui::CollapsingHeader::new(rtl::rich(
+        // Technical Details remain strictly collapsed by default (even in Advanced View)
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(rtl::rich(
+            lang,
+            tr_logical(lang, "Technical Details", "التفاصيل التقنية"),
+        ))
+        .default_open(false)
+        .show(ui, |ui| {
+            rtl::small(
+                ui,
                 lang,
                 tr_logical(
                     lang,
-                    "Last Operation Technical Output",
-                    "المخرجات التقنية لآخر عملية",
+                    "Emergency Safe Mode CLI: \"C:\\Program Files\\PC Detective X\\pcdx-emergency-recovery.exe\" restore-all-v2 \"C:\\ProgramData\\PCDetectiveX\\Recovery\" --confirm-emergency-rollback",
+                    "أمر أداة الطوارئ للوضع الآمن: \"C:\\Program Files\\PC Detective X\\pcdx-emergency-recovery.exe\" restore-all-v2 \"C:\\ProgramData\\PCDetectiveX\\Recovery\" --confirm-emergency-rollback",
                 ),
-            ))
-            .default_open(false)
-            .show(ui, |ui| {
+                Palette::TEXT_MUTED,
+            );
+            if let Some(h) = host {
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    &format!(
+                        "Store: C:\\ProgramData\\PCDetectiveX\\Recovery | Key: {} | Journal: {} | Seal: {} | Checked (UTC): {}",
+                        h.key_file_exists,
+                        h.journal_file_exists,
+                        h.seal_file_exists,
+                        h.checked_at_utc
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            }
+            if let Some(detail) = &self.report_detail {
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Last Operation Diagnostic Output:",
+                        "المخرجات التشخيصية لآخر عملية:",
+                    ),
+                    Palette::TEXT_SECONDARY,
+                );
                 rtl::small(ui, lang, detail, Palette::TEXT_MUTED);
-            });
-        }
+            }
+        });
 
         request_refresh
     }
@@ -1281,13 +1771,15 @@ impl Controls {
                 self.job = Some(rx);
                 self.active_op = Some(op);
                 self.summary = None;
+                self.structured = None;
                 self.report_detail = None;
                 self.report_ok = None;
             }
             Err(e) => {
                 self.last_op = Some(op.to_owned());
                 self.report_ok = Some(false);
-                self.summary = Some((e.to_string(), e.to_string()));
+                self.summary = Some(sanitize_user_facing_error(&e.to_string()));
+                self.structured = None;
             }
         }
     }
@@ -1301,11 +1793,12 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
             && pre.visual_animation_observed.is_some()
             && !pre.visual_animation_policy_controlled;
         let detail = serde_json::to_string_pretty(&pre).map_err(|e| e.to_string())?;
-        let (ok, summary_en, summary_ar) = summarize_worker_json(op, &detail);
+        let (ok, summary_en, summary_ar, structured) = summarize_worker_json(op, &detail);
         return Ok(OperationReport {
             op: op.to_owned(),
             summary_en,
             summary_ar,
+            structured,
             detail,
             ok,
             canary_preflight: Some(ready),
@@ -1314,7 +1807,7 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
         });
     }
     let detail = run_action(op, store, tx_arg)?;
-    let (ok, summary_en, summary_ar) = summarize_worker_json(op, &detail);
+    let (ok, summary_en, summary_ar, structured) = summarize_worker_json(op, &detail);
     let prepared_ok = op == "prepare" && ok;
     let apply_outcome = if op == "apply" {
         parse_apply_outcome(&detail)
@@ -1325,6 +1818,7 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
         op: op.to_owned(),
         summary_en,
         summary_ar,
+        structured,
         detail,
         ok,
         canary_preflight: None,
@@ -1384,8 +1878,11 @@ fn run_action(op: &str, store: &str, tx_arg: &str) -> Result<String, String> {
     use windows::Win32::{
         Foundation::CloseHandle,
         System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
-        UI::Shell::{
-            ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        UI::{
+            Shell::{
+                ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+            },
+            WindowsAndMessaging::SW_HIDE,
         },
     };
     let path: Vec<_> = exe
@@ -1404,6 +1901,7 @@ fn run_action(op: &str, store: &str, tx_arg: &str) -> Result<String, String> {
         lpVerb: w!("runas"),
         lpFile: PCWSTR(path.as_ptr()),
         lpParameters: PCWSTR(args.as_ptr()),
+        nShow: SW_HIDE.0,
         ..Default::default()
     };
     unsafe {
@@ -1448,20 +1946,202 @@ mod tests {
     #[test]
     fn summarize_prepare_without_restore_point_sequence_reports_ready_bilingually() {
         let raw = r#"{"mode":"prepare-recovery","ready":true,"system_protection_enabled":true,"restore_point_policy":"created_fresh_before_apply"}"#;
-        let (ok, en, ar) = summarize_worker_json("prepare", raw);
+        let (ok, en, ar, _) = summarize_worker_json("prepare", raw);
         assert!(ok);
         assert!(en.contains("System Protection is ready"));
         assert!(en.contains("fresh Windows restore point"));
-        assert!(ar.contains("تم تأمين مخزن الاسترداد"));
+        assert!(ar.contains("اكتملت تهيئة الاسترداد"));
+        assert!(!looks_like_raw_technical_output(&en));
+        assert!(!looks_like_raw_technical_output(&ar));
     }
 
     #[test]
     fn summarize_prepare_with_restore_point_sequence_includes_number() {
         let raw = r#"{"mode":"prepare-recovery","ready":true,"restore_point_sequence":42}"#;
-        let (ok, en, ar) = summarize_worker_json("prepare", raw);
+        let (ok, en, ar, _) = summarize_worker_json("prepare", raw);
         assert!(ok);
         assert!(en.contains("#42"));
         assert!(ar.contains("#42"));
+        assert!(!looks_like_raw_technical_output(&en));
+    }
+
+    #[test]
+    fn summarize_points_and_history_never_emit_raw_json_sids_or_paths() {
+        let raw_points = r#"[{"availability":"Available","system_drive":"C:","protection_enabled":true,"detail":"SPP=PROTECTED_IN_SPP_CLIENTS; VSS=Manual/Running"},[{"sequence_number":1,"description":"PC Detective X V7 [PCDX-V7-opt-1234]","creation_time":"20261202124925.071489-000"}]]"#;
+        let (ok, en, ar, structured) = summarize_worker_json("points", raw_points);
+        assert!(ok);
+        assert!(en.contains("1 restore point"));
+        assert!(en.contains("#1"));
+        assert!(ar.contains("#1"));
+        assert!(!looks_like_raw_technical_output(&en));
+        assert!(!looks_like_raw_technical_output(&ar));
+        assert!(!en.contains("SPP="));
+        assert!(!en.contains('{'));
+        assert!(matches!(
+            structured,
+            Some(StructuredReportSummary::RestorePoints(ref v)) if v.len() == 1 && v[0].sequence_number == 1
+        ));
+
+        let raw_points_disabled = r#"[{"availability":"SystemProtectionDisabled","system_drive":"C:","protection_enabled":false,"detail":"DisableSR=1"},[]]"#;
+        let (ok_dis, en_dis, _, _) = summarize_worker_json("points", raw_points_disabled);
+        assert!(
+            !ok_dis,
+            "must never report success when System Protection is disabled"
+        );
+        assert!(!looks_like_raw_technical_output(&en_dis));
+
+        let raw_history = r#"{"status":"Verified","store_dir":"C:\\ProgramData\\PCDetectiveX\\Recovery","store_exists":true,"acl_restrictive_admin_only":true,"integrity_verified":true,"recovery_required":false,"transaction_count":2,"transactions":[{"tx_id":1,"state":"RolledBack","target_user_sid":"S-1-5-21-1-2-3-1000"},{"tx_id":2,"state":"Committed","target_user_sid":"S-1-5-21-1-2-3-1000"}]}"#;
+        let (ok_h, en_h, ar_h, struct_h) = summarize_worker_json("history", raw_history);
+        assert!(ok_h);
+        assert!(en_h.contains("Recovery storage verified"));
+        assert!(en_h.contains("2 recorded transaction"));
+        assert!(en_h.contains("1 active"));
+        assert!(!en_h.contains("S-1-5-21-"));
+        assert!(!en_h.contains("ProgramData"));
+        assert!(!en_h.contains('{'));
+        assert!(!looks_like_raw_technical_output(&en_h));
+        assert!(!looks_like_raw_technical_output(&ar_h));
+        assert_eq!(
+            struct_h,
+            Some(StructuredReportSummary::JournalStatus {
+                total: 2,
+                active: 1,
+                rolled_back: 1
+            })
+        );
+
+        let raw_history_bad = r#"{"status":"Corrupted","store_exists":true,"acl_restrictive_admin_only":true,"integrity_verified":false,"recovery_required":false,"transaction_count":1,"transactions":[]}"#;
+        let (ok_bad, en_bad, _, _) = summarize_worker_json("history", raw_history_bad);
+        assert!(
+            !ok_bad,
+            "must never report success when integrity_verified is false"
+        );
+        assert!(!looks_like_raw_technical_output(&en_bad));
+    }
+
+    #[test]
+    fn sanitize_errors_and_uac_errors_never_leak_hresult_sids_or_raw_json() {
+        let uac_other = format_uac_launch_error(
+            -2_147_024_891,
+            "Access is denied. (0x80070005) HRESULT C:\\Program Files\\PC Detective X",
+        );
+        assert!(!uac_other.contains("0x8007"));
+        assert!(!uac_other.contains("HRESULT"));
+        assert!(!uac_other.contains("Program Files"));
+
+        let uac_cancel = format_uac_launch_error(-2_147_023_673, "0x800704C7");
+        assert!(uac_cancel.contains("cancelled"));
+        assert!(!uac_cancel.contains("0x8007"));
+
+        let (en_raw, ar_raw) = sanitize_user_facing_error(
+            r#"{"error":"DPAPI failure at C:\ProgramData\PCDetectiveX\Recovery for S-1-5-21-999 HRESULT 0x80070005"}"#,
+        );
+        assert!(!looks_like_raw_technical_output(&en_raw));
+        assert!(!looks_like_raw_technical_output(&ar_raw));
+        assert!(en_raw.contains("Technical Details"));
+
+        let (en_sep, ar_sep) = sanitize_user_facing_error(
+            "Use the same interactive Windows administrator account for UAC / استخدم نفس حساب مسؤول ويندوز التفاعلي لتفويض UAC",
+        );
+        assert_eq!(
+            en_sep,
+            "Use the same interactive Windows administrator account for UAC"
+        );
+        assert!(ar_sep.contains("نفس حساب مسؤول"));
+    }
+
+    #[test]
+    fn rendered_recovery_panel_never_displays_raw_json_paths_or_sids_when_technical_details_collapsed(
+    ) {
+        fn collect_rendered_text(
+            ctrl: &mut Controls,
+            host: &HostRecoveryReadOnlyStatus,
+            lang: Language,
+            adv_view: bool,
+        ) -> String {
+            let ctx = egui::Context::default();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let full = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ctrl.render_compact_panel(ui, lang, Some(host), 0, adv_view);
+                });
+            });
+            fn walk(shape: &egui::Shape, out: &mut String) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push_str(t.galley.text());
+                        out.push('\n');
+                    }
+                    egui::Shape::Vec(items) => {
+                        for item in items {
+                            walk(item, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = String::new();
+            for clipped in &full.shapes {
+                walk(&clipped.shape, &mut out);
+            }
+            out
+        }
+
+        let host = host_status_with_availability(SystemRestoreAvailability::AccessDenied);
+        let raw_history = r#"{"status":"Verified","store_dir":"C:\\ProgramData\\PCDetectiveX\\Recovery","store_exists":true,"acl_restrictive_admin_only":true,"integrity_verified":true,"recovery_required":false,"transaction_count":2,"transactions":[{"tx_id":1,"state":"RolledBack","target_user_sid":"S-1-5-21-1-2-3-1000"},{"tx_id":2,"state":"Committed","target_user_sid":"S-1-5-21-1-2-3-1000"}]}"#;
+        let (ok, en, ar, structured) = summarize_worker_json("history", raw_history);
+        assert!(ok);
+        let mut ctrl = Controls::default();
+        ctrl.set_worker_boundary(Some(Ok(())));
+        ctrl.advanced_open = true;
+        ctrl.last_op = Some("history".into());
+        ctrl.report_ok = Some(ok);
+        ctrl.summary = Some((en, ar));
+        ctrl.structured = structured;
+        ctrl.report_detail = Some(raw_history.into());
+
+        for (lang, adv) in [
+            (Language::English, false),
+            (Language::English, true),
+            (Language::Arabic, false),
+            (Language::Arabic, true),
+        ] {
+            let rendered = collect_rendered_text(&mut ctrl, &host, lang, adv);
+            assert!(
+                !rendered.contains("C:\\ProgramData"),
+                "leaked internal path (lang={lang:?}, adv={adv}): {rendered}"
+            );
+            assert!(
+                !rendered.contains("C:\\Program Files"),
+                "leaked install path (lang={lang:?}, adv={adv}): {rendered}"
+            );
+            assert!(
+                !rendered.contains("S-1-5-21-"),
+                "leaked SID (lang={lang:?}, adv={adv}): {rendered}"
+            );
+            assert!(
+                !rendered.contains("acl_restrictive_admin_only"),
+                "leaked raw JSON key (lang={lang:?}, adv={adv}): {rendered}"
+            );
+            assert!(
+                !rendered.contains("Key: false"),
+                "leaked internal boolean flags (lang={lang:?}, adv={adv}): {rendered}"
+            );
+            if lang == Language::English {
+                assert!(
+                    rendered.contains("Recovery storage verified"),
+                    "missing clean summary: {rendered}"
+                );
+                assert!(rendered.contains("Recorded: 2"), "missing structured pill");
+                assert!(rendered.contains("Active: 1"), "missing active pill");
+            }
+        }
     }
 
     #[test]

@@ -600,8 +600,9 @@ fn execute(args: &[String]) -> Result<String, String> {
         {
             return Err(serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?);
         }
-        let detail = serde_json::to_string_pretty(&preview).map_err(|e| e.to_string())?;
-        if !confirm_recovery(&format!("{detail}\nCreate a restore point and run the live animation test? / هل توافق على إنشاء نقطة استعادة وتنفيذ اختبار الحركة؟")) {
+        if !confirm_recovery(
+            "Create a Windows restore point and run the reversible window animation verification test?\n\nهل توافق على إنشاء نقطة استعادة وتنفيذ اختبار التحقق من حركة النوافذ وإعادتها؟",
+        ) {
             return Err("Cancelled / أُلغي الاختبار".into());
         }
         require_clear()?;
@@ -621,7 +622,8 @@ fn execute(args: &[String]) -> Result<String, String> {
         let pin = option_env!("PCDX_EMERGENCY_SHA256")
             .ok_or("Missing emergency executable release pin")?;
         pcdx_optimizer::worker::verify_recovery_binary(&emergency, pin)?;
-        let out = Command::new(exe)
+        let mut child_cmd = Command::new(exe);
+        child_cmd
             .args([
                 "host-canary-visual-animation",
                 "--execute-approved-host-canary",
@@ -632,9 +634,14 @@ fn execute(args: &[String]) -> Result<String, String> {
             .arg(dir)
             .arg("--emergency-cli")
             .arg(emergency)
-            .env(HOST_CANARY_ENV_VAR, TOKEN)
-            .output()
-            .map_err(|e| e.to_string())?;
+            .env(HOST_CANARY_ENV_VAR, TOKEN);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            child_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = child_cmd.output().map_err(|e| e.to_string())?;
         return if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
@@ -699,10 +706,9 @@ fn execute(args: &[String]) -> Result<String, String> {
             let scope = inspected.restore_all_scope().ok_or(
                 "No active transactions in this journal / لا توجد معاملات نشطة في هذا السجل",
             )?;
+            let tx_count = scope.transactions.len();
             if !confirm_recovery(&format!(
-                "{}\nRestore all listed transactions? / هل تريد استعادة جميع المعاملات التالية؟\n{:?}",
-                dir.display(),
-                scope.transactions
+                "Restore all {tx_count} recorded optimization transaction(s) back to their original Windows settings?\n\nهل تريد استعادة جميع معاملات التحسين المسجلة ({tx_count}) إلى إعدادات ويندوز الأصلية؟"
             )) {
                 return Err("Cancelled / أُلغيت الاستعادة".into());
             }

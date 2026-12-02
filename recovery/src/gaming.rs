@@ -84,15 +84,14 @@ pub fn system_powershell() -> Result<std::path::PathBuf, String> {
 
 /// Construct an ordinary noninteractive child. UAC and interactive launches use separate paths.
 pub fn background_powershell() -> Result<Command, String> {
-    let command = Command::new(system_powershell()?);
+    let mut command = Command::new(system_powershell()?);
     #[cfg(windows)]
-    let command = {
-        let mut command = command;
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
-        command
-    };
+    }
+    command.args(["-WindowStyle", "Hidden"]);
     Ok(command)
 }
 

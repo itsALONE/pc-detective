@@ -313,9 +313,10 @@ fn uac_cancellation_reports_clear_bilingual_zero_changes_message() {
     let win32_cancel = format_uac_launch_error(1223, "ERROR_CANCELLED");
     assert_eq!(hresult_cancel, win32_cancel);
 
-    let other_err = format_uac_launch_error(5, "Access is denied");
+    let other_err = format_uac_launch_error(5, "Access is denied (0x80070005)");
     assert!(other_err.contains("Access is denied"));
     assert!(other_err.contains("فشل طلب تفويض المسؤول"));
+    assert!(!other_err.contains("0x800"));
 }
 
 #[cfg(windows)]

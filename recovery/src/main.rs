@@ -199,10 +199,15 @@ fn host_canary_rollback_visual_animation(
     .map_err(|e| format!("{e:?}"))?;
     let acl = WindowsStorageAclChecker;
     pcdx_recovery::gaming::require_clear()?;
-    let identity = std::process::Command::new(r"C:\Windows\System32\whoami.exe")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut whoami = std::process::Command::new(r"C:\Windows\System32\whoami.exe");
+    whoami.args(["/user", "/fo", "csv", "/nh"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        whoami.creation_flags(CREATE_NO_WINDOW);
+    }
+    let identity = whoami.output().map_err(|e| e.to_string())?;
     let current_sid = if identity.status.success() {
         String::from_utf8_lossy(&identity.stdout)
             .trim()
@@ -376,10 +381,15 @@ fn emergency_rollback_v2(
         );
     }
     pcdx_recovery::gaming::require_clear()?;
-    let identity = std::process::Command::new(r"C:\Windows\System32\whoami.exe")
-        .args(["/user", "/fo", "csv", "/nh"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut whoami = std::process::Command::new(r"C:\Windows\System32\whoami.exe");
+    whoami.args(["/user", "/fo", "csv", "/nh"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        whoami.creation_flags(CREATE_NO_WINDOW);
+    }
+    let identity = whoami.output().map_err(|e| e.to_string())?;
     let current_sid = if identity.status.success() {
         String::from_utf8_lossy(&identity.stdout)
             .trim()

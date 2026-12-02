@@ -1,8 +1,12 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Short-lived protected elevated worker binary (`pcdx-optimizer-worker`).
 //!
 //! Architecture invariants:
 //! - Short-lived on-demand process (NO permanent Windows service, NO kernel driver).
 //! - Main PC DETECTIVE X application stays non-elevated (`asInvoker`).
+//! - Uses `windows_subsystem = "windows"` in release builds so UAC (`ShellExecuteExW("runas")`)
+//!   NEVER flashes a console/CMD/WindowsTerminal window, while still inheriting redirected stdout/stderr
+//!   pipes cleanly for CLI/QA invocations.
 //! - Phase 3/3B CLI modes (`help`, `self-check`, `validate-request FILE`) are strictly non-mutating
 //!   on the host machine; live host Windows mutations remain disabled until disposable VM acceptance.
 
@@ -265,14 +269,21 @@ fn run() -> Result<(), String> {
                 &acl,
                 |b, external_val| b.write_animation(external_val),
                 |dir, tx_id, _b| {
-                    let out = Command::new(&emergency_path)
-                        .args([
-                            "host-canary-rollback",
-                            &dir.display().to_string(),
-                            &tx_id.to_string(),
-                            "--confirm-host-canary-visual-animation",
-                        ])
-                        .env(HOST_CANARY_ENV_VAR, &env_token)
+                    let mut cmd = Command::new(&emergency_path);
+                    cmd.args([
+                        "host-canary-rollback",
+                        &dir.display().to_string(),
+                        &tx_id.to_string(),
+                        "--confirm-host-canary-visual-animation",
+                    ])
+                    .env(HOST_CANARY_ENV_VAR, &env_token);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
+                    let out = cmd
                         .output()
                         .map_err(|e| format!("failed to launch emergency CLI: {e}"))?;
                     if !out.status.success() {
@@ -297,7 +308,30 @@ fn run() -> Result<(), String> {
     }
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console_if_cli() {
+    let first_arg = std::env::args().nth(1).unwrap_or_default();
+    if first_arg == "recovery-ui" {
+        return;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h == 0 || h == -1 {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions)))]
+    attach_parent_console_if_cli();
     if let Err(e) = run() {
         eprintln!("{e}");
         if e == pcdx_optimizer::recovery_report::PROFILE_MISMATCH {

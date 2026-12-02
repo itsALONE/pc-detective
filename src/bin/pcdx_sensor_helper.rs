@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Isolated, strictly read-only, on-demand Intel CPU Package DTS helper (`pcdx-sensor-helper.exe`).
 //!
 //! Security & Least-Privilege Guarantees:
