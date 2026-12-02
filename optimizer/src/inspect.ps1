@@ -105,14 +105,14 @@ Probe 'services' {
         if ($s.Name -match '^(BluetoothUserService|WpnUserService)_[0-9a-fA-F]+$') {
             $tplKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$($Matches[1])"
             if (Test-Path -LiteralPath $tplKey) {
-                $p = Get-ItemProperty -LiteralPath $tplKey -ErrorAction SilentlyContinue
-                if ($null -ne $p -and $null -ne $p.PSObject.Properties['Start'] -and $startCodeMap.ContainsKey([int]$p.Start)) {
-                    $startMode = $startCodeMap[[int]$p.Start]
-                }
-                if ($null -ne $p -and $null -ne $p.PSObject.Properties['DelayedAutostart']) {
-                    $delayed = ([int]$p.DelayedAutostart -ne 0)
-                } else {
-                    $delayed = $false
+                $k = Get-Item -LiteralPath $tplKey -ErrorAction SilentlyContinue
+                if ($null -ne $k) {
+                    $stVal = $k.GetValue('Start')
+                    if ($null -ne $stVal -and $startCodeMap.ContainsKey([int]$stVal)) {
+                        $startMode = $startCodeMap[[int]$stVal]
+                    }
+                    $delVal = $k.GetValue('DelayedAutostart')
+                    $delayed = ($null -ne $delVal -and [int]$delVal -ne 0)
                 }
             }
         }
