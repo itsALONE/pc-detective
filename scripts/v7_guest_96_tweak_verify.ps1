@@ -353,19 +353,23 @@ function Get-All96TweaksSnapshot {
     }
     foreach ($dynId in $DynamicServicePrefixMap.Keys) {
         $prefix = $DynamicServicePrefixMap[$dynId].ToLowerInvariant()
+        $tplName = $DynamicServicePrefixMap[$dynId].TrimEnd('_')
+        $tpl = $allSvcs[$tplName.ToLowerInvariant()]
         $match = $allSvcs.Values | Where-Object {
             $n = $_.Name.ToLowerInvariant()
             $n.StartsWith($prefix) -and $n.Length -gt $prefix.Length -and ($n.Substring($prefix.Length) -match '^[0-9a-f]+$')
         } | Select-Object -First 1
         if ($null -eq $match) {
-            $snap[$dynId] = [ordered]@{ present = $false; service_name = $null; start_mode = $null; delayed_auto = $false; state = $null }
+            $snap[$dynId] = [ordered]@{ present = $false; service_name = $null; template_name = $tplName; start_mode = $null; delayed_auto = $false; state = $null }
         } else {
+            $cfgSrc = if ($null -ne $tpl) { $tpl } else { $match }
             $snap[$dynId] = [ordered]@{
-                present      = $true
-                service_name = [string]$match.Name
-                start_mode   = [string]$match.StartMode
-                delayed_auto = [bool]$match.DelayedAutoStart
-                state        = [string]$match.State
+                present       = $true
+                service_name  = [string]$match.Name
+                template_name = $tplName
+                start_mode    = [string]$cfgSrc.StartMode
+                delayed_auto  = [bool]$cfgSrc.DelayedAutoStart
+                state         = [string]$match.State
             }
         }
     }
@@ -437,36 +441,72 @@ function Ensure-WorkerBridgeType {
     Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
-using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 
 public static class Pcdx96WorkerBridge {
-    public static string InvokeWorker(string workerExe, string op, string store, string payload, out int exitCode, out string stdout, out string stderr) {
+    const int BYTES = 256 * 1024;
+    [StructLayout(LayoutKind.Sequential)]
+    struct SECURITY_ATTRIBUTES { public uint nLength; public IntPtr lpSecurityDescriptor; public int bInheritHandle; }
+
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr CreateFileMappingW(IntPtr hFile, ref SECURITY_ATTRIBUTES sa, uint flProtect, uint dwMaxHigh, uint dwMaxLow, string lpName);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern IntPtr MapViewOfFile(IntPtr hMap, uint dwAccess, uint offHigh, uint offLow, UIntPtr bytes);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool UnmapViewOfFile(IntPtr lpBase);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool CloseHandle(IntPtr h);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint rev, out IntPtr sd, out uint size);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr p);
+
+    public static string InvokeWorker(string workerExe, string op, string store, string tx, out int exitCode, out string stdout, out string stderr) {
         string sid = WindowsIdentity.GetCurrent().User.Value;
-        string name = "Local\\PCDX_REC96_" + Guid.NewGuid().ToString("N");
-        using (var mmf = MemoryMappedFile.CreateNew(name, 131072)) {
+        string token = (Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N")).ToLowerInvariant();
+        string sddl = "O:" + sid + "D:P(A;;0x00020006;;;" + sid + ")";
+        IntPtr sd; uint sz;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sd, out sz))
+            throw new Exception("SDDL failed: " + Marshal.GetLastWin32Error());
+        IntPtr hMap = IntPtr.Zero;
+        IntPtr view = IntPtr.Zero;
+        try {
+            var sa = new SECURITY_ATTRIBUTES { nLength = (uint)Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), lpSecurityDescriptor = sd, bInheritHandle = 0 };
+            hMap = CreateFileMappingW(new IntPtr(-1), ref sa, 4, 0, BYTES, "Local\\PCDX-Recovery-Report-" + token);
+            if (hMap == IntPtr.Zero) throw new Exception("CreateFileMappingW failed: " + Marshal.GetLastWin32Error());
+            view = MapViewOfFile(hMap, 4, 0, 0, (UIntPtr)BYTES);
+            if (view == IntPtr.Zero) throw new Exception("MapViewOfFile failed: " + Marshal.GetLastWin32Error());
+
             var psi = new ProcessStartInfo {
                 FileName = workerExe,
-                Arguments = string.Format("recovery-ui \"{0}\" \"{1}\" \"{2}\" \"{3}\" \"{4}\"", op, sid, store, payload, name),
+                Arguments = string.Format("recovery-ui \"{0}\" \"{1}\" \"{2}\" \"{3}\" \"{4}\"", op, sid, store, tx, token),
                 UseShellExecute = false,
+                CreateNoWindow = true,
                 RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
+                RedirectStandardError = true
             };
-            using (var p = Process.Start(psi)) {
-                stdout = p.StandardOutput.ReadToEnd();
-                stderr = p.StandardError.ReadToEnd();
-                p.WaitForExit(180000);
-                exitCode = p.HasExited ? p.ExitCode : -999;
-            }
-            using (var view = mmf.CreateViewAccessor(0, 131072, MemoryMappedFileAccess.Read)) {
-                int len = view.ReadInt32(0);
-                if (len <= 0 || len > 131000) return stdout;
+            var p = Process.Start(psi);
+            var soTask = p.StandardOutput.ReadToEndAsync();
+            var seTask = p.StandardError.ReadToEndAsync();
+            if (!p.WaitForExit(180000)) { try { p.Kill(); } catch {} throw new Exception("Worker timeout"); }
+            p.WaitForExit();
+            exitCode = p.ExitCode;
+            stdout = soTask.GetAwaiter().GetResult();
+            stderr = seTask.GetAwaiter().GetResult();
+
+            int len = Marshal.ReadInt32(view);
+            if (len > 0 && len <= BYTES - 4) {
                 byte[] buf = new byte[len];
-                view.ReadArray(4, buf, 0, len);
+                Marshal.Copy(IntPtr.Add(view, 4), buf, 0, len);
                 return Encoding.UTF8.GetString(buf);
             }
+            return "";
+        } finally {
+            if (view != IntPtr.Zero) UnmapViewOfFile(view);
+            if (hMap != IntPtr.Zero) CloseHandle(hMap);
+            if (sd != IntPtr.Zero) LocalFree(sd);
         }
     }
 }
@@ -695,7 +735,12 @@ if ($Mode -eq 'ExecuteVerify') {
         mutated_ids          = @($applyDiffs | ForEach-Object { $_.id })
         restore_points_delta = ($rpAfterApply.Count - $rpAfterPrep.Count)
     }
-    if ($ecApply -ne 0) { throw "Apply failed ($ecApply): $repApply" }
+    if ($ecApply -ne 0) {
+        if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
+            Set-Content -LiteralPath $OutputPath -Value ($result | ConvertTo-Json -Depth 10) -Encoding UTF8
+        }
+        throw "Apply failed ($ecApply): $repApply"
+    }
 
     # 4. Exact Rollback via WorkerLast or EmergencyCli
     $ecRb = -1; $rbOut = ''

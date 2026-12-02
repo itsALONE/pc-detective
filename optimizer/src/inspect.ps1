@@ -96,10 +96,20 @@ Probe 'xbox' {
         Get-AppxPackage -Name $pkg | ForEach-Object { Row $_.Name $_.Version }
     }
 }
-Probe 'services' { Get-CimInstance Win32_Service | ForEach-Object {
-    $enabled = if ($_.StartMode -in 'Auto','Manual','Disabled','Boot','System') { $_.StartMode -ne 'Disabled' }
-    Row $_.Name "startup=$($_.StartMode); delayed=$($_.DelayedAutoStart); runtime=$($_.State)" $enabled
-} }
+Probe 'services' {
+    $allSvcs = @(Get-CimInstance Win32_Service)
+    $tplByName = @{}
+    foreach ($s in $allSvcs) { $tplByName[$s.Name.ToLowerInvariant()] = $s }
+    foreach ($s in $allSvcs) {
+        $cfg = $s
+        if ($s.Name -match '^(BluetoothUserService|WpnUserService)_[0-9a-fA-F]+$') {
+            $base = $Matches[1].ToLowerInvariant()
+            if ($tplByName.ContainsKey($base)) { $cfg = $tplByName[$base] }
+        }
+        $enabled = if ($cfg.StartMode -in 'Auto','Manual','Disabled','Boot','System') { $cfg.StartMode -ne 'Disabled' }
+        Row $s.Name "startup=$($cfg.StartMode); delayed=$($cfg.DelayedAutoStart); runtime=$($s.State)" $enabled
+    }
+}
 Probe 'tasks' { Get-ScheduledTask | ForEach-Object { Row ($_.TaskPath+$_.TaskName) "enabled=$($_.Settings.Enabled); runtime=$($_.State)" $_.Settings.Enabled } }
 # Query only the Enabled flag and operational state for the two feedback rehearsals.
 # A missing registration is never synthesized or registered.

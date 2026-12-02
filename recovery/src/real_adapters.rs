@@ -256,6 +256,21 @@ pub fn is_any_production_service(id: &str) -> bool {
     service_name_for_resource(id).is_some() || dynamic_service_prefix_for_resource(id).is_some()
 }
 
+/// Maps a dynamically discovered per-user service instance (`BluetoothUserService_<hex>` or
+/// `WpnUserService_<hex>`) to its Microsoft SCM template service (`BluetoothUserService` /
+/// `WpnUserService`). Windows SCM forbids `ChangeServiceConfigW` on per-user instances
+/// (`ERROR_INVALID_PARAMETER = 87`) and requires startup-mode changes to target the template,
+/// while runtime start/stop targets the active per-user instance.
+pub fn per_user_template_name(service_name: &str) -> Option<&'static str> {
+    if is_valid_dynamic_service_instance("BluetoothUserService_", service_name) {
+        return Some("BluetoothUserService");
+    }
+    if is_valid_dynamic_service_instance("WpnUserService_", service_name) {
+        return Some("WpnUserService");
+    }
+    None
+}
+
 /// Validates a dynamically resolved Windows per-user service instance name (`<prefix><hex_luid>`).
 pub fn is_valid_dynamic_service_instance(prefix: &str, candidate: &str) -> bool {
     if candidate.len() <= prefix.len() || candidate.len() > prefix.len() + 16 {
@@ -2463,34 +2478,33 @@ pub mod win32 {
                 ));
             }
             let _scm_guard = ScHandle(scm);
-            let name_w = wide_z(service_name);
-            let svc = unsafe {
-                OpenServiceW(
-                    scm,
-                    name_w.as_ptr(),
-                    SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS,
-                )
-            };
-            if svc == 0 {
+
+            // For per-user services (`BluetoothUserService_<hex>`, `WpnUserService_<hex>`),
+            // authoritative startup config lives on the base template, while runtime state lives
+            // on the active per-user instance.
+            let config_name = per_user_template_name(service_name).unwrap_or(service_name);
+            let cfg_name_w = wide_z(config_name);
+            let cfg_svc = unsafe { OpenServiceW(scm, cfg_name_w.as_ptr(), SERVICE_QUERY_CONFIG) };
+            if cfg_svc == 0 {
                 return Err(format!(
-                    "Service '{service_name}' unavailable or access denied: {}",
+                    "Service '{config_name}' unavailable or access denied: {}",
                     std::io::Error::last_os_error()
                 ));
             }
-            let _svc_guard = ScHandle(svc);
+            let _cfg_guard = ScHandle(cfg_svc);
 
             let mut needed: u32 = 0;
-            let _ = unsafe { QueryServiceConfigW(svc, std::ptr::null_mut(), 0, &mut needed) };
+            let _ = unsafe { QueryServiceConfigW(cfg_svc, std::ptr::null_mut(), 0, &mut needed) };
             let err_code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
             if err_code != ERROR_INSUFFICIENT_BUFFER || needed == 0 || needed > 65_536 {
                 return Err(format!(
-                    "QueryServiceConfigW size probe failed for '{service_name}': {err_code}"
+                    "QueryServiceConfigW size probe failed for '{config_name}': {err_code}"
                 ));
             }
             let mut buf = vec![0u8; needed as usize];
             let ok = unsafe {
                 QueryServiceConfigW(
-                    svc,
+                    cfg_svc,
                     buf.as_mut_ptr().cast::<c_void>(),
                     buf.len() as u32,
                     &mut needed,
@@ -2498,7 +2512,7 @@ pub mod win32 {
             };
             if ok == 0 {
                 return Err(format!(
-                    "QueryServiceConfigW failed for '{service_name}': {}",
+                    "QueryServiceConfigW failed for '{config_name}': {}",
                     std::io::Error::last_os_error()
                 ));
             }
@@ -2509,7 +2523,7 @@ pub mod win32 {
                 SERVICE_DISABLED => ServiceStartMode::Disabled,
                 other => {
                     return Err(format!(
-                        "Refusing unsupported boot/system service StartType={other} for '{service_name}'"
+                        "Refusing unsupported boot/system service StartType={other} for '{config_name}'"
                     ));
                 }
             };
@@ -2520,7 +2534,7 @@ pub mod win32 {
             let mut delayed_needed: u32 = 0;
             let delayed_ok = unsafe {
                 QueryServiceConfig2W(
-                    svc,
+                    cfg_svc,
                     SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
                     (&mut delayed_info as *mut ServiceDelayedAutoStartInfo).cast::<u8>(),
                     std::mem::size_of::<ServiceDelayedAutoStartInfo>() as u32,
@@ -2531,7 +2545,18 @@ pub mod win32 {
                 && delayed_ok != 0
                 && delayed_info.f_delayed_autostart != 0;
 
-            let state = query_service_runtime(svc)?;
+            let runtime_name_w = wide_z(service_name);
+            let runtime_svc =
+                unsafe { OpenServiceW(scm, runtime_name_w.as_ptr(), SERVICE_QUERY_STATUS) };
+            if runtime_svc == 0 {
+                return Err(format!(
+                    "Service '{service_name}' status unavailable or access denied: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _runtime_guard = ScHandle(runtime_svc);
+
+            let state = query_service_runtime(runtime_svc)?;
             let runtime = match state {
                 SERVICE_RUNNING => ServiceRuntimeState::Running,
                 SERVICE_STOPPED => ServiceRuntimeState::Stopped,
@@ -2564,25 +2589,60 @@ pub mod win32 {
                 ));
             }
             let _scm_guard = ScHandle(scm);
-            let name_w = wide_z(service_name);
-            let svc = unsafe {
-                OpenServiceW(
-                    scm,
-                    name_w.as_ptr(),
-                    SERVICE_QUERY_CONFIG
-                        | SERVICE_CHANGE_CONFIG
-                        | SERVICE_QUERY_STATUS
-                        | SERVICE_STOP
-                        | SERVICE_START,
-                )
-            };
-            if svc == 0 {
+
+            // Least-privilege handle acquisition:
+            // 1. Inspect runtime state on the target/instance handle first so if a live stop is
+            //    requested on a service whose ACL forbids Administrators from restarting it
+            //    (e.g., WdiServiceHost/WdiSystemHost lack SERVICE_START for BA), we fail closed
+            //    BEFORE mutating startup config so rollback is always guaranteed!
+            let runtime_name_w = wide_z(service_name);
+            let status_svc =
+                unsafe { OpenServiceW(scm, runtime_name_w.as_ptr(), SERVICE_QUERY_STATUS) };
+            if status_svc == 0 {
                 return Err(format!(
-                    "OpenServiceW('{service_name}') failed: {}",
+                    "OpenServiceW('{service_name}', status) failed: {}",
                     std::io::Error::last_os_error()
                 ));
             }
-            let _svc_guard = ScHandle(svc);
+            let _status_guard = ScHandle(status_svc);
+            let cur_state = query_service_runtime(status_svc)?;
+
+            let need_stop =
+                target.runtime == ServiceRuntimeState::Stopped && cur_state != SERVICE_STOPPED;
+            let need_start =
+                target.runtime == ServiceRuntimeState::Running && cur_state != SERVICE_RUNNING;
+
+            if need_stop {
+                // Verify we also have SERVICE_START permission before stopping a running service
+                // so exact rollback can reliably restart it later.
+                let start_probe =
+                    unsafe { OpenServiceW(scm, runtime_name_w.as_ptr(), SERVICE_START) };
+                if start_probe == 0 {
+                    return Err(format!(
+                        "Windows restricts Administrators from restarting '{service_name}' after stopping it; use Startup-Only mode instead / يقيد ويندوز إعادة تشغيل الخدمة '{service_name}' بعد إيقافها؛ استخدم وضع بدء التشغيل فقط"
+                    ));
+                }
+                let _probe_guard = ScHandle(start_probe);
+            }
+
+            // 2. Apply startup mode using least-privilege SERVICE_CHANGE_CONFIG on the template
+            //    (for per-user services) or the service itself (for fixed services).
+            let config_name = per_user_template_name(service_name).unwrap_or(service_name);
+            let cfg_name_w = wide_z(config_name);
+            let cfg_svc = unsafe {
+                OpenServiceW(
+                    scm,
+                    cfg_name_w.as_ptr(),
+                    SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG,
+                )
+            };
+            if cfg_svc == 0 {
+                return Err(format!(
+                    "OpenServiceW('{config_name}', change_config) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let _cfg_guard = ScHandle(cfg_svc);
 
             let desired_start = match target.start_mode {
                 ServiceStartMode::Auto => SERVICE_AUTO_START,
@@ -2591,7 +2651,7 @@ pub mod win32 {
             };
             let changed = unsafe {
                 ChangeServiceConfigW(
-                    svc,
+                    cfg_svc,
                     SERVICE_NO_CHANGE,
                     desired_start,
                     SERVICE_NO_CHANGE,
@@ -2606,7 +2666,7 @@ pub mod win32 {
             };
             if changed == 0 {
                 return Err(format!(
-                    "ChangeServiceConfigW('{service_name}') failed: {}",
+                    "ChangeServiceConfigW('{config_name}') failed: {}",
                     std::io::Error::last_os_error()
                 ));
             }
@@ -2617,71 +2677,93 @@ pub mod win32 {
                 };
                 let _ = unsafe {
                     ChangeServiceConfig2W(
-                        svc,
+                        cfg_svc,
                         SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
                         (&info as *const ServiceDelayedAutoStartInfo).cast::<c_void>(),
                     )
                 };
             }
 
-            let cur_state = query_service_runtime(svc)?;
-            match target.runtime {
-                ServiceRuntimeState::Stopped if cur_state != SERVICE_STOPPED => {
-                    let mut st = ServiceStatus {
-                        dw_service_type: 0,
-                        dw_current_state: 0,
-                        dw_controls_accepted: 0,
-                        dw_win32_exit_code: 0,
-                        dw_service_specific_exit_code: 0,
-                        dw_check_point: 0,
-                        dw_wait_hint: 0,
-                    };
-                    let ok = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
-                    if ok == 0 {
-                        let code =
-                            std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-                        if code != ERROR_SERVICE_NOT_ACTIVE {
-                            return Err(format!(
-                                "ControlService(STOP, '{service_name}') failed: {code}"
-                            ));
-                        }
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while Instant::now() < deadline {
-                        if query_service_runtime(svc)? == SERVICE_STOPPED {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                    if query_service_runtime(svc)? != SERVICE_STOPPED {
+            // 3. Apply runtime transition ONLY when needed, requesting only SERVICE_STOP or SERVICE_START.
+            if need_stop {
+                let stop_svc = unsafe {
+                    OpenServiceW(
+                        scm,
+                        runtime_name_w.as_ptr(),
+                        SERVICE_STOP | SERVICE_QUERY_STATUS,
+                    )
+                };
+                if stop_svc == 0 {
+                    return Err(format!(
+                        "OpenServiceW('{service_name}', stop) failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let _stop_guard = ScHandle(stop_svc);
+                let mut st = ServiceStatus {
+                    dw_service_type: 0,
+                    dw_current_state: 0,
+                    dw_controls_accepted: 0,
+                    dw_win32_exit_code: 0,
+                    dw_service_specific_exit_code: 0,
+                    dw_check_point: 0,
+                    dw_wait_hint: 0,
+                };
+                let ok = unsafe { ControlService(stop_svc, SERVICE_CONTROL_STOP, &mut st) };
+                if ok == 0 {
+                    let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+                    if code != ERROR_SERVICE_NOT_ACTIVE {
                         return Err(format!(
-                            "Timed out waiting for service '{service_name}' to stop"
+                            "ControlService(STOP, '{service_name}') failed: {code}"
                         ));
                     }
                 }
-                ServiceRuntimeState::Running if cur_state != SERVICE_RUNNING => {
-                    let ok = unsafe { StartServiceW(svc, 0, std::ptr::null()) };
-                    if ok == 0 {
-                        let code =
-                            std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
-                        if code != ERROR_SERVICE_ALREADY_RUNNING {
-                            return Err(format!("StartServiceW('{service_name}') failed: {code}"));
-                        }
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if query_service_runtime(stop_svc)? == SERVICE_STOPPED {
+                        break;
                     }
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while Instant::now() < deadline {
-                        if query_service_runtime(svc)? == SERVICE_RUNNING {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
-                    if query_service_runtime(svc)? != SERVICE_RUNNING {
-                        return Err(format!(
-                            "Timed out waiting for service '{service_name}' to start"
-                        ));
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                if query_service_runtime(stop_svc)? != SERVICE_STOPPED {
+                    return Err(format!(
+                        "Timed out waiting for service '{service_name}' to stop"
+                    ));
+                }
+            } else if need_start {
+                let start_svc = unsafe {
+                    OpenServiceW(
+                        scm,
+                        runtime_name_w.as_ptr(),
+                        SERVICE_START | SERVICE_QUERY_STATUS,
+                    )
+                };
+                if start_svc == 0 {
+                    return Err(format!(
+                        "OpenServiceW('{service_name}', start) failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let _start_guard = ScHandle(start_svc);
+                let ok = unsafe { StartServiceW(start_svc, 0, std::ptr::null()) };
+                if ok == 0 {
+                    let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
+                    if code != ERROR_SERVICE_ALREADY_RUNNING {
+                        return Err(format!("StartServiceW('{service_name}') failed: {code}"));
                     }
                 }
-                _ => {}
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if query_service_runtime(start_svc)? == SERVICE_RUNNING {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                if query_service_runtime(start_svc)? != SERVICE_RUNNING {
+                    return Err(format!(
+                        "Timed out waiting for service '{service_name}' to start"
+                    ));
+                }
             }
             Ok(())
         }
@@ -4310,6 +4392,16 @@ mod tests {
             adapter.backend().nic_props[&(intel_guid.into(), "*JumboPacket".into())].registry_value,
             "1514"
         );
+        assert_eq!(
+            per_user_template_name("BluetoothUserService_3eec7"),
+            Some("BluetoothUserService")
+        );
+        assert_eq!(
+            per_user_template_name("WpnUserService_3eec7"),
+            Some("WpnUserService")
+        );
+        assert_eq!(per_user_template_name("WdiServiceHost"), None);
+        assert_eq!(per_user_template_name("BluetoothUserService_nothex!"), None);
         assert_eq!(
             adapter.backend().nic_props[&(realtek_guid.into(), "EnableGreenEthernet".into())]
                 .registry_value,
