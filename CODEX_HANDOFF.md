@@ -1,6 +1,47 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
-**V7 LATEST VERIFIED MILESTONE (2026-12-02 — Comprehensive `96`-Tweak Expansion `R6_4_3` Verified End-to-End at `d58a026`, `8/8 Host QA PASS`, Live `QA10` `81/81` + `79/79` Exact Rollback & 3×5-Min Benchmark Complete, `QA11` Win11 `26300` Clean Install/Gates/Verify/Faults/Session0/Inventory Complete, Preserved `R6_3_1` Baseline `4675af6` 100% Intact):**
+**V7 FINAL HYPER-V-COMPLETE ACCEPTANCE MILESTONE (2026-12-02 — `R6_4_4` Production Code `1e9e147` / QA Safe Mode Fix `d993745`: ALL 28/28 Acceptance Scenarios `INST-01..14` + `VM-01..14` PASS on BOTH Windows 10 `QA10` & Windows 11 `QA11`, BOTH TRUE Fixed-6GB 3×5-Min Benchmarks Complete, BOTH `VM-13` Safe Mode Minimal + `PostSafeMode` PASS, ALL 5 Interactive UAC Scenarios `INST-02`/`06`/`07`/`08`/`VM-03 separate-admin` PASS on BOTH OSes, Hyper-V NO LONGER REQUIRED, Preserved `R6_3_1` Baseline `4675af6` 100% Intact):**
+- **1. Branch, Baseline & Installer Preservation:**
+  - **Active Expansion Branch:** `feat/v7-comprehensive-optimizer` (Production binaries built from `1e9e1477aab82999755ae415934fdd51aeeaeca5` incl. Codex's `313273c` KTM transacted `AbsentKey` rollback + strict `xml-rs` task parser; QA-script-only Safe Mode Minimal fix at `d993745e6b7436a4bd5aad1d3ed85699ec2f60d2`; plus this final documentation sync commit — **local only, NEVER pushed**).
+  - **Final Verified `R6_4_4` Production Installer:** `dist\R6_4_4_EXPANSION_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`8,808,302` bytes) — SHA-256 **`1453A55C4678BD887B72E9F5A9716573283634251B27E199ED470A862E81DF74`** (`pc-detective-x.exe`: `9CFFE522...`, `pcdx-optimizer-worker.exe`: `6A2383D5...`, `pcdx-emergency-recovery.exe`: `74E38215...`, `pcdx-optimizer.exe`: `B2627239...`).
+  - **Verified `R6_4_4` Guest Acceptance ISOs (100% byte-identical `1e9e147` binaries across all 4):**
+    - `dist\PCDX_V7_GUEST_ACCEPTANCE_R6_4_4.iso` (`14EFD9AD...`, `media.json`: `147A422B...`)
+    - `dist\PCDX_V7_GUEST_ACCEPTANCE_R6_4_4_SMFIX.iso` (`25556E48...`, `media.json`: `58B220E3...`)
+    - `dist\PCDX_V7_GUEST_ACCEPTANCE_R6_4_4_SMFIX2.iso` (`C9BC829A...`, `media.json`: `F338DB88...` — QA10 `VM-13` & UAC)
+    - `dist\PCDX_V7_GUEST_ACCEPTANCE_R6_4_4_SMFIX2_QA11.iso` (`F5A978D9...`, `media.json`: `3CD086B1...` — QA11 `VM-13` & UAC)
+  - **Preserved Production Baseline:** Branch `feat/v7-detective-optimizer` untouched at `4675af6` (`R6_3_1`: `dist\R6_3_1_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` `B03F55CC...`, `dist\PCDX_V7_GUEST_ACCEPTANCE_R6_3_1.iso` `59102598...`, and all `R6_3_1`/`R6_4_3` checkpoints 100% preserved).
+- **2. Host Release QA & Offline Gates (`8/8 PASS` — Run `8725c649f9bf426f8646bb6552154301`):**
+  - `cargo fmt --check` (3 crates), `cargo clippy --all-targets -- -D warnings` (`0` warnings), **410 passed / 0 failed** Rust tests (+ `authenticated_guest_transaction` executed live inside BOTH VMs via `-Mode Faults`), **8/8** offline PowerShell suites PASS (incl. Safe Mode Minimal positive & negative regression tests).
+  - Host Idle (RTX 4070 Ti SUPER DX12): **`CpuAvg = 0.062%`**, `CpuMax = 0.137%`, **`WS = 156.1 -> 156.6 MB`**, **`Handles = 986 -> 986`**.
+  - Exported & visually inspected screenshots: `dist\V7_LATEST_UI_SCREENSHOTS\r6_4_4_host_dx12\` (`20`), `r6_4_4_qa11_installed\` (`3`), and `r6_4_4_uac_interactive\` (`9` live UAC & V6 coexistence captures).
+- **3. Complete Live Hyper-V Acceptance (`target\r6_4_4-acceptance\` — 28/28 PASS on BOTH Win10 `QA10` & Win11 `QA11`):**
+  - **Clean Deploy, Hardening, Faults, SecurityNegatives & LiveRecovery:** `Prepare/Gates/SilentInstall/Verify/Faults (VM-10)/SecurityNegatives (9/9)/LiveRecovery (8/8)` = **`100% PASS`** on BOTH `QA10` & `QA11`.
+  - **Full `96`-Tweak (`95` Unique Resources) Live Apply & Exact Rollback:**
+    - `QA10`: Pass 1 (`Performance + WorkerLast`) **`80/80`** mutated & restored (`1` unchanged, `4` Xbox blocked, `6` virtual-NIC HW skipped, `5` absent, **`0` failed**); Pass 2 (`Balanced + EmergencyCli`) **`79/79`** (`2` unchanged, **`0` failed**), `DPAPI = True/True`.
+    - `QA11`: Pass 1 **`75/75`** mutated & restored (`1` unchanged, `4` Xbox blocked, `6` virtual-NIC HW skipped, `10` absent, **`0` failed**); Pass 2 **`74/74`** (`2` unchanged, **`0` failed**), `DPAPI = True/True`.
+  - **TRUE Fixed-6GB 3×5-Minute Controlled `Baseline` / `Applied` / `Recovered` Benchmarks (`DynamicMemoryEnabled = False`, `6 GB` fixed, sibling VM `Off`, Gaming Gate `CLEAR`):**
+    - `QA10` (`VIS_MB = 6142.94` constant `180/180`, `OVERALL_PASS = True`, `54/54` exact rollback, `0` mismatches, calm `MsMpEng < 1s` across all 3 phases): Medians `Processes 117 -> 106 (-11) -> 123`, `Threads 954 -> 890.5 (-6.7%) -> 996.5`, `Handles 38,346.5 -> 35,416 (-7.6%) -> 40,559.5`, `Running Services 86 -> 76 (-10) -> 89`, `Used RAM 1,639.93 -> 1,629.11 (-10.83 MB) -> 1,788.02 MB`, `Non-Defender Private RAM 864.74 -> 788.03 (-76.72 MB vs Base; -117.95 MB vs Rec) -> 905.98 MB`, `CPU 2.5% -> 2.0% -> 2.5%`, `GUI RTT 0.084 -> 0.084 -> 0.078 ms`.
+    - `QA11` (`VIS_MB = 6142.89` constant `180/180`, `47/47` mutated resources restored with **`0/47` rollback mismatches**, `RP_DELTA = +1/0`, `DPAPI = True/True`): Forensic Task Scheduler reconciliation (`task_forensic_reconciliation.json`) proves the `2` script-flagged task diffs (`task.pre-staged-app-cleanup`, `task.uninstallation`, BOTH `IN_MUTATED_IDS = False`) ran and auto-disabled themselves under Windows 11 Automatic Maintenance at `12:48:40Z` — `43s` BEFORE `apply` started at `12:49:23Z`. Medians `Processes 144 -> 139 (-5) -> 147`, `Threads 1,737.5 -> 1,574 (-9.4%) -> 1,593`, `Handles 53,527 -> 50,776 (-5.1%) -> 54,435`, `Running Services 94 -> 88 (-6) -> 98`, `Non-Defender Private RAM 1,417.29 -> 1,394.00 (-23.29 MB vs Base; -97.93 MB vs Rec) -> 1,491.93 MB`, `GUI CPU 0.52% -> 0.52% -> 0.52%`, `GUI RTT 0.094 -> 0.085 -> 0.086 ms` (with transparent attribution of post-VSS `MsMpEng` scan `+229.67 MB` / `123.83s` CPU during `Applied`).
+  - **`VM-13` Safe Mode Minimal + `PostSafeMode` Normal Boot (`PASS` on BOTH OSes):**
+    - `QA10`: `SafeMode_safemode.json` (`0C2C982F...`) + `PostSafeMode_post-safemode.json` (`69C541D5...`), `SAFEBOOT_OPTION = MINIMAL`, `connected_count = 0`, `ip_helper = unavailable_nsi_stopped`, `dpapi_unseal_ok = true`, `zero_writes = true`, `safeboot_removed = true`.
+    - `QA11`: `SafeMode_safemode.json` (`D90A7E2D...`) + `PostSafeMode_post-safemode.json` (`1BD57298...`), identical full PASS.
+  - **ALL 5 Interactive Secure Desktop UAC Scenarios (`PASS` on BOTH OSes — `12` receipts, `40/40` attachment SHA-256 verified, `0` mismatches):**
+    - `INST-02` (`Install`): `QA10` (`pcdx_user` SID `...-1001`, `PID=4656`, `PASS`) & `QA11` (`pcdx_user` SID `...-1001`, `PID=1144`, `PASS`).
+    - `INST-06` + `VM-03 cancel` + `INST-07` (`Gui`): `QA10` (`3/3 PASS`) & `QA11` (`3/3 PASS`), all 6 PNGs visually verified (`cancel`, `points`, `history`) + `Assert-UiUnchanged` PASS.
+    - `VM-03 separate-admin` (`SeparateAdmin`): `QA10` (`PASS`) & `QA11` (`PASS`), both `separate-admin.png` captures visually verified displaying `[Action Needed] Use the same interactive Windows administrator account for UAC`.
+    - `INST-08` (`LegacyInstall`): `QA10` (`legacy-before == legacy-after` `731394666E0D50BA`, `PASS`) & `QA11` (`legacy-before == legacy-after` `DE2201CF0673D894` + `legacy_v6_coexistence_notice.jpg`, `PASS`).
+- **4. Final Hyper-V VM State (ALL VMs Safely Powered Off — `0 GB` Assigned):**
+  - `PCDX-QA10-9a41b8d7b64ab2040252247228b6a25a`: **`Off` (`0 GB`)** — checkpoint `11_QA10_R6_4_4_ALL_ACCEPTANCE_PASSED` saved.
+  - `PCDX-QA11-115487a2cfb9cc2d80eeb726a937e80b`: **`Off` (`0 GB`)** — checkpoint `11_QA11_R6_4_4_ALL_ACCEPTANCE_PASSED` saved.
+  - `PCDX-WIN11-TEST`: **`Off` (`0 GB`)**, single original checkpoint `01_CLEAN_WIN11` — **100% UNTOUCHED**.
+  - **Hyper-V Status:** **ALL mandatory Hyper-V-dependent testing is 100% COMPLETE. Hyper-V is NO LONGER REQUIRED.**
+- **5. Remaining External Limitations & Release Decision:**
+  - **Remaining Non-Hyper-V External Steps:** (1) EV/OV Authenticode code signing of all release binaries & `PCDetectiveX-7.0.0-rc1-Setup.exe` + SmartScreen verification (mandatory before Public GA); (2) Optional authorized physical-NIC validation for the `6` vendor-specific Intel/Realtek NIC advanced properties; (3) Physical GPU PresentMon gameplay FPS capture outside Hyper-V.
+  - **Release Decision:** **`GO` for Internal Release Candidate / Pre-Signing Handoff (`R6_4_4`)**, **`NO-GO` for Public GA** strictly until EV/OV Authenticode code signing & SmartScreen verification complete. Never push Git without explicit user request.
+
+---
+
+**V7 PREVIOUS MILESTONE (2026-12-02 — Comprehensive `96`-Tweak Expansion `R6_4_3` Verified End-to-End at `d58a026`, `8/8 Host QA PASS`, Live `QA10` `81/81` + `79/79` Exact Rollback & 3×5-Min Benchmark Complete, `QA11` Win11 `26300` Clean Install/Gates/Verify/Faults/Session0/Inventory Complete, Preserved `R6_3_1` Baseline `4675af6` 100% Intact):**
 - **1. Branch & Baseline Preservation:**
   - **Preserved Production Baseline:** Branch `feat/v7-detective-optimizer` untouched at clean local commit `4675af6` (`R6_3_1`, `dist\R6_3_1_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe`, `dist\PCDX_V7_GUEST_ACCEPTANCE_R6_3_1.iso`, checkpoints `04_QA10_ADMIN_INTERACTIVE_R6_3_1_VERIFIED` and `02_INSTALLED_CLEAN_R6_3_1_VERIFIED` 100% intact). **NEVER merge until full expansion acceptance + VMConnect/signing pass.**
   - **Active Expansion Branch:** `feat/v7-comprehensive-optimizer` (production code at `d58a026ed74bebbb281a2d861ae5703bf11a61db`, plus this final docs sync commit — **local only, never pushed**).
