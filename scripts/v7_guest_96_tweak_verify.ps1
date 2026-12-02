@@ -351,10 +351,10 @@ function Get-All96TweaksSnapshot {
             }
         }
     }
+    $startCodeMap = @{ 0 = 'Boot'; 1 = 'System'; 2 = 'Auto'; 3 = 'Manual'; 4 = 'Disabled' }
     foreach ($dynId in $DynamicServicePrefixMap.Keys) {
         $prefix = $DynamicServicePrefixMap[$dynId].ToLowerInvariant()
         $tplName = $DynamicServicePrefixMap[$dynId].TrimEnd('_')
-        $tpl = $allSvcs[$tplName.ToLowerInvariant()]
         $match = $allSvcs.Values | Where-Object {
             $n = $_.Name.ToLowerInvariant()
             $n.StartsWith($prefix) -and $n.Length -gt $prefix.Length -and ($n.Substring($prefix.Length) -match '^[0-9a-f]+$')
@@ -362,13 +362,23 @@ function Get-All96TweaksSnapshot {
         if ($null -eq $match) {
             $snap[$dynId] = [ordered]@{ present = $false; service_name = $null; template_name = $tplName; start_mode = $null; delayed_auto = $false; state = $null }
         } else {
-            $cfgSrc = if ($null -ne $tpl) { $tpl } else { $match }
+            # Win32_Service omits TYPE 0x60 template services; read authoritative template Start/DelayedAutostart directly from HKLM\...\Services\<template>.
+            $tplStart = [string]$match.StartMode
+            $tplDelayed = [bool]$match.DelayedAutoStart
+            $tplKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$tplName"
+            if (Test-Path -LiteralPath $tplKey) {
+                $p = Get-ItemProperty -LiteralPath $tplKey -ErrorAction SilentlyContinue
+                if ($null -ne $p -and $null -ne $p.PSObject.Properties['Start'] -and $startCodeMap.ContainsKey([int]$p.Start)) {
+                    $tplStart = $startCodeMap[[int]$p.Start]
+                }
+                $tplDelayed = ($null -ne $p -and $null -ne $p.PSObject.Properties['DelayedAutostart'] -and ([int]$p.DelayedAutostart -ne 0))
+            }
             $snap[$dynId] = [ordered]@{
                 present       = $true
                 service_name  = [string]$match.Name
                 template_name = $tplName
-                start_mode    = [string]$cfgSrc.StartMode
-                delayed_auto  = [bool]$cfgSrc.DelayedAutoStart
+                start_mode    = $tplStart
+                delayed_auto  = $tplDelayed
                 state         = [string]$match.State
             }
         }

@@ -98,16 +98,26 @@ Probe 'xbox' {
 }
 Probe 'services' {
     $allSvcs = @(Get-CimInstance Win32_Service)
-    $tplByName = @{}
-    foreach ($s in $allSvcs) { $tplByName[$s.Name.ToLowerInvariant()] = $s }
+    $startCodeMap = @{ 0 = 'Boot'; 1 = 'System'; 2 = 'Auto'; 3 = 'Manual'; 4 = 'Disabled' }
     foreach ($s in $allSvcs) {
-        $cfg = $s
+        $startMode = [string]$s.StartMode
+        $delayed = [bool]$s.DelayedAutoStart
         if ($s.Name -match '^(BluetoothUserService|WpnUserService)_[0-9a-fA-F]+$') {
-            $base = $Matches[1].ToLowerInvariant()
-            if ($tplByName.ContainsKey($base)) { $cfg = $tplByName[$base] }
+            $tplKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$($Matches[1])"
+            if (Test-Path -LiteralPath $tplKey) {
+                $p = Get-ItemProperty -LiteralPath $tplKey -ErrorAction SilentlyContinue
+                if ($null -ne $p -and $null -ne $p.PSObject.Properties['Start'] -and $startCodeMap.ContainsKey([int]$p.Start)) {
+                    $startMode = $startCodeMap[[int]$p.Start]
+                }
+                if ($null -ne $p -and $null -ne $p.PSObject.Properties['DelayedAutostart']) {
+                    $delayed = ([int]$p.DelayedAutostart -ne 0)
+                } else {
+                    $delayed = $false
+                }
+            }
         }
-        $enabled = if ($cfg.StartMode -in 'Auto','Manual','Disabled','Boot','System') { $cfg.StartMode -ne 'Disabled' }
-        Row $s.Name "startup=$($cfg.StartMode); delayed=$($cfg.DelayedAutoStart); runtime=$($s.State)" $enabled
+        $enabled = if ($startMode -in 'Auto','Manual','Disabled','Boot','System') { $startMode -ne 'Disabled' }
+        Row $s.Name "startup=$startMode; delayed=$delayed; runtime=$($s.State)" $enabled
     }
 }
 Probe 'tasks' { Get-ScheduledTask | ForEach-Object { Row ($_.TaskPath+$_.TaskName) "enabled=$($_.Settings.Enabled); runtime=$($_.State)" $_.Settings.Enabled } }

@@ -1026,6 +1026,29 @@ fn plan_apply_changes(
         }
     }
 
+    // Windows stores `PROCTHROTTLEMAX` (`cpu.ac-maximum`) per active power scheme.
+    // Whenever `power.active-scheme` and `cpu.ac-maximum` are changed in the same transaction,
+    // `power.active-scheme` MUST run FIRST (with an explicit `requires` edge on `cpu.ac-maximum`),
+    // so apply mutates the newly activated scheme and rollback restores `cpu.ac-maximum` on that
+    // scheme FIRST before switching back to the original power scheme (zero preflight conflict!).
+    if changes
+        .iter()
+        .any(|c| c.id.as_str() == POWER_ACTIVE_SCHEME_RESOURCE)
+        && changes
+            .iter()
+            .any(|c| c.id.as_str() == CPU_AC_MAXIMUM_RESOURCE)
+    {
+        let power_rid = ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).map_err(|e| e.to_string())?;
+        if let Some(cpu_change) = changes
+            .iter_mut()
+            .find(|c| c.id.as_str() == CPU_AC_MAXIMUM_RESOURCE)
+        {
+            if !cpu_change.requires.contains(&power_rid) {
+                cpu_change.requires.push(power_rid);
+            }
+        }
+    }
+
     if changes.is_empty() {
         return Err(
             "All selected tweaks are already in their requested state / جميع الخيارات المحددة في حالتها المطلوبة بالفعل"
@@ -1060,11 +1083,14 @@ fn order_apply_changes(changes: &mut [Change]) {
         let id = c.id.as_str();
         let priority: u8 = if id == GAMEDVR_ENABLED_RESOURCE {
             0
-        } else if SERVICE_DEPENDENCY_EDGES.iter().any(|&(dep, _)| dep == id) {
+        } else if id == POWER_ACTIVE_SCHEME_RESOURCE
+            || SERVICE_DEPENDENCY_EDGES.iter().any(|&(dep, _)| dep == id)
+        {
             1
-        } else if SERVICE_DEPENDENCY_EDGES
-            .iter()
-            .any(|&(_, parent)| parent == id)
+        } else if id == CPU_AC_MAXIMUM_RESOURCE
+            || SERVICE_DEPENDENCY_EDGES
+                .iter()
+                .any(|&(_, parent)| parent == id)
         {
             3
         } else if id == APPCAPTURE_ENABLED_RESOURCE {
@@ -1472,5 +1498,28 @@ mod tests {
         let pos = |id: &str| changes.iter().position(|c| c.id.as_str() == id).unwrap();
         assert!(pos("svc.btagservice") < pos("svc.bthserv"));
         assert!(pos("svc.wdiservicehost") < pos("svc.dps"));
+    }
+
+    #[test]
+    fn power_scheme_precedes_cpu_ac_maximum_with_dependency_edge() {
+        let mut changes = vec![
+            Change {
+                id: ResourceId::new(CPU_AC_MAXIMUM_RESOURCE).unwrap(),
+                desired: Some(Value::Integer(99)),
+                requires: vec![ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).unwrap()],
+            },
+            Change {
+                id: ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).unwrap(),
+                desired: Some(Value::Text(POWER_PERFORMANCE_GUID.into())),
+                requires: vec![],
+            },
+        ];
+        order_apply_changes(&mut changes);
+        assert_eq!(changes[0].id.as_str(), POWER_ACTIVE_SCHEME_RESOURCE);
+        assert_eq!(changes[1].id.as_str(), CPU_AC_MAXIMUM_RESOURCE);
+        assert_eq!(
+            changes[1].requires,
+            vec![ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).unwrap()]
+        );
     }
 }
