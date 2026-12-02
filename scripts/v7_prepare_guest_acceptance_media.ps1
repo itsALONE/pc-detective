@@ -54,6 +54,7 @@ $GuestScripts = @(
     'v7_guest_optimizer_measure.ps1',
     'v7_guest_benchmark_compare.ps1',
     'v7_guest_26_tweak_verify.ps1',
+    'v7_guest_96_tweak_verify.ps1',
     'v7_guest_review.ps1',
     'v7_vm_installer_acceptance.ps1',
     'v7_vm_acceptance_harness.ps1',
