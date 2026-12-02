@@ -497,7 +497,8 @@ switch ($Mode) {
         $bcdEnum = (& "$env:SystemRoot\System32\bcdedit.exe" /enum '{current}' 2>&1) | Out-String
         if ($LASTEXITCODE -ne 0 -or $bcdEnum -match '(?i)\bsafeboot\b') { throw 'safeboot flag still present in BCD after deletevalue!' }
         $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
-        Write-NewJson "$attempt\safemode.json" @{safeboot_option=$env:SAFEBOOT_OPTION;boot=$boot;target_store=$targetStore;inspect=$insp;dpapi=$dp;safeboot_removed=$true}
+        $smNetAudit = Get-SafeModeMinimalNetworkAudit
+        Write-NewJson "$attempt\safemode.json" @{safeboot_option=$env:SAFEBOOT_OPTION;boot=$boot;target_store=$targetStore;inspect=$insp;dpapi=$dp;safeboot_removed=$true;network_isolation_audit=$smNetAudit}
         Record VM-13 safe-rollback 'Verified DPAPI/HMAC recovery access in Safe Mode Minimal and cleared safeboot BCD entry' @('safemode.json')
     }
     'PostSafeMode' {

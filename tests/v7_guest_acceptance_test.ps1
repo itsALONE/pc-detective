@@ -119,7 +119,7 @@ foreach ($bc in $badCases) {
     Assert-Throws { $null = Assert-GuestFacts $copy } 'BLOCKED:' $bc.label
 }
 
-# 2b. Safe Mode Minimal kernel verification & strict network isolation checks (0x800106d9 fix)
+# 2b. Safe Mode Minimal kernel verification & strict network isolation checks (distinguishing boot-start Tcpip from real connectivity)
 if ((Test-SafeModeMinimalKernel -EnvSafeBoot '') -ne $false) {
     throw 'Expected Test-SafeModeMinimalKernel false in Normal Mode'
 }
@@ -133,31 +133,49 @@ $allStoppedSvcs = @(
     [pscustomobject]@{ Name='Netman'; Status='Stopped' },
     [pscustomobject]@{ Name='nsi'; Status='Stopped' }
 )
-$allStoppedDrvs = @(
-    [pscustomobject]@{ Name='Tcpip'; Status='Stopped' },
-    [pscustomobject]@{ Name='netvsc'; Status='Stopped' }
+$isolatedWin32Adapters = @(
+    [pscustomobject]@{ Name='Microsoft Hyper-V Network Adapter'; NetEnabled=$false; NetConnectionStatus=7; PhysicalAdapter=$true },
+    [pscustomobject]@{ Name='Microsoft Kernel Debug Network Adapter'; NetEnabled=$null; NetConnectionStatus=$null; PhysicalAdapter=$false }
 )
-$loopbackOnly = @(
-    [pscustomobject]@{ NetworkInterfaceType='Loopback'; OperationalStatus='Up' },
-    [pscustomobject]@{ NetworkInterfaceType='Ethernet'; OperationalStatus='Down' }
+$isolatedIfaces = @(
+    [pscustomobject]@{ Name='Loopback Pseudo-Interface 1'; NetworkInterfaceType='Loopback'; OperationalStatus='Up'; UnicastAddresses=@('127.0.0.1','::1'); GatewayAddresses=@() },
+    [pscustomobject]@{ Name='Ethernet'; NetworkInterfaceType='Ethernet'; OperationalStatus='Down'; UnicastAddresses=@('169.254.79.211','fe80::ae93:b3d7:c5ec:7b95%3'); GatewayAddresses=@() }
 )
-if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -DriverStates $allStoppedDrvs -NetInterfaces $loopbackOnly) -ne 0) {
-    throw 'Expected 0 connected interfaces in isolated Safe Mode Minimal'
+# Positive: boot-start Tcpip/NDIS may be Running (captured as telemetry), while all user-mode net services are Stopped and adapters/interfaces are disconnected
+$smAuditPass = Get-SafeModeMinimalNetworkAudit -ServiceStates $allStoppedSvcs -Win32Adapters $isolatedWin32Adapters -NetInterfaces $isolatedIfaces
+if ($smAuditPass.connected_count -ne 0) {
+    throw "Expected 0 connected interfaces in isolated Safe Mode Minimal, got $($smAuditPass.connected_count)"
 }
-if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -DriverStates $allStoppedDrvs -SimulateIpHelperUnavailable) -ne 0) {
-    throw 'Expected 0 connected interfaces when IP Helper unavailable with all net services/drivers Stopped'
+if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -Win32Adapters $isolatedWin32Adapters -SimulateIpHelperUnavailable) -ne 0) {
+    throw 'Expected 0 connected interfaces when IP Helper unavailable with stopped net services and disconnected Win32 adapters'
 }
-$activeNetIfaces = @(
-    [pscustomobject]@{ NetworkInterfaceType='Loopback'; OperationalStatus='Up' },
-    [pscustomobject]@{ NetworkInterfaceType='Ethernet'; OperationalStatus='Up' }
+# Negative: active Ethernet link, routable IP, default gateway, NetEnabled=True, NetConnectionStatus=2, or active user-mode net service MUST fail closed!
+$activeUpIface = @(
+    [pscustomobject]@{ Name='Ethernet'; NetworkInterfaceType='Ethernet'; OperationalStatus='Up'; UnicastAddresses=@('169.254.1.2'); GatewayAddresses=@() }
 )
-if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -DriverStates $allStoppedDrvs -NetInterfaces $activeNetIfaces) -ne 1) {
-    throw 'Expected non-zero connected count when Ethernet is Up in Safe Mode'
+if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -Win32Adapters $isolatedWin32Adapters -NetInterfaces $activeUpIface) -lt 1) {
+    throw 'Expected non-zero connected count when Ethernet OperationalStatus is Up'
+}
+$routableIpIface = @(
+    [pscustomobject]@{ Name='Ethernet'; NetworkInterfaceType='Ethernet'; OperationalStatus='Down'; UnicastAddresses=@('192.168.1.50'); GatewayAddresses=@() }
+)
+if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -Win32Adapters $isolatedWin32Adapters -NetInterfaces $routableIpIface) -lt 1) {
+    throw 'Expected non-zero connected count when routable non-APIPA IPv4 address is present'
+}
+$gatewayIface = @(
+    [pscustomobject]@{ Name='Ethernet'; NetworkInterfaceType='Ethernet'; OperationalStatus='Down'; UnicastAddresses=@('169.254.1.2'); GatewayAddresses=@('192.168.1.1') }
+)
+if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -Win32Adapters $isolatedWin32Adapters -NetInterfaces $gatewayIface) -lt 1) {
+    throw 'Expected non-zero connected count when default gateway is present'
+}
+$connectedWin32Adapter = @(
+    [pscustomobject]@{ Name='Microsoft Hyper-V Network Adapter'; NetEnabled=$true; NetConnectionStatus=2; PhysicalAdapter=$true }
+)
+if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -Win32Adapters $connectedWin32Adapter -NetInterfaces $isolatedIfaces) -lt 1) {
+    throw 'Expected non-zero connected count when Win32_NetworkAdapter reports NetEnabled=True / NetConnectionStatus=2'
 }
 $runningSvc = @([pscustomobject]@{ Name='Dhcp'; Status='Running' }) + $allStoppedSvcs[1..5]
-Assert-Throws { $null = Assert-SafeModeMinimalNetworkIsolated -ServiceStates $runningSvc -DriverStates $allStoppedDrvs -NetInterfaces $loopbackOnly } 'networking service' 'active Dhcp in Safe Mode Minimal'
-$runningDrv = @([pscustomobject]@{ Name='Tcpip'; Status='Running' }, [pscustomobject]@{ Name='netvsc'; Status='Stopped' })
-Assert-Throws { $null = Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -DriverStates $runningDrv -NetInterfaces $loopbackOnly } 'networking driver' 'active Tcpip driver in Safe Mode Minimal'
+Assert-Throws { $null = Assert-SafeModeMinimalNetworkIsolated -ServiceStates $runningSvc -Win32Adapters $isolatedWin32Adapters -NetInterfaces $isolatedIfaces } 'networking service' 'active Dhcp in Safe Mode Minimal'
 
 # 3. Get-GuestMatrix completeness (exact 28 scenarios: INST-01..14 + VM-01..14)
 $matrix = Get-GuestMatrix

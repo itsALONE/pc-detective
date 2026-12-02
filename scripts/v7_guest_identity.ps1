@@ -23,14 +23,19 @@ function Test-SafeModeMinimalKernel {
     return $true
 }
 
-function Assert-SafeModeMinimalNetworkIsolated {
+function Get-SafeModeMinimalNetworkAudit {
     param(
         [object[]]$ServiceStates = $null,
-        [object[]]$DriverStates = $null,
+        [object[]]$Win32Adapters = $null,
         [object[]]$NetInterfaces = $null,
         [switch]$SimulateIpHelperUnavailable
     )
     Add-Type -AssemblyName System.ServiceProcess -ErrorAction Stop
+    # Note: Boot-start kernel drivers (Tcpip, NDIS; Start=0) are loaded by winload.efi in every
+    # unmodified Windows Safe Mode Minimal boot and do NOT indicate network connectivity.
+    # Isolation is proven by: (1) kernel SafeBoot Minimal OptionValue=1, (2) user-mode networking
+    # stack services Stopped, (3) Win32_NetworkAdapter showing zero connected/enabled adapters,
+    # and (4) IP Helper showing zero non-loopback Up interfaces, routable IPs, or gateways.
     $netSvcs = @('Dhcp','Dnscache','LanmanWorkstation','NlaSvc','Netman','nsi')
     if ($null -eq $ServiceStates) {
         $ServiceStates = @(foreach ($name in $netSvcs) {
@@ -43,32 +48,100 @@ function Assert-SafeModeMinimalNetworkIsolated {
             throw "BLOCKED: networking service '$($s.Name)' is $($s.Status) in Safe Mode Minimal"
         }
     }
-    $netDrvs = @('Tcpip','netvsc')
-    if ($null -eq $DriverStates) {
-        $DriverStates = @([System.ServiceProcess.ServiceController]::GetDevices() |
-            Where-Object { $_.ServiceName -in $netDrvs } |
-            ForEach-Object { [pscustomobject]@{ Name = $_.ServiceName; Status = [string]$_.Status } })
-    }
-    foreach ($d in $DriverStates) {
-        if ($d.Name -in $netDrvs -and $d.Status -ne 'Stopped') {
-            throw "BLOCKED: networking driver '$($d.Name)' is $($d.Status) in Safe Mode Minimal"
-        }
-    }
-    if ($SimulateIpHelperUnavailable) {
-        return 0
+
+    $driverTelemetry = @()
+    try {
+        $driverTelemetry = @([System.ServiceProcess.ServiceController]::GetDevices() |
+            Where-Object { $_.ServiceName -in @('Tcpip','NDIS','netvsc') } |
+            ForEach-Object { [ordered]@{ name = $_.ServiceName; status = [string]$_.Status } })
+    } catch {}
+
+    if ($null -eq $Win32Adapters) {
+        $Win32Adapters = @(Get-CimInstance Win32_NetworkAdapter -ErrorAction Stop | ForEach-Object {
+            [pscustomobject]@{
+                Name                = [string]$_.Name
+                NetEnabled          = $_.NetEnabled
+                NetConnectionStatus = $_.NetConnectionStatus
+                PhysicalAdapter     = $_.PhysicalAdapter
+            }
+        })
     }
     $connected = 0
-    try {
-        $ifaces = if ($null -ne $NetInterfaces) { $NetInterfaces } else { [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() }
-        foreach ($ni in @($ifaces)) {
-            if ([string]$ni.NetworkInterfaceType -eq 'Loopback') { continue }
-            if ([string]$ni.OperationalStatus -eq 'Up') { $connected++ }
+    $adapterSummary = @()
+    foreach ($a in @($Win32Adapters)) {
+        $isEnabled = ($a.NetEnabled -eq $true)
+        $isConn = ($null -ne $a.NetConnectionStatus -and [int]$a.NetConnectionStatus -eq 2)
+        if ($isEnabled -or $isConn) { $connected++ }
+        $adapterSummary += [ordered]@{
+            name                  = [string]$a.Name
+            net_enabled           = $a.NetEnabled
+            net_connection_status = $a.NetConnectionStatus
+            physical              = $a.PhysicalAdapter
         }
-    } catch [System.Net.NetworkInformation.NetworkInformationException] {
-        # Expected in Safe Mode Minimal because nsi and Tcpip are verified Stopped above.
-        $connected = 0
     }
-    return $connected
+
+    $ipHelperStatus = 'enumerated'
+    $ifaceSummary = @()
+    if ($SimulateIpHelperUnavailable) {
+        $ipHelperStatus = 'unavailable_nsi_stopped'
+    } else {
+        try {
+            $ifaces = if ($null -ne $NetInterfaces) { $NetInterfaces } else { [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() }
+            foreach ($ni in @($ifaces)) {
+                $niType = [string]$ni.NetworkInterfaceType
+                $niStatus = [string]$ni.OperationalStatus
+                if ($niType -eq 'Loopback') { continue }
+                $ips = @()
+                $gws = @()
+                if ($ni.PSObject.Methods.Name -contains 'GetIPProperties') {
+                    try {
+                        $props = $ni.GetIPProperties()
+                        $ips = @($props.UnicastAddresses | ForEach-Object { $_.Address.ToString() })
+                        $gws = @($props.GatewayAddresses | ForEach-Object { $_.Address.ToString() })
+                    } catch {}
+                } else {
+                    if ($ni.PSObject.Properties['UnicastAddresses']) { $ips = @($ni.UnicastAddresses) }
+                    if ($ni.PSObject.Properties['GatewayAddresses']) { $gws = @($ni.GatewayAddresses) }
+                }
+                $routableIps = @($ips | Where-Object {
+                    $_ -and $_ -notmatch '^127\.' -and $_ -ne '::1' -and $_ -notmatch '^169\.254\.' -and $_ -notmatch '^fe80:'
+                })
+                if ($niStatus -eq 'Up' -or $routableIps.Count -gt 0 -or $gws.Count -gt 0) {
+                    $connected++
+                }
+                $ifaceSummary += [ordered]@{
+                    name         = [string]$ni.Name
+                    type         = $niType
+                    status       = $niStatus
+                    routable_ips = $routableIps
+                    gateways     = $gws
+                }
+            }
+        } catch [System.Net.NetworkInformation.NetworkInformationException] {
+            # Expected when nsi is verified Stopped above; Win32_NetworkAdapter + stopped net services remain authoritative.
+            $ipHelperStatus = 'unavailable_nsi_stopped'
+        }
+    }
+
+    return [ordered]@{
+        connected_count  = $connected
+        net_services     = @($ServiceStates | ForEach-Object { [ordered]@{ name = $_.Name; status = $_.Status } })
+        boot_drivers     = $driverTelemetry
+        win32_adapters   = $adapterSummary
+        ip_helper_status = $ipHelperStatus
+        interfaces       = $ifaceSummary
+    }
+}
+
+function Assert-SafeModeMinimalNetworkIsolated {
+    param(
+        [object[]]$ServiceStates = $null,
+        [object[]]$Win32Adapters = $null,
+        [object[]]$NetInterfaces = $null,
+        [switch]$SimulateIpHelperUnavailable
+    )
+    $audit = Get-SafeModeMinimalNetworkAudit -ServiceStates $ServiceStates -Win32Adapters $Win32Adapters -NetInterfaces $NetInterfaces -SimulateIpHelperUnavailable:$SimulateIpHelperUnavailable
+    return [int]$audit.connected_count
 }
 
 function Get-VerifiedAcceptanceGuest {
