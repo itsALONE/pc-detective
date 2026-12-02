@@ -119,6 +119,46 @@ foreach ($bc in $badCases) {
     Assert-Throws { $null = Assert-GuestFacts $copy } 'BLOCKED:' $bc.label
 }
 
+# 2b. Safe Mode Minimal kernel verification & strict network isolation checks (0x800106d9 fix)
+if ((Test-SafeModeMinimalKernel -EnvSafeBoot '') -ne $false) {
+    throw 'Expected Test-SafeModeMinimalKernel false in Normal Mode'
+}
+Assert-Throws { $null = Test-SafeModeMinimalKernel -EnvSafeBoot 'MINIMAL' } 'without genuine kernel SafeBoot Minimal' 'spoofed SAFEBOOT_OPTION=MINIMAL in Normal Mode'
+
+$allStoppedSvcs = @(
+    [pscustomobject]@{ Name='Dhcp'; Status='Stopped' },
+    [pscustomobject]@{ Name='Dnscache'; Status='Stopped' },
+    [pscustomobject]@{ Name='LanmanWorkstation'; Status='Stopped' },
+    [pscustomobject]@{ Name='NlaSvc'; Status='Stopped' },
+    [pscustomobject]@{ Name='Netman'; Status='Stopped' },
+    [pscustomobject]@{ Name='nsi'; Status='Stopped' }
+)
+$allStoppedDrvs = @(
+    [pscustomobject]@{ Name='Tcpip'; Status='Stopped' },
+    [pscustomobject]@{ Name='netvsc'; Status='Stopped' }
+)
+$loopbackOnly = @(
+    [pscustomobject]@{ NetworkInterfaceType='Loopback'; OperationalStatus='Up' },
+    [pscustomobject]@{ NetworkInterfaceType='Ethernet'; OperationalStatus='Down' }
+)
+if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -DriverStates $allStoppedDrvs -NetInterfaces $loopbackOnly) -ne 0) {
+    throw 'Expected 0 connected interfaces in isolated Safe Mode Minimal'
+}
+if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -DriverStates $allStoppedDrvs -SimulateIpHelperUnavailable) -ne 0) {
+    throw 'Expected 0 connected interfaces when IP Helper unavailable with all net services/drivers Stopped'
+}
+$activeNetIfaces = @(
+    [pscustomobject]@{ NetworkInterfaceType='Loopback'; OperationalStatus='Up' },
+    [pscustomobject]@{ NetworkInterfaceType='Ethernet'; OperationalStatus='Up' }
+)
+if ((Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -DriverStates $allStoppedDrvs -NetInterfaces $activeNetIfaces) -ne 1) {
+    throw 'Expected non-zero connected count when Ethernet is Up in Safe Mode'
+}
+$runningSvc = @([pscustomobject]@{ Name='Dhcp'; Status='Running' }) + $allStoppedSvcs[1..5]
+Assert-Throws { $null = Assert-SafeModeMinimalNetworkIsolated -ServiceStates $runningSvc -DriverStates $allStoppedDrvs -NetInterfaces $loopbackOnly } 'networking service' 'active Dhcp in Safe Mode Minimal'
+$runningDrv = @([pscustomobject]@{ Name='Tcpip'; Status='Running' }, [pscustomobject]@{ Name='netvsc'; Status='Stopped' })
+Assert-Throws { $null = Assert-SafeModeMinimalNetworkIsolated -ServiceStates $allStoppedSvcs -DriverStates $runningDrv -NetInterfaces $loopbackOnly } 'networking driver' 'active Tcpip driver in Safe Mode Minimal'
+
 # 3. Get-GuestMatrix completeness (exact 28 scenarios: INST-01..14 + VM-01..14)
 $matrix = Get-GuestMatrix
 if ($matrix.Count -ne 28) { throw "Expected 28 scenarios in Get-GuestMatrix, got $($matrix.Count)" }

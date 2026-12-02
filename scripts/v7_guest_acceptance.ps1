@@ -104,12 +104,7 @@ if ($Mode -in $interactiveModes -and (Get-Process -Id $PID).SessionId -eq 0) {
 }
 $binding=[ordered]@{run=$identity.run;uuid=$identity.uuid;build=$identity.build;media=$mediaHash}
 $reviewBinding = $binding
-if ($Mode -eq 'Prepare') {
-    if ((Test-Path -LiteralPath $installed) -or (Test-Path -LiteralPath $store) -or (Test-Path -LiteralPath "$env:ProgramData\PCDetectiveX_UpgradeBackup")) {throw 'Fresh guest required'}
-    New-PrivateDir $adminRoot -Existing
-    New-PrivateDir $runDir
-    Write-NewJson "$runDir\binding.json" $binding
-} elseif ($Mode -eq 'MigrateBinding') {
+function Invoke-CryptographicBindingMigration {
     if (!(Test-Path -LiteralPath "$runDir\binding.json" -PathType Leaf)) {throw 'BLOCKED: Existing binding.json required for MigrateBinding'}
     New-PrivateDir $adminRoot -Existing
     New-PrivateDir $runDir -Existing
@@ -133,14 +128,13 @@ if ($Mode -eq 'Prepare') {
         # Safe idempotent retry when Phase C already completed.
         $to16Done = $binding.media.Substring(0, 16)
         $existingMig = @(Get-ChildItem -LiteralPath $runDir -Filter "binding-migration-*-to-$to16Done.json" -File -Force -ErrorAction SilentlyContinue)
-        Write-Output ([ordered]@{
+        return ([ordered]@{
             already_migrated = $true
             run = $binding.run
             media = $binding.media
             migration_records = @($existingMig | ForEach-Object { $_.Name })
             installed_verified = $true
         } | ConvertTo-Json -Depth 6)
-        return
     }
     $supersedesProp = $manifest.PSObject.Properties['supersedes_media_sha256']
     if ($null -eq $supersedesProp -or ([string]$supersedesProp.Value) -cne ([string]$saved.media)) {
@@ -297,7 +291,16 @@ if ($Mode -eq 'Prepare') {
     $bf = [IO.File]::Open($tmpBinding, 'CreateNew', 'Write', 'None')
     try { $bf.Write($bBytes, 0, $bBytes.Length); $bf.Flush($true) } finally { $bf.Dispose() }
     [IO.File]::Replace($tmpBinding, "$runDir\binding.json", [Management.Automation.Language.NullString]::Value)
-    Write-Output ($migrationRecord | ConvertTo-Json -Depth 8)
+    return ($migrationRecord | ConvertTo-Json -Depth 8)
+}
+
+if ($Mode -eq 'Prepare') {
+    if ((Test-Path -LiteralPath $installed) -or (Test-Path -LiteralPath $store) -or (Test-Path -LiteralPath "$env:ProgramData\PCDetectiveX_UpgradeBackup")) {throw 'Fresh guest required'}
+    New-PrivateDir $adminRoot -Existing
+    New-PrivateDir $runDir
+    Write-NewJson "$runDir\binding.json" $binding
+} elseif ($Mode -eq 'MigrateBinding') {
+    Write-Output (Invoke-CryptographicBindingMigration)
     return
 } elseif ($standard) {
     $null=[IO.Directory]::CreateDirectory($runDir)
@@ -306,6 +309,16 @@ if ($Mode -eq 'Prepare') {
     New-PrivateDir $adminRoot -Existing
     New-PrivateDir $runDir -Existing
     $saved=Get-Content -LiteralPath "$runDir\binding.json" -Raw | ConvertFrom-Json
+    # In genuine kernel-verified Safe Mode Minimal, allow cryptographic QA-script-only superseding migration inline
+    # (verifying 100% ACLs, 100% installed binary hashes, and supersedes_media_sha256) so an active Safe Mode session
+    # can hot-swap a QA-script-only DVD without restarting Safe Mode.
+    if ($Mode -eq 'SafeMode' -and (Test-SafeModeMinimalKernel) -and $saved.media -cne $binding.media) {
+        $supProp = $manifest.PSObject.Properties['supersedes_media_sha256']
+        if ($null -ne $supProp -and ([string]$supProp.Value) -ceq ([string]$saved.media)) {
+            $null = Invoke-CryptographicBindingMigration
+            $saved = Get-Content -LiteralPath "$runDir\binding.json" -Raw | ConvertFrom-Json
+        }
+    }
     foreach($k in $binding.Keys) {if ($saved.$k -ne $binding[$k]) {throw 'Guest binding changed'}}
     if ($saved.PSObject.Properties['previous_media']) {
         $reviewBinding = [ordered]@{

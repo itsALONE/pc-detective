@@ -13,6 +13,64 @@ function Assert-GuestFacts($facts) {
     return $run
 }
 
+function Test-SafeModeMinimalKernel {
+    param([string]$EnvSafeBoot = $env:SAFEBOOT_OPTION)
+    if ($EnvSafeBoot -cne 'MINIMAL') { return $false }
+    $opt = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Option' -Name OptionValue -ErrorAction SilentlyContinue
+    if ($null -eq $opt -or [int]$opt.OptionValue -ne 1) {
+        throw 'BLOCKED: SAFEBOOT_OPTION=MINIMAL set without genuine kernel SafeBoot Minimal OptionValue=1'
+    }
+    return $true
+}
+
+function Assert-SafeModeMinimalNetworkIsolated {
+    param(
+        [object[]]$ServiceStates = $null,
+        [object[]]$DriverStates = $null,
+        [object[]]$NetInterfaces = $null,
+        [switch]$SimulateIpHelperUnavailable
+    )
+    Add-Type -AssemblyName System.ServiceProcess -ErrorAction Stop
+    $netSvcs = @('Dhcp','Dnscache','LanmanWorkstation','NlaSvc','Netman','nsi')
+    if ($null -eq $ServiceStates) {
+        $ServiceStates = @(foreach ($name in $netSvcs) {
+            $s = Get-Service -Name $name -ErrorAction SilentlyContinue
+            if ($null -ne $s) { [pscustomobject]@{ Name = $s.Name; Status = [string]$s.Status } }
+        })
+    }
+    foreach ($s in $ServiceStates) {
+        if ($s.Name -in $netSvcs -and $s.Status -ne 'Stopped') {
+            throw "BLOCKED: networking service '$($s.Name)' is $($s.Status) in Safe Mode Minimal"
+        }
+    }
+    $netDrvs = @('Tcpip','netvsc')
+    if ($null -eq $DriverStates) {
+        $DriverStates = @([System.ServiceProcess.ServiceController]::GetDevices() |
+            Where-Object { $_.ServiceName -in $netDrvs } |
+            ForEach-Object { [pscustomobject]@{ Name = $_.ServiceName; Status = [string]$_.Status } })
+    }
+    foreach ($d in $DriverStates) {
+        if ($d.Name -in $netDrvs -and $d.Status -ne 'Stopped') {
+            throw "BLOCKED: networking driver '$($d.Name)' is $($d.Status) in Safe Mode Minimal"
+        }
+    }
+    if ($SimulateIpHelperUnavailable) {
+        return 0
+    }
+    $connected = 0
+    try {
+        $ifaces = if ($null -ne $NetInterfaces) { $NetInterfaces } else { [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() }
+        foreach ($ni in @($ifaces)) {
+            if ([string]$ni.NetworkInterfaceType -eq 'Loopback') { continue }
+            if ([string]$ni.OperationalStatus -eq 'Up') { $connected++ }
+        }
+    } catch [System.Net.NetworkInformation.NetworkInformationException] {
+        # Expected in Safe Mode Minimal because nsi and Tcpip are verified Stopped above.
+        $connected = 0
+    }
+    return $connected
+}
+
 function Get-VerifiedAcceptanceGuest {
     $sys = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
     $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
@@ -27,7 +85,7 @@ function Get-VerifiedAcceptanceGuest {
     if ($id.User.Value -notin @($localTest | ForEach-Object { $_.SID.Value })) { throw 'BLOCKED: use a dedicated guest local account' }
     $profiles = @(Get-CimInstance Win32_UserProfile -ErrorAction Stop | Where-Object { !$_.Special -and $_.SID -notin @($localTest | ForEach-Object { $_.SID.Value }) })
     $uuid = (Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop).UUID
-    $inSafeMode = ($env:SAFEBOOT_OPTION -eq 'MINIMAL')
+    $inSafeMode = ($env:SAFEBOOT_OPTION -eq 'MINIMAL') -and (Test-SafeModeMinimalKernel)
     $vmNameProp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters' -Name VirtualMachineName -ErrorAction SilentlyContinue
     $vmName = if ($null -ne $vmNameProp -and -not [string]::IsNullOrWhiteSpace([string]$vmNameProp.VirtualMachineName)) {
         [string]$vmNameProp.VirtualMachineName
@@ -57,8 +115,13 @@ function Get-VerifiedAcceptanceGuest {
     } else {
         throw 'BLOCKED: Hyper-V Guest Parameters VirtualMachineName missing'
     }
-    # A failed inventory in Safe Mode cannot establish isolation.
-    $connectedCount = @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up').Count
+    # Verify network isolation strictly: in Safe Mode Minimal, MSFT_NetAdapter CIM is unregistered
+    # (0x800106d9) because networking is off, so verify kernel SafeBoot=1 + stopped net services/drivers + IP Helper.
+    $connectedCount = if ($inSafeMode) {
+        Assert-SafeModeMinimalNetworkIsolated
+    } else {
+        @(Get-NetAdapter -ErrorAction Stop | Where-Object Status -eq 'Up').Count
+    }
     $facts = [ordered]@{
         vmName=$vmName
         machine=$sys.Name; manufacturer=$sys.Manufacturer; model=$sys.Model; domainJoined=$sys.PartOfDomain
