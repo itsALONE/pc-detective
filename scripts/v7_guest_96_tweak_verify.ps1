@@ -184,20 +184,21 @@ $PowerGuids = @{
 
 function Get-RegState {
     param([string]$Path, [string]$Name)
-    $keyExists = Test-Path -LiteralPath $Path
+    $keyExists = Test-Path -LiteralPath $Path -ErrorAction Stop
     if (-not $keyExists) {
         return [ordered]@{ key_exists = $false; present = $false; value = $null }
     }
-    $item = Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue
-    if ($null -eq $item -or $null -eq $item.PSObject.Properties[$Name]) {
+    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if ($Name -notin $key.GetValueNames()) {
         return [ordered]@{ key_exists = $true; present = $false; value = $null }
     }
-    $raw = $item.$Name
+    $kind = $key.GetValueKind($Name).ToString()
+    $raw = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     # Normalize signed 32-bit -1 to uint32 4294967295
     if ($raw -is [int] -and $raw -lt 0) {
         $raw = [uint32]([BitConverter]::ToUInt32([BitConverter]::GetBytes($raw), 0))
     }
-    return [ordered]@{ key_exists = $true; present = $true; value = $raw }
+    return [ordered]@{ key_exists = $true; present = $true; kind = $kind; value = $raw }
 }
 
 function Get-VisualAnimationState {
@@ -240,7 +241,7 @@ function Get-CpuAcMaxPercent {
 }
 
 function Get-SelectedVmAdapter {
-    $adapters = @(Get-NetAdapter -IncludeHidden:$false -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceGuid })
+    $adapters = @(Get-NetAdapter -IncludeHidden:$false -ErrorAction Stop | Where-Object { $_.InterfaceGuid })
     if ($adapters.Count -eq 0) { return $null }
     $chosen = $adapters | Where-Object { $_.Status -eq 'Up' } | Select-Object -First 1
     if (-not $chosen) { $chosen = $adapters | Select-Object -First 1 }
@@ -257,12 +258,12 @@ function Get-SelectedVmAdapter {
 }
 
 function Get-CapabilityGatesState {
-    $printers = @(Get-CimInstance Win32_Printer -ErrorAction SilentlyContinue | Where-Object {
+    $printers = @(Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object {
         $_.Name -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax' -and
         $_.DriverName -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|Microsoft Software Printer Driver|OneNote|Fax'
     })
     $xbox = @('Microsoft.GamingApp', 'Microsoft.XboxApp', 'Microsoft.XboxGamingOverlay' | ForEach-Object {
-        Get-AppxPackage -Name $_ -ErrorAction SilentlyContinue
+        Get-AppxPackage -Name $_ -ErrorAction Stop
     })
     $schemesRaw = (& powercfg.exe /list 2>&1 | Out-String)
     return [ordered]@{
@@ -333,7 +334,7 @@ function Get-All96TweaksSnapshot {
 
     # 48 Fixed + 2 Dynamic Services (single WMI query for speed!)
     $allSvcs = @{}
-    Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-CimInstance Win32_Service -ErrorAction Stop | ForEach-Object {
         $allSvcs[$_.Name.ToLowerInvariant()] = $_
     }
     foreach ($svcId in $FixedServiceMap.Keys) {
@@ -386,7 +387,7 @@ function Get-All96TweaksSnapshot {
 
     # 22 Fixed + 2 Dynamic Tasks (single Get-ScheduledTask query for speed!)
     $allTasks = @{}
-    Get-ScheduledTask -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ScheduledTask -ErrorAction Stop | ForEach-Object {
         $full = ($_.TaskPath + $_.TaskName).ToLowerInvariant()
         $allTasks[$full] = $_
     }
@@ -556,6 +557,26 @@ if ($Mode -eq 'ExecuteVerify') {
         throw 'BLOCKED: ExecuteVerify requires an elevated administrator session'
     }
 
+    if ($InstallDir -ne (Join-Path $env:ProgramFiles 'PC Detective X') -or
+        $StoreDir -ne (Join-Path $env:ProgramData 'PCDetectiveX\Recovery')) { throw 'Unexpected installed application or recovery path' }
+    $medium = Split-Path -Parent $ScriptDir
+    $disc = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($medium))
+    if ($disc.DriveType -ne 'CDRom' -or $disc.VolumeLabel -cne 'PCDX_GUEST_QA') { throw 'Verified acceptance DVD required' }
+    . "$ScriptDir\v7_guest_identity.ps1"
+    $identity = Get-VerifiedAcceptanceGuest
+    $bindingPath = Join-Path $env:ProgramData "PCDXGuestQA\$($identity.run)\binding.json"
+    $binding = Get-Content -LiteralPath $bindingPath -Raw -ErrorAction Stop | ConvertFrom-Json
+    $manifestPath = Join-Path $medium 'media.json'
+    if ($identity.user -ne "$env:COMPUTERNAME\pcdx_admin" -or $identity.uuid -ne $binding.uuid -or
+        $identity.run -cne $binding.run -or $identity.build -ne $binding.build -or
+        (Get-FileHash -LiteralPath $manifestPath).Hash -ne $binding.media) { throw 'Guest identity or media binding mismatch' }
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    foreach ($exeName in 'pcdx-optimizer-worker.exe','pcdx-emergency-recovery.exe') {
+        if ((Get-FileHash -LiteralPath (Join-Path $InstallDir $exeName)).Hash -ne $manifest.installed.$exeName) {
+            throw "Installed executable mismatch: $exeName"
+        }
+    }
+
     $workerExe = Join-Path $InstallDir 'pcdx-optimizer-worker.exe'
     $emergencyExe = Join-Path $InstallDir 'pcdx-emergency-recovery.exe'
     if (-not (Test-Path -LiteralPath $workerExe -PathType Leaf)) { throw "Missing worker: $workerExe" }
@@ -595,10 +616,22 @@ if ($Mode -eq 'ExecuteVerify') {
     if ($caps.physical_printers_count -gt 0) {
         $negPayloads['printer_capability_gate_blocked'] = 'svc.spooler=0'
     }
+    $reasons = @{
+        simultaneous_power_rejected = 'Cannot activate Balanced and High Performance power plans simultaneously'
+        conflicting_gamedvr_rejected = 'conflicting values cannot be applied simultaneously'
+        xbox_capability_gate_blocked = 'Xbox app detected'
+        printer_capability_gate_blocked = 'Physical printer detected'
+    }
     foreach ($nk in $negPayloads.Keys) {
         $ecN = -1; $soN = ''; $seN = ''
         $repN = [Pcdx96WorkerBridge]::InvokeWorker($workerExe, 'apply', 'recovery', $negPayloads[$nk], [ref]$ecN, [ref]$soN, [ref]$seN)
-        $negChecks[$nk] = [ordered]@{ payload = $negPayloads[$nk]; exit_code = $ecN; pass = ($ecN -ne 0); report = $repN }
+        $tweakId = $negPayloads[$nk].Split('=')[0]
+        $reason = if ($nk -like 'protected_*') { "Tweak '$tweakId' is not enabled for live production writes" }
+                  elseif ($nk -like 'bare_*') { "Network tweak '$tweakId' requires an explicit selected adapter GUID" }
+                  else { $reasons[$nk] }
+        $matched = $ecN -eq 1 -and $reason -and $repN -and $repN.Contains($reason)
+        $negChecks[$nk] = [ordered]@{ payload = $negPayloads[$nk]; exit_code = $ecN; pass = [bool]$matched; report = $repN }
+        if (!$matched) { throw "Unexpected negative check result for $nk (exit $ecN): $repN" }
     }
     $result.negative_checks = $negChecks
 
@@ -736,6 +769,7 @@ if ($Mode -eq 'ExecuteVerify') {
     $rpAfterApply = @(Get-CimInstance -Namespace root/default -ClassName SystemRestore -ErrorAction Stop)
 
     $result.apply = [ordered]@{
+        requested_specs      = @($specPairs.ToArray())
         power_plan_target    = $PowerPlanTarget
         requested_count      = $specPairs.Count
         spec_length_chars    = $applySpec.Length
@@ -784,6 +818,8 @@ if ($Mode -eq 'ExecuteVerify') {
         if ($mismatchSet.ContainsKey($tid)) {
             $classification[$tid] = 'Failed (RollbackMismatch)'
             $counts.rollback_mismatch_or_failed++
+        } elseif ($classification[$tid] -eq 'IntentionallyUnchanged (MutuallyExclusiveOtherPlan)') {
+            $counts.intentionally_unchanged++
         } elseif ($mutatedIdSet.ContainsKey($tid)) {
             if ($tid -in $TcpIds -or $NicPropertyMap.Contains($tid)) {
                 $classification[$tid] = 'MutatedAndRestored (HardwareValidationRequired)'
@@ -817,6 +853,8 @@ if ($Mode -eq 'ExecuteVerify') {
         dpapi_unseal_ok         = [bool]$dpapiCheck.dpapi_unseal_ok
         dpapi_zero_writes       = [bool]$dpapiCheck.zero_writes_performed
     }
+    $result.after_apply_snapshot = $afterApply
+    $result.after_rollback_snapshot = $afterRollback
     $result.reconciliation_counts = $counts
     $result.reconciliation_per_tweak = $classification
     $result.overall_pass = (
@@ -828,6 +866,8 @@ if ($Mode -eq 'ExecuteVerify') {
         $ecRb -eq 0 -and
         $rollbackDiffs.Count -eq 0 -and
         $result.rollback.no_new_rp_on_rollback -and
+        $result.apply.restore_points_delta -eq 1 -and
+        $result.rollback.dpapi_zero_writes -and
         $result.rollback.dpapi_unseal_ok
     )
 }
@@ -837,3 +877,4 @@ if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
     Set-Content -LiteralPath $OutputPath -Value $json -Encoding UTF8
 }
 Write-Output $json
+if ($Mode -eq 'ExecuteVerify' -and !$result.overall_pass) { throw 'Comprehensive acceptance failed; inspect the emitted report' }
