@@ -45,20 +45,20 @@ function Get-RegValueState([string]$Path, [string]$Name) {
     return [ordered]@{ exists = $false; kind = 'Absent'; value = $null }
 }
 
-function Get-TaskXmlEnabled([string]$TaskPath) {
-    $exe = Join-Path $env:SystemRoot 'System32\schtasks.exe'
-    $raw = & $exe /Query /TN $TaskPath /XML 2>&1
-    if ($LASTEXITCODE -ne 0) {
+function Get-TaskEnabled([string]$TaskPath) {
+    # Use the registered task state directly, independently of the worker parser.
+    $service = New-Object -ComObject Schedule.Service
+    $service.Connect()
+    $separator = $TaskPath.LastIndexOf('\')
+    $folder = $TaskPath.Substring(0, [Math]::Max(1, $separator))
+    try {
+        $task = $service.GetFolder($folder).GetTask($TaskPath.Substring($separator + 1))
+        return [ordered]@{ available = $true; enabled = [bool]$task.Enabled }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause.HResult -notin -2147024894,-2147024893) { throw }
         return [ordered]@{ available = $false; enabled = $null }
     }
-    $xml = ($raw -join "`n").ToLowerInvariant()
-    if ($xml -match '<settings>[\s\S]*?<enabled>(true|false)</enabled>[\s\S]*?</settings>') {
-        return [ordered]@{ available = $true; enabled = ($Matches[1] -eq 'true') }
-    }
-    if ($xml -match '<task') {
-        return [ordered]@{ available = $true; enabled = $true }
-    }
-    return [ordered]@{ available = $false; enabled = $null }
 }
 
 function Get-Win32VisualAnimationEnabled {
@@ -153,7 +153,7 @@ function Invoke-SnapshotTweaks([string]$OutPath) {
         'task.logon-synchronization'      = '\Microsoft\Windows\Offline Files\Logon Synchronization'
     }
     foreach ($kv in $taskMap.GetEnumerator()) {
-        $tweaks[$kv.Key] = Get-TaskXmlEnabled $kv.Value
+        $tweaks[$kv.Key] = Get-TaskEnabled $kv.Value
     }
 
     $doc = [ordered]@{

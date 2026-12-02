@@ -1452,33 +1452,85 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
     }
 }
 
-/// Parses `schtasks.exe /Query /TN <path> /XML` output in a 100% locale-independent way.
-/// According to the Windows Task Scheduler XML schema, `<Enabled>` inside `<Settings>`
-/// defaults to `true` when omitted, and is `false` only when `<Enabled>false</Enabled>` appears.
+/// Reads only Task/Settings/Enabled. The schema default applies after the
+/// entire task document has been successfully consumed.
 pub fn parse_scheduled_task_xml_enabled(xml: &str) -> Result<bool, String> {
-    let lower = xml.to_ascii_lowercase();
-    if !lower.contains("<task") {
-        return Err("Invalid Task Scheduler XML response".into());
+    parse_task_xml_bytes(xml.as_bytes())
+}
+
+fn parse_task_xml_bytes(bytes: &[u8]) -> Result<bool, String> {
+    use xml::reader::{ParserConfig, XmlEvent};
+
+    const TASK_NS: &str = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+    let mut config = ParserConfig::new().allow_multiple_root_elements(false);
+    // schtasks may emit narrow console bytes with a UTF-16 declaration.
+    // Actual wide output is decoded by the XML reader using the BOM.
+    if std::str::from_utf8(bytes).is_ok() && !bytes.contains(&0) {
+        config = config
+            .override_encoding(Some(xml::Encoding::Utf8))
+            .ignore_invalid_encoding_declarations(true);
     }
-    if let Some(settings_start) = lower.find("<settings>") {
-        if let Some(rel_end) = lower[settings_start..].find("</settings>") {
-            let settings = &lower[settings_start..settings_start + rel_end];
-            if let Some(en_start) = settings.find("<enabled>") {
-                if let Some(en_end) = settings[en_start..].find("</enabled>") {
-                    let val = settings[en_start + "<enabled>".len()..en_start + en_end].trim();
-                    return match val {
-                        "true" => Ok(true),
-                        "false" => Ok(false),
-                        other => Err(format!(
-                            "Unexpected Task Scheduler <Enabled> value: {other}"
-                        )),
-                    };
+    let mut reader = config.create_reader(bytes);
+    let mut depth = 0;
+    let mut namespace = None;
+    let mut in_settings = false;
+    let mut saw_settings = false;
+    let mut value: Option<String> = None;
+    let mut enabled = None;
+    loop {
+        let event = reader
+            .next()
+            .map_err(|e| format!("Invalid Task Scheduler XML: {e}"))?;
+        if reader.doctype().is_some() {
+            return Err("Unexpected Task Scheduler document type".into());
+        }
+        match event {
+            XmlEvent::StartElement { name, .. } => {
+                depth += 1;
+                if depth == 1 {
+                    if name.local_name != "Task"
+                        || !matches!(name.namespace.as_deref(), None | Some(TASK_NS))
+                    {
+                        return Err("Unexpected Task Scheduler root".into());
+                    }
+                    namespace = name.namespace;
+                } else if depth == 2 && name.local_name == "Settings" {
+                    if name.namespace != namespace || saw_settings {
+                        return Err("Ambiguous Task Scheduler Settings".into());
+                    }
+                    in_settings = true;
+                    saw_settings = true;
+                } else if depth == 3 && in_settings && name.local_name == "Enabled" {
+                    if name.namespace != namespace || enabled.is_some() {
+                        return Err("Ambiguous Task Scheduler Enabled".into());
+                    }
+                    value = Some(String::new());
+                } else if value.is_some() {
+                    return Err("Nested Task Scheduler Enabled value".into());
                 }
             }
-            return Ok(true);
+            XmlEvent::Characters(text) | XmlEvent::CData(text) | XmlEvent::Whitespace(text) => {
+                if let Some(value) = &mut value {
+                    value.push_str(&text);
+                }
+            }
+            XmlEvent::EndElement { .. } => {
+                if let Some(text) = value.take() {
+                    enabled = Some(match text.trim() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => return Err("Invalid Task Scheduler Enabled value".into()),
+                    });
+                }
+                if depth == 2 {
+                    in_settings = false;
+                }
+                depth -= 1;
+            }
+            XmlEvent::EndDocument => return Ok(enabled.unwrap_or(true)),
+            _ => {}
         }
     }
-    Ok(true)
 }
 
 /// Parses `Current AC Power Setting Index: 0x00000064` from `powercfg /query`.
@@ -1682,7 +1734,23 @@ pub mod win32 {
             cb_data: u32,
         ) -> i32;
         fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> i32;
-        fn RegDeleteKeyW(hkey: isize, sub_key: *const u16) -> i32;
+        fn RegOpenKeyTransactedW(
+            root: isize,
+            subkey: *const u16,
+            options: u32,
+            access: u32,
+            key: *mut isize,
+            transaction: *mut c_void,
+            reserved: *mut c_void,
+        ) -> i32;
+        fn RegDeleteKeyTransactedW(
+            root: isize,
+            subkey: *const u16,
+            view: u32,
+            reserved: u32,
+            transaction: *mut c_void,
+            extended: *mut c_void,
+        ) -> i32;
         fn RegQueryInfoKeyW(
             hkey: isize,
             lp_class: *mut u16,
@@ -1859,6 +1927,98 @@ pub mod win32 {
         Ok(HkcuDwordState::Present(u32::from_le_bytes(buf)))
     }
 
+    #[link(name = "KtmW32")]
+    extern "system" {
+        fn CreateTransaction(
+            attributes: *mut c_void,
+            unit: *mut c_void,
+            options: u32,
+            isolation: u32,
+            flags: u32,
+            timeout_ms: u32,
+            description: *mut u16,
+        ) -> *mut c_void;
+        fn CommitTransaction(transaction: *mut c_void) -> i32;
+    }
+
+    fn restore_absent_registry_data(
+        root: isize,
+        subkey: &[u16],
+        name: &[u16],
+        original_key_absent: bool,
+    ) -> Result<(), String> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::ptr::null_mut;
+
+        // A plain count followed by RegDeleteKey can delete a value added by a
+        // concurrent writer. Enlist the read, value removal and container removal
+        // together. Closing an uncommitted KTM transaction rolls it back.
+        let transaction = if original_key_absent {
+            let raw =
+                unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 5_000, null_mut()) };
+            if raw as isize == -1 {
+                return Err(format!(
+                    "CreateTransaction: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+        } else {
+            None
+        };
+        let mut key = 0;
+        let rc = match &transaction {
+            Some(tx) => unsafe {
+                RegOpenKeyTransactedW(
+                    root,
+                    subkey.as_ptr(),
+                    0,
+                    KEY_READ | KEY_SET_VALUE,
+                    &mut key,
+                    tx.as_raw_handle(),
+                    null_mut(),
+                )
+            },
+            None => unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_SET_VALUE, &mut key) },
+        };
+        if matches!(rc, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Ok(());
+        }
+        if rc != ERROR_SUCCESS || key == 0 {
+            return Err(format!("Open rollback registry key: {rc}"));
+        }
+        let key = RegKeyHandle(key);
+        let rc = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
+        if !matches!(rc, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
+            return Err(format!("RegDeleteValueW: {rc}"));
+        }
+        if let Some(tx) = &transaction {
+            if query_reg_key_counts(key.0)? == (0, 0) {
+                let rc = unsafe {
+                    RegDeleteKeyTransactedW(
+                        root,
+                        subkey.as_ptr(),
+                        0,
+                        0,
+                        tx.as_raw_handle(),
+                        null_mut(),
+                    )
+                };
+                if rc != ERROR_SUCCESS {
+                    return Err(format!("RegDeleteKeyTransactedW: {rc}"));
+                }
+            }
+            drop(key);
+            if unsafe { CommitTransaction(tx.as_raw_handle()) } == 0 {
+                return Err(format!(
+                    "Registry rollback commit: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn query_reg_key_counts(hkey: isize) -> Result<(u32, u32), String> {
         let mut sub_keys: u32 = 0;
         let mut values: u32 = 0;
@@ -2026,47 +2186,12 @@ pub mod win32 {
             let name_w = wide_z(value_name);
             match value {
                 HkcuDwordState::AbsentValue | HkcuDwordState::AbsentKey => {
-                    let remove_empty_key = matches!(value, HkcuDwordState::AbsentKey);
-                    let mut hkey: isize = 0;
-                    let access = if remove_empty_key {
-                        KEY_SET_VALUE | KEY_READ
-                    } else {
-                        KEY_SET_VALUE
-                    };
-                    let rc = unsafe {
-                        RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, access, &mut hkey)
-                    };
-                    if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
-                        return Ok(());
-                    }
-                    if rc != ERROR_SUCCESS || hkey == 0 {
-                        return Err(format!("RegOpenKeyExW(delete) failed: {rc}"));
-                    }
-                    let should_delete_key = {
-                        let _guard = RegKeyHandle(hkey);
-                        let drc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
-                        if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
-                            return Err(format!("RegDeleteValueW failed: {drc}"));
-                        }
-                        if remove_empty_key {
-                            let (sub_keys, values) = query_reg_key_counts(hkey)?;
-                            // SAFETY INVARIANT: Only delete the container key if it has ZERO
-                            // child subkeys and ZERO remaining values (never delete unrelated values!).
-                            sub_keys == 0 && values == 0
-                        } else {
-                            false
-                        }
-                    };
-                    if should_delete_key {
-                        let krc = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, sub_w.as_ptr()) };
-                        if krc != ERROR_SUCCESS
-                            && krc != ERROR_FILE_NOT_FOUND
-                            && krc != ERROR_PATH_NOT_FOUND
-                        {
-                            return Err(format!("RegDeleteKeyW failed: {krc}"));
-                        }
-                    }
-                    Ok(())
+                    restore_absent_registry_data(
+                        HKEY_CURRENT_USER,
+                        &sub_w,
+                        &name_w,
+                        matches!(value, HkcuDwordState::AbsentKey),
+                    )
                 }
                 HkcuDwordState::Present(v) => {
                     let mut hkey: isize = 0;
@@ -2280,45 +2405,12 @@ pub mod win32 {
             let name_w = wide_z(value_name);
             match value {
                 HkcuDwordState::AbsentValue | HkcuDwordState::AbsentKey => {
-                    let remove_empty_key = matches!(value, HkcuDwordState::AbsentKey);
-                    let mut hkey: isize = 0;
-                    let access = if remove_empty_key {
-                        KEY_SET_VALUE | KEY_READ
-                    } else {
-                        KEY_SET_VALUE
-                    };
-                    let rc = unsafe {
-                        RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, access, &mut hkey)
-                    };
-                    if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
-                        return Ok(());
-                    }
-                    if rc != ERROR_SUCCESS || hkey == 0 {
-                        return Err(format!("RegOpenKeyExW(HKLM delete) failed: {rc}"));
-                    }
-                    let should_delete_key = {
-                        let _guard = RegKeyHandle(hkey);
-                        let drc = unsafe { RegDeleteValueW(hkey, name_w.as_ptr()) };
-                        if drc != ERROR_SUCCESS && drc != ERROR_FILE_NOT_FOUND {
-                            return Err(format!("RegDeleteValueW(HKLM) failed: {drc}"));
-                        }
-                        if remove_empty_key {
-                            let (sub_keys, values) = query_reg_key_counts(hkey)?;
-                            sub_keys == 0 && values == 0
-                        } else {
-                            false
-                        }
-                    };
-                    if should_delete_key {
-                        let krc = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, sub_w.as_ptr()) };
-                        if krc != ERROR_SUCCESS
-                            && krc != ERROR_FILE_NOT_FOUND
-                            && krc != ERROR_PATH_NOT_FOUND
-                        {
-                            return Err(format!("RegDeleteKeyW(HKLM) failed: {krc}"));
-                        }
-                    }
-                    Ok(())
+                    restore_absent_registry_data(
+                        HKEY_LOCAL_MACHINE,
+                        &sub_w,
+                        &name_w,
+                        matches!(value, HkcuDwordState::AbsentKey),
+                    )
                 }
                 HkcuDwordState::Present(v) => {
                     let mut hkey: isize = 0;
@@ -2947,8 +3039,7 @@ pub mod win32 {
                     "Scheduled task '{task_path}' unavailable or access denied"
                 ));
             }
-            let xml = String::from_utf8_lossy(&out.stdout);
-            parse_scheduled_task_xml_enabled(&xml)
+            parse_task_xml_bytes(&out.stdout)
         }
 
         fn write_scheduled_task(&mut self, task_path: &str, enabled: bool) -> Result<(), String> {
@@ -3667,6 +3758,47 @@ mod tests {
         assert_eq!(
             parse_scheduled_task_xml_enabled(
                 "<Task><Settings><Hidden>true</Hidden></Settings></Task>"
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn task_xml_rejects_incomplete_ambiguous_or_invalid_settings() {
+        for xml in [
+            "",
+            "<Task/> <Task/>",
+            "<Task><Settings><Enabled>false",
+            "<TaskX/>",
+            "<Task><Settings/><Settings/></Task>",
+            "<Task><Settings><Enabled>off</Enabled></Settings></Task>",
+            "<Task><Settings><Enabled>1</Enabled><Enabled>0</Enabled></Settings></Task>",
+            "<Task><Settings><Enabled><Value/></Enabled></Settings></Task>",
+            "<Task><Settings xmlns='urn:other'/></Task>",
+            "<!DOCTYPE Task><Task/>",
+        ] {
+            assert!(parse_scheduled_task_xml_enabled(xml).is_err(), "{xml}");
+        }
+    }
+
+    #[test]
+    fn task_xml_matches_direct_namespaced_setting_in_narrow_and_wide_output() {
+        let xml = concat!(
+            "<?xml version='1.0' encoding='UTF-16'?>",
+            "<t:Task xmlns:t='http://schemas.microsoft.com/windows/2004/02/mit/task'>",
+            "<t:Triggers><t:Enabled>true</t:Enabled></t:Triggers>",
+            "<t:Settings id='S'><!-- <Enabled>true</Enabled> -->",
+            "<t:Enabled> 0 </t:Enabled></t:Settings></t:Task>"
+        );
+        let wide: Vec<u8> = std::iter::once(0xfeffu16)
+            .chain(xml.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(parse_task_xml_bytes(&wide), Ok(false));
+        assert_eq!(parse_scheduled_task_xml_enabled(xml), Ok(false));
+        assert_eq!(
+            parse_scheduled_task_xml_enabled(
+                "<Task><Triggers><Enabled>false</Enabled></Triggers></Task>"
             ),
             Ok(true)
         );
