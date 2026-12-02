@@ -1,22 +1,53 @@
-# PC DETECTIVE X V7 — Official Acceptance Matrices & 26-Tweak Reconciliation
+# PC DETECTIVE X V7 — Official Acceptance Matrices & Comprehensive 96-Tweak Reconciliation
 
-**Updated:** 2026-12-01  
-**Active Branch:** `feat/v7-detective-optimizer`  
-**Latest Verified Production Commit & Host Release QA (`8/8 PASS`):**
-- **`R6_3_1` (Latest Final Verified):** Commit `3fbc6a9f0668a0f7d316d588ce9ae999e1bd067b` (Run `0cb42df6cfd44d429f77976cce83e882`, **8/8 PASS**; idle `CpuAvg = 0.019%`, `CpuMax = 0.029%`, `WS = 153.6 -> 153.7 MB`, `Handles = 962 -> 962`, **14/14 DX12 captures** across `1024x768`, `1366x768`, `1920x1080`, `2560x1440`, `3840x2160` EN + AR)
-  - `PCDetectiveX-7.0.0-rc1-Setup.exe` SHA-256: `B03F55CC619FFB18CAB4A9317AF5E56218B086C62ACB89FA6BAC27808F734351`
+**Updated:** 2026-12-02  
+**Active Expansion Branch:** `feat/v7-comprehensive-optimizer` (clean code at `d58a026ed74bebbb281a2d861ae5703bf11a61db`)  
+**Preserved Production Baseline Branch:** `feat/v7-detective-optimizer` at `4675af6` (`R6_3_1` 100% untouched & preserved!)
+
+## 0. Latest Verified Comprehensive Expansion Build (`R6_4_3` — `96` Production Tweaks / `145` Catalog Entries)
+
+- **Host Release QA (`8/8 PASS`):** Commit `d58a026ed74bebbb281a2d861ae5703bf11a61db`, Run `dec7de07dd504f9388f65e56a13188aa` (`target/release-qa/dec7de07dd504f9388f65e56a13188aa/report.json`)
+  - **Code & Test Gates:** `cargo fmt --check` (3 crates PASS), `cargo clippy --all-targets -- -D warnings` (`0` warnings across all 3 crates), **408 passed / 0 failed** Rust tests (`recovery`: 33/1 ignored; `optimizer`: 56/0; `root`: 319/2 ignored incl. `v7_optimizer_redesign_test` 10/10), **7/7** offline PowerShell suites + `optimizer/tests/read_only.ps1` PASS.
+  - **Idle Overhead (RTX 4070 Ti SUPER DX12):** `CpuAvg = 0.104%`, `CpuMax = 0.263%`, `WS = 155.6 -> 155.9 MB`, `Handles = 963 -> 963`.
+  - **Visual Captures:** **20/20** real DX12 EN/AR screenshots (`1024x768`..`3840x2160`) exported to `dist/V7_LATEST_UI_SCREENSHOTS/r6_4_3_host_dx12/` + **3/3** live installed Windows 10 Light Mode (`-RunLevel Limited` `asInvoker`) captures in `dist/V7_LATEST_UI_SCREENSHOTS/r6_4_3_qa10_installed/`.
+  - **`R6_4_3` Production Setup (`dist/R6_4_3_EXPANSION_PACKAGE/PCDetectiveX-7.0.0-rc1-Setup.exe`):** SHA-256 `3E2C9B7D16FF0A7B9907D110F7056B0F8442EF4086E093FB00F6499710342801`
+  - **`R6_4_3` Guest Acceptance ISO (`dist/PCDX_V7_GUEST_ACCEPTANCE_R6_4_3.iso`):** SHA-256 `A8A0DF4453F5E6E16858C0795D411723C33AFFD87574F1CA993C3AB66E64600C`
+  - **`R6_4_3` `media.json` SHA-256:** `0253EA636EF4282AD101099D525D0353FC090B059D52A1EF1258AB73CDEC1D57`
+- **Live `QA10` (Windows 10 Pro Build `19045`) `R6_4_3` Verification (`100% PASS`):**
+  - Official `Prepare=0`, `Install=0`, `Verify=0`, `Faults (VM-10)=0`, `SecurityNegatives=0`, `LiveRecovery=0` (`05_QA10_ADMIN_INTERACTIVE_R6_4_3_CLEAN` saved; `04_QA10_ADMIN_INTERACTIVE_R6_3_1_VERIFIED` preserved).
+  - **96-Tweak Pass 1 (`Performance + WorkerLast`, `target/r6_4_3-acceptance/QA10/qa10_96_pass1_perf_worker.json`):** `overall_pass = true`; **`81` MutatedAndRestored** (`0` mismatches, incl. `tcp.tcpnodelay`, `tcp.tcpackfrequency`, `nic.jumbo-packet` `1514->4088->1514`, per-user `BluetoothUserService`/`WpnUserService` templates, `WdiServiceHost`/`WdiSystemHost`, `power.performance -> cpu.ac-maximum`), `0` IntentionallyUnchanged, `4` CapabilityBlocked (Xbox), `6` HardwareValidationSkipped (`NotExposedByVirtualNicDriver`), `5` NotInstalledOnGuest, **`0` Failed**, **`9/9` negative checks PASS**, `RP_DELTA=1` on apply / `0` on rollback, `dpapi_unseal_ok=true`.
+  - **96-Tweak Pass 2 (`Balanced + EmergencyCli`, `target/r6_4_3-acceptance/QA10/qa10_96_pass2_bal_emergency.json`):** `overall_pass = true`; **`79` MutatedAndRestored** via standalone `pcdx-emergency-recovery.exe restore-all-v2` + `2` IntentionallyUnchanged (`power.balanced`/`power.performance`), `0` mismatches, `0` new restore points on rollback.
+- **Live `QA11` (Windows 11 Pro Build `26300`, Fixed `6 GB` Static RAM) `R6_4_3` Verification (`target/r6_4_3-acceptance/QA11/`):**
+  - `Prepare=0`, `Gates=0`, `SilentInstall=0`, `Verify=0` (`GUI/Worker/CLI` SHA-256 100% MATCH), `Faults (VM-10)=0`, `PresentMon=0`, `Session0 PROFILE_MISMATCH_EXIT=73` verified fail-closed, standard-user `pcdx_user` zero-write scan (`exit=0`) & admin-locked recovery ACL (`recovery_readable=false`) verified, and full `96`-item Windows 11 Build `26300` read-only inventory captured (`02_r6_4_3_96tweak_win11_inventory.json`). Clean checkpoint `03_INSTALLED_CLEAN_R6_4_3_VERIFIED` saved while preserving `02_INSTALLED_CLEAN_R6_3_1_VERIFIED`.
+- **Controlled 3×5-Minute `Baseline` / `Applied` / `Recovered` Benchmark (`QA10` `R6_4_3`, `target/r6_4_3-acceptance/QA10/controlled_benchmark/controlled_summary.json`):**
+  - **Setup & Full Honesty on RAM Configuration:** `60` samples × `5s` (`300s`) per phase in active `Session 1` with identical unelevated (`-RunLevel Limited` `asInvoker`) installed `R6_4_3` GUI (`0B9BC2A2...`), pre-phase settle gates (`Baseline 33.6s`, `Applied 182.7s`, `Recovered 27.6s`), and `54` real tweaks applied (`55` config entries mutated incl. **`7` actively running safe background services stopped live**: `WSearch`, `SysMain`, `DiagTrack`, `Spooler`, `DusmSvc`, `TrkWks`, `SSDPSRV`). Because switching `QA10` to `DynamicMemoryEnabled=False` required a reboot to `LogonUI` (`AutoAdminLogon=0`), `QA10` ran from `05_QA10_ADMIN_INTERACTIVE_R6_4_3_CLEAN` with `DynamicMemoryEnabled=True` and live `Buffer=200%` (`visible_ram_mb` drifted `5,105 -> 5,341 -> 5,815 MB`); therefore raw physical `used_ram_mb` is reported with an explicit non-comparability note while `non_defender_private_mb` provides memory-ballooning-independent and Defender-independent attribution.
+  - **Measured Medians (`Baseline` -> `Applied` -> `Recovered`):**
+    - **Processes:** `123` -> **`114` (`-9`)** -> `122` (`mean 127.45 -> 113.60 -> 121.88`)
+    - **Threads:** `1,162.5` -> **`967` (`-195.5` / `-16.8%`)** -> `1,002`
+    - **Handles:** `42,134` -> **`38,494.5` (`-3,639.5` / `-8.6%`)** -> `41,535`
+    - **Running Services:** `93` -> **`83` (`-10`)** -> `91`
+    - **Non-Defender Process Private RAM:** `991.74 MB` -> **`939.99 MB` (`-51.75 MB` vs Baseline; `-74.17 MB` vs Recovered!)** -> `1,014.16 MB` (`mean 1,012.07 -> 941.92 -> 1,014.73 MB`)
+    - **Windows Defender (`MsMpEng`) Private RAM:** `225.41 MB` -> `328.01 MB` -> `391.21 MB` (post-VSS/apply/rollback scan retention; explains total `proc_private_mb` `1,213.11 -> 1,267.85 -> 1,405.27 MB` and `used_ram_mb` `1,452.88 -> 1,632.56 -> 1,728.28 MB`)
+    - **System CPU %:** `7.0%` (`MsMpEng` burned `44.41s` during Baseline) -> `3.5%` (`MsMpEng` calm `0.86s`) -> `3.0%` (`MsMpEng` calm `0.83s`) — idle CPU is effectively flat (`~3–4%`) once Defender is calm; NO exaggerated CPU gain claimed.
+    - **Disk I/O (KB/s):** `30.7` (mean `6,304.6` during Baseline Defender activity) -> `0.0` (mean `57.5`) -> `0.0` (mean `97.5`)
+    - **Installed GUI (`asInvoker`):** CPU `0.896% -> 0.860% -> 0.821%`, WS `35.31 -> 30.11 -> 31.64 MB`, `WM_NULL` RTT `0.080 -> 0.082 -> 0.080 ms`, Handles `423 -> 426 -> 426`.
+    - **Exact Config Rollback:** **`0` configuration mismatches** across all `55` mutated tweaks (all `7` live-stopped services returned to `Running` with exact `StartMode` & `DelayedAutoStart`; `2` JSON diffs in `controlled_summary.json` were transient Task Scheduler runtime `state` `"Running"`/`"Queued"` while `enabled` restored `true -> false -> true`; `RP_DELTA_APPLY = 1`, `RP_DELTA_ROLLBACK = 0`).
+
+---
+
+## Preserved Verified Production Baseline (`R6_3_1` on `feat/v7-detective-optimizer` at `4675af6`)
+
+- **`R6_3_1` (Preserved Clean Baseline):** Commit `3fbc6a9f0668a0f7d316d588ce9ae999e1bd067b` / branch `feat/v7-detective-optimizer` at `4675af6` (Run `0cb42df6cfd44d429f77976cce83e882`, **8/8 PASS**; idle `CpuAvg = 0.019%`, `CpuMax = 0.029%`, `WS = 153.6 -> 153.7 MB`, `Handles = 962 -> 962`, **14/14 DX12 captures** across `1024x768`, `1366x768`, `1920x1080`, `2560x1440`, `3840x2160` EN + AR)
+  - `dist/R6_3_1_PRESERVED/PCDetectiveX-7.0.0-rc1-Setup.exe` SHA-256: `B03F55CC619FFB18CAB4A9317AF5E56218B086C62ACB89FA6BAC27808F734351`
   - `PCDX_V7_GUEST_ACCEPTANCE_R6_3_1.iso` (`22,740,992` bytes) SHA-256: `59102598440387369FCB785A16272C18079D05710EB168B7DB1A490EFA13A24F`
   - `media.json` SHA-256: `A0A910331902AF5D07962DF55FE2D4FF3BC45BF9010F4B1DA78CBBE49FF38379`
   - **Verified Live Defect Fixed in `3fbc6a9`:** Standard-user `asInvoker` `probe_protection()` returns `SystemRestoreAvailability::AccessDenied` (because `HKLM\...\SPP\Clients` requires admin); fixed `Controls::ui_state` in `src/ui/recovery_controls.rs` so `AccessDenied`/`Unknown` honestly display amber **`Recovery Not Ready`** (`Click Prepare Recovery once to verify Windows System Protection and initialize protected storage (requires UAC).`) instead of falsely claiming VSS/System Protection is disabled, while true `SystemProtectionDisabled`/`ServiceUnavailable`/`Unsupported` still display **`Recovery Unavailable`**. Visually verified live on installed `QA10` (`-RunLevel Limited` EN + AR).
-- **Preserved Prior `R6_3` (`7b2ae33`, Run `4c19c5cdaf7444b98ad0e7b035167b9f`, `8/8 PASS`):**
-  - `Setup.exe` SHA-256: `B7A5641EF06FDC15D4422A967BA13D62B8F6E8840A273836054B26278196B1BA`
-  - `PCDX_V7_GUEST_ACCEPTANCE_R6_3.iso` SHA-256: `62E0A506BA9EC06091DF90AFE7F308C5760F13D7E67282AD77F3AC633F712E73`
-- **Preserved Prior `R6_2`, `R6_1`, `R6`, `R5_2` media, reports, and checkpoints:** 100% intact.
+- **Preserved Prior `R6_3`, `R6_2`, `R6_1`, `R6`, `R5_2` media, reports, and checkpoints:** 100% intact.
 - **Protected Original VM:** `PCDX-WIN11-TEST` (`State=Off`, `01_CLEAN_WIN11`) — **UNTOUCHED**.
 - **Disposable QA VMs Current State (Host CPU/RAM Freed):**
-  - `PCDX-QA10-9a41b8d7b64ab2040252247228b6a25a`: **`Saved`** (`0 MB` assigned) on pristine `04_QA10_ADMIN_INTERACTIVE_R6_3_1_VERIFIED` (active `pcdx_admin` Session 1 preserved).
-  - `PCDX-QA11-115487a2cfb9cc2d80eeb726a937e80b`: **`Off`** (`0 MB` assigned) on pristine `02_INSTALLED_CLEAN_R6_3_1_VERIFIED` (fixed `6 GB` static RAM).
-- **Release Gate Status:** **NO-GO** (all automatable Host QA, `QA10` live verification, `26/26` tweak apply/rollback, `GameDVR`/`AppCaptureEnabled`/`AbsentKey` fixes, `AccessDenied` UI fix, and controlled 5-minute benchmark are complete; remaining items are strictly the unavoidable VMConnect-only interactive steps + EV/OV Authenticode code signing).
+  - `PCDX-QA10-9a41b8d7b64ab2040252247228b6a25a`: **`Saved`** (`0 MB` assigned) on pristine `05_QA10_ADMIN_INTERACTIVE_R6_4_3_CLEAN` (`04_QA10_ADMIN_INTERACTIVE_R6_3_1_VERIFIED` preserved).
+  - `PCDX-QA11-115487a2cfb9cc2d80eeb726a937e80b`: **`Off`** (`0 MB` assigned) on pristine `03_INSTALLED_CLEAN_R6_4_3_VERIFIED` (`02_INSTALLED_CLEAN_R6_3_1_VERIFIED` preserved).
+- **Release Gate Status:** **NO-GO** (all automatable Host QA, `QA10` 96-tweak live verification + Pass 1/Pass 2 exact rollback + 3×5-min benchmark, `QA11` `R6_4_3` clean install/Gates/Verify/Faults/Session0/StdUser/inventory are complete; remaining items are strictly the unavoidable VMConnect-only interactive steps + optional physical NIC validation + EV/OV Authenticode code signing).
 
 ---
 
