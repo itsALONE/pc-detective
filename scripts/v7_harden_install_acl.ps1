@@ -400,6 +400,77 @@ function Set-HardenedSddlOnPath {
     }
 }
 
+function Find-NestedReparsePoint {
+    param([Parameter(Mandatory)][string]$RootDir)
+    if (-not (Test-Path -LiteralPath $RootDir -PathType Container)) {
+        return $null
+    }
+    # Non-following BFS walk: checks ReparsePoint attribute BEFORE ever descending into any child directory.
+    $queue = New-Object System.Collections.Generic.Queue[string]
+    $queue.Enqueue($RootDir)
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        foreach ($entry in [IO.Directory]::GetFileSystemEntries($cur)) {
+            $attrs = [IO.File]::GetAttributes($entry)
+            if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return $entry
+            }
+            if (($attrs -band [IO.FileAttributes]::Directory) -ne 0) {
+                $queue.Enqueue($entry)
+            }
+        }
+    }
+    return $null
+}
+
+function Ensure-HardenedRecoveryDirectory {
+    param(
+        [Parameter(Mandatory)][string]$DirPath,
+        [Parameter(Mandatory)][string]$Label,
+        [switch]$RefuseIfPopulatedRecoveryStore
+    )
+    if (Test-HasReparsePointInAncestors -TargetPath $DirPath) {
+        throw "SECURITY ABORT: Reparse point detected in $Label '$DirPath'."
+    }
+    if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) {
+        if (Test-Path -LiteralPath $DirPath) {
+            throw "SECURITY ABORT: $Label '$DirPath' exists as a non-directory file."
+        }
+        $sd = New-Object System.Security.AccessControl.DirectorySecurity
+        $sd.SetSecurityDescriptorSddlForm($script:RECOVERY_HARDENED_SDDL)
+        [void][IO.Directory]::CreateDirectory($DirPath, $sd)
+        Write-HelperDiag "$Label-acl=CREATED_HARDENED"
+        return
+    }
+
+    $nestedReparse = Find-NestedReparsePoint -RootDir $DirPath
+    if ($null -ne $nestedReparse) {
+        throw "SECURITY ABORT: Nested reparse point detected inside $Label at '$nestedReparse'."
+    }
+
+    $audit = Get-PathAclAudit -TargetPath $DirPath -RequireAdminOnlyNoUsers
+    if ($audit.compliant) {
+        Write-HelperDiag "$Label-acl=ALREADY_COMPLIANT"
+        return
+    }
+    if (-not $audit.owner_is_privileged) {
+        throw "SECURITY ABORT: Existing $Label '$DirPath' has untrusted owner ($($audit.owner_sid)); refusing to adopt non-admin pre-created directory."
+    }
+    if ($RefuseIfPopulatedRecoveryStore) {
+        $hasStoreFiles =
+            (Test-Path -LiteralPath (Join-Path $DirPath 'recovery-journal.v2') -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $DirPath 'recovery-key.v1.dpapi') -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $DirPath 'recovery-head.v2.seal') -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $DirPath 'recovery-store.v2.meta') -PathType Leaf)
+        if ($hasStoreFiles) {
+            throw "SECURITY ABORT: Existing $Label '$DirPath' contains authenticated recovery records under non-compliant ACL ($($audit.reasons -join '; ')); refusing to mask tampered ACL."
+        }
+    }
+    # Harden the pre-existing privileged-owner directory in place without touching any existing children/keys/journals.
+    Set-HardenedSddlOnPath -TargetPath $DirPath -Sddl $script:RECOVERY_HARDENED_SDDL -IsDirectory
+    Write-HelperDiag "$Label-acl=HARDENED_EXISTING"
+}
+
 function Verify-PinnedBinaryHashes {
     param([Parameter(Mandatory)][string]$NormInstallDir)
     $pins = [ordered]@{
@@ -660,6 +731,10 @@ if ($Mode -eq 'BackupBeforeUpgrade') {
     if (Test-HasReparsePointInAncestors -TargetPath $normInstall) {
         throw "SECURITY ABORT: Reparse point detected in install path '$normInstall'."
     }
+    $nestedInstallReparse = Find-NestedReparsePoint -RootDir $normInstall
+    if ($null -ne $nestedInstallReparse) {
+        throw "SECURITY ABORT: Nested reparse point detected inside install root at '$nestedInstallReparse'."
+    }
     if (Test-HasReparsePointInAncestors -TargetPath $normBackup) {
         throw "SECURITY ABORT: Reparse point detected in upgrade backup path '$normBackup'."
     }
@@ -765,6 +840,10 @@ if ($Mode -eq 'RestoreUpgradeBackup') {
     $normBackup = Assert-SafeAbsolutePath -PathValue $UpgradeBackupDir -Label 'UpgradeBackupDir'
     if (Test-HasReparsePointInAncestors -TargetPath $normInstall) {
         throw "SECURITY ABORT: Reparse point detected in install path '$normInstall'."
+    }
+    $nestedInstallReparse = Find-NestedReparsePoint -RootDir $normInstall
+    if ($null -ne $nestedInstallReparse) {
+        throw "SECURITY ABORT: Nested reparse point detected inside install root at '$nestedInstallReparse'."
     }
     if (Test-HasReparsePointInAncestors -TargetPath $normBackup) {
         throw "SECURITY ABORT: Reparse point detected in upgrade backup path '$normBackup'."
@@ -900,6 +979,10 @@ if ($Mode -eq 'HardenAndVerify') {
     if (Test-HasReparsePointInAncestors -TargetPath $normInstall) {
         throw "SECURITY ABORT: Reparse point detected in install path '$normInstall'."
     }
+    $nestedInstallReparse = Find-NestedReparsePoint -RootDir $normInstall
+    if ($null -ne $nestedInstallReparse) {
+        throw "SECURITY ABORT: Nested reparse point detected inside install root at '$nestedInstallReparse'."
+    }
 
     # 1. Verify all 4 binary hashes BEFORE hardening ACLs.
     $script:CurrentOp = 'harden-verify-hashes'
@@ -925,22 +1008,14 @@ if ($Mode -eq 'HardenAndVerify') {
     }
     Write-HelperDiag 'install-acls=APPLIED'
 
-    # 3. Ensure Recovery root exists with Admin+SYSTEM-only ACL WITHOUT touching existing keys/journals!
+    # 3. Ensure Recovery root & Recovery subdir exist with Admin+SYSTEM-only ACL WITHOUT touching existing keys/journals!
+    #    If a legitimate privileged-owner directory already exists with inherited ProgramData ACLs (e.g., from HostCanary
+    #    or prior tooling), harden it in place while preserving all existing children untouched and failing closed on any
+    #    reparse point, non-admin owner squatting, or tampered ACL over an already-populated Recovery store.
     $script:CurrentOp = 'harden-create-recovery-dirs'
-    if (Test-HasReparsePointInAncestors -TargetPath $normRecovery) {
-        throw "SECURITY ABORT: Reparse point detected in recovery root '$normRecovery'."
-    }
-    if (-not (Test-Path -LiteralPath $normRecovery -PathType Container)) {
-        $sd = New-Object System.Security.AccessControl.DirectorySecurity
-        $sd.SetSecurityDescriptorSddlForm($script:RECOVERY_HARDENED_SDDL)
-        [void][IO.Directory]::CreateDirectory($normRecovery, $sd)
-    }
+    Ensure-HardenedRecoveryDirectory -DirPath $normRecovery -Label 'recovery-root'
     $recSub = Join-Path $normRecovery 'Recovery'
-    if (-not (Test-Path -LiteralPath $recSub -PathType Container)) {
-        $sd = New-Object System.Security.AccessControl.DirectorySecurity
-        $sd.SetSecurityDescriptorSddlForm($script:RECOVERY_HARDENED_SDDL)
-        [void][IO.Directory]::CreateDirectory($recSub, $sd)
-    }
+    Ensure-HardenedRecoveryDirectory -DirPath $recSub -Label 'recovery-store' -RefuseIfPopulatedRecoveryStore
 
     # 4. Re-verify EVERY hardened target independently after applying ACLs.
     $script:CurrentOp = 'harden-verify-acls'
@@ -972,7 +1047,9 @@ if ($Mode -eq 'HardenAndVerify') {
     Write-Output $json
     if ($failed.Count -gt 0) {
         $script:CurrentOp = 'harden-verify-acls'
-        throw "ACL VERIFICATION FAILED on $($failed.Count) path(s)."
+        $failedDetails = ($failed | ForEach-Object { "$($_.path) [$($_.reasons -join ', ')]" }) -join '; '
+        Write-HelperDiag ("acl-verify-failed=$failedDetails")
+        throw "ACL VERIFICATION FAILED on $($failed.Count) path(s): $failedDetails"
     }
     Write-HelperDiag 'DONE mode=HardenAndVerify exit=0'
     exit 0
@@ -1002,11 +1079,29 @@ foreach ($bin in $script:V7_BINARIES) {
     }
 }
 if (Test-Path -LiteralPath $normRecovery) {
-    $verifyAudits.Add((Get-PathAclAudit -TargetPath $normRecovery -RequireAdminOnlyNoUsers))
+    $recRootAudit = Get-PathAclAudit -TargetPath $normRecovery -RequireAdminOnlyNoUsers
+    if ((-not $recRootAudit.has_reparse_point) -and (Test-Path -LiteralPath $normRecovery -PathType Container) -and ($AllowNonProgramFilesForTest -or (Test-IsAdministrator))) {
+        $nestedRecRoot = Find-NestedReparsePoint -RootDir $normRecovery
+        if ($null -ne $nestedRecRoot) {
+            $recRootAudit.has_reparse_point = $true
+            $recRootAudit.compliant = $false
+            $recRootAudit.reasons = @($recRootAudit.reasons) + @("Nested reparse point detected at '$nestedRecRoot'")
+        }
+    }
+    $verifyAudits.Add($recRootAudit)
 }
 $recSubCheck = Join-Path $normRecovery 'Recovery'
 if (Test-Path -LiteralPath $recSubCheck) {
-    $verifyAudits.Add((Get-PathAclAudit -TargetPath $recSubCheck -RequireAdminOnlyNoUsers))
+    $recSubAudit = Get-PathAclAudit -TargetPath $recSubCheck -RequireAdminOnlyNoUsers
+    if ((-not $recSubAudit.has_reparse_point) -and (Test-Path -LiteralPath $recSubCheck -PathType Container) -and ($AllowNonProgramFilesForTest -or (Test-IsAdministrator))) {
+        $nestedRecSub = Find-NestedReparsePoint -RootDir $recSubCheck
+        if ($null -ne $nestedRecSub) {
+            $recSubAudit.has_reparse_point = $true
+            $recSubAudit.compliant = $false
+            $recSubAudit.reasons = @($recSubAudit.reasons) + @("Nested reparse point detected at '$nestedRecSub'")
+        }
+    }
+    $verifyAudits.Add($recSubAudit)
 }
 
 $verifyAuditsArr = $verifyAudits.ToArray()

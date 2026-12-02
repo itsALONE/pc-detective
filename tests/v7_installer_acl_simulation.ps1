@@ -735,6 +735,231 @@ try {
             }
         }
     }
+
+    Invoke-Scenario 'S39' 'Pre-existing RecoveryRoot & nested reparse points: VerifyOnly fails closed without weakening ACLs or modifying HostCanary' {
+        # 1. VerifyOnly MUST still report pre-existing unhardened RecoveryRoot as non-compliant (no ACL weakening)
+        $preInstall = Join-Path $tmpRoot 's39_install'
+        $preRecRoot = Join-Path $tmpRoot 's39_preexisting_recroot'
+        $preCanary  = Join-Path $preRecRoot 'HostCanary_VisualAnimation'
+        New-Item -ItemType Directory -Path $preInstall, $preCanary -Force | Out-Null
+        foreach ($b in @('pc-detective-x.exe', 'pcdx-optimizer.exe', 'pcdx-optimizer-worker.exe', 'pcdx-emergency-recovery.exe')) {
+            [IO.File]::WriteAllText((Join-Path $preInstall $b), "s39-$b")
+        }
+        $canaryJournal = Join-Path $preCanary 'recovery-journal.v2'
+        [IO.File]::WriteAllText($canaryJournal, 'preserved-canary-journal-v2')
+
+        $vPre = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'VerifyOnly', '-InstallDir', $preInstall, '-RecoveryRoot', $preRecRoot, '-AllowNonProgramFilesForTest')
+        if ($vPre.ExitCode -ne 2) { throw "VerifyOnly should return exit 2 on unhardened pre-existing RecoveryRoot, got $($vPre.ExitCode): $($vPre.Output)" }
+        $vPreJson = $vPre.Output | ConvertFrom-Json
+        $recAudit = $vPreJson.acl_audits | Where-Object { $_.path -eq $preRecRoot } | Select-Object -First 1
+        if ($null -eq $recAudit -or $recAudit.compliant -ne $false -or $recAudit.dacl_protected -ne $false) {
+            throw "VerifyOnly failed to flag unhardened pre-existing RecoveryRoot: $($vPre.Output)"
+        }
+        if ((Get-Content -LiteralPath $canaryJournal -Raw) -ne 'preserved-canary-journal-v2') {
+            throw 'VerifyOnly mutated pre-existing HostCanary journal!'
+        }
+
+        # 2. Top-level junction at RecoveryRoot MUST still be rejected fail-closed
+        $jRecTarget = Join-Path $tmpRoot 's39_junc_target'
+        $jRecLink   = Join-Path $tmpRoot 's39_junc_recroot'
+        New-Item -ItemType Directory -Path $jRecTarget -Force | Out-Null
+        $null = New-Item -ItemType Junction -Path $jRecLink -Target $jRecTarget
+        try {
+            $vJunc = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'VerifyOnly', '-InstallDir', $preInstall, '-RecoveryRoot', $jRecLink, '-AllowNonProgramFilesForTest')
+            if ($vJunc.ExitCode -ne 2) { throw "Expected exit 2 on RecoveryRoot junction, got $($vJunc.ExitCode)" }
+            $vJuncJson = $vJunc.Output | ConvertFrom-Json
+            $jAudit = $vJuncJson.acl_audits | Where-Object { $_.path -eq $jRecLink } | Select-Object -First 1
+            if ($null -eq $jAudit -or $jAudit.has_reparse_point -ne $true -or $jAudit.compliant -ne $false) {
+                throw "RecoveryRoot junction was not rejected fail-closed: $($vJunc.Output)"
+            }
+        } finally {
+            if (Test-Path -LiteralPath $jRecLink) { [IO.Directory]::Delete($jRecLink, $false) }
+        }
+
+        # 3. Nested directory junction INSIDE RecoveryRoot AND inside Recovery MUST be flagged by VerifyOnly without traversal
+        $nestedTarget = Join-Path $tmpRoot 's39_nested_target'
+        $nestedRecDir = Join-Path $tmpRoot 's39_nested_recroot'
+        $nestedSub    = Join-Path $nestedRecDir 'Recovery'
+        $nestedCanary = Join-Path $nestedRecDir 'HostCanary_VisualAnimation'
+        New-Item -ItemType Directory -Path $nestedTarget, $nestedSub, $nestedCanary -Force | Out-Null
+        $nestedLink1 = Join-Path $nestedCanary 'evil_nested_junc'
+        $nestedLink2 = Join-Path $nestedSub 'evil_store_junc'
+        $null = New-Item -ItemType Junction -Path $nestedLink1 -Target $nestedTarget
+        $null = New-Item -ItemType Junction -Path $nestedLink2 -Target $nestedTarget
+        try {
+            $vNest = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'VerifyOnly', '-InstallDir', $preInstall, '-RecoveryRoot', $nestedRecDir, '-AllowNonProgramFilesForTest')
+            if ($vNest.ExitCode -ne 2) { throw "Expected exit 2 on nested reparse points, got $($vNest.ExitCode)" }
+            $vNestJson = $vNest.Output | ConvertFrom-Json
+            $nRootAudit = $vNestJson.acl_audits | Where-Object { $_.path -eq $nestedRecDir } | Select-Object -First 1
+            $nSubAudit  = $vNestJson.acl_audits | Where-Object { $_.path -eq $nestedSub } | Select-Object -First 1
+            if ($null -eq $nRootAudit -or $nRootAudit.has_reparse_point -ne $true -or (($nRootAudit.reasons -join ';') -notmatch 'Nested reparse point detected')) {
+                throw "VerifyOnly missed nested junction inside RecoveryRoot: $($vNest.Output)"
+            }
+            if ($null -eq $nSubAudit -or $nSubAudit.has_reparse_point -ne $true -or (($nSubAudit.reasons -join ';') -notmatch 'Nested reparse point detected')) {
+                throw "VerifyOnly missed nested junction inside Recovery store: $($vNest.Output)"
+            }
+        } finally {
+            if (Test-Path -LiteralPath $nestedLink1) { [IO.Directory]::Delete($nestedLink1, $false) }
+            if (Test-Path -LiteralPath $nestedLink2) { [IO.Directory]::Delete($nestedLink2, $false) }
+        }
+    }
+
+    Invoke-Scenario 'S40' 'Behavioral execution of Ensure-HardenedRecoveryDirectory & Find-NestedReparsePoint across existing dirs, untrusted owner, insecure recovery data & nested reparse points' {
+        # Extract the exact production functions from scripts/v7_harden_install_acl.ps1 via PowerShell AST (zero test backdoors in production script)
+        $tokens = $null; $errs = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($HardenPs1, [ref]$tokens, [ref]$errs)
+        if (@($errs).Count -gt 0) { throw 'AST parse error in v7_harden_install_acl.ps1' }
+        $fnNames = @('Test-HasReparsePointInAncestors', 'Get-PathAclAudit', 'Find-NestedReparsePoint', 'Ensure-HardenedRecoveryDirectory')
+        $fnCode = New-Object System.Collections.Generic.List[string]
+        foreach ($fn in $fnNames) {
+            $node = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
+            if ($null -eq $node) { throw "Production function missing from v7_harden_install_acl.ps1: $fn" }
+            $fnCode.Add($node.Extent.Text)
+        }
+
+        $harnessPath = Join-Path $tmpRoot 's40_behavioral_harness.ps1'
+        $s40Root = Join-Path $tmpRoot 's40_cases'
+        New-Item -ItemType Directory -Path $s40Root -Force | Out-Null
+
+        $harnessBody = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+`$script:WRITE_MASK = [int]0x500D0156
+`$script:PRIVILEGED_SIDS = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+`$script:RECOVERY_HARDENED_SDDL = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+`$script:DiagEvents = New-Object System.Collections.Generic.List[string]
+`$script:AppliedHardening = New-Object System.Collections.Generic.List[object]
+function Write-HelperDiag { param([string]`$Message) `$script:DiagEvents.Add(`$Message) }
+function Set-HardenedSddlOnPath {
+    param([string]`$TargetPath, [string]`$Sddl, [switch]`$IsDirectory)
+    `$script:AppliedHardening.Add([pscustomobject]@{ path = `$TargetPath; sddl = `$Sddl; is_dir = [bool]`$IsDirectory })
+}
+$($fnCode -join "`r`n`r`n")
+
+`$base = '$s40Root'
+
+# CASE 1: Untrusted ownership (real NTFS dir owned by current non-admin user -> ZERO mocks on Get-PathAclAudit!)
+`$idNow = [Security.Principal.WindowsIdentity]::GetCurrent()
+`$prNow = New-Object Security.Principal.WindowsPrincipal(`$idNow)
+if (-not `$prNow.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    `$untrustedDir = Join-Path `$base 'case1_untrusted_owner'
+    New-Item -ItemType Directory -Path `$untrustedDir -Force | Out-Null
+    `$threwUntrusted = `$false
+    try {
+        Ensure-HardenedRecoveryDirectory -DirPath `$untrustedDir -Label 'recovery-root'
+    } catch {
+        if (`$_.Exception.Message -match 'untrusted owner.*refusing to adopt non-admin pre-created directory') {
+            `$threwUntrusted = `$true
+        } else { throw }
+    }
+    if (-not `$threwUntrusted -or `$script:AppliedHardening.Count -ne 0) {
+        throw 'CASE 1 FAILED: Untrusted non-admin owned directory was not rejected fail-closed!'
+    }
+}
+
+# CASE 2: Nested reparse point inside existing RecoveryRoot AND inside Recovery store (real NTFS junctions, ZERO mocks!)
+`$jTarget = Join-Path `$base 'case2_target'
+`$jRecRoot = Join-Path `$base 'case2_recroot'
+`$jRecSub  = Join-Path `$jRecRoot 'Recovery'
+`$jSubDir  = Join-Path `$jRecRoot 'HostCanary_VisualAnimation'
+New-Item -ItemType Directory -Path `$jTarget, `$jRecSub, `$jSubDir -Force | Out-Null
+`$jLink1 = Join-Path `$jSubDir 'nested_evil_junc'
+`$jLink2 = Join-Path `$jRecSub 'nested_store_junc'
+`$null = New-Item -ItemType Junction -Path `$jLink1 -Target `$jTarget
+`$null = New-Item -ItemType Junction -Path `$jLink2 -Target `$jTarget
+try {
+    foreach (`$pair in @(@{ p = `$jRecRoot; l = 'recovery-root'; r = `$false }, @{ p = `$jRecSub; l = 'recovery-store'; r = `$true })) {
+        `$threwNested = `$false
+        try {
+            if (`$pair.r) {
+                Ensure-HardenedRecoveryDirectory -DirPath `$pair.p -Label `$pair.l -RefuseIfPopulatedRecoveryStore
+            } else {
+                Ensure-HardenedRecoveryDirectory -DirPath `$pair.p -Label `$pair.l
+            }
+        } catch {
+            if (`$_.Exception.Message -match 'Nested reparse point detected') { `$threwNested = `$true } else { throw }
+        }
+        if (-not `$threwNested) { throw "CASE 2 FAILED: Nested junction inside `$(`$pair.l) was not aborted!" }
+    }
+    if (`$script:AppliedHardening.Count -ne 0) { throw 'CASE 2 FAILED: ACL write occurred despite nested reparse point!' }
+} finally {
+    if (Test-Path -LiteralPath `$jLink1) { [IO.Directory]::Delete(`$jLink1, `$false) }
+    if (Test-Path -LiteralPath `$jLink2) { [IO.Directory]::Delete(`$jLink2, `$false) }
+}
+
+# CASE 3 & 4: Pre-existing privileged-owner directories (simulate Get-PathAclAudit returning owner_is_privileged=true, compliant=false)
+function Get-PathAclAudit {
+    param([string]`$TargetPath, [switch]`$RequireAdminOnlyNoUsers)
+    return [ordered]@{
+        path = `$TargetPath; exists = `$true; owner_sid = 'S-1-5-32-544'; owner_is_privileged = `$true;
+        dacl_protected = `$false; non_admin_write_present = `$true; non_admin_read_present = `$true;
+        has_reparse_point = `$false; compliant = `$false; reasons = @('DACL is not protected from inheritance (SE_DACL_PROTECTED=0)')
+    }
+}
+
+# CASE 3: Insecure recovery data -> MUST refuse to mask tampered ACL on EVERY recovery store artifact & preserve data untouched
+foreach (`$artifact in @('recovery-journal.v2', 'recovery-key.v1.dpapi', 'recovery-head.v2.seal', 'recovery-store.v2.meta')) {
+    `$popDir = Join-Path `$base ("case3_populated_" + (`$artifact -replace '[^a-z0-9]','_'))
+    New-Item -ItemType Directory -Path `$popDir -Force | Out-Null
+    `$artFile = Join-Path `$popDir `$artifact
+    [IO.File]::WriteAllText(`$artFile, "auth-data-`$artifact")
+    `$threwPop = `$false
+    try {
+        Ensure-HardenedRecoveryDirectory -DirPath `$popDir -Label 'recovery-store' -RefuseIfPopulatedRecoveryStore
+    } catch {
+        if (`$_.Exception.Message -match 'contains authenticated recovery records under non-compliant ACL.*refusing to mask tampered ACL') {
+            `$threwPop = `$true
+        } else { throw }
+    }
+    if (-not `$threwPop) { throw "CASE 3 FAILED: Populated store with `$artifact was not rejected fail-closed!" }
+    if ((Get-Content -LiteralPath `$artFile -Raw) -ne "auth-data-`$artifact") { throw "CASE 3 FAILED: `$artifact was modified!" }
+}
+if (`$script:AppliedHardening.Count -ne 0) { throw 'CASE 3 FAILED: Tampered populated Recovery store was masked!' }
+
+# CASE 4: Existing privileged-owner RecoveryRoot (with HostCanary data) + empty Recovery -> MUST harden in place with RECOVERY_HARDENED_SDDL & preserve HostCanary
+`$exRoot = Join-Path `$base 'case4_existing_recroot'
+`$exCanary = Join-Path `$exRoot 'HostCanary_VisualAnimation'
+`$exSub = Join-Path `$exRoot 'Recovery'
+New-Item -ItemType Directory -Path `$exCanary, `$exSub -Force | Out-Null
+`$exJournal = Join-Path `$exCanary 'recovery-journal.v2'
+[IO.File]::WriteAllText(`$exJournal, 'keep-my-canary-intact')
+Ensure-HardenedRecoveryDirectory -DirPath `$exRoot -Label 'recovery-root'
+Ensure-HardenedRecoveryDirectory -DirPath `$exSub -Label 'recovery-store' -RefuseIfPopulatedRecoveryStore
+if (`$script:AppliedHardening.Count -ne 2 -or
+    `$script:AppliedHardening[0].path -ne `$exRoot -or `$script:AppliedHardening[0].sddl -ne `$script:RECOVERY_HARDENED_SDDL -or (-not `$script:AppliedHardening[0].is_dir) -or
+    `$script:AppliedHardening[1].path -ne `$exSub  -or `$script:AppliedHardening[1].sddl -ne `$script:RECOVERY_HARDENED_SDDL -or (-not `$script:AppliedHardening[1].is_dir)) {
+    throw 'CASE 4 FAILED: Pre-existing privileged RecoveryRoot/empty Recovery did not invoke exact RECOVERY_HARDENED_SDDL hardening!'
+}
+if ((Get-Content -LiteralPath `$exJournal -Raw) -ne 'keep-my-canary-intact') {
+    throw 'CASE 4 FAILED: Pre-existing HostCanary journal was modified!'
+}
+Write-Output 'S40_BEHAVIORAL_ALL_4_CASES_PASS'
+"@
+        [IO.File]::WriteAllText($harnessPath, $harnessBody, [Text.UTF8Encoding]::new($false))
+        $hRes = Invoke-ChildPs @('-File', $harnessPath)
+        if ($hRes.ExitCode -ne 0 -or $hRes.Output -notmatch 'S40_BEHAVIORAL_ALL_4_CASES_PASS') {
+            throw "S40 behavioral regression harness failed ($($hRes.ExitCode)): $($hRes.Output)"
+        }
+
+        # Also verify live elevated HardenAndVerify if running as Administrator
+        $idNow = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $prNow = New-Object Security.Principal.WindowsPrincipal($idNow)
+        if ($prNow.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $elInst = Join-Path $tmpRoot 's40_elev_inst'
+            $elRoot = Join-Path $tmpRoot 's40_elev_recroot'
+            $elCan  = Join-Path $elRoot 'HostCanary_VisualAnimation'
+            New-Item -ItemType Directory -Path $elInst, $elCan -Force | Out-Null
+            foreach ($b in @('pc-detective-x.exe', 'pcdx-optimizer.exe', 'pcdx-optimizer-worker.exe', 'pcdx-emergency-recovery.exe')) {
+                [IO.File]::WriteAllText((Join-Path $elInst $b), "s40-$b")
+            }
+            $elJ = Join-Path $elCan 'recovery-journal.v2'
+            [IO.File]::WriteAllText($elJ, 'elevated-preserved-canary')
+            $eRes = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'HardenAndVerify', '-InstallDir', $elInst, '-RecoveryRoot', $elRoot, '-AllowNonProgramFilesForTest', '-SkipGamingGateForTest')
+            if ($eRes.ExitCode -ne 0 -or (Get-Content -LiteralPath $elJ -Raw) -ne 'elevated-preserved-canary') {
+                throw "Elevated live HardenAndVerify failed: $($eRes.Output)"
+            }
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
         # Remove junction safely before recursive cleanup
