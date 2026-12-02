@@ -1,10 +1,11 @@
 # PC DETECTIVE X V7 — Official Acceptance Matrices & Comprehensive 96-Tweak Reconciliation
 
 **Updated:** 2026-12-02  
-**Active Expansion Branch:** `feat/v7-comprehensive-optimizer` (Production Code: `1e9e1477aab82999755ae415934fdd51aeeaeca5` incl. Codex KTM/XML fix `313273c`; QA-Script-Only Safe Mode Minimal Fix: `d993745e6b7436a4bd5aad1d3ed85699ec2f60d2`; plus this final documentation sync commit — **local only, never pushed**)  
-**Preserved Production Baseline Branch:** `feat/v7-detective-optimizer` at `4675af6044e371f83165163c1e2963a63da9e534` (`R6_3_1` installer, ISO, and VM checkpoints 100% untouched & preserved!)  
-**Mandatory Hyper-V Testing Status:** **100% COMPLETE (ALL 28/28 scenarios `INST-01..14` + `VM-01..14` PASS on BOTH Windows 10 `QA10` & Windows 11 `QA11`; Hyper-V is NO LONGER REQUIRED).**  
-**Public GA Release Gate Status:** **NO-GO (Engineering & Hyper-V Acceptance Complete; blocked ONLY by external EV/OV Authenticode code signing + SmartScreen verification, plus optional physical-NIC & physical-GPU gameplay validation).**
+**Active Expansion Branch:** `feat/v7-comprehensive-optimizer`
+- **`R6_4_5` Narrow UX Cleanup & Zero-Console Revision (`d6f55b830e5e169a6819941d6f3b60431928793a`):** **8/8 Host QA PASS** (`7e3b28612ec0482692f531a10ac793ec`), **413/0 Rust release tests PASS**, **20/20 DX12 captures verified**, **Live Win32 Runtime Zero-Console Proof PASS** (`0` visible console windows across 192 polls, `PE=2` on GUI/worker/helper), Installer `dist/R6_4_5_UX_PACKAGE/PCDetectiveX-7.0.0-rc1-Setup.exe` (`SHA-256: 59194E7228FA803AA86D3A6805AF51EDBC3CCF9F6C57070FF0917D656BC61E13`), Guest ISO `dist/PCDX_V7_GUEST_ACCEPTANCE_R6_4_5.iso` (`07A903A8...`), and Calm Physical PC Stage A Baseline collected read-only (`target/r6_4_5-physical-trial/04_physical_baseline_stage_a.json`). *Note: `R6_4_4` Hyper-V acceptance is NOT blindly transferred to changed `R6_4_5` binaries; installed-binary UAC / `Verify` / `LiveRecovery` verification on `R6_4_5` is queued for the user-approved physical PC trial (or optional VM spot-check).*
+- **Preserved `R6_4_4` Hyper-V Complete Baseline (`31967f7` / `1e9e147` + `d993745`):** Archived independently in `dist/R6_4_4_PRESERVED/PCDetectiveX-7.0.0-rc1-Setup.exe` (`1453A55C4678BD887B72E9F5A9716573283634251B27E199ED470A862E81DF74`) — **ALL 28/28 scenarios `INST-01..14` + `VM-01..14` PASS on BOTH Windows 10 `QA10` & Windows 11 `QA11`** (100% preserved).
+- **Preserved `R6_3_1` Baseline Branch:** `feat/v7-detective-optimizer` at `4675af6044e371f83165163c1e2963a63da9e534` (`dist/R6_3_1_PRESERVED/PCDetectiveX-7.0.0-rc1-Setup.exe` `B03F55CC...` — 100% untouched).
+- **Public GA Release Gate Status:** **NO-GO** until (a) user-approved `R6_4_5` installed-binary verification & physical trial complete, (b) external EV/OV Authenticode code signing + SmartScreen verification complete. Local commits only — NEVER pushed.
 
 ---
 
