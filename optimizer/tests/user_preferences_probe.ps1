@@ -16,7 +16,7 @@ $advTarget = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|En
 $advPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy'
 function Get-Item([string]$LiteralPath, [string]$ErrorAction) {
     if ($LiteralPath -ne $target.Split('|')[0]) { throw "Unexpected path: $LiteralPath" }
-    if ($scenario -in 'missing-user-key', 'missing-policy-key') { throw [Management.Automation.ItemNotFoundException]::new('missing') }
+    if ($scenario -in 'missing-unlisted-key','missing-user-key', 'missing-policy-key') { throw [Management.Automation.ItemNotFoundException]::new('missing') }
     if ($scenario -eq 'access-denied') { throw [UnauthorizedAccessException]::new('denied') }
     return $fake
 }
@@ -25,15 +25,15 @@ $fake | Add-Member ScriptMethod GetValueNames { if ($scenario -ne 'absent-value'
 $fake | Add-Member ScriptMethod GetValueKind { param($name) if ($scenario -eq 'wrong-kind') { 'String' } else { 'DWord' } }
 $fake | Add-Member ScriptMethod GetValue { param($name) if ($scenario -eq 'custom') { -1 } elseif ($scenario -eq 'zero') { 0 } else { 1 } }
 
-foreach ($scenario in 'missing-user-key', 'missing-policy-key', 'access-denied', 'absent-value', 'zero', 'binary', 'custom', 'wrong-kind') {
-    $target = if ($scenario -eq 'missing-policy-key') { $advPolicy } else { $advTarget }
+foreach ($scenario in 'missing-unlisted-key','missing-user-key', 'missing-policy-key', 'access-denied', 'absent-value', 'zero', 'binary', 'custom', 'wrong-kind') {
+    $target = if ($scenario -eq 'missing-unlisted-key') { 'HKCU:\Software\UnlistedFixture|Setting' } elseif ($scenario -eq 'missing-policy-key') { $advPolicy } else { $advTarget }
     $scan = @{}
     Probe 'test' { Read-Value $target $true }
     $o = $scan.test
     $ok = switch ($scenario) {
-        'missing-user-key' { $o.status -ne 'Known' -and $o.rows.Count -eq 0 }
+        'missing-unlisted-key' { $o.status -ne 'Known' -and $o.rows.Count -eq 0 }
         'access-denied' { $o.status -ne 'Known' -and $o.rows.Count -eq 0 }
-        { $_ -in 'missing-policy-key', 'absent-value' } { $o.status -eq 'Known' -and $o.rows.Count -eq 1 -and $o.rows[0].detail -ceq 'Absent' -and $null -eq $o.rows[0].enabled }
+        { $_ -in 'missing-user-key','missing-policy-key', 'absent-value' } { $o.status -eq 'Known' -and $o.rows.Count -eq 1 -and $o.rows[0].detail -ceq 'Absent' -and $o.rows[0].key -ceq $target -and $null -eq $o.rows[0].enabled }
         'zero' { $o.status -eq 'Known' -and $o.rows[0].detail -ceq 'DWord 0' -and $o.rows[0].enabled -eq $false }
         'binary' { $o.status -eq 'Known' -and $o.rows[0].detail -ceq 'DWord 1' -and $o.rows[0].enabled -eq $true }
         'custom' { $o.status -eq 'Known' -and $o.rows[0].detail -ceq 'DWord -1' -and $null -eq $o.rows[0].enabled }

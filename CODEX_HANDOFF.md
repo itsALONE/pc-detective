@@ -1,5 +1,13 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+## R6_5_0 validation resumed, December 4
+
+The working tree at `fbbf084` was clean. A fixed-source run (`target/recovery-validation-20261203T214830685Z`) passed formatting and Clippy on all three packages and both companion Release suites. The root suite stopped on the Phase 4A Bluetooth fixture: it supplied an unreadable inventory but expected verified absence. The updated probe enumerates present Bluetooth devices through CIM. The fixture now supplies a known empty list for absence, with separate assertions for unavailable, unknown and denied reads. A read-only live CIM query succeeded with zero present devices.
+
+Two PowerShell probe suites expected an absent user key to be unreadable. Both now assert the precise absent row for allowlisted user settings and retain a negative case for an unlisted key. Safe QA report `target/release-qa/8db67dc83e284325ba521bba30fdfd72/report.json` passed the nine-script static stage and three offline probe suites. The separate advertising preference probe passed all nine cases. Hardware now displays existing storage telemetry and keeps capability details in Advanced View. The catalog audit in `docs/V7_ELIGIBILITY_AND_SECURITY_RECONCILIATION.md` maps all 145 IDs to the worker.
+
+QA10 and QA11 were off. QA11 has its disconnected adapter, independent eleven-file virtual disk chain and previous checkpoints. Its mounted R6_4_4 media predates these changes. The physical host has an existing PCDX data directory, so it does not meet the clean Host QA gate for building guest media. Do not move that directory or substitute a previous Host report. A separate clean builder and fresh guest evidence are pending.
+
 ## R6_5_0 development checkpoint, 2026-12-03
 
 Readback, retention and health milestone. A successful protected-worker call can clear a typed DWORD/TCP request only on a verified matching value or explicit absence for the same target. Selected gameplay baselines are protected from retention before startup cleanup and from bulk removal. Saving other benchmark metadata no longer changes the baseline selection. Health distinguishes unavailable permission from disabled protection and treats demand-start NlaSvc as optional while stopped. The Simple sidebar and shortcuts reserve audit/dry run for Advanced. These newer Rust paths have regression source and need a stable build.

@@ -79,7 +79,7 @@ fn sample_scan() -> Scan {
         ("battery".into(), known(vec![])),
         ("ethernet".into(), known(vec![r("Intel I225-V", "", None)])),
         ("wifi".into(), known(vec![])),
-        ("bluetooth".into(), Observation::empty(Status::Unavailable)),
+        ("bluetooth".into(), known(vec![])),
         (
             "printers".into(),
             known(vec![r("Microsoft Print to PDF", "", None)]),
@@ -485,6 +485,21 @@ fn phase4a_bilingual_labels_catalog_coverage_and_zero_auto_selection() {
 
     drop(app);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bluetooth_inventory_distinguishes_absence_from_probe_failure() {
+    let mut scan = sample_scan();
+    assert_eq!(
+        pcdx_optimizer::hardware::detect(&scan).has_bluetooth,
+        Some(false)
+    );
+    for status in [Status::Unavailable, Status::Unknown, Status::AccessDenied] {
+        scan.insert("bluetooth".into(), Observation::empty(status));
+        let hw = pcdx_optimizer::hardware::detect(&scan);
+        assert_eq!(hw.has_bluetooth, None);
+        assert_eq!(hw.degraded_probes.get("bluetooth"), Some(&status));
+    }
 }
 
 #[test]

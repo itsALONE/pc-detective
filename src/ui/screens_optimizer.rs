@@ -3164,7 +3164,7 @@ pub fn render_optimizer_screen_with_context(
         OptimizerSubView::Profiles => render_profiles_subview(ui, state, lang),
         OptimizerSubView::Benchmark => render_benchmark_subview(ui, state, lang, host),
         OptimizerSubView::HealthCheck => render_health_check_subview(ui, state, lang, host),
-        OptimizerSubView::Hardware => render_hardware_subview(ui, state, lang),
+        OptimizerSubView::Hardware => render_hardware_subview(ui, state, lang, host),
         OptimizerSubView::Detective => render_detective_subview(ui, state, lang),
         OptimizerSubView::Review => render_review_subview(ui, state, lang),
     }
@@ -5833,7 +5833,50 @@ fn observed_summary_label(obs: &Observation, lang: Language) -> String {
     }
 }
 
-fn render_hardware_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+fn render_hardware_subview(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    host: &OptimizerHostContext<'_>,
+) {
+    if let Some(frame) = host.latest_frame.filter(|f| !f.storage_health.is_empty()) {
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::heading(ui, lang, tr_logical(lang, "Storage", "التخزين"));
+                for disk in &frame.storage_health {
+                    rtl::strong(ui, lang, &disk.model, Palette::TEXT_PRIMARY);
+                    if disk.capacity_gb > 0
+                        && disk.available_gb <= disk.capacity_gb
+                        && disk.used_gb <= disk.capacity_gb
+                        && disk.available_gb.saturating_add(disk.used_gb) <= disk.capacity_gb
+                        && disk.capacity_gb - (disk.available_gb + disk.used_gb) <= 1
+                    {
+                        let free = disk.available_gb;
+                        let total = disk.capacity_gb;
+                        let label = match lang {
+                            Language::Arabic => format!("{free} غيغابايت متاحة من {total}"),
+                            Language::English => format!("{free} GiB free of {total}"),
+                        };
+                        ui.add(
+                            egui::ProgressBar::new((free as f32 / total as f32).clamp(0.0, 1.0))
+                                .text(rtl::visual_str(lang, &label)),
+                        );
+                    } else {
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Free space unverified",
+                                "لم يتم التحقق من المساحة المتاحة",
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
+                }
+            })
+        });
+    }
     let Some(ref hw) = state.hardware else {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
@@ -5926,7 +5969,7 @@ fn render_hardware_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lang
                 .os_build
                 .map(|b| b.to_string())
                 .unwrap_or_else(|| "Unknown".to_string());
-            let facts: [(&str, &str, String); 8] = [
+            let mut facts: Vec<(&str, &str, String)> = vec![
                 (
                     "Windows OS",
                     "نظام التشغيل",
@@ -5970,11 +6013,18 @@ fn render_hardware_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lang
                     },
                 ),
                 (
-                    "Active Power Plan (powercfg)",
-                    "خطة الطاقة النشطة (powercfg)",
+                    "Active power plan",
+                    "خطة الطاقة النشطة",
                     hw.active_power_plan
-                        .clone()
-                        .unwrap_or_else(|| "Unknown".to_string()),
+                        .as_deref()
+                        .and_then(|line| {
+                            line.split_once('(')?
+                                .1
+                                .rsplit_once(')')
+                                .map(|(name, _)| name)
+                        })
+                        .unwrap_or_else(|| tr_logical(lang, "Name unavailable", "الاسم غير متاح"))
+                        .to_owned(),
                 ),
                 (
                     "Battery",
@@ -5991,6 +6041,9 @@ fn render_hardware_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lang
                     format!("{}", hw.degraded_probes.len()),
                 ),
             ];
+            if !host.view_mode.is_advanced() {
+                facts.retain(|(en, _, _)| *en != "Degraded Probes");
+            }
             for row_chunk in facts.chunks(cols) {
                 ui.columns(cols, |columns| {
                     for (col_idx, (en, ar, val)) in row_chunk.iter().enumerate() {
@@ -6010,6 +6063,9 @@ fn render_hardware_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lang
     ui.add_space(10.0);
 
     // Capabilities & Degraded Probes
+    if !host.view_mode.is_advanced() {
+        return;
+    }
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
             rtl::subheading(

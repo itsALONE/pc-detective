@@ -21,3 +21,11 @@ The inherited source checkpoint is `04eb140`. This checklist records the reviewe
 - `138148f`: monitoring group, consent receipts and benchmark persistence. Two focused monitoring tests and one persisted baseline test passed on Windows. A guest membership grant and fresh token remain untested.
 - `86b6b3b`: installer wording, shortcuts and branded images. Image decoding and static packaging validation passed. Inno compilation and screenshots remain pending.
 - Later source adds explicit absence checks for DWORD/TCP readback, retention of saved gameplay baselines, accurate recovery/service health and Simple/Advanced navigation. New tests require a fresh, fixed-revision build after the gaming gate clears.
+
+### December 4 reconciliation
+
+- Phases 1–2: the grant, fresh logon token, non-elevated ETW frame capture and automatic game session still require separate runtime evidence. Cross-account UAC is rejected by the worker. The SID and focused consent tests cover only part of this workflow.
+- Phases 3–6: the stored before/after pair, startup retention and exact readback cases exist in source. Post-reboot/recovered comparisons, repeated windows and transaction associations remain open.
+- Phases 8–11: storage model, free capacity and power-plan name are now presented from existing observations. Advanced-only hardware capabilities and Bluetooth presence/error cases need GUI verification.
+- Phases 12–14: the complete catalog matrix records 96 compiled adapters, 44 protected rows, four informational rows and one conditional row without an adapter. See `V7_ELIGIBILITY_AND_SECURITY_RECONCILIATION.md`. Runtime qualification and service-specific dependency review are separate gates.
+- Phases 15–20: installer artwork and copy are present. Visuals, process attribution, overhead, real ETW and a new release require current evidence.

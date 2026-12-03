@@ -82,11 +82,8 @@ Probe 'network-all' {
 Probe 'ethernet' { Get-NetAdapter -Physical | Where-Object InterfaceType -eq 6 | ForEach-Object { Row $_.InterfaceGuid $_.InterfaceDescription } }
 Probe 'wifi' { Get-NetAdapter -Physical | Where-Object InterfaceType -eq 71 | ForEach-Object { Row $_.InterfaceGuid $_.InterfaceDescription } }
 Probe 'bluetooth' {
-    try {
-        Get-PnpDevice -Class Bluetooth -PresentOnly | ForEach-Object { Row 'Bluetooth' $_.Class ($_.Status -eq 'OK') }
-    } catch {
-        if ($_.CategoryInfo.Category.ToString() -eq 'ObjectNotFound') { @() } else { throw }
-    }
+    Get-CimInstance -ClassName Win32_PnPEntity -Filter "PNPClass = 'Bluetooth' AND Present = TRUE" |
+        ForEach-Object { Row 'Bluetooth' $_.PNPClass ($_.Status -eq 'OK') }
 }
 Probe 'printers' { Get-CimInstance Win32_Printer | Where-Object { $_.Name -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax' -and $_.DriverName -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|Microsoft Software Printer Driver|OneNote|Fax' } | ForEach-Object { Row 'queue' $_.DriverName } }
 Probe 'chassis' { Get-CimInstance Win32_SystemEnclosure | ForEach-Object { Row 'SMBIOS chassis types' ($_.ChassisTypes -join ',') } }
