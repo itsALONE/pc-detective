@@ -43,8 +43,9 @@ $InfoEn = Join-Path $RepoRoot 'installer\INFO_BEFORE_V7_EN.txt'
 $InfoAr = Join-Path $RepoRoot 'installer\INFO_BEFORE_V7_AR.txt'
 $HardenPs1 = Join-Path $RepoRoot 'scripts\v7_harden_install_acl.ps1'
 $GameSafety = Join-Path $RepoRoot 'scripts\game_safety.ps1'
+$artwork = @('pcdx.ico','pcdx-wizard.bmp') | ForEach-Object { Join-Path $RepoRoot "installer\$_" }
 
-foreach ($req in @($IssPath, $InfoEn, $InfoAr, $HardenPs1, $GameSafety)) {
+foreach ($req in (@($IssPath, $InfoEn, $InfoAr, $HardenPs1, $GameSafety) + $artwork)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
         throw "PACKAGING ABORT: Required file missing: '$req'."
     }
@@ -284,6 +285,7 @@ if (-not [string]::IsNullOrWhiteSpace($IsccPath)) {
         $copy = Join-Path $compilerInputs (Split-Path $bomFile -Leaf)
         [IO.File]::WriteAllText($copy,[IO.File]::ReadAllText($bomFile),[Text.UTF8Encoding]::new($true))
     }
+    Copy-Item -LiteralPath $artwork -Destination $compilerInputs
     $IssPath = Join-Path $compilerInputs (Split-Path $IssPath -Leaf)
 
     & $IsccPath `

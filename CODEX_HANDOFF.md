@@ -2,6 +2,8 @@
 
 ## R6_5_0 development checkpoint, 2026-12-03
 
+Installer presentation milestone. Both welcome notices explain optional FPS permission, Windows sign-in, consent for writes and retained data. Setup includes a multi-size icon and a 164×314 wizard illustration. The compiler stages these with the bilingual text. Windows decoded both images. `package_v7_installer.ps1 -ValidateOnly` passed static installer checks and checked the previous package's pins. Compiling the new installer remains pending.
+
 Resume on `feat/v7-comprehensive-optimizer`. The interrupted source is preserved at `04eb140`. The current requirements and outstanding acceptance gates are tracked in `docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md`.
 
 - Worker setup and the GUI membership reader now target the logging group used by token verification. On this machine a read-only Windows lookup independently resolved the group to `S-1-5-32-559`. The active token did not contain that group. No membership change was performed.

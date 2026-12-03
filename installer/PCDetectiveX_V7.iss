@@ -56,6 +56,8 @@
 #endif
 
 [Setup]
+SetupIconFile=pcdx.ico
+WizardImageFile=pcdx-wizard.bmp
 AppId={{E9C4B812-3D71-4A95-8B2E-7F04C91A5E70}
 AppName={#MyAppDisplayName}
 AppVersion={#MyAppVersion}
@@ -98,8 +100,8 @@ Name: "arabic"; MessagesFile: "compiler:Languages\Arabic.isl"; InfoBeforeFile: "
 [CustomMessages]
 ; --- English ---
 english.ShortcutsGroup=Shortcuts:
-english.DesktopShortcutTask=Create a Desktop shortcut for PC DETECTIVE X V7 (Standard User)
-english.RecoveryShortcutTask=Create a Desktop shortcut for PC DETECTIVE X Recovery & Rollback (--area recovery)
+english.DesktopShortcutTask=Create a desktop shortcut for PC DETECTIVE X V7
+english.RecoveryShortcutTask=Create a desktop shortcut for Recovery
 english.LaunchAppDesc=Launch PC DETECTIVE X V7 (Standard User — non-elevated)
 english.GameActiveBlock=SAFE PAUSE: An active game or anti-cheat process is currently running.%n%nTo avoid any interference with your game or anti-cheat software, setup will stop safely without making any changes. Close all games first and try again.
 english.AppRunningRetryPrompt=PC DETECTIVE X (or one of its companion tools) is currently running from this folder and may have an active recording or recovery operation.%n%nThis installer will NOT forcibly close the application. Please save your work and close PC DETECTIVE X normally (including from the system tray), then click Retry — or click Cancel to abort safely.
@@ -117,8 +119,8 @@ english.UninstallPreserveFailed=SAFETY ABORT: Could not verify and preserve stan
 
 ; --- Arabic ---
 arabic.ShortcutsGroup=الاختصارات:
-arabic.DesktopShortcutTask=إنشاء اختصار على سطح المكتب لتطبيق PC DETECTIVE X V7 (مستخدم قياسي)
-arabic.RecoveryShortcutTask=إنشاء اختصار على سطح المكتب لشاشة الاسترداد والتراجع (--area recovery)
+arabic.DesktopShortcutTask=إنشاء اختصار على سطح المكتب لتطبيق PC DETECTIVE X V7
+arabic.RecoveryShortcutTask=إنشاء اختصار على سطح المكتب للاسترداد
 arabic.LaunchAppDesc=تشغيل PC DETECTIVE X V7 (مستخدم قياسي — بدون تصعيد مسؤول)
 arabic.GameActiveBlock=توقف آمن: تم رصد لعبة أو نظام مكافحة غش نشط حالياً.%n%nحفاظاً على استقرار لعبتك وعدم التداخل مع مضادات الغش، سيتوقف المثبّت بأمان دون إجراء أي تغيير. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
 arabic.AppRunningRetryPrompt=تطبيق PC DETECTIVE X (أو إحدى أدواته المرافقة) يعمل حالياً من هذا المجلد وقد يحتوي على جلسة تسجيل نشطة أو عملية استرداد.%n%nلن يقوم هذا المثبّت بإغلاق التطبيق قسراً. يرجى حفظ عملك وإغلاق التطبيق بشكل طبيعي (بما في ذلك من أيقونة شريط المهام)، ثم الضغط على «إعادة المحاولة» — أو «إلغاء» للتوقف بأمان.
