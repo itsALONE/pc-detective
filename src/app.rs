@@ -41,9 +41,9 @@ use crate::ui::screens_game::{
     GameDetectiveState, GameSubPage,
 };
 use crate::ui::screens_optimizer::{
-    render_optimizer_apply_bar, render_optimizer_screen_with_context, render_optimizer_sidebar,
-    render_recovery_screen, render_recovery_sidebar, OptimizerCategoryGroup, OptimizerHostContext,
-    OptimizerSubView, OptimizerUiState,
+    render_optimizer_apply_bar, render_optimizer_screen_with_context,
+    render_optimizer_sidebar_for_view, render_recovery_screen, OptimizerCategoryGroup,
+    OptimizerHostContext, OptimizerSubView, OptimizerUiState,
 };
 use crate::ui::theme::{
     card_frame, responsive_cols, section_spacer, sidebar_width_mode, subcard_frame, ButtonVariant,
@@ -529,15 +529,20 @@ impl PcDetectiveApp {
         let now_init_ms = chrono::Utc::now().timestamp_millis();
         let init_policy = RetentionPolicy::from_settings(&settings);
         let sessions_dir = default_game_sessions_dir();
-        let session_store = GameSessionStore::open(&sessions_dir, init_policy, now_init_ms)
-            .unwrap_or_else(|_| {
-                let fallback_dir =
-                    std::env::temp_dir().join("pc_detective_x_game_sessions_fallback");
-                GameSessionStore::open(fallback_dir, init_policy, now_init_ms)
-                    .expect("open fallback game session store")
-            });
-
         let mut optimizer_ui = OptimizerUiState::new();
+        let baselines = &optimizer_ui.benchmark.library.baseline_session_ids;
+        let session_store = GameSessionStore::open_with_baselines(
+            &sessions_dir,
+            init_policy,
+            now_init_ms,
+            baselines,
+        )
+        .unwrap_or_else(|_| {
+            let fallback_dir = std::env::temp_dir().join("pc_detective_x_game_sessions_fallback");
+            GameSessionStore::open_with_baselines(fallback_dir, init_policy, now_init_ms, baselines)
+                .expect("open fallback game session store")
+        });
+
         optimizer_ui.seed_verified_ready_from_settings(
             settings.last_verified_recovery_ready_utc.as_deref(),
         );
@@ -3235,22 +3240,21 @@ impl PcDetectiveApp {
                                 }
                             }
                         }
-                        AppArea::Optimizer => {
-                            render_optimizer_sidebar(
+                        AppArea::Optimizer | AppArea::Recovery => {
+                            if !self
+                                .optimizer_ui
+                                .sub_view
+                                .visible_in(self.settings.view_mode)
+                            {
+                                self.optimizer_ui.sub_view = OptimizerSubView::Tweaks;
+                            }
+                            render_optimizer_sidebar_for_view(
                                 ui,
                                 &mut self.optimizer_ui,
                                 lang,
                                 compact,
                                 btn_w,
-                            );
-                        }
-                        AppArea::Recovery => {
-                            render_recovery_sidebar(
-                                ui,
-                                &mut self.optimizer_ui,
-                                lang,
-                                compact,
-                                btn_w,
+                                self.settings.view_mode,
                             );
                         }
                     }
@@ -3337,6 +3341,13 @@ impl PcDetectiveApp {
                                 lang,
                                 &host_ctx,
                             );
+                            if std::mem::take(
+                                &mut self.optimizer_ui.benchmark.baseline_selection_changed,
+                            ) {
+                                self.session_store.set_benchmark_baselines(
+                                    &self.optimizer_ui.benchmark.library.baseline_session_ids,
+                                );
+                            }
                         }
                         AppArea::Recovery => {
                             render_recovery_screen(ui, &mut self.optimizer_ui, lang);

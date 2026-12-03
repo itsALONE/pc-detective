@@ -479,8 +479,11 @@ fn build_audio_item(
         .iter()
         .find(|s| s.service_name.eq_ignore_ascii_case("AudioEndpointBuilder"));
 
-    let svc_down = audiosrv.is_some_and(|s| s.found && (!s.running || s.disabled))
-        || endpoint_svc.is_some_and(|s| s.found && (!s.running || s.disabled));
+    let readable = |s: &ServiceProbeState| s.found && !s.access_denied;
+    let svc_down = [audiosrv, endpoint_svc]
+        .into_iter()
+        .flatten()
+        .any(|s| readable(s) && (!s.running || s.disabled));
     let no_endpoints = render_endpoints == Some(0);
 
     if svc_down {
@@ -502,12 +505,28 @@ fn build_audio_item(
             severity: HealthSeverity::Warning,
             title_en: "No Active Audio Output Devices Detected".into(),
             title_ar: "لم يتم رصد أجهزة إخراج صوت نشطة".into(),
-            detail_en: "Windows Audio services are running, but 0 active audio render endpoints were found.".into(),
-            detail_ar: "خدمات الصوت تعمل لكن لم يتم رصد أي جهاز إخراج صوت نشط.".into(),
-            recommendation_en: "Verify headset/speaker connection and Windows Sound output selection manually.".into(),
-            recommendation_ar: "تحقق من توصيل السماعات واختيار جهاز الإخراج في إعدادات الصوت يدوياً.".into(),
+            detail_en: "Windows reported zero active audio output devices.".into(),
+            detail_ar: "لم يرصد ويندوز أي جهاز إخراج صوت نشط.".into(),
+            recommendation_en:
+                "Verify headset/speaker connection and Windows Sound output selection manually."
+                    .into(),
+            recommendation_ar: "تحقق من توصيل السماعات واختيار جهاز الإخراج في إعدادات الصوت يدوياً."
+                .into(),
         }
     } else {
+        if !audiosrv.is_some_and(readable) || !endpoint_svc.is_some_and(readable) {
+            return HealthCheckItem {
+                id: "health.audio".into(),
+                domain: HealthDomain::Audio,
+                severity: HealthSeverity::Unavailable,
+                title_en: "Audio service status unverified".into(),
+                title_ar: "تعذّر التحقق من حالة خدمات الصوت".into(),
+                detail_en: "The service check returned incomplete information.".into(),
+                detail_ar: "أعاد فحص خدمات الصوت معلومات غير مكتملة.".into(),
+                recommendation_en: "Refresh Health Check.".into(),
+                recommendation_ar: "حدّث فحص السلامة.".into(),
+            };
+        }
         let ep_txt = render_endpoints
             .map(|n| format!("{n} active audio render endpoint(s)"))
             .unwrap_or_else(|| "endpoint count unavailable".into());
@@ -585,13 +604,13 @@ fn build_gpu_item(
 }
 
 fn build_essential_services_item(services: &[ServiceProbeState]) -> HealthCheckItem {
-    if services.is_empty() {
+    if !services.iter().any(|s| s.found && !s.access_denied) {
         return HealthCheckItem {
             id: "health.essential_services".into(),
             domain: HealthDomain::EssentialServices,
             severity: HealthSeverity::Unavailable,
-            title_en: "Essential Windows Services Not Probed".into(),
-            title_ar: "لم يتم فحص خدمات ويندوز الأساسية بعد".into(),
+            title_en: "Essential Windows service status unverified".into(),
+            title_ar: "تعذّر التحقق من حالة خدمات ويندوز الأساسية".into(),
             detail_en: "Run a read-only Health Check to query essential Windows services via SCM."
                 .into(),
             detail_ar: "شغّل فحص السلامة للقراءة فقط للاستعلام عن خدمات ويندوز الأساسية.".into(),
@@ -780,61 +799,54 @@ fn build_optimizer_targets_item(scan: Option<&Scan>, catalog: Option<&Catalog>) 
 }
 
 fn build_recovery_item(inputs: &HealthProbeInputs) -> HealthCheckItem {
-    let rp_avail = inputs.restore_availability;
-    let rp_ok = rp_avail == Some(SystemRestoreAvailability::Available);
-    let journal_ready =
-        inputs.recovery_dir_exists && inputs.recovery_journal_exists && inputs.recovery_seal_exists;
-
-    if rp_ok {
-        HealthCheckItem {
-            id: "health.recovery".into(),
-            domain: HealthDomain::RecoveryInfrastructure,
-            severity: HealthSeverity::Healthy,
-            title_en: "System Restore Available & Recovery Ready (Read-Only)".into(),
-            title_ar: "نقطة الاستعادة متاحة وبنية الاسترداد جاهزة (للقراءة فقط)".into(),
-            detail_en: format!(
-                "System Restore: Available ({}). Real host recovery journal initialized: {} (real writes remain disabled until VM acceptance).",
-                inputs.restore_detail.as_deref().unwrap_or("C:"),
-                if journal_ready { "Yes" } else { "No (zero real writes performed)" }
-            ),
-            detail_ar: format!(
-                "استعادة النظام: متاحة. سجل الاسترداد الحقيقي على الجهاز: {} (التعديلات الحقيقية معطّلة حتى قبول الاختبارات الافتراضية).",
-                if journal_ready { "مهيّأ" } else { "غير منشأ بعد (صفر كتابات حقيقية)" }
-            ),
-            recommendation_en: "Keep System Protection enabled on C: so future verified restore points can be created safely.".into(),
-            recommendation_ar: "أبقِ حماية النظام مفعّلة على القرص C: لضمان إمكانية إنشاء نقاط استعادة موثّقة مستقبلاً.".into(),
-        }
-    } else if rp_avail.is_some() {
-        HealthCheckItem {
-            id: "health.recovery".into(),
-            domain: HealthDomain::RecoveryInfrastructure,
-            severity: HealthSeverity::Warning,
-            title_en: "Windows System Restore Unavailable or Disabled".into(),
-            title_ar: "استعادة النظام في ويندوز غير متاحة أو معطّلة".into(),
-            detail_en: format!(
-                "System Restore status: {:?} ({}). Future real tweaks will fail closed until System Protection is enabled.",
-                rp_avail,
-                inputs.restore_detail.as_deref().unwrap_or("unverified")
-            ),
-            detail_ar: "حالة استعادة النظام غير متاحة أو معطّلة؛ أي تعديل فعلي مستقبلي سيُحجب تلقائياً (Fail-Closed) حتى تفعيل حماية النظام.".into(),
-            recommendation_en: "Enable System Protection on the Windows system drive (sysdm.cpl) manually if you plan to use real tweaks after VM acceptance.".into(),
-            recommendation_ar: "فعّل حماية النظام على قرص ويندوز (sysdm.cpl) يدوياً إذا كنت تنوي استخدام التعديلات الفعلية مستقبلاً.".into(),
-        }
-    } else {
-        HealthCheckItem {
-            id: "health.recovery".into(),
-            domain: HealthDomain::RecoveryInfrastructure,
-            severity: HealthSeverity::Unavailable,
-            title_en: "Recovery Availability Probe Pending".into(),
-            title_ar: "فحص جاهزية الاسترداد قيد الانتظار".into(),
-            detail_en:
-                "Run a read-only Health Check to verify System Restore and recovery store presence."
-                    .into(),
-            detail_ar: "شغّل فحص السلامة للقراءة فقط للتحقق من توفر استعادة النظام ومخزن الاسترداد."
-                .into(),
-            recommendation_en: "Click Run Read-Only Health Check.".into(),
-            recommendation_ar: "اضغط «تشغيل فحص السلامة للقراءة فقط».".into(),
-        }
+    use SystemRestoreAvailability::*;
+    let (severity, title_en, title_ar, detail_en, detail_ar) = match inputs.restore_availability {
+        Some(Available) => (
+            HealthSeverity::Healthy,
+            "Windows System Protection is available",
+            "حماية النظام في ويندوز متاحة",
+            "Open Recovery to verify the protected journal before applying changes.",
+            "افتح الاسترداد للتحقق من السجل المحمي قبل تطبيق التغييرات.",
+        ),
+        Some(SystemProtectionDisabled) => (
+            HealthSeverity::Warning,
+            "Windows System Protection is off",
+            "حماية النظام في ويندوز متوقفة",
+            "Windows cannot create the restore point required before applying changes.",
+            "يتعذّر على ويندوز إنشاء نقطة الاستعادة المطلوبة قبل تطبيق التغييرات.",
+        ),
+        Some(ServiceUnavailable | Unsupported) => (
+            HealthSeverity::Warning,
+            "System Restore is unavailable",
+            "استعادة النظام غير متاحة",
+            "Windows reported that System Restore is unavailable on this system.",
+            "أفاد ويندوز بأن استعادة النظام غير متاحة على هذا الجهاز.",
+        ),
+        Some(AccessDenied) => (
+            HealthSeverity::Unavailable,
+            "Permission needed to verify System Protection",
+            "يلزم إذن للتحقق من حماية النظام",
+            "Windows restricted the read-only check. Open Recovery to verify availability.",
+            "قيّد ويندوز صلاحية الفحص. افتح الاسترداد للتحقق من توفر الحماية.",
+        ),
+        Some(Unknown) | None => (
+            HealthSeverity::Unavailable,
+            "System Protection has not been verified",
+            "لم يتم التحقق من حماية النظام",
+            "Refresh Health Check to read the current Windows status.",
+            "حدّث فحص السلامة لقراءة الحالة الحالية في ويندوز.",
+        ),
+    };
+    HealthCheckItem {
+        id: "health.recovery".into(),
+        domain: HealthDomain::RecoveryInfrastructure,
+        severity,
+        title_en: title_en.into(),
+        title_ar: title_ar.into(),
+        detail_en: detail_en.into(),
+        detail_ar: detail_ar.into(),
+        recommendation_en: "Use Recovery for journal verification and rollback.".into(),
+        recommendation_ar: "استخدم الاسترداد للتحقق من السجل والتراجع عن التغييرات.".into(),
     }
 }
 
@@ -889,8 +901,8 @@ fn probe_essential_services_readonly() -> Vec<ServiceProbeState> {
     use windows::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
         QueryServiceStatusEx, QUERY_SERVICE_CONFIGW, SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO,
-        SERVICE_DISABLED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-        SERVICE_STATUS_PROCESS,
+        SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
     };
 
     const SPECS: &[(&str, &str, &str, bool)] = &[
@@ -968,25 +980,32 @@ fn probe_essential_services_readonly() -> Vec<ServiceProbeState> {
                         std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
                     )
                 };
-                let running = unsafe {
+                let status = unsafe {
                     QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf_slice), &mut needed)
-                        .is_ok()
-                } && ssp.dwCurrentState == SERVICE_RUNNING;
+                };
+                let running = status.is_ok() && ssp.dwCurrentState == SERVICE_RUNNING;
 
-                let mut cfg_buf = vec![0u8; 4096];
+                let mut cfg_buf = vec![0usize; 8192 / std::mem::size_of::<usize>()];
                 let mut cfg_needed = 0u32;
-                let disabled = unsafe {
+                let config = unsafe {
                     QueryServiceConfigW(
                         svc,
                         Some(cfg_buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>()),
-                        cfg_buf.len() as u32,
+                        std::mem::size_of_val(cfg_buf.as_slice()) as u32,
                         &mut cfg_needed,
                     )
-                    .is_ok()
-                } && unsafe {
-                    (*(cfg_buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>())).dwStartType
-                        == SERVICE_DISABLED
                 };
+                let mode = config.as_ref().ok().map(|_| unsafe {
+                    (*(cfg_buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>())).dwStartType
+                });
+                let expected_running =
+                    expected_running && !(name == "NlaSvc" && mode == Some(SERVICE_DEMAND_START));
+                let disabled = mode == Some(SERVICE_DISABLED);
+                let readable = config.is_ok() && status.is_ok();
+                let access_denied = [config.err(), status.err()]
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e.code().0 as u32 & 0xffff == 5);
 
                 unsafe {
                     let _ = CloseServiceHandle(svc);
@@ -996,10 +1015,10 @@ fn probe_essential_services_readonly() -> Vec<ServiceProbeState> {
                     display_en: disp_en.into(),
                     display_ar: disp_ar.into(),
                     expected_running,
-                    found: true,
+                    found: readable || access_denied,
                     running,
                     disabled,
-                    access_denied: false,
+                    access_denied,
                 });
             }
             Err(e) => {
@@ -1403,4 +1422,38 @@ impl HealthCheckStore {
 /// Public helper for Benchmark to read the current display driver version read-only.
 pub fn read_current_gpu_driver_version_readonly() -> Option<String> {
     probe_display_driver_readonly().1
+}
+
+#[cfg(test)]
+mod recovery_status_tests {
+    use super::*;
+
+    #[test]
+    fn permission_failure_and_disabled_protection_have_distinct_statuses() {
+        for (availability, severity) in [
+            (
+                SystemRestoreAvailability::AccessDenied,
+                HealthSeverity::Unavailable,
+            ),
+            (
+                SystemRestoreAvailability::Unknown,
+                HealthSeverity::Unavailable,
+            ),
+            (
+                SystemRestoreAvailability::SystemProtectionDisabled,
+                HealthSeverity::Warning,
+            ),
+            (
+                SystemRestoreAvailability::Available,
+                HealthSeverity::Healthy,
+            ),
+        ] {
+            let item = build_recovery_item(&HealthProbeInputs {
+                restore_availability: Some(availability),
+                ..Default::default()
+            });
+            assert_eq!(item.severity, severity);
+            assert!(!item.title_en.contains("Recovery Ready"));
+        }
+    }
 }

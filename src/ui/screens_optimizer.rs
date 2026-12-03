@@ -138,6 +138,10 @@ impl OptimizerSubView {
         OptimizerSubView::Review,
     ];
 
+    pub fn visible_in(self, mode: UiViewMode) -> bool {
+        mode.is_advanced() || !matches!(self, Self::Detective | Self::Review)
+    }
+
     pub const fn label_logical(self, lang: Language) -> &'static str {
         match (self, lang) {
             (Self::Tweaks, Language::English) => "Tweaks",
@@ -150,8 +154,8 @@ impl OptimizerSubView {
             (Self::HealthCheck, Language::Arabic) => "فحص السلامة",
             (Self::Hardware, Language::English) => "Hardware",
             (Self::Hardware, Language::Arabic) => "العتاد",
-            (Self::Detective, Language::English) => "Tweak Detective",
-            (Self::Detective, Language::Arabic) => "محقق التعديلات",
+            (Self::Detective, Language::English) => "System Configuration Audit",
+            (Self::Detective, Language::Arabic) => "تدقيق إعدادات النظام",
             (Self::Review, Language::English) => "Dry Run & Review",
             (Self::Review, Language::Arabic) => "المعاينة والمراجعة",
         }
@@ -164,7 +168,7 @@ impl OptimizerSubView {
             "benchmark" | "bench" | "before-after" | "compare" => Some(Self::Benchmark),
             "health" | "health-check" | "healthcheck" => Some(Self::HealthCheck),
             "hardware" | "hw" => Some(Self::Hardware),
-            "detective" | "tweak-detective" => Some(Self::Detective),
+            "detective" | "tweak-detective" | "configuration-audit" => Some(Self::Detective),
             "review" | "dryrun" | "dry-run" | "preview" => Some(Self::Review),
             _ => None,
         }
@@ -669,46 +673,72 @@ pub fn driver_nic_property_info(
     None
 }
 
-fn parse_dword_from_obs(obs: &Observation) -> Option<u32> {
-    if obs.status != Status::Known {
-        return None;
-    }
-    let row = obs.rows.first()?;
-    let detail = row.detail.trim();
-    if detail.eq_ignore_ascii_case("absent") {
-        return None;
-    }
-    if let Some(num_str) = detail
-        .strip_prefix("DWord ")
-        .or_else(|| detail.strip_prefix("DWORD "))
-    {
-        let raw = num_str.trim();
-        if let Ok(v) = raw.parse::<u32>() {
-            return Some(v);
-        }
-        if let Ok(v_i32) = raw.parse::<i32>() {
-            return Some(v_i32 as u32);
-        }
-    }
-    detail.parse::<u32>().ok()
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DwordReading {
+    Absent,
+    Value(u32),
+    Unknown,
 }
 
-fn parse_tcp_value_for_guid(scan: &Scan, base_id: &str, guid_compact: &str) -> Option<u32> {
-    let obs = scan.get(base_id).filter(|o| o.status == Status::Known)?;
-    for row in &obs.rows {
-        if normalize_guid_compact(&row.key).as_deref() == Some(guid_compact) {
-            let detail = row.detail.trim();
-            if let Some(num_str) = detail
-                .strip_prefix("DWord ")
-                .or_else(|| detail.strip_prefix("DWORD "))
-            {
-                if let Ok(v) = num_str.trim().parse::<u32>() {
-                    return Some(v);
-                }
-            }
+impl DwordReading {
+    fn from_rows<'a>(mut details: impl Iterator<Item = &'a str>) -> Self {
+        let Some(detail) = details.next() else {
+            return Self::Unknown;
+        };
+        if details.next().is_some() {
+            return Self::Unknown;
+        }
+        if detail == "Absent" {
+            return Self::Absent;
+        }
+        let Some((kind, raw)) = detail.split_once(' ') else {
+            return Self::Unknown;
+        };
+        if !kind.eq_ignore_ascii_case("DWord") {
+            return Self::Unknown;
+        }
+        raw.parse::<u32>()
+            .or_else(|_| raw.parse::<i32>().map(|v| v as u32))
+            .map_or(Self::Unknown, Self::Value)
+    }
+
+    fn matches(self, spec: &str) -> bool {
+        match self {
+            Self::Absent => spec == "absent",
+            Self::Value(n) => spec.parse::<u32>() == Ok(n),
+            Self::Unknown => false,
         }
     }
-    None
+
+    fn value(self) -> Option<u32> {
+        if let Self::Value(n) = self {
+            Some(n)
+        } else {
+            None
+        }
+    }
+}
+
+fn dword_reading(obs: &Observation, target: &str) -> DwordReading {
+    if obs.status != Status::Known
+        || obs.rows.len() != 1
+        || !obs.rows[0].key.eq_ignore_ascii_case(target)
+    {
+        return DwordReading::Unknown;
+    }
+    DwordReading::from_rows(obs.rows.iter().map(|r| r.detail.as_str()))
+}
+
+fn tcp_reading(scan: &Scan, base_id: &str, guid_compact: &str) -> DwordReading {
+    let Some(obs) = scan.get(base_id).filter(|o| o.status == Status::Known) else {
+        return DwordReading::Unknown;
+    };
+    DwordReading::from_rows(
+        obs.rows
+            .iter()
+            .filter(|r| normalize_guid_compact(&r.key).as_deref() == Some(guid_compact))
+            .map(|r| r.detail.as_str()),
+    )
 }
 
 fn parse_cpu_ac_max_from_obs(obs: &Observation) -> Option<u32> {
@@ -716,6 +746,93 @@ fn parse_cpu_ac_max_from_obs(obs: &Observation) -> Option<u32> {
         return None;
     }
     obs.rows.first()?.detail.trim().parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::*;
+    use pcdx_optimizer::scan::Reading;
+
+    fn observed(status: Status, key: &str, details: &[&str]) -> Observation {
+        Observation {
+            status,
+            rows: details
+                .iter()
+                .map(|s| Reading {
+                    key: key.into(),
+                    detail: (*s).into(),
+                    enabled: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn dword_matches_only_explicit_typed_or_absent_evidence_for_the_target() {
+        for (status, key, details, spec, matches) in [
+            (Status::Known, "scope", vec!["Absent"], "absent", true),
+            (Status::Known, "scope", vec!["DWord 0"], "absent", false),
+            (Status::Known, "scope", vec!["DWord 0"], "0", true),
+            (Status::Known, "scope", vec!["DWORD -1"], "4294967295", true),
+            (Status::Known, "scope", vec!["String 0"], "0", false),
+            (Status::Known, "scope", vec![], "absent", false),
+            (Status::Known, "other", vec!["Absent"], "absent", false),
+            (
+                Status::Known,
+                "scope",
+                vec!["Absent", "DWord 1"],
+                "absent",
+                false,
+            ),
+            (
+                Status::AccessDenied,
+                "scope",
+                vec!["Absent"],
+                "absent",
+                false,
+            ),
+            (
+                Status::PolicyControlled,
+                "scope",
+                vec!["DWord 1"],
+                "1",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                dword_reading(&observed(status, key, &details), "scope").matches(spec),
+                matches
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_absence_requires_the_specific_interface_in_a_verified_scan() {
+        let key = "{12345678-1234-1234-1234-123456789abc}";
+        let guid = normalize_guid_compact(key).unwrap();
+        let mut scan = Scan::new();
+        for (status, details, expected) in [
+            (Status::Known, vec![], DwordReading::Unknown),
+            (Status::Unknown, vec!["Absent"], DwordReading::Unknown),
+            (Status::Known, vec!["Absent"], DwordReading::Absent),
+            (Status::Known, vec!["DWord 0"], DwordReading::Value(0)),
+        ] {
+            scan.insert("tcp".into(), observed(status, key, &details));
+            assert_eq!(tcp_reading(&scan, "tcp", &guid), expected);
+            assert_eq!(tcp_reading(&scan, "tcp", "other"), DwordReading::Unknown);
+        }
+    }
+
+    #[test]
+    fn advanced_audit_and_dry_run_are_hidden_in_simple_navigation() {
+        for v in OptimizerSubView::ALL {
+            assert!(v.visible_in(UiViewMode::Advanced));
+            assert_eq!(
+                v.visible_in(UiViewMode::Simple),
+                !matches!(v, OptimizerSubView::Review | OptimizerSubView::Detective)
+            );
+        }
+    }
 }
 
 /// Higher-impact optional services that default to Startup-Only mode when toggled OFF
@@ -2101,13 +2218,7 @@ impl OptimizerUiState {
         ) {
             if let Some(def) = self.catalog.get(id) {
                 let obs = pcdx_optimizer::scan::observe(def, scan);
-                let cur = parse_dword_from_obs(&obs);
-                if spec_val == "absent" {
-                    return cur.is_none();
-                }
-                if let Ok(want) = spec_val.parse::<u32>() {
-                    return cur == Some(want);
-                }
+                return dword_reading(&obs, &def.target).matches(spec_val);
             }
             return false;
         }
@@ -2124,13 +2235,7 @@ impl OptimizerUiState {
         }
         if let Some((base_id, _, braced_guid)) = parse_tcp_interface_resource(id) {
             if let Some(compact) = normalize_guid_compact(&braced_guid) {
-                let cur = parse_tcp_value_for_guid(scan, base_id, &compact);
-                if spec_val == "absent" {
-                    return cur.is_none();
-                }
-                if let Ok(want) = spec_val.parse::<u32>() {
-                    return cur == Some(want);
-                }
+                return tcp_reading(scan, base_id, &compact).matches(spec_val);
             }
             return false;
         }
@@ -2771,6 +2876,17 @@ pub fn render_optimizer_sidebar(
     compact: bool,
     btn_w: f32,
 ) {
+    render_optimizer_sidebar_for_view(ui, state, lang, compact, btn_w, UiViewMode::Advanced);
+}
+
+pub fn render_optimizer_sidebar_for_view(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    compact: bool,
+    btn_w: f32,
+    mode: UiViewMode,
+) {
     let icon_code = |view: OptimizerSubView| match view {
         OptimizerSubView::Tweaks => "TW",
         OptimizerSubView::Profiles => "PR",
@@ -2823,13 +2939,20 @@ pub fn render_optimizer_sidebar(
         rtl::small(
             ui,
             lang,
-            tr_logical(lang, "ADVANCED TOOLS", "الأدوات المتقدمة"),
+            if mode.is_advanced() {
+                tr_logical(lang, "ADVANCED TOOLS", "الأدوات المتقدمة")
+            } else {
+                tr_logical(lang, "SYSTEM", "النظام")
+            },
             Palette::TEXT_MUTED,
         );
         ui.add_space(2.0);
     }
 
     for view in OptimizerSubView::ADVANCED_TOOLS {
+        if !view.visible_in(mode) {
+            continue;
+        }
         let active = state.sub_view == view;
         let label = if compact {
             icon_code(view)
@@ -2973,7 +3096,10 @@ pub fn render_optimizer_screen_with_context(
             (idx, refresh)
         });
         if let Some(idx) = tab_idx {
-            if let Some(&view) = OptimizerSubView::ALL.get(idx) {
+            if let Some(&view) = OptimizerSubView::ALL
+                .get(idx)
+                .filter(|v| v.visible_in(host.view_mode))
+            {
                 state.sub_view = view;
             }
         }
@@ -4244,19 +4370,30 @@ fn render_multi_state_tweak_card(
     } else if let Some(scan) = scan_opt {
         if is_tcp {
             if let Some(guid) = selected_guid {
-                let cur = parse_tcp_value_for_guid(scan, id, guid);
-                current_spec = Some(
-                    cur.map(|n| n.to_string())
-                        .unwrap_or_else(|| "absent".into()),
-                );
-                current_label = match cur {
-                    None => tr_logical(
+                let reading = tcp_reading(scan, id, guid);
+                current_spec = match reading {
+                    DwordReading::Value(n) => Some(n.to_string()),
+                    DwordReading::Absent => Some("absent".into()),
+                    DwordReading::Unknown => None,
+                };
+                current_label = match reading {
+                    DwordReading::Unknown => {
+                        let reason = tr_logical(
+                            lang,
+                            "Adapter value could not be verified.",
+                            "تعذّر التحقق من قيمة محوّل الشبكة.",
+                        )
+                        .to_owned();
+                        unavailable_reason = Some(reason.clone());
+                        reason
+                    }
+                    DwordReading::Absent => tr_logical(
                         lang,
                         "Windows Default (Unset)",
                         "افتراضي ويندوز (غير مضبوط)",
                     )
                     .to_owned(),
-                    Some(v) => format!(
+                    DwordReading::Value(v) => format!(
                         "{}: {v}",
                         tr_logical(lang, "Configured value", "القيمة الحالية")
                     ),
@@ -4370,22 +4507,19 @@ fn render_multi_state_tweak_card(
                 );
             }
         } else {
-            // HKLM multi-state registry settings (stock Absent/Unavailable is still valid!)
-            if matches!(
-                card.observed.status,
-                Status::PolicyControlled | Status::AccessDenied | Status::Unsupported
-            ) {
+            let reading = dword_reading(&card.observed, &def.target);
+            if reading == DwordReading::Unknown {
                 current_label = tr_logical(lang, "Unavailable", "غير متاح").to_owned();
                 unavailable_reason = Some(
                     tr_logical(
                         lang,
-                        "Restricted by policy, permissions, or Windows version.",
-                        "مقيّد بسياسة النظام أو الصلاحيات أو إصدار ويندوز.",
+                        "The current registry value could not be verified.",
+                        "تعذّر التحقق من القيمة الحالية في سجل ويندوز.",
                     )
                     .to_owned(),
                 );
             } else {
-                let cur = parse_dword_from_obs(&card.observed);
+                let cur = reading.value();
                 current_spec = Some(
                     cur.map(|n| n.to_string())
                         .unwrap_or_else(|| "absent".into()),
@@ -5946,7 +6080,7 @@ fn render_detective_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lan
     let Some(ref report) = state.detective else {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
-                rtl::heading(ui, lang, tr_logical(lang, "Tweak Detective", "محقق التعديلات"));
+                rtl::heading(ui, lang, OptimizerSubView::Detective.label_logical(lang));
                 rtl::label_colored(
                     ui,
                     lang,
@@ -5970,8 +6104,8 @@ fn render_detective_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lan
                 lang,
                 tr_logical(
                     lang,
-                    "Tweak Detective — Evidence-Based Local Configuration Audit",
-                    "محقق التعديلات — فحص محلي قائم على الأدلة دون تخمين",
+                    "System Configuration Audit",
+                    "تدقيق إعدادات النظام",
                 ),
             );
             ui.add_space(4.0);

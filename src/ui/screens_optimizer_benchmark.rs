@@ -32,6 +32,7 @@ pub enum BenchmarkViewTab {
 pub use crate::diagnostics::v7_benchmark::SystemResourceSnapshot;
 
 pub struct OptimizerBenchmarkUiState {
+    pub(crate) baseline_selection_changed: bool,
     pub store: BenchmarkStore,
     pub library: BenchmarkLibraryState,
     pub store_warning: Option<BenchmarkStoreWarning>,
@@ -57,6 +58,7 @@ impl OptimizerBenchmarkUiState {
         let selected_baseline_ids: BTreeSet<String> =
             library.baseline_session_ids.iter().cloned().collect();
         Self {
+            baseline_selection_changed: false,
             store,
             library,
             store_warning,
@@ -96,7 +98,6 @@ impl OptimizerBenchmarkUiState {
     }
 
     pub fn persist(&mut self) -> bool {
-        self.library.baseline_session_ids = self.selected_baseline_ids.iter().cloned().collect();
         match self.store.save(&self.library) {
             Ok(()) => true,
             Err(e) => {
@@ -107,6 +108,18 @@ impl OptimizerBenchmarkUiState {
                 ));
                 false
             }
+        }
+    }
+
+    fn save_baseline_selection(&mut self) -> bool {
+        let selected = self.selected_baseline_ids.iter().cloned().collect();
+        let previous = std::mem::replace(&mut self.library.baseline_session_ids, selected);
+        if self.persist() {
+            self.baseline_selection_changed = true;
+            true
+        } else {
+            self.library.baseline_session_ids = previous;
+            false
         }
     }
 
@@ -394,12 +407,13 @@ pub fn render_benchmark_subview(
                     ButtonVariant::Primary,
                     tr_logical(lang, "Save Baseline Selection", "حفظ جلسات الأساس"),
                     false,
-                    !state.benchmark.selected_baseline_ids.is_empty(),
+                    !state.benchmark.selected_baseline_ids.is_empty()
+                        || !state.benchmark.library.baseline_session_ids.is_empty(),
                     None,
                     None,
                 )
                 .clicked()
-                    && state.benchmark.persist()
+                    && state.benchmark.save_baseline_selection()
                 {
                     let n = state.benchmark.selected_baseline_ids.len();
                     state.benchmark.last_feedback = Some((

@@ -1170,6 +1170,7 @@ pub fn build_summary_for_record_with_mode(
 #[derive(Debug)]
 pub struct GameSessionStore {
     root_dir: PathBuf,
+    benchmark_baselines: HashSet<String>,
     entries: Vec<SavedSessionSummary>,
     corrupted_notices: Vec<CorruptedSessionNotice>,
     last_cleanup: Option<CleanupOutcome>,
@@ -1189,6 +1190,15 @@ impl GameSessionStore {
         policy: RetentionPolicy,
         now_ms: i64,
     ) -> io::Result<Self> {
+        Self::open_with_baselines(root_dir, policy, now_ms, &[])
+    }
+
+    pub fn open_with_baselines(
+        root_dir: impl AsRef<Path>,
+        policy: RetentionPolicy,
+        now_ms: i64,
+        saved_baselines: &[String],
+    ) -> io::Result<Self> {
         let root_dir = root_dir.as_ref().to_path_buf();
         ensure_safe_managed_dir(&root_dir)?;
         let policy = policy.sanitized();
@@ -1207,6 +1217,7 @@ impl GameSessionStore {
 
         let mut store = Self {
             root_dir,
+            benchmark_baselines: saved_baselines.iter().cloned().collect(),
             entries: Vec::new(),
             corrupted_notices: Vec::new(),
             last_cleanup: None,
@@ -1221,6 +1232,10 @@ impl GameSessionStore {
         store.load_sidecars();
         let _ = store.enforce_retention(policy, now_ms, CleanupTrigger::Startup, None);
         Ok(store)
+    }
+
+    pub fn set_benchmark_baselines(&mut self, saved_baselines: &[String]) {
+        self.benchmark_baselines = saved_baselines.iter().cloned().collect();
     }
 
     fn load_sidecars(&mut self) {
@@ -2023,6 +2038,7 @@ impl GameSessionStore {
 
         for entry in self.entries.drain(..) {
             let is_protected = entry.pinned
+                || self.benchmark_baselines.contains(&entry.session_id)
                 || active_session_id == Some(entry.session_id.as_str())
                 || entry.status == SavedSessionStatus::Recording;
             if is_protected {
@@ -2088,6 +2104,7 @@ impl GameSessionStore {
 
         let is_eligible = |e: &SavedSessionSummary| -> bool {
             !e.pinned
+                && !self.benchmark_baselines.contains(&e.session_id)
                 && e.status != SavedSessionStatus::Recording
                 && active_session_id != Some(e.session_id.as_str())
                 && e.session_id != incoming_session_id

@@ -460,6 +460,49 @@ fn test_v610_retention_72h_expiry_preserves_pinned_and_fresh() {
 }
 
 #[test]
+fn saved_benchmark_baseline_survives_startup_and_bulk_cleanup_until_released() {
+    let dir = TempTestDir::new("saved_benchmark_baseline");
+    let now = 1_770_600_000_000_i64;
+    let record = build_synthetic_record(
+        "baseline.exe",
+        107,
+        1,
+        now,
+        60_000,
+        SavedSessionStatus::Completed,
+        false,
+        10.0,
+        None,
+        true,
+        None,
+    );
+    let id = record.summary.session_id.clone();
+    let policy = RetentionPolicy::default();
+    let mut store = GameSessionStore::open(dir.path(), policy, now).unwrap();
+    store.upsert_session(record, policy, now, None);
+    drop(store);
+    let later = now + policy.retention_ms() + 120_000;
+    let mut reopened =
+        GameSessionStore::open_with_baselines(dir.path(), policy, later, std::slice::from_ref(&id))
+            .unwrap();
+    assert_eq!(reopened.list_summaries()[0].session_id, id);
+    assert!(!reopened.list_summaries()[0].pinned);
+    assert_eq!(
+        reopened
+            .delete_all_unpinned(later, None)
+            .removed_unpinned_all_count,
+        0
+    );
+    reopened.set_benchmark_baselines(&[]);
+    assert_eq!(
+        reopened
+            .delete_all_unpinned(later, None)
+            .removed_unpinned_all_count,
+        1
+    );
+}
+
+#[test]
 fn test_v610_retention_20_session_limit_and_oldest_unpinned_eviction() {
     let dir = TempTestDir::new("limit_20");
     let now_ms = 1_770_600_000_000_i64;

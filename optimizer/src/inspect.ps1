@@ -30,7 +30,7 @@ function Probe($name, [scriptblock]$read) {
         $scan[$name] = @{status=$status;rows=@()}
     }
 }
-function Read-Value($target, $binary) {
+function Read-Value($target, $binary, $reportAbsent = $false) {
     $path,$name = $target.Split('|',2)
     try {
         $key = Get-Item -LiteralPath $path -ErrorAction Stop
@@ -38,7 +38,7 @@ function Read-Value($target, $binary) {
         # An absent policy key proves no value at this path. HKCU GameBar/GameDVR/Advertising
         # parent subkeys may also be absent on fresh profiles and are handled cleanly by
         # HkcuDwordState::AbsentKey in recovery/src/real_adapters.rs.
-        if ($target -in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy','HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled') { Row $target 'Absent' $null; return }
+        if ($reportAbsent -or $target -in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy','HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled') { Row $target 'Absent' $null; return }
         throw
     }
     if ($key.GetValueNames() -contains $name) {
@@ -46,7 +46,7 @@ function Read-Value($target, $binary) {
         $enabled = $null
         if ($binary -and $key.GetValueKind($name) -eq 'DWord' -and $v -in 0,1) { $enabled = [bool]$v }
         Row $target "$($key.GetValueKind($name)) $v" $enabled
-    } elseif ($target -in 'HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy') {
+    } elseif ($reportAbsent -or $target -in 'HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy') {
         Row $target 'Absent' $null
     }
 }
@@ -174,11 +174,13 @@ Probe 'adapters-detailed' {
 foreach ($q in $queries) {
     if ($q.source -eq 'Registry') {
         $binary = $q.id -in 'reg.gamedvr-enabled','reg.appcaptureenabled','reg.allowgamedvr','gaming.mode','privacy.advertising','reg.excludewudriversinqualityupdate'
-        Probe $q.id { Read-Value $q.target $binary }
+        $typedDword = $q.id -in 'reg.networkthrottlingindex','reg.powerthrottlingoff','reg.win32priorityseparation','reg.enableprefetcher'
+        Probe $q.id { Read-Value $q.target $binary $typedDword }
     }
     if ($q.source -eq 'Tcp') {
         Probe $q.id { Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' | ForEach-Object {
             if ($_.GetValueNames() -contains $q.target) { Row $_.PSChildName "$($_.GetValueKind($q.target)) $($_.GetValue($q.target))" }
+            else { Row $_.PSChildName 'Absent' }
         } }
     }
 }

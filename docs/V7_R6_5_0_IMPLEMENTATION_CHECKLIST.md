@@ -15,3 +15,9 @@ The inherited source checkpoint is `04eb140`. This checklist records the reviewe
 | 15–17 | Validate both GUI languages, console visibility, installer branding and ACL regression. |
 | 18 | Attribute process changes to actual running services and report overhead without changing host settings. |
 | 19–20 | Rebuild all four executables and installer, run Release QA and affected disposable-guest tests, inspect fresh screenshots; manual physical testing after verified package. |
+
+### December 3 checkpoint evidence
+
+- `138148f`: monitoring group, consent receipts and benchmark persistence. Two focused monitoring tests and one persisted baseline test passed on Windows. A guest membership grant and fresh token remain untested.
+- `86b6b3b`: installer wording, shortcuts and branded images. Image decoding and static packaging validation passed. Inno compilation and screenshots remain pending.
+- Later source adds explicit absence checks for DWORD/TCP readback, retention of saved gameplay baselines, accurate recovery/service health and Simple/Advanced navigation. New tests require a fresh, fixed-revision build after the gaming gate clears.

@@ -2,6 +2,10 @@
 
 ## R6_5_0 development checkpoint, 2026-12-03
 
+Readback, retention and health milestone. A successful protected-worker call can clear a typed DWORD/TCP request only on a verified matching value or explicit absence for the same target. Selected gameplay baselines are protected from retention before startup cleanup and from bulk removal. Saving other benchmark metadata no longer changes the baseline selection. Health distinguishes unavailable permission from disabled protection and treats demand-start NlaSvc as optional while stopped. The Simple sidebar and shortcuts reserve audit/dry run for Advanced. These newer Rust paths have regression source and need a stable build.
+
+Evidence for `138148f` in `target/recovery-validation-20261203T164835978Z`: Recovery 35 passed, 1 ignored; Optimizer 56 passed; formatting and Clippy completed for all three at that point. Root Release compilation exited 101 when it picked up a new integration test during the build against the older library. Repeat from a fixed revision without editing Rust sources while Cargo is running. The focused receipt `focused-20261203T165902758Z.json` independently records two passing monitoring tests and one passing snapshot persistence test on the identified Release library test binary. The following heavy check was refused by the active ROB RUN/EasyAntiCheat gate. No guest execution or host modifications. New source passed formatting, PowerShell AST and diff checks.
+
 Installer presentation milestone. Both welcome notices explain optional FPS permission, Windows sign-in, consent for writes and retained data. Setup includes a multi-size icon and a 164×314 wizard illustration. The compiler stages these with the bilingual text. Windows decoded both images. `package_v7_installer.ps1 -ValidateOnly` passed static installer checks and checked the previous package's pins. Compiling the new installer remains pending.
 
 Resume on `feat/v7-comprehensive-optimizer`. The interrupted source is preserved at `04eb140`. The current requirements and outstanding acceptance gates are tracked in `docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md`.
