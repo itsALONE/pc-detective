@@ -362,7 +362,7 @@ fn ensure_user_in_perf_log_users(user_sid_str: &str) -> Result<bool, String> {
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
 
-    const WIN_BUILTIN_PERF_LOGGING_USERS_SID: u32 = 57;
+    use pcdx_optimizer::worker::PERF_LOGGING_USERS_SID_TYPE;
     const ERROR_MEMBER_IN_ALIAS: u32 = 1378;
     const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
 
@@ -423,7 +423,7 @@ fn ensure_user_in_perf_log_users(user_sid_str: &str) -> Result<bool, String> {
     let mut group_sid_len = group_sid.len() as u32;
     if unsafe {
         CreateWellKnownSid(
-            WIN_BUILTIN_PERF_LOGGING_USERS_SID,
+            PERF_LOGGING_USERS_SID_TYPE,
             null(),
             group_sid.as_mut_ptr().cast(),
             &mut group_sid_len,
@@ -455,9 +455,13 @@ fn ensure_user_in_perf_log_users(user_sid_str: &str) -> Result<bool, String> {
     name_buf.truncate(name_len as usize);
     name_buf.push(0);
 
-    let sid_wide: Vec<u16> = user_sid_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let sid_wide: Vec<u16> = user_sid_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let mut user_sid: *mut c_void = null_mut();
-    if unsafe { ConvertStringSidToSidW(sid_wide.as_ptr(), &mut user_sid) } == 0 || user_sid.is_null()
+    if unsafe { ConvertStringSidToSidW(sid_wide.as_ptr(), &mut user_sid) } == 0
+        || user_sid.is_null()
     {
         return Err("Invalid caller Windows user SID".into());
     }
@@ -512,6 +516,16 @@ fn ensure_user_in_perf_log_users(user_sid_str: &str) -> Result<bool, String> {
                 &mut resume,
             )
         };
+        if st != 0 && st != 234 {
+            if !buf.is_null() {
+                unsafe {
+                    NetApiBufferFree(buf);
+                }
+            }
+            return Err(format!(
+                "Monitoring group verification failed (Windows error {st})"
+            ));
+        }
         if !buf.is_null() {
             let entries = unsafe {
                 std::slice::from_raw_parts(buf as *const LocalGroupMembersInfo0, read as usize)
@@ -527,7 +541,7 @@ fn ensure_user_in_perf_log_users(user_sid_str: &str) -> Result<bool, String> {
             }
             buf = null_mut();
         }
-        if verified || st == 0 || st != 234 {
+        if verified || st == 0 || read == 0 {
             break;
         }
     }
@@ -679,31 +693,27 @@ fn execute(args: &[String]) -> Result<String, String> {
     }
     if op == "setup-monitoring" && store == "recovery" {
         let already_member = ensure_user_in_perf_log_users(sid)?;
-        let mut recovery_ready = false;
-        let mut system_protection_enabled = false;
-        let mut recovery_note: Option<String> = None;
-        if prepare_protected_store_dir("Recovery").is_ok() {
-            let acl = WindowsStorageAclChecker;
-            let dpapi = WindowsDpapiProvider::with_explicit_vm_or_production_opt_in();
-            let key_file = dir.join(pcdx_recovery::keystore::KEY_FILE_NAME);
-            let store_ok = if key_file.exists() {
-                RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl)
-                    .and_then(|insp| insp.verify_journal())
-                    .is_ok()
-            } else {
-                RecoveryEngine::create_with_keystore(&dir, &dpapi, &acl).is_ok()
-            };
-            let rp_backend = WindowsRestorePointBackend::read_only();
-            if let Ok(protection) = rp_backend.probe_protection() {
-                system_protection_enabled = protection.protection_enabled == Some(true)
-                    && protection.availability
-                        == pcdx_recovery::restore_point::SystemRestoreAvailability::Available;
-                recovery_ready = store_ok && system_protection_enabled;
-                if !system_protection_enabled {
-                    recovery_note = Some(format!("{:?}", protection.availability));
-                }
-            }
-        }
+        // Setup grants only monitoring access. Inspect an existing recovery store
+        // without creating or healing it. Prepare Recovery owns initialization.
+        let inspected = RecoveryEngine::inspect_with_keystore(
+            &dir,
+            &WindowsDpapiProvider::with_explicit_vm_or_production_opt_in(),
+            &WindowsStorageAclChecker,
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|inspection| inspection.verify_journal().map_err(|e| e.to_string()));
+        let protection = WindowsRestorePointBackend::read_only().probe_protection();
+        let system_protection_enabled = protection.as_ref().is_ok_and(|state| {
+            state.protection_enabled == Some(true)
+                && state.availability
+                    == pcdx_recovery::restore_point::SystemRestoreAvailability::Available
+        });
+        let recovery_ready = inspected.is_ok() && system_protection_enabled;
+        let recovery_note = inspected.err().or_else(|| match protection {
+            Ok(state) if !system_protection_enabled => Some(format!("{:?}", state.availability)),
+            Err(e) => Some(e.bilingual().en.clone()),
+            _ => None,
+        });
         let out = serde_json::json!({
             "mode": "setup-monitoring",
             "monitoring_group_verified": true,

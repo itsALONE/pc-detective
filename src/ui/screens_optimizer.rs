@@ -1855,6 +1855,9 @@ pub struct OptimizerUiState {
     pub hardware: Option<HardwareProfile>,
     pub detective: Option<DetectiveReport>,
     pending_scan_rx: Option<Receiver<Result<(Scan, String), String>>>,
+    rescan_queued: bool,
+    submitted_specs: BTreeMap<String, String>,
+    reconcile_on_readback: bool,
     pub scan_requested_once: bool,
 
     live_recovery: recovery_controls::Controls,
@@ -1911,6 +1914,9 @@ impl OptimizerUiState {
             hardware: None,
             detective: None,
             pending_scan_rx: None,
+            rescan_queued: false,
+            submitted_specs: BTreeMap::new(),
+            reconcile_on_readback: false,
             scan_requested_once: false,
             live_recovery: Default::default(),
             host_recovery_status: None,
@@ -1966,18 +1972,42 @@ impl OptimizerUiState {
     /// recovery readiness, and post-apply refresh triggers never lag by a frame.
     pub fn poll_live_recovery_early(&mut self, ctx: &egui::Context, lang: Language) -> bool {
         let completed = self.live_recovery.poll_job_ctx(ctx, lang);
-        if completed && !self.disable_auto_scan_for_test {
-            if self
-                .live_recovery
-                .last_apply_outcome()
-                .is_some_and(|o| o.ok)
-            {
-                self.clear_all_selections();
-            }
-            self.trigger_async_readonly_scan();
-            self.trigger_async_recovery_probe();
+        if completed {
+            self.refresh_after_worker();
         }
         completed
+    }
+
+    fn refresh_after_worker(&mut self) {
+        if self.disable_auto_scan_for_test {
+            return;
+        }
+        self.reconcile_on_readback =
+            self.live_recovery.last_apply_succeeded() && !self.submitted_specs.is_empty();
+        self.trigger_async_readonly_scan();
+        self.trigger_async_recovery_probe();
+    }
+
+    fn reconcile_submitted_specs(&mut self) {
+        if !std::mem::take(&mut self.reconcile_on_readback) {
+            return;
+        }
+        let pending: BTreeMap<_, _> = self
+            .effective_live_pending_spec_entries()
+            .into_iter()
+            .collect();
+        for (id, submitted) in std::mem::take(&mut self.submitted_specs) {
+            if pending.contains_key(&id) {
+                continue;
+            }
+            if self.typed_selections.get(&id) == Some(&submitted) {
+                self.typed_selections.remove(&id);
+            } else if let Some(desired) = self.selections.get(&id) {
+                if (if *desired { "1" } else { "0" }) == submitted {
+                    self.selections.remove(&id);
+                }
+            }
+        }
     }
 
     pub fn set_confirm_apply_for_preview(&mut self, open: bool) {
@@ -2180,6 +2210,7 @@ impl OptimizerUiState {
     /// Trigger a single-shot asynchronous read-only Windows scan (exits immediately when done).
     pub fn trigger_async_readonly_scan(&mut self) {
         if self.pending_scan_rx.is_some() {
+            self.rescan_queued = true;
             return;
         }
         self.scan_requested_once = true;
@@ -2231,7 +2262,9 @@ impl OptimizerUiState {
         if let Some(rx) = &self.pending_scan_rx {
             match rx.try_recv() {
                 Ok(Ok((scan, ts))) => {
-                    self.apply_scan_result(scan, ts);
+                    if !self.rescan_queued {
+                        self.apply_scan_result(scan, ts);
+                    }
                     self.pending_scan_rx = None;
                 }
                 Ok(Err(err)) => {
@@ -2239,10 +2272,15 @@ impl OptimizerUiState {
                     self.pending_scan_rx = None;
                 }
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.scan_error =
+                        Some("Read-only scan stopped before returning a result".into());
                     self.pending_scan_rx = None;
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
+        }
+        if self.pending_scan_rx.is_none() && std::mem::take(&mut self.rescan_queued) {
+            self.trigger_async_readonly_scan();
         }
         if let Some(rx) = &self.pending_recovery_rx {
             match rx.try_recv() {
@@ -2366,6 +2404,7 @@ impl OptimizerUiState {
         self.hardware = Some(detect(&scan));
         self.detective = Some(investigate(&self.catalog, &scan));
         self.scan = Some(scan);
+        self.reconcile_submitted_specs();
         self.scan_timestamp_utc = Some(timestamp_utc);
         self.scan_error = None;
     }
@@ -2955,16 +2994,8 @@ pub fn render_optimizer_screen_with_context(
         pending_count,
         adv_view,
     );
-    if recovery_completed && !state.disable_auto_scan_for_test {
-        if state
-            .live_recovery
-            .last_apply_outcome()
-            .is_some_and(|o| o.ok)
-        {
-            state.clear_all_selections();
-        }
-        state.trigger_async_readonly_scan();
-        state.trigger_async_recovery_probe();
+    if recovery_completed {
+        state.refresh_after_worker();
     }
 
     if let Some(ref err) = state.scan_error {
@@ -5236,7 +5267,10 @@ pub fn render_optimizer_apply_bar(
         .hardware
         .as_ref()
         .is_some_and(|h| h.gaming_active == Some(true));
-    let state_unknown = state.scan.is_none() || state.is_scanning();
+    let state_unknown = state.scan.is_none()
+        || state.is_scanning()
+        || state.scan_error.is_some()
+        || state.reconcile_on_readback;
 
     let disabled_reason: Option<&str> = if busy {
         Some(tr_logical(
@@ -5533,6 +5567,7 @@ pub fn render_optimizer_apply_bar(
                                     .collect::<Vec<_>>()
                                     .join(",");
                                 state.confirm_apply_live = false;
+                                state.submitted_specs = live_staged_specs.iter().cloned().collect();
                                 state.live_recovery.start_apply(spec);
                             }
                             if rtl::button_styled_with_min_width(

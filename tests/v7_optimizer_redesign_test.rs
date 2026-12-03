@@ -215,7 +215,7 @@ fn headless_multi_resolution_bilingual_redesign_render_smoke() {
     state.set_confirm_apply_for_preview(true);
     state.open_recovery_drawer();
 
-    state.benchmark.system_before = Some(SystemResourceSnapshot {
+    state.benchmark.library.system_before = Some(SystemResourceSnapshot {
         captured_at_utc: "2026-12-01 12:00:00 UTC".into(),
         process_count: 130,
         thread_count: 1580,
@@ -226,7 +226,7 @@ fn headless_multi_resolution_bilingual_redesign_render_smoke() {
         cpu_pct: Some(2.4),
         disk_io_mbps: Some(0.12),
     });
-    state.benchmark.system_after = Some(SystemResourceSnapshot {
+    state.benchmark.library.system_after = Some(SystemResourceSnapshot {
         captured_at_utc: "2026-12-01 12:10:00 UTC".into(),
         process_count: 121,
         thread_count: 1384,

@@ -1,5 +1,15 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+## R6_5_0 development checkpoint, 2026-12-03
+
+Resume on `feat/v7-comprehensive-optimizer`. The interrupted source is preserved at `04eb140`. The current requirements and outstanding acceptance gates are tracked in `docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md`.
+
+- Worker setup and the GUI membership reader now target the logging group used by token verification. On this machine a read-only Windows lookup independently resolved the group to `S-1-5-32-559`. The active token did not contain that group. No membership change was performed.
+- Monitoring consent requires a verified worker response. Recording eligibility and recovery readiness are reported separately. Recovery inspection during permission setup opens existing protected data read-only. The inspection launcher returns an error when token elevation cannot be verified.
+- Continued the interrupted work on game classification, persistent before/after snapshots, and queued post-apply readback. These changes still require integrated runtime acceptance.
+- Initial targeted tests passed (19 library and 57 game performance tests). Subsequent edits require fresh validation. The first complete pipeline stopped during optimizer compilation because the read-only inspection combined two distinct Rust error types. Logs are in `target/recovery-validation-20261203T164513326Z`. This checkpoint fixes the type mismatch. Do not use the initial targeted counts as release evidence.
+- Installed-worker group grant, fresh-logon capture, physical installer acceptance and real game FPS are open. Preserve the R6_4_6 release and the archived physical restoration evidence. Do not install or change group membership on the physical host.
+
 **V7 UX CLEANUP REVISION `R6_4_5` & PHYSICAL PC STAGE A BASELINE (2026-12-02 — Production Code `d6f55b8`: Zero Raw Technical Output in GUI, Zero Visible Console Windows Verified at Runtime, `8/8` Host QA PASS, Calm 3-Min Physical PC Stage A Baseline Complete, Awaiting Explicit User Approval Before ANY Physical Install / Tweak / NIC / Reboot Action; Preserved `R6_4_4` (`31967f7`) & `R6_3_1` (`4675af6`) 100% Intact):**
 - **1. Preserved Baselines & New `R6_4_5` Release Artifacts:**
   - **Active Branch:** `feat/v7-comprehensive-optimizer` (`R6_4_5` production code at `d6f55b830e5e169a6819941d6f3b60431928793a`, plus this handoff docs sync commit — **local only, NEVER pushed**).

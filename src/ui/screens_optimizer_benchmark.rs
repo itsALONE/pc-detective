@@ -29,26 +29,13 @@ pub enum BenchmarkViewTab {
     SystemResources,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct SystemResourceSnapshot {
-    pub captured_at_utc: String,
-    pub process_count: u32,
-    pub thread_count: u32,
-    pub handle_count: u32,
-    pub running_services: Option<usize>,
-    pub ram_used_mb: Option<u64>,
-    pub ram_total_mb: Option<u64>,
-    pub cpu_pct: Option<f32>,
-    pub disk_io_mbps: Option<f64>,
-}
+pub use crate::diagnostics::v7_benchmark::SystemResourceSnapshot;
 
 pub struct OptimizerBenchmarkUiState {
     pub store: BenchmarkStore,
     pub library: BenchmarkLibraryState,
     pub store_warning: Option<BenchmarkStoreWarning>,
     pub active_tab: BenchmarkViewTab,
-    pub system_before: Option<SystemResourceSnapshot>,
-    pub system_after: Option<SystemResourceSnapshot>,
     pub selected_baseline_ids: BTreeSet<String>,
     pub selected_candidate_ids: BTreeSet<String>,
     /// Optional test-injected runs (strictly flagged `is_synthetic_fixture` when used in tests).
@@ -74,8 +61,6 @@ impl OptimizerBenchmarkUiState {
             library,
             store_warning,
             active_tab: BenchmarkViewTab::GameplayFps,
-            system_before: None,
-            system_after: None,
             selected_baseline_ids,
             selected_candidate_ids: BTreeSet::new(),
             injected_runs_for_test: Vec::new(),
@@ -87,6 +72,26 @@ impl OptimizerBenchmarkUiState {
             save_label_input: String::new(),
             cached_driver_version: None,
             last_feedback: None,
+        }
+    }
+
+    fn save_system_pair(
+        &mut self,
+        before: Option<SystemResourceSnapshot>,
+        after: Option<SystemResourceSnapshot>,
+    ) {
+        let mut next = self.library.clone();
+        next.system_before = before;
+        next.system_after = after;
+        match self.store.save(&next) {
+            Ok(()) => self.library = next,
+            Err(error) => {
+                self.last_feedback = Some((
+                    SeverityTone::Critical,
+                    format!("Could not save the snapshots: {error}"),
+                    format!("تعذّر حفظ لقطات المقارنة: {error}"),
+                ))
+            }
         }
     }
 
@@ -1248,14 +1253,15 @@ fn render_system_resource_comparison(
                     ButtonVariant::Primary,
                     tr_logical(lang, "Capture Before Snapshot", "حفظ لقطة قبل التحسين"),
                     false,
-                    true,
+                    state.benchmark.library.system_before.is_none(),
                     None,
                     None,
                     Some(160.0),
                 )
                 .clicked()
                 {
-                    state.benchmark.system_before = Some(capture_live_system_snapshot(state, host));
+                    let snapshot = capture_live_system_snapshot(state, host);
+                    state.benchmark.save_system_pair(Some(snapshot), None);
                 }
                 if rtl::button_styled_with_min_width(
                     ui,
@@ -1263,7 +1269,7 @@ fn render_system_resource_comparison(
                     ButtonVariant::Primary,
                     tr_logical(lang, "Capture After Snapshot", "حفظ لقطة بعد التحسين"),
                     false,
-                    state.benchmark.system_before.is_some(),
+                    state.benchmark.library.system_before.is_some(),
                     None,
                     Some(tr_logical(
                         lang,
@@ -1274,10 +1280,11 @@ fn render_system_resource_comparison(
                 )
                 .clicked()
                 {
-                    state.benchmark.system_after = Some(capture_live_system_snapshot(state, host));
+                    let snapshot = capture_live_system_snapshot(state, host);
+                    state.benchmark.save_system_pair(state.benchmark.library.system_before.clone(), Some(snapshot));
                 }
-                if (state.benchmark.system_before.is_some()
-                    || state.benchmark.system_after.is_some())
+                if (state.benchmark.library.system_before.is_some()
+                    || state.benchmark.library.system_after.is_some())
                     && rtl::button_styled_with_min_width(
                         ui,
                         lang,
@@ -1291,8 +1298,7 @@ fn render_system_resource_comparison(
                     )
                     .clicked()
                 {
-                    state.benchmark.system_before = None;
-                    state.benchmark.system_after = None;
+                    state.benchmark.save_system_pair(None, None);
                 }
             });
 
@@ -1309,7 +1315,7 @@ fn render_system_resource_comparison(
             );
 
             ui.add_space(8.0);
-            match (&state.benchmark.system_before, &state.benchmark.system_after) {
+            match (&state.benchmark.library.system_before, &state.benchmark.library.system_after) {
                 (None, _) => {
                     subcard_frame(false).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {

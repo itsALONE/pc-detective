@@ -105,7 +105,6 @@ enum StructuredReportSummary {
 #[derive(Debug, Clone)]
 pub(super) struct OperationHistoryEntry {
     pub(super) timestamp_utc: String,
-    pub(super) op: String,
     pub(super) ok: bool,
     pub(super) summary_en: String,
     pub(super) summary_ar: String,
@@ -655,7 +654,7 @@ fn summarize_worker_json(
                 .and_then(|v| v.as_bool())
                 == Some(true);
             let rec_ok = val.get("recovery_ready").and_then(|v| v.as_bool()) == Some(true);
-            if !group_ok {
+            if !group_ok || val.get("mode").and_then(|v| v.as_str()) != Some("setup-monitoring") {
                 return (
                     false,
                     "Monitoring permission setup could not be verified. Expand Technical Details for diagnostic information."
@@ -677,9 +676,9 @@ fn summarize_worker_json(
                 ),
                 (true, false) => (
                     true,
-                    "Automatic game FPS recording is ready. Enable Windows System Protection on C: to use Recovery."
+                    "Automatic game FPS recording is ready. Open Recovery to check its readiness."
                         .into(),
-                    "تسجيل FPS التلقائي جاهز الآن. فعّل حماية النظام على القرص C: لاستخدام الاسترداد."
+                    "تسجيل FPS التلقائي جاهز الآن. افتح الاسترداد للتحقق من جاهزيته."
                         .into(),
                     None,
                 ),
@@ -773,6 +772,14 @@ fn summarize_worker_json(
             None,
         );
     }
+    if op == "setup-monitoring" {
+        return (
+            false,
+            "Windows returned no verifiable monitoring permission report.".into(),
+            "تعذّر التحقق من تقرير صلاحية المراقبة الذي أعاده ويندوز.".into(),
+            None,
+        );
+    }
     if looks_like_raw_technical_output(raw) {
         return (
             true,
@@ -801,6 +808,11 @@ impl Controls {
 
     pub(super) fn worker_verified(&self) -> bool {
         matches!(self.worker_boundary, Some(Ok(())))
+    }
+
+    pub(super) fn last_apply_succeeded(&self) -> bool {
+        self.last_op.as_deref() == Some("apply")
+            && self.last_apply_outcome.as_ref().is_some_and(|o| o.ok)
     }
 
     pub(super) fn last_apply_outcome(&self) -> Option<&ApplyOutcomeSummary> {
@@ -835,9 +847,6 @@ impl Controls {
         if !self.worker_verified() {
             return false;
         }
-        if self.prepared_in_session {
-            return true;
-        }
         if let Some(h) = host {
             let prot_explicitly_bad = matches!(
                 &h.protection,
@@ -866,7 +875,7 @@ impl Controls {
                 return true;
             }
         }
-        false
+        self.prepared_in_session
     }
 
     /// Computes the exact user-facing recovery state + plain-language explanation.
@@ -1126,7 +1135,6 @@ impl Controls {
                             );
                             self.operation_history.push(OperationHistoryEntry {
                                 timestamp_utc: now_utc,
-                                op: report.op.clone(),
                                 ok: report.ok,
                                 summary_en: report.summary_en.clone(),
                                 summary_ar: report.summary_ar.clone(),
@@ -1156,10 +1164,8 @@ impl Controls {
                                     summary_ar: ar.clone(),
                                 });
                             }
-                            let op_name = finished_op.clone().unwrap_or_else(|| "recovery".into());
                             self.operation_history.push(OperationHistoryEntry {
                                 timestamp_utc: now_utc,
-                                op: op_name,
                                 ok: false,
                                 summary_en: en.clone(),
                                 summary_ar: ar.clone(),
@@ -1454,7 +1460,7 @@ impl Controls {
                         };
                         let mut confirmed = false;
                         let mut cancelled = false;
-                        egui::Window::new(shape_text_for_egui(lang, modal_title))
+                        egui::Window::new(rtl::visual_str(lang, modal_title))
                             .id(egui::Id::new("pcdx_recovery_confirm_modal"))
                             .collapsible(false)
                             .resizable(false)
@@ -1469,7 +1475,7 @@ impl Controls {
                             )
                             .show(ui.ctx(), |ui| {
                                 rtl::card_scope(ui, lang, |ui| {
-                                    rtl::body(ui, lang, prompt, Palette::TEXT_PRIMARY);
+                                    rtl::label_colored(ui, lang, prompt, Palette::TEXT_PRIMARY);
                                     ui.add_space(12.0);
                                     rtl::row_wrapped(ui, lang, |ui| {
                                         if rtl::button_styled_with_min_width(
@@ -1752,7 +1758,7 @@ impl Controls {
 
         if !self.operation_history.is_empty() {
             ui.add_space(6.0);
-            egui::CollapsingHeader::new(shape_text_for_egui(
+            egui::CollapsingHeader::new(rtl::visual_str(
                 lang,
                 tr_logical(lang, "Operation History", "سجل العمليات الأخيرة"),
             ))
@@ -2114,7 +2120,7 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
     let detail = run_action(op, store, tx_arg)?;
     let (ok, summary_en, summary_ar, structured) = summarize_worker_json(op, &detail);
     let setup_monitoring_ok = op == "setup-monitoring" && ok;
-    let setup_recovery_ready = op == "setup-monitoring"
+    let setup_recovery_ready = setup_monitoring_ok
         && serde_json::from_str::<serde_json::Value>(&detail)
             .ok()
             .and_then(|v| v.get("recovery_ready").and_then(|r| r.as_bool()))
@@ -2254,6 +2260,23 @@ fn run_action(op: &str, store: &str, tx_arg: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitoring_consent_requires_a_verified_setup_receipt() {
+        for raw in [
+            "",
+            "ok",
+            "{",
+            "{}",
+            r#"{"mode":"history","monitoring_group_verified":true}"#,
+            r#"{"mode":"setup-monitoring","monitoring_group_verified":"true"}"#,
+            r#"{"mode":"setup-monitoring","monitoring_group_verified":false,"recovery_ready":true}"#,
+        ] {
+            assert!(!summarize_worker_json("setup-monitoring", raw).0, "{raw}");
+        }
+        let valid = r#"{"mode":"setup-monitoring","monitoring_group_verified":true,"recovery_ready":false}"#;
+        assert!(summarize_worker_json("setup-monitoring", valid).0);
+    }
 
     #[test]
     fn summarize_prepare_without_restore_point_sequence_reports_ready_bilingually() {

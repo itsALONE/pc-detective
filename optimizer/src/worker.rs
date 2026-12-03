@@ -511,6 +511,9 @@ impl Clock for SystemClock {
     }
 }
 
+/// WinBuiltinPerfLoggingUsersSid (S-1-5-32-559).
+pub const PERF_LOGGING_USERS_SID_TYPE: u32 = 58;
+
 /// Validates standard interactive Windows user SID (`S-1-5-21-<a1>-<a2>-<a3>-<rid>`, RID == 500 or RID >= 1000).
 /// Explicitly rejects `SYSTEM` (`S-1-5-18`), `LocalService`, `NetworkService`, `Everyone`,
 /// `Built-in Guest` (`501`), and malformed strings.

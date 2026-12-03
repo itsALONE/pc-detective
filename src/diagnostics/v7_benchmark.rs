@@ -1834,8 +1834,25 @@ pub struct SavedBenchmarkComparison {
     pub report: BenchmarkComparisonReport,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemResourceSnapshot {
+    pub captured_at_utc: String,
+    pub process_count: u32,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    pub running_services: Option<usize>,
+    pub ram_used_mb: Option<u64>,
+    pub ram_total_mb: Option<u64>,
+    pub cpu_pct: Option<f32>,
+    pub disk_io_mbps: Option<f64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BenchmarkLibraryState {
+    #[serde(default)]
+    pub system_before: Option<SystemResourceSnapshot>,
+    #[serde(default)]
+    pub system_after: Option<SystemResourceSnapshot>,
     pub baseline_session_ids: Vec<String>,
     pub annotations: BTreeMap<String, SessionConditionAnnotations>,
     pub history: Vec<SavedBenchmarkComparison>,
@@ -1963,4 +1980,55 @@ fn quarantine_corrupt(dir: &Path, path: &Path, base_name: &str) -> Option<PathBu
         return Some(backup);
     }
     None
+}
+
+#[cfg(test)]
+mod system_snapshot_store_tests {
+    use super::*;
+
+    #[test]
+    fn old_benchmark_library_accepts_snapshots_and_reopens_without_losing_baseline() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-system-snapshot-{}-{}",
+            std::process::id(),
+            BENCH_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let store = BenchmarkStore::new(&dir);
+        fs::write(
+            store.file_path(),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": BENCHMARK_STORE_SCHEMA_VERSION,
+                "state":{"baseline_session_ids":["pinned-game"],"annotations":{},"history":[]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (mut state, warning) = store.load();
+        assert!(warning.is_none() && state.system_before.is_none());
+        let before = SystemResourceSnapshot {
+            captured_at_utc: "2026-12-03T12:00:00Z".into(),
+            process_count: 120,
+            thread_count: 1010,
+            handle_count: 4000,
+            running_services: None,
+            ram_used_mb: Some(1400),
+            ram_total_mb: Some(6100),
+            cpu_pct: None,
+            disk_io_mbps: Some(0.0),
+        };
+        state.system_before = Some(before.clone());
+        state.system_after = Some(SystemResourceSnapshot {
+            process_count: 118,
+            ..before.clone()
+        });
+        store.save(&state).unwrap();
+        let (restored, warning) = BenchmarkStore::new(&dir).load();
+        assert!(warning.is_none());
+        assert_eq!(restored.system_before, Some(before));
+        assert_eq!(restored.system_after, state.system_after);
+        assert_eq!(restored.baseline_session_ids, ["pinned-game"]);
+        fs::remove_file(store.file_path()).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }

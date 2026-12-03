@@ -295,7 +295,7 @@ fn is_current_user_in_perf_log_users_sam() -> bool {
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
-    const WIN_BUILTIN_PERF_LOGGING_USERS_SID: u32 = 57;
+    use pcdx_optimizer::worker::PERF_LOGGING_USERS_SID_TYPE;
     const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
 
     #[repr(C)]
@@ -386,7 +386,7 @@ fn is_current_user_in_perf_log_users_sam() -> bool {
         let mut group_sid = [0u8; 68];
         let mut group_sid_len = group_sid.len() as u32;
         if CreateWellKnownSid(
-            WIN_BUILTIN_PERF_LOGGING_USERS_SID,
+            PERF_LOGGING_USERS_SID_TYPE,
             null(),
             group_sid.as_mut_ptr().cast(),
             &mut group_sid_len,
@@ -431,6 +431,12 @@ fn is_current_user_in_perf_log_users_sam() -> bool {
                 &mut total,
                 &mut resume,
             );
+            if st != 0 && st != 234 {
+                if !buf.is_null() {
+                    NetApiBufferFree(buf);
+                }
+                return false;
+            }
             if !buf.is_null() {
                 let entries =
                     std::slice::from_raw_parts(buf as *const LocalGroupMembersInfo0, read as usize);
@@ -443,7 +449,7 @@ fn is_current_user_in_perf_log_users_sam() -> bool {
                 NetApiBufferFree(buf);
                 buf = null_mut();
             }
-            if found || st == 0 || st != 234 {
+            if found || st == 0 || read == 0 {
                 break;
             }
         }
@@ -1102,5 +1108,16 @@ pub fn query_foreground_process_id() -> Option<u32> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+#[cfg(all(test, windows))]
+mod monitoring_permission_tests {
+    #[test]
+    fn setup_uses_the_same_logging_group_as_token_verification() {
+        assert_eq!(
+            pcdx_optimizer::worker::PERF_LOGGING_USERS_SID_TYPE,
+            windows::Win32::Security::WinBuiltinPerfLoggingUsersSid.0 as u32
+        );
     }
 }

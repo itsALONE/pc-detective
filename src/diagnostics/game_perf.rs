@@ -3651,6 +3651,8 @@ pub fn classify_process_candidate(p: &ProcessTelemetry, self_pid: u32) -> Proces
         "services.exe",
         "lsass.exe",
         "smss.exe",
+        "memory compression",
+        "secure system",
         "registry",
         "system",
         "idle",
@@ -3697,6 +3699,11 @@ pub fn classify_process_candidate(p: &ProcessTelemetry, self_pid: u32) -> Proces
     }
 
     let excluded_apps = [
+        "photos.exe",
+        "microsoft.photos.exe",
+        "codex.exe",
+        "windowsterminal.exe",
+        "openai.codex.exe",
         // Wallpaper engines
         "wallpaper32.exe",
         "wallpaper64.exe",
@@ -3841,7 +3848,8 @@ pub fn classify_process_candidate(p: &ProcessTelemetry, self_pid: u32) -> Proces
         return ProcessCandidateKind::ExcludedUtilityOrLauncher;
     }
 
-    if lower_path.contains("\\steamapps\\common\\")
+    if KNOWN_GAME_EXECUTABLES.contains(&lower_name.as_str())
+        || lower_path.contains("\\steamapps\\common\\")
         || lower_path.contains("\\epic games\\")
         || lower_path.contains("\\xboxgames\\")
         || lower_path.contains("\\riot games\\")
@@ -3861,6 +3869,7 @@ pub fn classify_process_candidate(p: &ProcessTelemetry, self_pid: u32) -> Proces
 }
 
 const KNOWN_GAME_EXECUTABLES: &[&str] = &[
+    "robloxplayerbeta.exe",
     "cod.exe",
     "blackops6.exe",
     "modernwarfare.exe",
@@ -4074,13 +4083,9 @@ pub fn select_auto_game_candidate(
     processes: &[ProcessTelemetry],
     self_pid: u32,
 ) -> Option<ProcessTelemetry> {
-    let ranked = rank_game_process_candidates(processes, self_pid);
-    ranked.into_iter().find(|p| {
-        let kind = classify_process_candidate(p, self_pid);
-        kind == ProcessCandidateKind::LikelyGame
-            || (kind == ProcessCandidateKind::GeneralApplication
-                && (p.working_set_mb >= 64 || p.cpu_pct >= 0.5))
-    })
+    rank_game_process_candidates(processes, self_pid)
+        .into_iter()
+        .next()
 }
 
 /// Ranks live processes cleanly for game selection, excluding OS shells, wallpaper engines,
@@ -4091,12 +4096,7 @@ pub fn rank_game_process_candidates(
 ) -> Vec<ProcessTelemetry> {
     let mut out: Vec<ProcessTelemetry> = processes
         .iter()
-        .filter(|p| {
-            matches!(
-                classify_process_candidate(p, self_pid),
-                ProcessCandidateKind::LikelyGame | ProcessCandidateKind::GeneralApplication
-            )
-        })
+        .filter(|p| is_supported_game_process(p, self_pid).is_some())
         .cloned()
         .collect();
 

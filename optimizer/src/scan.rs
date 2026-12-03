@@ -174,7 +174,7 @@ pub fn inspect() -> Result<Scan, String> {
         .into_bytes();
 
     #[cfg(windows)]
-    let (success, stdout, stderr) = if win32_deelevate::is_current_process_elevated() {
+    let (success, stdout, stderr) = if win32_deelevate::is_current_process_elevated()? {
         win32_deelevate::run_inspect_deelevated(script, &input_bytes)?
     } else {
         run_inspect_direct(script, &input_bytes)?
@@ -193,7 +193,10 @@ pub fn inspect() -> Result<Scan, String> {
     Ok(scan)
 }
 
-fn run_inspect_direct(script: &str, input_bytes: &[u8]) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+fn run_inspect_direct(
+    script: &str,
+    input_bytes: &[u8],
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     let mut child = pcdx_recovery::gaming::background_powershell()?
         .args([
             "-NoLogo",
@@ -367,7 +370,7 @@ mod win32_deelevate {
         }
     }
 
-    fn token_is_elevated(token: isize) -> bool {
+    fn token_is_elevated(token: isize) -> Result<bool, String> {
         let mut elev = TokenElevation {
             token_is_elevated: 0,
         };
@@ -381,14 +384,17 @@ mod win32_deelevate {
                 &mut len,
             )
         };
-        ok != 0 && elev.token_is_elevated != 0
+        if ok == 0 || len as usize != std::mem::size_of::<TokenElevation>() {
+            return Err("Unable to verify the inspection token's elevation".into());
+        }
+        Ok(elev.token_is_elevated != 0)
     }
 
-    pub(super) fn is_current_process_elevated() -> bool {
+    pub(super) fn is_current_process_elevated() -> Result<bool, String> {
         let mut tok: isize = 0;
         let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) };
         if ok == 0 {
-            return false;
+            return Err("Unable to open the inspection token".into());
         }
         let guard = OwnedHandle(tok);
         token_is_elevated(guard.0)
@@ -531,7 +537,7 @@ mod win32_deelevate {
                     .into(),
             );
         }
-        if token_is_elevated(shell_tok.0) {
+        if token_is_elevated(shell_tok.0)? {
             return Err(
                 "ELEVATED_INSPECT_UNAVAILABLE: Windows desktop shell is running elevated (UAC disabled); standard-user inspection requires standard UAC mode."
                     .into(),

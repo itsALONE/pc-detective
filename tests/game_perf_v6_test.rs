@@ -5913,3 +5913,32 @@ fn test_v692_worst_ms_sort_selection_persistence_and_live_inspector_updates() {
     drop(store);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn auto_selection_never_tracks_busy_desktop_apps_or_memory_compression() {
+    use pc_detective_x::diagnostics::game_perf::select_auto_game_candidate;
+    let mut list = Vec::new();
+    for (i, name) in [
+        "Memory Compression",
+        "Photos.exe",
+        "codex.exe",
+        "example-editor.exe",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut proc = game_proc(100 + i as u32, name, 5, 80.0);
+        proc.exe_path = if i == 0 {
+            String::new()
+        } else {
+            format!(r"C:\Tools\{name}")
+        };
+        list.push(proc);
+    }
+    assert!(select_auto_game_candidate(&list, 777).is_none());
+    let mut roblox = game_proc(312, "RobloxPlayerBeta.exe", 20, 0.2);
+    roblox.exe_path =
+        r"C:\Users\Guest\AppData\Local\Roblox\Versions\player\RobloxPlayerBeta.exe".into();
+    list.push(roblox);
+    assert_eq!(select_auto_game_candidate(&list, 777).unwrap().pid, 312);
+}

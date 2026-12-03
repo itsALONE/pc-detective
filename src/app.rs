@@ -538,8 +538,9 @@ impl PcDetectiveApp {
             });
 
         let mut optimizer_ui = OptimizerUiState::new();
-        optimizer_ui
-            .seed_verified_ready_from_settings(settings.last_verified_recovery_ready_utc.as_deref());
+        optimizer_ui.seed_verified_ready_from_settings(
+            settings.last_verified_recovery_ready_utc.as_deref(),
+        );
         let etw_permission_state = crate::windows::inspect_etw_monitoring_permission();
         if let Some(ov) = parse_cli_or_env_optimizer_view() {
             optimizer_ui.sub_view = ov;
@@ -1664,7 +1665,7 @@ impl PcDetectiveApp {
             cached_self_check: None,
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
-            etw_permission_state,
+            etw_permission_state: crate::windows::EtwMonitoringPermissionState::NotConfigured,
         };
         (app, frame_tx, events_tx)
     }
@@ -3319,250 +3320,252 @@ impl PcDetectiveApp {
                 scroll_area.show(ui, |ui| {
                     self.render_first_launch_permission_setup_banner(ui, lang);
                     match self.active_area {
-                    AppArea::Optimizer => {
-                        let host_ctx = OptimizerHostContext {
-                            session_store: Some(&self.session_store),
-                            latest_frame: self.history.back(),
-                            events: &self.events,
-                            inventory: self.inventory.as_ref(),
-                            latest_network: self.network_history.back(),
-                            last_ping: self.ping_history.back(),
-                            view_mode: self.settings.view_mode,
-                            apply_bar_pinned_externally: true,
-                        };
-                        render_optimizer_screen_with_context(
-                            ui,
-                            &mut self.optimizer_ui,
-                            lang,
-                            &host_ctx,
-                        );
-                    }
-                    AppArea::Recovery => {
-                        render_recovery_screen(ui, &mut self.optimizer_ui, lang);
-                    }
-                    AppArea::Detective => match self.active_tab {
-                        ScreenTab::CommandCenter => self.render_command_center(ui),
-                        ScreenTab::LiveHardwareMonitor => self.render_live_monitor(ui),
-                        ScreenTab::CpuDetective => self.render_cpu_detective(ui),
-                        ScreenTab::GpuDetective => self.render_gpu_detective(ui),
-                        ScreenTab::RamDetective => self.render_ram_detective(ui),
-                        ScreenTab::SsdStorageHealth => self.render_storage_health(ui),
-                        ScreenTab::FreezeCrashDetective => self.render_freeze_detective(ui),
-                        ScreenTab::WindowsEventAnalyzer => self.render_event_analyzer(ui),
-                        ScreenTab::ProcessExplorer => self.render_process_explorer(ui),
-                        ScreenTab::BottleneckAnalyzer => self.render_bottleneck_analyzer(ui),
-                        ScreenTab::HistoricalTimeline => self.render_historical_timeline(ui),
-                        ScreenTab::AiAssistant => self.render_ai_assistant(ui),
-                        ScreenTab::ReportCenter => self.render_report_center(ui),
-                        ScreenTab::SettingsAndPerformance => self.render_settings(ui),
-                        ScreenTab::GamePerformanceDetective => {
-                            let slice = self.history.make_contiguous();
-                            let mut nav = None;
-                            render_game_detective_screen_with_store(
+                        AppArea::Optimizer => {
+                            let host_ctx = OptimizerHostContext {
+                                session_store: Some(&self.session_store),
+                                latest_frame: self.history.back(),
+                                events: &self.events,
+                                inventory: self.inventory.as_ref(),
+                                latest_network: self.network_history.back(),
+                                last_ping: self.ping_history.back(),
+                                view_mode: self.settings.view_mode,
+                                apply_bar_pinned_externally: true,
+                            };
+                            render_optimizer_screen_with_context(
                                 ui,
-                                &mut self.game_detective,
-                                &mut self.settings,
-                                slice,
-                                &self.events,
-                                self.event_query_meta.as_ref(),
-                                &self.channels.cmd_tx,
-                                &mut nav,
-                                Some(&mut self.session_store),
+                                &mut self.optimizer_ui,
+                                lang,
+                                &host_ctx,
                             );
-                            if self.game_detective.export_report_requested {
-                                self.game_detective.export_report_requested = false;
-                                let json_path = report_path("pc_detective_x_game_report.json");
-                                let html_path = report_path("pc_detective_x_game_report.html");
-                                let lang = self.settings.language;
-                                let (
-                                    capture_source,
-                                    frame_summary,
-                                    gameplay_summary,
-                                    correlated_spikes,
-                                    correlated_episodes,
-                                ) = match &self.game_detective.frame_capture {
-                                    FrameCaptureStatus::Available {
-                                        source_name,
-                                        summary,
-                                        ..
-                                    } => {
-                                        let (active_sum, gp_opt, _) = self
-                                            .game_detective
-                                            .active_display_summary(summary.as_ref());
-                                        let anchor_ms = self.game_detective.resolved_csv_anchor_ms(
-                                            self.game_detective.active_session.as_ref(),
-                                            summary.duration_s,
-                                        );
-                                        let eff_frames = self
-                                            .game_detective
-                                            .build_effective_telemetry_view(slice);
-                                        let correlated = self
-                                            .game_detective
-                                            .active_session
-                                            .as_ref()
-                                            .map(|sess| {
-                                                correlate_spikes_with_telemetry(
-                                                    &active_sum.spikes,
-                                                    &eff_frames,
-                                                    anchor_ms,
-                                                    &sess.identity,
-                                                )
-                                            })
-                                            .unwrap_or_default();
-                                        let episodes = self
-                                            .game_detective
-                                            .active_session
-                                            .as_ref()
-                                            .map(|sess| {
-                                                correlate_episodes_with_telemetry_and_events(
-                                                    &active_sum.stutter_episodes,
-                                                    &eff_frames,
-                                                    &self.events,
-                                                    anchor_ms,
-                                                    &sess.identity,
-                                                    false,
-                                                )
-                                            })
-                                            .unwrap_or_default();
-                                        (
-                                            source_name.as_str(),
-                                            Some(summary.as_ref()),
-                                            gp_opt,
-                                            correlated,
-                                            episodes,
-                                        )
-                                    }
-                                    FrameCaptureStatus::Unavailable(_) => {
-                                        ("None", None, None, Vec::new(), Vec::new())
-                                    }
-                                };
-                                match export_game_performance_report_scoped(
-                                    &json_path,
-                                    &html_path,
-                                    lang,
-                                    self.game_detective.live_capture_state,
-                                    capture_source,
-                                    self.game_detective.active_session.as_ref(),
-                                    frame_summary,
-                                    frame_summary
-                                        .and(self.game_detective.focused_summary_cache.as_ref())
-                                        .filter(|f| f.frame_count > 0),
-                                    frame_summary.and(gameplay_summary),
-                                    &correlated_spikes,
-                                    &correlated_episodes,
-                                    self.game_detective.last_diagnosis.as_ref(),
-                                    self.settings.redact_pii_on_export,
-                                ) {
-                                    Ok(()) => {
-                                        self.game_detective.export_status_banner = Some((
-                                            format!(
-                                                "{}: {} & {}",
-                                                tr_logical(
-                                                    lang,
-                                                    "Exported game performance report",
-                                                    "تم تصدير تقرير أداء اللعبة"
-                                                ),
-                                                json_path.display(),
-                                                html_path.display()
-                                            ),
-                                            true,
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        self.game_detective.export_status_banner = Some((
-                                            format!(
-                                                "{}: {e}",
-                                                tr_logical(
-                                                    lang,
-                                                    "Game report export failed",
-                                                    "فشل تصدير تقرير اللعبة"
-                                                )
-                                            ),
-                                            false,
-                                        ));
-                                    }
-                                }
-                            }
-                            if let Some(saved_rec) =
-                                self.game_detective.export_saved_session_request.take()
-                            {
-                                let lang = self.settings.language;
-                                let safe_id: String = saved_rec
-                                    .summary
-                                    .session_id
-                                    .chars()
-                                    .map(|c| {
-                                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                                            c
-                                        } else {
-                                            '_'
-                                        }
-                                    })
-                                    .collect();
-                                let json_path = report_path(&format!(
-                                    "pc_detective_x_saved_{safe_id}_report.json"
-                                ));
-                                let html_path = report_path(&format!(
-                                    "pc_detective_x_saved_{safe_id}_report.html"
-                                ));
-                                match export_game_performance_report_scoped(
-                                    &json_path,
-                                    &html_path,
-                                    lang,
-                                    LiveCaptureState::Stopped,
-                                    &saved_rec.summary.capture_source_label,
-                                    Some(&saved_rec.session),
-                                    saved_rec.full_summary.as_ref(),
-                                    saved_rec
-                                        .focused_summary
-                                        .as_ref()
-                                        .filter(|f| f.frame_count > 0),
-                                    saved_rec
-                                        .gameplay_summary
-                                        .as_ref()
-                                        .filter(|g| g.frame_count > 0),
-                                    &saved_rec.correlated_spikes,
-                                    &saved_rec.correlated_episodes,
-                                    Some(&saved_rec.diagnosis),
-                                    self.settings.redact_pii_on_export,
-                                ) {
-                                    Ok(()) => {
-                                        self.game_detective.export_status_banner = Some((
-                                            format!(
-                                                "{}: {} & {}",
-                                                tr_logical(
-                                                    lang,
-                                                    "Exported archived session report",
-                                                    "تم تصدير تقرير الجلسة المحفوظة"
-                                                ),
-                                                json_path.display(),
-                                                html_path.display()
-                                            ),
-                                            true,
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        self.game_detective.export_status_banner = Some((
-                                            format!(
-                                                "{}: {e}",
-                                                tr_logical(
-                                                    lang,
-                                                    "Saved session export failed",
-                                                    "فشل تصدير تقرير الجلسة المحفوظة"
-                                                )
-                                            ),
-                                            false,
-                                        ));
-                                    }
-                                }
-                            }
-                            self.sync_game_session_persistence(false);
-                            if let Some(target) = nav {
-                                self.active_tab = target;
-                            }
                         }
-                    },
-                }});
+                        AppArea::Recovery => {
+                            render_recovery_screen(ui, &mut self.optimizer_ui, lang);
+                        }
+                        AppArea::Detective => match self.active_tab {
+                            ScreenTab::CommandCenter => self.render_command_center(ui),
+                            ScreenTab::LiveHardwareMonitor => self.render_live_monitor(ui),
+                            ScreenTab::CpuDetective => self.render_cpu_detective(ui),
+                            ScreenTab::GpuDetective => self.render_gpu_detective(ui),
+                            ScreenTab::RamDetective => self.render_ram_detective(ui),
+                            ScreenTab::SsdStorageHealth => self.render_storage_health(ui),
+                            ScreenTab::FreezeCrashDetective => self.render_freeze_detective(ui),
+                            ScreenTab::WindowsEventAnalyzer => self.render_event_analyzer(ui),
+                            ScreenTab::ProcessExplorer => self.render_process_explorer(ui),
+                            ScreenTab::BottleneckAnalyzer => self.render_bottleneck_analyzer(ui),
+                            ScreenTab::HistoricalTimeline => self.render_historical_timeline(ui),
+                            ScreenTab::AiAssistant => self.render_ai_assistant(ui),
+                            ScreenTab::ReportCenter => self.render_report_center(ui),
+                            ScreenTab::SettingsAndPerformance => self.render_settings(ui),
+                            ScreenTab::GamePerformanceDetective => {
+                                let slice = self.history.make_contiguous();
+                                let mut nav = None;
+                                render_game_detective_screen_with_store(
+                                    ui,
+                                    &mut self.game_detective,
+                                    &mut self.settings,
+                                    slice,
+                                    &self.events,
+                                    self.event_query_meta.as_ref(),
+                                    &self.channels.cmd_tx,
+                                    &mut nav,
+                                    Some(&mut self.session_store),
+                                );
+                                if self.game_detective.export_report_requested {
+                                    self.game_detective.export_report_requested = false;
+                                    let json_path = report_path("pc_detective_x_game_report.json");
+                                    let html_path = report_path("pc_detective_x_game_report.html");
+                                    let lang = self.settings.language;
+                                    let (
+                                        capture_source,
+                                        frame_summary,
+                                        gameplay_summary,
+                                        correlated_spikes,
+                                        correlated_episodes,
+                                    ) = match &self.game_detective.frame_capture {
+                                        FrameCaptureStatus::Available {
+                                            source_name,
+                                            summary,
+                                            ..
+                                        } => {
+                                            let (active_sum, gp_opt, _) = self
+                                                .game_detective
+                                                .active_display_summary(summary.as_ref());
+                                            let anchor_ms =
+                                                self.game_detective.resolved_csv_anchor_ms(
+                                                    self.game_detective.active_session.as_ref(),
+                                                    summary.duration_s,
+                                                );
+                                            let eff_frames = self
+                                                .game_detective
+                                                .build_effective_telemetry_view(slice);
+                                            let correlated = self
+                                                .game_detective
+                                                .active_session
+                                                .as_ref()
+                                                .map(|sess| {
+                                                    correlate_spikes_with_telemetry(
+                                                        &active_sum.spikes,
+                                                        &eff_frames,
+                                                        anchor_ms,
+                                                        &sess.identity,
+                                                    )
+                                                })
+                                                .unwrap_or_default();
+                                            let episodes = self
+                                                .game_detective
+                                                .active_session
+                                                .as_ref()
+                                                .map(|sess| {
+                                                    correlate_episodes_with_telemetry_and_events(
+                                                        &active_sum.stutter_episodes,
+                                                        &eff_frames,
+                                                        &self.events,
+                                                        anchor_ms,
+                                                        &sess.identity,
+                                                        false,
+                                                    )
+                                                })
+                                                .unwrap_or_default();
+                                            (
+                                                source_name.as_str(),
+                                                Some(summary.as_ref()),
+                                                gp_opt,
+                                                correlated,
+                                                episodes,
+                                            )
+                                        }
+                                        FrameCaptureStatus::Unavailable(_) => {
+                                            ("None", None, None, Vec::new(), Vec::new())
+                                        }
+                                    };
+                                    match export_game_performance_report_scoped(
+                                        &json_path,
+                                        &html_path,
+                                        lang,
+                                        self.game_detective.live_capture_state,
+                                        capture_source,
+                                        self.game_detective.active_session.as_ref(),
+                                        frame_summary,
+                                        frame_summary
+                                            .and(self.game_detective.focused_summary_cache.as_ref())
+                                            .filter(|f| f.frame_count > 0),
+                                        frame_summary.and(gameplay_summary),
+                                        &correlated_spikes,
+                                        &correlated_episodes,
+                                        self.game_detective.last_diagnosis.as_ref(),
+                                        self.settings.redact_pii_on_export,
+                                    ) {
+                                        Ok(()) => {
+                                            self.game_detective.export_status_banner = Some((
+                                                format!(
+                                                    "{}: {} & {}",
+                                                    tr_logical(
+                                                        lang,
+                                                        "Exported game performance report",
+                                                        "تم تصدير تقرير أداء اللعبة"
+                                                    ),
+                                                    json_path.display(),
+                                                    html_path.display()
+                                                ),
+                                                true,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.game_detective.export_status_banner = Some((
+                                                format!(
+                                                    "{}: {e}",
+                                                    tr_logical(
+                                                        lang,
+                                                        "Game report export failed",
+                                                        "فشل تصدير تقرير اللعبة"
+                                                    )
+                                                ),
+                                                false,
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(saved_rec) =
+                                    self.game_detective.export_saved_session_request.take()
+                                {
+                                    let lang = self.settings.language;
+                                    let safe_id: String = saved_rec
+                                        .summary
+                                        .session_id
+                                        .chars()
+                                        .map(|c| {
+                                            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                                c
+                                            } else {
+                                                '_'
+                                            }
+                                        })
+                                        .collect();
+                                    let json_path = report_path(&format!(
+                                        "pc_detective_x_saved_{safe_id}_report.json"
+                                    ));
+                                    let html_path = report_path(&format!(
+                                        "pc_detective_x_saved_{safe_id}_report.html"
+                                    ));
+                                    match export_game_performance_report_scoped(
+                                        &json_path,
+                                        &html_path,
+                                        lang,
+                                        LiveCaptureState::Stopped,
+                                        &saved_rec.summary.capture_source_label,
+                                        Some(&saved_rec.session),
+                                        saved_rec.full_summary.as_ref(),
+                                        saved_rec
+                                            .focused_summary
+                                            .as_ref()
+                                            .filter(|f| f.frame_count > 0),
+                                        saved_rec
+                                            .gameplay_summary
+                                            .as_ref()
+                                            .filter(|g| g.frame_count > 0),
+                                        &saved_rec.correlated_spikes,
+                                        &saved_rec.correlated_episodes,
+                                        Some(&saved_rec.diagnosis),
+                                        self.settings.redact_pii_on_export,
+                                    ) {
+                                        Ok(()) => {
+                                            self.game_detective.export_status_banner = Some((
+                                                format!(
+                                                    "{}: {} & {}",
+                                                    tr_logical(
+                                                        lang,
+                                                        "Exported archived session report",
+                                                        "تم تصدير تقرير الجلسة المحفوظة"
+                                                    ),
+                                                    json_path.display(),
+                                                    html_path.display()
+                                                ),
+                                                true,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.game_detective.export_status_banner = Some((
+                                                format!(
+                                                    "{}: {e}",
+                                                    tr_logical(
+                                                        lang,
+                                                        "Saved session export failed",
+                                                        "فشل تصدير تقرير الجلسة المحفوظة"
+                                                    )
+                                                ),
+                                                false,
+                                            ));
+                                        }
+                                    }
+                                }
+                                self.sync_game_session_persistence(false);
+                                if let Some(target) = nav {
+                                    self.active_tab = target;
+                                }
+                            }
+                        },
+                    }
+                });
             });
 
         if self.settings != self.last_saved_settings {
@@ -8944,7 +8947,8 @@ impl PcDetectiveApp {
         use crate::windows::EtwMonitoringPermissionState;
         if self.settings.first_launch_setup_dismissed
             || self.headless_test_mode
-            || self.etw_permission_state == EtwMonitoringPermissionState::Ready
+            || (self.etw_permission_state == EtwMonitoringPermissionState::Ready
+                && self.settings.smart_auto_capture_enabled)
             || std::env::var("PCDX_DEMO_MODE").is_ok()
             || std::env::var("PCDX_OPTIMIZER_PREVIEW_SELECT").is_ok()
         {
@@ -9014,11 +9018,17 @@ impl PcDetectiveApp {
                             "Complete one-time setup to enable automatic live FPS recording under your standard Windows account (no \"Run as Administrator\" needed) and verify protected Recovery.",
                             "أكمل الإعداد لمرة واحدة لتفعيل تسجيل معدل الإطارات (FPS) تلقائياً بحسابك العادي دون الحاجة لتشغيل البرنامج كمسؤول، وللتحقق من جاهزية الاسترداد المحمي.",
                         ),
-                        EtwMonitoringPermissionState::Ready => "",
+                        EtwMonitoringPermissionState::Ready => tr_logical(lang, "Automatically record FPS and save sessions when a supported game runs?", "هل تريد تسجيل معدل الإطارات وحفظ الجلسات تلقائياً عند تشغيل لعبة مدعومة؟"),
                     };
                     rtl::small(ui, lang, body_txt, Palette::TEXT_SECONDARY);
                     ui.add_space(6.0);
                     rtl::row_wrapped(ui, lang, |ui| {
+                        if self.etw_permission_state == EtwMonitoringPermissionState::Ready &&
+                            rtl::button(ui, lang, tr_logical(lang, "Enable automatic recording", "تفعيل التسجيل التلقائي")).clicked() {
+                            self.settings.presentmon_live_capture_enabled = true;
+                            self.settings.smart_auto_capture_enabled = true;
+                            self.settings.first_launch_setup_dismissed = true;
+                        }
                         if self.etw_permission_state == EtwMonitoringPermissionState::NotConfigured {
                             let setup_lbl = if busy
                                 && self.optimizer_ui.active_recovery_op()
