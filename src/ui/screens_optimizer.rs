@@ -1934,6 +1934,52 @@ impl OptimizerUiState {
             .is_recovery_ready(self.host_recovery_status.as_ref())
     }
 
+    pub fn seed_verified_ready_from_settings(&mut self, ts_opt: Option<&str>) {
+        self.live_recovery.seed_verified_ready_from_settings(ts_opt);
+    }
+
+    pub fn verified_recovery_ready_utc(&self) -> Option<&str> {
+        self.live_recovery.verified_recovery_ready_utc()
+    }
+
+    pub fn launch_setup_monitoring(&mut self) {
+        self.live_recovery.launch_setup_monitoring();
+    }
+
+    pub fn is_recovery_busy(&self) -> bool {
+        self.live_recovery.is_busy()
+    }
+
+    pub fn active_recovery_op(&self) -> Option<&'static str> {
+        self.live_recovery.active_op()
+    }
+
+    pub fn is_worker_verified(&self) -> bool {
+        self.live_recovery.worker_verified()
+    }
+
+    pub fn take_setup_monitoring_succeeded(&mut self) -> bool {
+        self.live_recovery.take_setup_monitoring_succeeded()
+    }
+
+    /// Polls live recovery jobs BEFORE mounting sticky bottom panels so Apply button state,
+    /// recovery readiness, and post-apply refresh triggers never lag by a frame.
+    pub fn poll_live_recovery_early(&mut self, ctx: &egui::Context, lang: Language) -> bool {
+        let completed = self.live_recovery.poll_job_ctx(ctx, lang);
+        if completed && !self.disable_auto_scan_for_test {
+            if self
+                .live_recovery
+                .last_apply_outcome()
+                .is_some_and(|o| o.ok)
+            {
+                self.clear_all_selections();
+            }
+            self.trigger_async_readonly_scan();
+            self.trigger_async_recovery_probe();
+        }
+        completed
+    }
+
     pub fn set_confirm_apply_for_preview(&mut self, open: bool) {
         self.confirm_apply_live = open;
     }
@@ -2922,10 +2968,33 @@ pub fn render_optimizer_screen_with_context(
     }
 
     if let Some(ref err) = state.scan_error {
+        let (clean_en, clean_ar) = recovery_controls::sanitize_user_facing_error(err);
+        let clean_msg = match lang {
+            Language::English => clean_en,
+            Language::Arabic => clean_ar,
+        };
         ui.add_space(6.0);
         subcard_frame(false).show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
-                rtl::small(ui, lang, err, Palette::ACCENT_ROSE);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Warn,
+                        tr_logical(lang, "Inspection Notice", "ملاحظة فحص"),
+                    );
+                    rtl::small(ui, lang, &clean_msg, Palette::TEXT_PRIMARY);
+                });
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(rtl::rich(
+                    lang,
+                    tr_logical(lang, "Technical Details", "التفاصيل التقنية"),
+                ))
+                .id_salt("pcdx_scan_error_tech_details")
+                .default_open(false)
+                .show(ui, |ui| {
+                    rtl::small(ui, lang, err, Palette::TEXT_MUTED);
+                });
             });
         });
     }

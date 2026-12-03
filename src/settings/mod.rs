@@ -195,6 +195,15 @@ pub struct AppSettings {
     /// Automatically detects HWiNFO64 Shared Memory (`FILE_MAP_READ` only) when enabled; blocked in Safe Mode.
     #[serde(default = "default_hwinfo_cpu_temp_enabled")]
     pub hwinfo_cpu_temp_enabled: bool,
+    /// V7 First-Launch permission setup banner dismissed/deferred by the user (non-nagging).
+    #[serde(default)]
+    pub first_launch_setup_dismissed: bool,
+    /// V7 Whether first-launch monitoring permission setup (`Performance Log Users`) was completed.
+    #[serde(default)]
+    pub monitoring_setup_completed: bool,
+    /// V7 Last UTC timestamp when elevated `Prepare Recovery` / `setup-monitoring` verified Recovery Ready.
+    #[serde(default)]
+    pub last_verified_recovery_ready_utc: Option<String>,
     /// Ephemeral override from `--safe-mode` / `PCDX_SAFE_MODE` CLI/env; never persisted into settings.json.
     #[serde(skip)]
     pub runtime_safe_mode_override: bool,
@@ -290,6 +299,9 @@ impl Default for AppSettings {
             native_thermal_broker_enabled: false,
             emi_cpu_power_enabled: false,
             hwinfo_cpu_temp_enabled: default_hwinfo_cpu_temp_enabled(),
+            first_launch_setup_dismissed: false,
+            monitoring_setup_completed: false,
+            last_verified_recovery_ready_utc: None,
             runtime_safe_mode_override: false,
         }
     }

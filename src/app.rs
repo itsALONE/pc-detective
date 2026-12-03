@@ -358,6 +358,7 @@ pub struct PcDetectiveApp {
         Vec<TelemetryFrame>,
     )>,
     async_checkpoint_writer: AsyncCheckpointWriter,
+    etw_permission_state: crate::windows::EtwMonitoringPermissionState,
 }
 
 fn parse_cli_or_env_tab() -> Option<ScreenTab> {
@@ -537,6 +538,9 @@ impl PcDetectiveApp {
             });
 
         let mut optimizer_ui = OptimizerUiState::new();
+        optimizer_ui
+            .seed_verified_ready_from_settings(settings.last_verified_recovery_ready_utc.as_deref());
+        let etw_permission_state = crate::windows::inspect_etw_monitoring_permission();
         if let Some(ov) = parse_cli_or_env_optimizer_view() {
             optimizer_ui.sub_view = ov;
         }
@@ -666,6 +670,7 @@ impl PcDetectiveApp {
             cached_self_check: None,
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
+            etw_permission_state,
         };
         app.apply_tab15_demo_mode_if_requested();
         app.apply_v610_demo_session_history_if_requested();
@@ -1659,6 +1664,7 @@ impl PcDetectiveApp {
             cached_self_check: None,
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
+            etw_permission_state,
         };
         (app, frame_tx, events_tx)
     }
@@ -3258,6 +3264,24 @@ impl PcDetectiveApp {
             self.cached_timeline_frames = None;
         }
 
+        // Poll live recovery/setup jobs BEFORE mounting sticky bottom Apply bar so status &
+        // buttons never lag by a frame, and sync verified Recovery readiness & monitoring setup.
+        self.optimizer_ui.poll_live_recovery_early(ctx, lang);
+        if let Some(verified_ts) = self.optimizer_ui.verified_recovery_ready_utc() {
+            if self.settings.last_verified_recovery_ready_utc.as_deref() != Some(verified_ts) {
+                self.settings.last_verified_recovery_ready_utc = Some(verified_ts.to_owned());
+            }
+        }
+        if self.optimizer_ui.take_setup_monitoring_succeeded() {
+            self.etw_permission_state = crate::windows::inspect_etw_monitoring_permission();
+            self.settings.monitoring_setup_completed = true;
+            self.settings.presentmon_live_capture_enabled = true;
+            self.settings.smart_auto_capture_enabled = true;
+            if self.etw_permission_state == crate::windows::EtwMonitoringPermissionState::Ready {
+                self.settings.first_launch_setup_dismissed = true;
+            }
+        }
+
         // Persistent Sticky Bottom Apply Changes Bar for Optimizer -> Tweaks
         if self.active_area == AppArea::Optimizer
             && self.optimizer_ui.sub_view == OptimizerSubView::Tweaks
@@ -3292,7 +3316,9 @@ impl PcDetectiveApp {
                         }
                     }
                 }
-                scroll_area.show(ui, |ui| match self.active_area {
+                scroll_area.show(ui, |ui| {
+                    self.render_first_launch_permission_setup_banner(ui, lang);
+                    match self.active_area {
                     AppArea::Optimizer => {
                         let host_ctx = OptimizerHostContext {
                             session_store: Some(&self.session_store),
@@ -3536,7 +3562,7 @@ impl PcDetectiveApp {
                             }
                         }
                     },
-                });
+                }});
             });
 
         if self.settings != self.last_saved_settings {
@@ -8815,7 +8841,12 @@ impl PcDetectiveApp {
                             );
                         } else {
                             let _ = std::fs::create_dir_all(&dir);
-                            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                            let explorer_exe = std::env::var_os("SystemRoot")
+                                .map(|r| std::path::PathBuf::from(r).join("explorer.exe"))
+                                .unwrap_or_else(|| {
+                                    std::path::PathBuf::from(r"C:\Windows\explorer.exe")
+                                });
+                            let _ = std::process::Command::new(explorer_exe).arg(&dir).spawn();
                         }
                     }
                 });
@@ -8908,6 +8939,152 @@ impl PcDetectiveApp {
         });
     }
 
+    /// Renders the one-time First-Launch Permission & Monitoring Setup banner when needed.
+    fn render_first_launch_permission_setup_banner(&mut self, ui: &mut Ui, lang: Language) {
+        use crate::windows::EtwMonitoringPermissionState;
+        if self.settings.first_launch_setup_dismissed
+            || self.headless_test_mode
+            || self.etw_permission_state == EtwMonitoringPermissionState::Ready
+            || std::env::var("PCDX_DEMO_MODE").is_ok()
+            || std::env::var("PCDX_OPTIMIZER_PREVIEW_SELECT").is_ok()
+        {
+            return;
+        }
+        // Probe worker boundary on demand once if not probed yet so we know if installed in Program Files.
+        if !self.optimizer_ui.recovery_probe_requested_once
+            && !self.optimizer_ui.disable_auto_scan_for_test
+        {
+            self.optimizer_ui.trigger_async_recovery_probe();
+        }
+        let busy = self.optimizer_ui.is_recovery_busy();
+        let worker_ok = self.optimizer_ui.is_worker_verified();
+        card_frame()
+            .stroke(egui::Stroke::new(1.1, Palette::ACCENT_PURPLE))
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "First-Time Permission Setup",
+                                "إعداد الصلاحيات لأول مرة",
+                            ),
+                            Palette::ACCENT_PURPLE_SOFT,
+                        );
+                        match self.etw_permission_state {
+                            EtwMonitoringPermissionState::PendingSignOut => {
+                                rtl::pill(
+                                    ui,
+                                    lang,
+                                    SeverityTone::Warn,
+                                    tr_logical(
+                                        lang,
+                                        "Sign-Out Required Once",
+                                        "يتطلب تسجيل خروج مرة واحدة",
+                                    ),
+                                );
+                            }
+                            EtwMonitoringPermissionState::NotConfigured => {
+                                rtl::pill(
+                                    ui,
+                                    lang,
+                                    SeverityTone::Info,
+                                    tr_logical(
+                                        lang,
+                                        "One-Time Setup",
+                                        "إعداد لمرة واحدة",
+                                    ),
+                                );
+                            }
+                            EtwMonitoringPermissionState::Ready => {}
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let body_txt = match self.etw_permission_state {
+                        EtwMonitoringPermissionState::PendingSignOut => tr_logical(
+                            lang,
+                            "Monitoring permission is configured! Sign out and back into Windows (or restart) once so automatic live FPS recording activates under your standard Windows account.",
+                            "تم تفعيل صلاحية مراقبة الأداء بنجاح! سجّل الخروج من ويندوز ثم أعد الدخول (أو أعد تشغيل الجهاز) مرة واحدة لتعمل المراقبة التلقائية لمعدل الإطارات بحسابك العادي دون تشغيل كمسؤول.",
+                        ),
+                        EtwMonitoringPermissionState::NotConfigured => tr_logical(
+                            lang,
+                            "Complete one-time setup to enable automatic live FPS recording under your standard Windows account (no \"Run as Administrator\" needed) and verify protected Recovery.",
+                            "أكمل الإعداد لمرة واحدة لتفعيل تسجيل معدل الإطارات (FPS) تلقائياً بحسابك العادي دون الحاجة لتشغيل البرنامج كمسؤول، وللتحقق من جاهزية الاسترداد المحمي.",
+                        ),
+                        EtwMonitoringPermissionState::Ready => "",
+                    };
+                    rtl::small(ui, lang, body_txt, Palette::TEXT_SECONDARY);
+                    ui.add_space(6.0);
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        if self.etw_permission_state == EtwMonitoringPermissionState::NotConfigured {
+                            let setup_lbl = if busy
+                                && self.optimizer_ui.active_recovery_op()
+                                    == Some("setup-monitoring")
+                            {
+                                tr_logical(
+                                    lang,
+                                    "Completing Setup (check UAC)…",
+                                    "جارٍ إكمال الإعداد (تحقق من UAC)…",
+                                )
+                            } else {
+                                tr_logical(lang, "Complete Setup", "إكمال الإعداد")
+                            };
+                            let disabled_tip = tr_logical(
+                                lang,
+                                "Install PC Detective X into Program Files to run one-time administrator setup.",
+                                "ثبّت PC Detective X في Program Files لتشغيل إعداد الصلاحيات.",
+                            );
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Primary,
+                                setup_lbl,
+                                false,
+                                !busy && worker_ok,
+                                Some(tr_logical(
+                                    lang,
+                                    "Grants standard-user Performance Log Users access for live FPS capture and verifies protected Recovery (one UAC approval).",
+                                    "يمنح حسابك صلاحية مجموعة Performance Log Users لتسجيل الإطارات تلقائياً ويتحقق من الاسترداد المحمي (موافقة UAC واحدة).",
+                                )),
+                                Some(disabled_tip),
+                                Some(148.0),
+                            )
+                            .clicked()
+                            {
+                                self.optimizer_ui.launch_setup_monitoring();
+                            }
+                        }
+                        let dismiss_lbl = if self.etw_permission_state
+                            == EtwMonitoringPermissionState::PendingSignOut
+                        {
+                            tr_logical(lang, "Got It", "حسناً")
+                        } else {
+                            tr_logical(lang, "Skip for Now", "تخطي الآن")
+                        };
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            dismiss_lbl,
+                            false,
+                            !busy,
+                            None,
+                            None,
+                            Some(110.0),
+                        )
+                        .clicked()
+                        {
+                            self.settings.first_launch_setup_dismissed = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(8.0);
+    }
+
     // ------------------------------------------------------------------------
     // TAB 14: SETTINGS & PERFORMANCE (Priority 7: Scaling & Profiles)
     // ------------------------------------------------------------------------
@@ -8923,6 +9100,99 @@ impl PcDetectiveApp {
                 });
             });
             ui.add_space(4.0);
+        }
+
+        // Permissions & Live Monitoring Status Card (always accessible even if banner was skipped)
+        {
+            use crate::windows::EtwMonitoringPermissionState;
+            let (tone, badge, desc) = match self.etw_permission_state {
+                EtwMonitoringPermissionState::Ready => (
+                    SeverityTone::Ok,
+                    tr_logical(lang, "Ready", "جاهز"),
+                    tr_logical(
+                        lang,
+                        "Standard-user live FPS monitoring permission is active. Games are monitored automatically without running as Administrator.",
+                        "صلاحية مراقبة معدل الإطارات نشطة. يتم تسجيل أداء الألعاب تلقائياً دون الحاجة لتشغيل البرنامج كمسؤول.",
+                    ),
+                ),
+                EtwMonitoringPermissionState::PendingSignOut => (
+                    SeverityTone::Warn,
+                    tr_logical(lang, "Sign-Out Required", "يتطلب تسجيل خروج"),
+                    tr_logical(
+                        lang,
+                        "Your account was added to Performance Log Users. Sign out and back into Windows (or restart) once to activate live FPS monitoring.",
+                        "تمت إضافة حسابك إلى مجموعة Performance Log Users. سجّل الخروج من ويندوز وأعد الدخول مرة واحدة لتفعيل مراقبة الإطارات.",
+                    ),
+                ),
+                EtwMonitoringPermissionState::NotConfigured => (
+                    SeverityTone::Info,
+                    tr_logical(lang, "Setup Recommended", "يُنصح بالإعداد"),
+                    tr_logical(
+                        lang,
+                        "Complete one-time setup so live PresentMon FPS monitoring works automatically under your normal Windows account.",
+                        "أكمل الإعداد لمرة واحدة حتى تعمل مراقبة PresentMon المباشرة تلقائياً تحت حسابك العادي في ويندوز.",
+                    ),
+                ),
+            };
+            let busy = self.optimizer_ui.is_recovery_busy();
+            let worker_ok = self.optimizer_ui.is_worker_verified();
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::subheading(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Monitoring & Recovery Permissions",
+                                "صلاحيات المراقبة والاسترداد",
+                            ),
+                            Palette::ACCENT_PURPLE_SOFT,
+                        );
+                        rtl::pill(ui, lang, tone, badge);
+                    });
+                    rtl::small(ui, lang, desc, Palette::TEXT_SECONDARY);
+                    if self.etw_permission_state != EtwMonitoringPermissionState::Ready {
+                        ui.add_space(6.0);
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            if self.etw_permission_state
+                                == EtwMonitoringPermissionState::NotConfigured
+                                && rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Primary,
+                                    tr_logical(lang, "Complete Setup", "إكمال الإعداد"),
+                                    false,
+                                    !busy && worker_ok,
+                                    None,
+                                    None,
+                                    Some(140.0),
+                                )
+                                .clicked()
+                            {
+                                self.optimizer_ui.launch_setup_monitoring();
+                            }
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, "Re-check Status", "إعادة الفحص"),
+                                false,
+                                !busy,
+                                None,
+                                None,
+                                Some(120.0),
+                            )
+                            .clicked()
+                            {
+                                self.etw_permission_state =
+                                    crate::windows::inspect_etw_monitoring_permission();
+                            }
+                        });
+                    }
+                });
+            });
+            section_spacer(ui);
         }
 
         self.render_startup_self_check_card(ui);

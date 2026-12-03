@@ -54,7 +54,6 @@ fn presence(scan: &Scan, key: &str) -> Option<bool> {
     let obs = scan.get(key)?;
     match obs.status {
         Status::Known => Some(!obs.rows.is_empty()),
-        Status::Unavailable => Some(false),
         _ => None,
     }
 }
@@ -87,7 +86,7 @@ pub fn detect(scan: &Scan) -> HardwareProfile {
         .filter(|s| !s.is_empty());
     let is_client_os = os_obs.and_then(Observation::toggle);
     let windows_supported = is_client_os == Some(true)
-        && os_build.is_some_and(|n| (n == 19045 || n >= 22000) && (19045..=26300).contains(&n));
+        && os_build.is_some_and(|n| (n == 19045 || n >= 22000) && (19045..=29999).contains(&n));
 
     let os_edition = known_obs(scan, "edition")
         .and_then(|o| o.rows.first())

@@ -35,9 +35,10 @@ function Read-Value($target, $binary) {
     try {
         $key = Get-Item -LiteralPath $path -ErrorAction Stop
     } catch [System.Management.Automation.ItemNotFoundException] {
-        # An absent policy key proves no value at this path. A missing user key is not
-        # a writable value snapshot: do not imply that recovery may recreate its parent.
-        if ($target -in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy') { Row $target 'Absent' $null; return }
+        # An absent policy key proves no value at this path. HKCU GameBar/GameDVR/Advertising
+        # parent subkeys may also be absent on fresh profiles and are handled cleanly by
+        # HkcuDwordState::AbsentKey in recovery/src/real_adapters.rs.
+        if ($target -in 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy','HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled') { Row $target 'Absent' $null; return }
         throw
     }
     if ($key.GetValueNames() -contains $name) {
@@ -80,7 +81,13 @@ Probe 'network-all' {
 }
 Probe 'ethernet' { Get-NetAdapter -Physical | Where-Object InterfaceType -eq 6 | ForEach-Object { Row $_.InterfaceGuid $_.InterfaceDescription } }
 Probe 'wifi' { Get-NetAdapter -Physical | Where-Object InterfaceType -eq 71 | ForEach-Object { Row $_.InterfaceGuid $_.InterfaceDescription } }
-Probe 'bluetooth' { Get-PnpDevice -Class Bluetooth -PresentOnly | ForEach-Object { Row 'Bluetooth' $_.Class ($_.Status -eq 'OK') } }
+Probe 'bluetooth' {
+    try {
+        Get-PnpDevice -Class Bluetooth -PresentOnly | ForEach-Object { Row 'Bluetooth' $_.Class ($_.Status -eq 'OK') }
+    } catch {
+        if ($_.CategoryInfo.Category.ToString() -eq 'ObjectNotFound') { @() } else { throw }
+    }
+}
 Probe 'printers' { Get-CimInstance Win32_Printer | Where-Object { $_.Name -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax' -and $_.DriverName -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|Microsoft Software Printer Driver|OneNote|Fax' } | ForEach-Object { Row 'queue' $_.DriverName } }
 Probe 'chassis' { Get-CimInstance Win32_SystemEnclosure | ForEach-Object { Row 'SMBIOS chassis types' ($_.ChassisTypes -join ',') } }
 Probe 'battery' { Get-CimInstance Win32_Battery | ForEach-Object { Row 'battery status' $_.BatteryStatus } }

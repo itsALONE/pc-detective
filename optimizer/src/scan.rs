@@ -169,6 +169,31 @@ pub fn inspect() -> Result<Scan, String> {
         .filter(|d| matches!(d.source, Source::Registry | Source::Tcp))
         .map(|d| serde_json::json!({"id":d.id,"source":d.source,"target":d.target}))
         .collect();
+    let input_bytes = serde_json::to_string(&input)
+        .map_err(|e| e.to_string())?
+        .into_bytes();
+
+    #[cfg(windows)]
+    let (success, stdout, stderr) = if win32_deelevate::is_current_process_elevated() {
+        win32_deelevate::run_inspect_deelevated(script, &input_bytes)?
+    } else {
+        run_inspect_direct(script, &input_bytes)?
+    };
+    #[cfg(not(windows))]
+    let (success, stdout, stderr) = run_inspect_direct(script, &input_bytes)?;
+
+    if !success {
+        return Err(String::from_utf8_lossy(&stderr).to_string());
+    }
+    let mut scan: Scan = serde_json::from_slice(&stdout)
+        .map_err(|e| format!("invalid scan: {e}: {}", String::from_utf8_lossy(&stderr)))?;
+    for sensor in scan.values_mut() {
+        sensor.rows.sort()
+    }
+    Ok(scan)
+}
+
+fn run_inspect_direct(script: &str, input_bytes: &[u8]) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
     let mut child = pcdx_recovery::gaming::background_powershell()?
         .args([
             "-NoLogo",
@@ -186,24 +211,491 @@ pub fn inspect() -> Result<Scan, String> {
         .stdin
         .take()
         .ok_or("missing stdin")?
-        .write_all(
-            serde_json::to_string(&input)
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
-        )
+        .write_all(input_bytes)
         .map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).to_string());
+    Ok((out.status.success(), out.stdout, out.stderr))
+}
+
+#[cfg(windows)]
+mod win32_deelevate {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const TOKEN_ADJUST_DEFAULT: u32 = 0x0080;
+    const TOKEN_ADJUST_SESSIONID: u32 = 0x0100;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const WAIT_INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
     }
-    let mut scan: Scan = serde_json::from_slice(&out.stdout).map_err(|e| {
-        format!(
-            "invalid scan: {e}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })?;
-    for sensor in scan.values_mut() {
-        sensor.rows.sort()
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
     }
-    Ok(scan)
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        security_descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count_chars: u32,
+        y_count_chars: u32,
+        fill_attribute: u32,
+        flags: u32,
+        show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        std_input: isize,
+        std_output: isize,
+        std_error: isize,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        process: isize,
+        thread: isize,
+        process_id: u32,
+        thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn CreatePipe(
+            read: *mut isize,
+            write: *mut isize,
+            sa: *const SecurityAttributes,
+            size: u32,
+        ) -> i32;
+        fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+        fn ReadFile(
+            file: isize,
+            buf: *mut u8,
+            to_read: u32,
+            read: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn WriteFile(
+            file: isize,
+            buf: *const u8,
+            to_write: u32,
+            written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+        fn GetExitCodeProcess(process: isize, code: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+        fn EqualSid(sid1: *mut c_void, sid2: *mut c_void) -> i32;
+        fn DuplicateTokenEx(
+            existing: isize,
+            access: u32,
+            attrs: *const c_void,
+            impersonation: u32,
+            token_type: u32,
+            new_token: *mut isize,
+        ) -> i32;
+        fn CreateProcessWithTokenW(
+            token: isize,
+            logon_flags: u32,
+            app_name: *const u16,
+            cmd_line: *mut u16,
+            creation_flags: u32,
+            env: *const c_void,
+            current_dir: *const u16,
+            startup_info: *const StartupInfoW,
+            process_info: *mut ProcessInformation,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetShellWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+
+    struct OwnedHandle(isize);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != -1 {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn token_is_elevated(token: isize) -> bool {
+        let mut elev = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut len = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elev as *mut TokenElevation).cast(),
+                std::mem::size_of::<TokenElevation>() as u32,
+                &mut len,
+            )
+        };
+        ok != 0 && elev.token_is_elevated != 0
+    }
+
+    pub(super) fn is_current_process_elevated() -> bool {
+        let mut tok: isize = 0;
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) };
+        if ok == 0 {
+            return false;
+        }
+        let guard = OwnedHandle(tok);
+        token_is_elevated(guard.0)
+    }
+
+    fn read_token_user_buf(token: isize) -> Result<Vec<u8>, String> {
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(token, TOKEN_USER_CLASS, null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err("Unable to query process user identity".into());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err("Unable to read process user identity".into());
+        }
+        Ok(buf)
+    }
+
+    fn quote_win_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"') {
+            return arg.to_owned();
+        }
+        let mut out = String::with_capacity(arg.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            } else {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    fn read_all_handle(handle: isize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let mut n = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    &mut n,
+                    null_mut(),
+                )
+            };
+            if ok == 0 || n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n as usize]);
+        }
+        out
+    }
+
+    /// Runs `inspect.ps1` using the interactive desktop shell's standard-user medium-integrity token
+    /// when the GUI was launched elevated as the same user — keeping `inspect.ps1`'s standard-user
+    /// guard 100% intact and failing closed if launched under a different administrator account.
+    pub(super) fn run_inspect_deelevated(
+        script: &str,
+        input_bytes: &[u8],
+    ) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+        let mut cur_tok: isize = 0;
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut cur_tok) } == 0 {
+            return Err("ELEVATED_INSPECT_UNAVAILABLE: Unable to inspect current token".into());
+        }
+        let cur_tok = OwnedHandle(cur_tok);
+        let cur_user_buf = read_token_user_buf(cur_tok.0)?;
+        let cur_sid = unsafe { (*(cur_user_buf.as_ptr() as *const SidAndAttributes)).sid };
+
+        let shell_hwnd = unsafe { GetShellWindow() };
+        if shell_hwnd == 0 {
+            return Err(
+                "ELEVATED_INSPECT_UNAVAILABLE: Desktop shell session unavailable for standard-user inspection. Launch PC DETECTIVE X normally without Run as Administrator."
+                    .into(),
+            );
+        }
+        let mut shell_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+        }
+        if shell_pid == 0 {
+            return Err(
+                "ELEVATED_INSPECT_UNAVAILABLE: Desktop shell process unavailable. Launch PC DETECTIVE X normally."
+                    .into(),
+            );
+        }
+        let shell_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid) };
+        if shell_proc == 0 {
+            return Err(
+                "ELEVATED_SEPARATE_ADMIN: PC DETECTIVE X is running under a different administrator account. Launch normally as your signed-in Windows account."
+                    .into(),
+            );
+        }
+        let shell_proc = OwnedHandle(shell_proc);
+
+        let mut shell_tok: isize = 0;
+        if unsafe { OpenProcessToken(shell_proc.0, TOKEN_DUPLICATE | TOKEN_QUERY, &mut shell_tok) }
+            == 0
+        {
+            return Err(
+                "ELEVATED_SEPARATE_ADMIN: PC DETECTIVE X is running under a different administrator account. Launch normally as your signed-in Windows account."
+                    .into(),
+            );
+        }
+        let shell_tok = OwnedHandle(shell_tok);
+        let shell_user_buf = read_token_user_buf(shell_tok.0)?;
+        let shell_sid = unsafe { (*(shell_user_buf.as_ptr() as *const SidAndAttributes)).sid };
+
+        if unsafe { EqualSid(cur_sid, shell_sid) } == 0 {
+            return Err(
+                "ELEVATED_SEPARATE_ADMIN: PC DETECTIVE X is running under a different administrator account. Launch normally as your signed-in Windows account to inspect and apply optimizations safely."
+                    .into(),
+            );
+        }
+        if token_is_elevated(shell_tok.0) {
+            return Err(
+                "ELEVATED_INSPECT_UNAVAILABLE: Windows desktop shell is running elevated (UAC disabled); standard-user inspection requires standard UAC mode."
+                    .into(),
+            );
+        }
+
+        let mut primary_tok: isize = 0;
+        let dup_ok = unsafe {
+            DuplicateTokenEx(
+                shell_tok.0,
+                TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_DUPLICATE
+                    | TOKEN_QUERY
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID,
+                null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut primary_tok,
+            )
+        };
+        if dup_ok == 0 {
+            return Err(format!(
+                "ELEVATED_INSPECT_UNAVAILABLE: Failed to prepare standard-user inspection token (win32={})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let primary_tok = OwnedHandle(primary_tok);
+
+        let sa = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: null_mut(),
+            inherit_handle: 1,
+        };
+        let (mut in_r, mut in_w) = (0isize, 0isize);
+        let (mut out_r, mut out_w) = (0isize, 0isize);
+        let (mut err_r, mut err_w) = (0isize, 0isize);
+        if unsafe { CreatePipe(&mut in_r, &mut in_w, &sa, 0) } == 0
+            || unsafe { CreatePipe(&mut out_r, &mut out_w, &sa, 0) } == 0
+            || unsafe { CreatePipe(&mut err_r, &mut err_w, &sa, 0) } == 0
+        {
+            for h in [in_r, in_w, out_r, out_w, err_r, err_w] {
+                if h != 0 {
+                    unsafe {
+                        CloseHandle(h);
+                    }
+                }
+            }
+            return Err("ELEVATED_INSPECT_UNAVAILABLE: Failed to create inspection pipes".into());
+        }
+        let in_r = OwnedHandle(in_r);
+        let in_w = OwnedHandle(in_w);
+        let out_r = OwnedHandle(out_r);
+        let out_w = OwnedHandle(out_w);
+        let err_r = OwnedHandle(err_r);
+        let err_w = OwnedHandle(err_w);
+
+        unsafe {
+            SetHandleInformation(in_w.0, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(out_r.0, HANDLE_FLAG_INHERIT, 0);
+            SetHandleInformation(err_r.0, HANDLE_FLAG_INHERIT, 0);
+        }
+
+        let ps_exe = pcdx_recovery::gaming::system_powershell()?;
+        let ps_str = ps_exe.to_string_lossy();
+        let full_cmd = format!(
+            "{} -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -Command {}",
+            quote_win_arg(&ps_str),
+            quote_win_arg(script)
+        );
+        let mut cmd_wide: Vec<u16> = std::ffi::OsStr::new(&full_cmd)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let si = StartupInfoW {
+            cb: std::mem::size_of::<StartupInfoW>() as u32,
+            reserved: null_mut(),
+            desktop: null_mut(),
+            title: null_mut(),
+            x: 0,
+            y: 0,
+            x_size: 0,
+            y_size: 0,
+            x_count_chars: 0,
+            y_count_chars: 0,
+            fill_attribute: 0,
+            flags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+            show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: null_mut(),
+            std_input: in_r.0,
+            std_output: out_w.0,
+            std_error: err_w.0,
+        };
+        let mut pi = ProcessInformation {
+            process: 0,
+            thread: 0,
+            process_id: 0,
+            thread_id: 0,
+        };
+
+        let created = unsafe {
+            CreateProcessWithTokenW(
+                primary_tok.0,
+                0,
+                null(),
+                cmd_wide.as_mut_ptr(),
+                CREATE_NO_WINDOW,
+                null(),
+                null(),
+                &si,
+                &mut pi,
+            )
+        };
+        if created == 0 {
+            return Err(format!(
+                "ELEVATED_INSPECT_UNAVAILABLE: Unable to start standard-user inspection (win32={})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let proc_guard = OwnedHandle(pi.process);
+        let _thread_guard = OwnedHandle(pi.thread);
+
+        // Close child ends in parent so reader threads see EOF cleanly when child exits
+        drop(in_r);
+        drop(out_w);
+        drop(err_w);
+
+        let out_handle = out_r.0;
+        let err_handle = err_r.0;
+        let out_thread = std::thread::spawn(move || read_all_handle(out_handle));
+        let err_thread = std::thread::spawn(move || read_all_handle(err_handle));
+
+        let mut offset = 0usize;
+        while offset < input_bytes.len() {
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    in_w.0,
+                    input_bytes[offset..].as_ptr(),
+                    (input_bytes.len() - offset) as u32,
+                    &mut written,
+                    null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                break;
+            }
+            offset += written as usize;
+        }
+        drop(in_w);
+
+        unsafe {
+            WaitForSingleObject(proc_guard.0, WAIT_INFINITE);
+        }
+        let mut exit_code = 1u32;
+        unsafe {
+            GetExitCodeProcess(proc_guard.0, &mut exit_code);
+        }
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+        drop(out_r);
+        drop(err_r);
+        Ok((exit_code == 0, stdout, stderr))
+    }
 }

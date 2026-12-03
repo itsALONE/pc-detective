@@ -51,7 +51,8 @@ fn confirm_recovery(message: &str) -> bool {
         }
         let msg: Vec<_> = message.encode_utf16().chain(Some(0)).collect();
         let title: Vec<_> = "Recovery — PC DETECTIVE X\0".encode_utf16().collect();
-        unsafe { MessageBoxW(0, msg.as_ptr(), title.as_ptr(), 0x124) == 6 }
+        // MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST
+        unsafe { MessageBoxW(0, msg.as_ptr(), title.as_ptr(), 0x0005_0124) == 6 }
     }
     #[cfg(not(windows))]
     {
@@ -356,6 +357,194 @@ fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, ApplyTarget>, String>
     Ok(out)
 }
 
+#[cfg(windows)]
+fn ensure_user_in_perf_log_users(user_sid_str: &str) -> Result<bool, String> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    const WIN_BUILTIN_PERF_LOGGING_USERS_SID: u32 = 57;
+    const ERROR_MEMBER_IN_ALIAS: u32 = 1378;
+    const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
+
+    #[repr(C)]
+    struct LocalGroupMembersInfo0 {
+        sid: *mut c_void,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CreateWellKnownSid(
+            sid_type: u32,
+            domain_sid: *const c_void,
+            sid: *mut c_void,
+            cb_sid: *mut u32,
+        ) -> i32;
+        fn LookupAccountSidW(
+            system_name: *const u16,
+            sid: *const c_void,
+            name: *mut u16,
+            cch_name: *mut u32,
+            referenced_domain: *mut u16,
+            cch_referenced_domain: *mut u32,
+            pe_use: *mut u32,
+        ) -> i32;
+        fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+        fn EqualSid(sid1: *const c_void, sid2: *const c_void) -> i32;
+    }
+
+    #[link(name = "netapi32")]
+    extern "system" {
+        fn NetLocalGroupAddMembers(
+            servername: *const u16,
+            groupname: *const u16,
+            level: u32,
+            buf: *const c_void,
+            totalentries: u32,
+        ) -> u32;
+        fn NetLocalGroupGetMembers(
+            servername: *const u16,
+            localgroupname: *const u16,
+            level: u32,
+            bufptr: *mut *mut c_void,
+            prefmaxlen: u32,
+            entriesread: *mut u32,
+            totalentries: *mut u32,
+            resumehandle: *mut usize,
+        ) -> u32;
+        fn NetApiBufferFree(buffer: *mut c_void) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    let mut group_sid = [0u8; 68];
+    let mut group_sid_len = group_sid.len() as u32;
+    if unsafe {
+        CreateWellKnownSid(
+            WIN_BUILTIN_PERF_LOGGING_USERS_SID,
+            null(),
+            group_sid.as_mut_ptr().cast(),
+            &mut group_sid_len,
+        )
+    } == 0
+    {
+        return Err("Unable to resolve Performance Log Users group SID".into());
+    }
+
+    let mut name_len = 256u32;
+    let mut dom_len = 256u32;
+    let mut name_buf = vec![0u16; name_len as usize];
+    let mut dom_buf = vec![0u16; dom_len as usize];
+    let mut sid_use = 0u32;
+    if unsafe {
+        LookupAccountSidW(
+            null(),
+            group_sid.as_ptr().cast(),
+            name_buf.as_mut_ptr(),
+            &mut name_len,
+            dom_buf.as_mut_ptr(),
+            &mut dom_len,
+            &mut sid_use,
+        )
+    } == 0
+    {
+        return Err("Unable to resolve localized Performance Log Users group name".into());
+    }
+    name_buf.truncate(name_len as usize);
+    name_buf.push(0);
+
+    let sid_wide: Vec<u16> = user_sid_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut user_sid: *mut c_void = null_mut();
+    if unsafe { ConvertStringSidToSidW(sid_wide.as_ptr(), &mut user_sid) } == 0 || user_sid.is_null()
+    {
+        return Err("Invalid caller Windows user SID".into());
+    }
+    struct LocalSidGuard(*mut c_void);
+    impl Drop for LocalSidGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+    let _sid_guard = LocalSidGuard(user_sid);
+
+    let member = LocalGroupMembersInfo0 { sid: user_sid };
+    let add_status = unsafe {
+        NetLocalGroupAddMembers(
+            null(),
+            name_buf.as_ptr(),
+            0,
+            (&member as *const LocalGroupMembersInfo0).cast(),
+            1,
+        )
+    };
+    let already_member = match add_status {
+        0 => false,
+        ERROR_MEMBER_IN_ALIAS => true,
+        other => {
+            return Err(format!(
+                "Could not update Performance Log Users permission (code {other})"
+            ));
+        }
+    };
+
+    // Independently verify membership in Windows SAM instead of assuming success.
+    let mut buf: *mut c_void = null_mut();
+    let mut read = 0u32;
+    let mut total = 0u32;
+    let mut resume = 0usize;
+    let mut verified = false;
+    loop {
+        let st = unsafe {
+            NetLocalGroupGetMembers(
+                null(),
+                name_buf.as_ptr(),
+                0,
+                &mut buf,
+                MAX_PREFERRED_LENGTH,
+                &mut read,
+                &mut total,
+                &mut resume,
+            )
+        };
+        if !buf.is_null() {
+            let entries = unsafe {
+                std::slice::from_raw_parts(buf as *const LocalGroupMembersInfo0, read as usize)
+            };
+            if entries
+                .iter()
+                .any(|e| !e.sid.is_null() && unsafe { EqualSid(e.sid, user_sid) } != 0)
+            {
+                verified = true;
+            }
+            unsafe {
+                NetApiBufferFree(buf);
+            }
+            buf = null_mut();
+        }
+        if verified || st == 0 || st != 234 {
+            break;
+        }
+    }
+    if !verified {
+        return Err(
+            "Monitoring group membership could not be verified after setup / تعذّر التحقق من صلاحية المراقبة بعد الإعداد"
+                .into(),
+        );
+    }
+    Ok(already_member)
+}
+
+#[cfg(not(windows))]
+fn ensure_user_in_perf_log_users(_user_sid_str: &str) -> Result<bool, String> {
+    Err("Windows-only permission setup".into())
+}
+
 fn check_capability_absent_for_disable(kind: &str) -> Result<(), String> {
     let script = match kind {
         "printers" => {
@@ -485,6 +674,43 @@ fn execute(args: &[String]) -> Result<String, String> {
             "system_protection_enabled": true,
             "system_protection_availability": format!("{:?}", protection.availability),
             "restore_point_policy": "created_fresh_before_apply",
+        });
+        return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
+    }
+    if op == "setup-monitoring" && store == "recovery" {
+        let already_member = ensure_user_in_perf_log_users(sid)?;
+        let mut recovery_ready = false;
+        let mut system_protection_enabled = false;
+        let mut recovery_note: Option<String> = None;
+        if prepare_protected_store_dir("Recovery").is_ok() {
+            let acl = WindowsStorageAclChecker;
+            let dpapi = WindowsDpapiProvider::with_explicit_vm_or_production_opt_in();
+            let key_file = dir.join(pcdx_recovery::keystore::KEY_FILE_NAME);
+            let store_ok = if key_file.exists() {
+                RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl)
+                    .and_then(|insp| insp.verify_journal())
+                    .is_ok()
+            } else {
+                RecoveryEngine::create_with_keystore(&dir, &dpapi, &acl).is_ok()
+            };
+            let rp_backend = WindowsRestorePointBackend::read_only();
+            if let Ok(protection) = rp_backend.probe_protection() {
+                system_protection_enabled = protection.protection_enabled == Some(true)
+                    && protection.availability
+                        == pcdx_recovery::restore_point::SystemRestoreAvailability::Available;
+                recovery_ready = store_ok && system_protection_enabled;
+                if !system_protection_enabled {
+                    recovery_note = Some(format!("{:?}", protection.availability));
+                }
+            }
+        }
+        let out = serde_json::json!({
+            "mode": "setup-monitoring",
+            "monitoring_group_verified": true,
+            "already_member": already_member,
+            "recovery_ready": recovery_ready,
+            "system_protection_enabled": system_protection_enabled,
+            "recovery_note": recovery_note,
         });
         return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
     }

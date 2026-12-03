@@ -7193,7 +7193,7 @@ impl LivePresentMonCaptureHandle {
         let fs_clone = Arc::clone(&focus_samples);
         let focus_stop = Arc::clone(&stop_requested);
         let target_clone = target.clone();
-        let elevated = crate::windows::is_process_elevated();
+        let elevated = crate::windows::has_etw_trace_permission();
 
         let worker_spawn = std::thread::Builder::new()
             .name(format!("pcdx_pmon_{}", target.pid))
@@ -7502,7 +7502,7 @@ pub fn reclassify_exit_with_code(
         rows_accepted,
         header_seen,
         false,
-        crate::windows::is_process_elevated(),
+        crate::windows::has_etw_trace_permission(),
     )
 }
 

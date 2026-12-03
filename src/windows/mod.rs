@@ -261,6 +261,196 @@ pub fn has_etw_trace_permission() -> bool {
     }
 }
 
+/// Authoritative read-only status of Windows ETW / PresentMon monitoring permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EtwMonitoringPermissionState {
+    /// Current token already has Administrator elevation or active `Performance Log Users` membership.
+    Ready,
+    /// User is in the local `Performance Log Users` group in Windows SAM, but must sign out/in once
+    /// for Windows to include the group SID in their active logon token.
+    PendingSignOut,
+    /// User is neither elevated nor a member of `Performance Log Users`.
+    NotConfigured,
+}
+
+/// Read-only inspection of whether automatic PresentMon/ETW FPS monitoring is ready right now,
+/// configured in Windows SAM pending a sign-out/restart, or not yet configured.
+pub fn inspect_etw_monitoring_permission() -> EtwMonitoringPermissionState {
+    if has_etw_trace_permission() {
+        return EtwMonitoringPermissionState::Ready;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if is_current_user_in_perf_log_users_sam() {
+            return EtwMonitoringPermissionState::PendingSignOut;
+        }
+    }
+    EtwMonitoringPermissionState::NotConfigured
+}
+
+#[cfg(target_os = "windows")]
+fn is_current_user_in_perf_log_users_sam() -> bool {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const WIN_BUILTIN_PERF_LOGGING_USERS_SID: u32 = 57;
+    const MAX_PREFERRED_LENGTH: u32 = u32::MAX;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct LocalGroupMembersInfo0 {
+        sid: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc_h: isize, access: u32, tok: *mut isize) -> i32;
+        fn GetTokenInformation(
+            tok: isize,
+            class: u32,
+            buf: *mut c_void,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
+        fn CreateWellKnownSid(
+            sid_type: u32,
+            domain_sid: *const c_void,
+            sid: *mut c_void,
+            cb_sid: *mut u32,
+        ) -> i32;
+        fn LookupAccountSidW(
+            system_name: *const u16,
+            sid: *const c_void,
+            name: *mut u16,
+            cch_name: *mut u32,
+            referenced_domain: *mut u16,
+            cch_referenced_domain: *mut u32,
+            pe_use: *mut u32,
+        ) -> i32;
+        fn EqualSid(sid1: *const c_void, sid2: *const c_void) -> i32;
+    }
+    #[link(name = "netapi32")]
+    extern "system" {
+        fn NetLocalGroupGetMembers(
+            servername: *const u16,
+            localgroupname: *const u16,
+            level: u32,
+            bufptr: *mut *mut c_void,
+            prefmaxlen: u32,
+            entriesread: *mut u32,
+            totalentries: *mut u32,
+            resumehandle: *mut usize,
+        ) -> u32;
+        fn NetApiBufferFree(buffer: *mut c_void) -> u32;
+    }
+
+    unsafe {
+        let mut tok: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(tok, TOKEN_USER_CLASS, null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(tok);
+            return false;
+        }
+        let mut user_buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            tok,
+            TOKEN_USER_CLASS,
+            user_buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(tok);
+        if ok == 0 {
+            return false;
+        }
+        let user_sid = (*(user_buf.as_ptr() as *const SidAndAttributes)).sid;
+        if user_sid.is_null() {
+            return false;
+        }
+
+        let mut group_sid = [0u8; 68];
+        let mut group_sid_len = group_sid.len() as u32;
+        if CreateWellKnownSid(
+            WIN_BUILTIN_PERF_LOGGING_USERS_SID,
+            null(),
+            group_sid.as_mut_ptr().cast(),
+            &mut group_sid_len,
+        ) == 0
+        {
+            return false;
+        }
+
+        let mut name_len = 256u32;
+        let mut dom_len = 256u32;
+        let mut name_buf = vec![0u16; name_len as usize];
+        let mut dom_buf = vec![0u16; dom_len as usize];
+        let mut sid_use = 0u32;
+        if LookupAccountSidW(
+            null(),
+            group_sid.as_ptr().cast(),
+            name_buf.as_mut_ptr(),
+            &mut name_len,
+            dom_buf.as_mut_ptr(),
+            &mut dom_len,
+            &mut sid_use,
+        ) == 0
+        {
+            return false;
+        }
+        name_buf.truncate(name_len as usize);
+        name_buf.push(0);
+
+        let mut buf: *mut c_void = null_mut();
+        let mut read = 0u32;
+        let mut total = 0u32;
+        let mut resume = 0usize;
+        let mut found = false;
+        loop {
+            let st = NetLocalGroupGetMembers(
+                null(),
+                name_buf.as_ptr(),
+                0,
+                &mut buf,
+                MAX_PREFERRED_LENGTH,
+                &mut read,
+                &mut total,
+                &mut resume,
+            );
+            if !buf.is_null() {
+                let entries =
+                    std::slice::from_raw_parts(buf as *const LocalGroupMembersInfo0, read as usize);
+                if entries
+                    .iter()
+                    .any(|e| !e.sid.is_null() && EqualSid(e.sid, user_sid) != 0)
+                {
+                    found = true;
+                }
+                NetApiBufferFree(buf);
+                buf = null_mut();
+            }
+            if found || st == 0 || st != 234 {
+                break;
+            }
+        }
+        found
+    }
+}
+
 /// Queries Win32 `GetPerformanceInfo` and `GlobalMemoryStatusEx` for accurate Commit Charge & Standby RAM
 pub fn query_windows_memory_details(sys: &sysinfo::System) -> SystemMemoryDetails {
     let total_mb = sys.total_memory() / (1024 * 1024);

@@ -230,7 +230,7 @@ pub fn catalog() -> Result<Catalog, String> {
             },
             reference,
             min_build: 19045,
-            max_build: 26300,
+            max_build: 29999,
         };
         if *id == "svc.spooler" {
             d.explanation = Copy::new(
