@@ -9,7 +9,7 @@ The inherited source checkpoint is `04eb140`. This checklist records the reviewe
 | 2 | Supported game selection replaces arbitrary high CPU/RAM attachment; Roblox recognized. Pending real frame and auto-save proofs with consent. |
 | 3–4 | Atomic store now includes before/after snapshots; legacy libraries load without losing session baselines. Post-reboot and recovered stages, repeated sampling, conditions, transaction links and session retention require verification. |
 | 5–6 | Post-apply readback and refresh coalescing under development. Verify stale scan, cancellation, concurrent edits, policy/absence, partial failure and exact recovery. |
-| 7 | Existing profile persistence, import/export and preview available. Three-state workflow and production eligibility reconciliation remain open. |
+| 7 | Simple three-state editor and atomic save, duplicate, edit and review through Tweaks. Advanced import/export retained. Known supported adapters distinguished in compatibility reporting. Targeted save/reopen and all-or-nothing staging regression passed. Visual and real-worker acceptance pending. |
 | 8–11 | Review Health Check, Hardware and Simple/Advanced routes. |
 | 12–14 | Reconcile 145 rows, service dependencies, Xbox, protected readbacks and recovery readiness. Retain protected worker checks. |
 | 15–17 | Validate both GUI languages, console visibility, installer branding and ACL regression. |

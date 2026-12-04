@@ -2127,6 +2127,124 @@ impl OptimizerUiState {
         }
     }
 
+    /// Prepare the complete saved selection before showing the existing Apply confirmation.
+    pub(super) fn review_saved_profile(
+        &mut self,
+        profile: &pcdx_optimizer::profiles::OptimizerProfile,
+        lang: Language,
+    ) -> Result<(), String> {
+        if !self.selections.is_empty()
+            || !self.typed_selections.is_empty()
+            || self.live_recovery.is_busy()
+        {
+            return Err(tr_logical(
+                lang,
+                "Finish the current staged changes first.",
+                "أكمل مراجعة التغييرات المعلّقة أولاً.",
+            )
+            .into());
+        }
+        let scan = self
+            .scan
+            .as_ref()
+            .filter(|_| !self.is_scanning() && self.scan_error.is_none())
+            .ok_or_else(|| {
+                tr_logical(lang, "Refresh system state first.", "حدّث حالة النظام أولاً.").to_owned()
+            })?;
+        if !pcdx_optimizer::scan::gaming_clear(scan) {
+            return Err(tr_logical(
+                lang,
+                "Gaming safety verification is required.",
+                "يلزم التحقق من بوابة أمان اللعب.",
+            )
+            .into());
+        }
+        let build = scan
+            .get("os")
+            .filter(|o| o.toggle() == Some(true))
+            .and_then(|o| o.rows[0].key.parse::<u32>().ok());
+        let meta = &profile.compatibility;
+        if !build.is_some_and(|b| {
+            meta.min_windows_build.is_none_or(|min| b >= min)
+                && meta.max_windows_build.is_none_or(|max| b <= max)
+        }) || !meta.target_edition.as_deref().is_none_or(|e| {
+            scan.get("edition").is_some_and(|o| {
+                o.status == Status::Known
+                    && matches!(o.rows.as_slice(), [r] if r.key.eq_ignore_ascii_case(e))
+            })
+        }) {
+            return Err(tr_logical(
+                lang,
+                "Windows does not match the profile requirements.",
+                "لم يتم التحقق من توافق ويندوز مع متطلبات الملف.",
+            )
+            .into());
+        }
+        let mut toggles = Selection::new();
+        let mut typed = BTreeMap::new();
+        let mut power_selected = false;
+        for entry in &profile.entries {
+            let id = &entry.id;
+            let unavailable = || {
+                format!(
+                    "{} · {}",
+                    id,
+                    tr_logical(
+                        lang,
+                        "Cannot stage this setting on this device.",
+                        "تعذّر تجهيز هذا الإعداد على هذا الجهاز."
+                    )
+                )
+            };
+            let def = self.catalog.get(id).ok_or_else(unavailable)?;
+            if !has_production_adapter(id)
+                || is_multi_state_tweak(id)
+                || !pcdx_optimizer::scan::supported(def, scan)
+            {
+                return Err(unavailable());
+            }
+            if matches!(id.as_str(), "power.balanced" | "power.performance") {
+                let schemes = PowerSchemes::from_scan(scan).map_err(|_| unavailable())?;
+                let guid = if id == "power.balanced" {
+                    power_scheme::BALANCED
+                } else {
+                    power_scheme::PERFORMANCE
+                };
+                if !entry.desired || power_selected || !schemes.contains_scheme(guid) {
+                    return Err(unavailable());
+                }
+                power_selected = true;
+                toggles.insert(id.clone(), true);
+                continue;
+            }
+            let obs = pcdx_optimizer::scan::observe(def, scan);
+            let (status, _) = plain_state_for_tweak(def, &obs, Some(scan), false, lang);
+            let PlainToggleState::Ready { display_on, .. } = status else {
+                return Err(unavailable());
+            };
+            if is_any_production_service(id) {
+                if display_on != entry.desired {
+                    typed.insert(
+                        id.clone(),
+                        if entry.desired {
+                            "manual:keep"
+                        } else {
+                            "disabled:keep"
+                        }
+                        .into(),
+                    );
+                }
+            } else {
+                toggles.insert(id.clone(), entry.desired);
+            }
+        }
+        self.selections = toggles;
+        self.typed_selections = typed;
+        self.confirm_apply_live = !self.effective_live_pending_spec_entries().is_empty();
+        self.sub_view = OptimizerSubView::Tweaks;
+        Ok(())
+    }
+
     pub fn set_confirm_apply_for_preview(&mut self, open: bool) {
         self.confirm_apply_live = open;
     }
@@ -3161,7 +3279,12 @@ pub fn render_optimizer_screen_with_context(
     // 2. Active Optimizer Workspace View
     match state.sub_view {
         OptimizerSubView::Tweaks => render_tweaks_subview(ui, state, lang, host),
-        OptimizerSubView::Profiles => render_profiles_subview(ui, state, lang),
+        OptimizerSubView::Profiles if host.view_mode.is_advanced() => {
+            render_profiles_subview(ui, state, lang)
+        }
+        OptimizerSubView::Profiles => {
+            crate::ui::screens_optimizer_profiles::render_simple_profiles(ui, state, lang)
+        }
         OptimizerSubView::Benchmark => render_benchmark_subview(ui, state, lang, host),
         OptimizerSubView::HealthCheck => render_health_check_subview(ui, state, lang, host),
         OptimizerSubView::Hardware => render_hardware_subview(ui, state, lang, host),
@@ -3213,7 +3336,7 @@ fn verified_explicit_bool(def: &Definition, obs: &Observation, scan: &Scan) -> O
     obs.toggle()
 }
 
-fn plain_tweak_title(def: &Definition, lang: Language) -> &str {
+pub(super) fn plain_tweak_title(def: &Definition, lang: Language) -> &str {
     if let Some(meta) = optimizer_tweak_meta::plain_meta_for(&def.id) {
         return meta.title(lang);
     }

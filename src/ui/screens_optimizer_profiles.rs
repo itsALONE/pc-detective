@@ -33,6 +33,7 @@ use std::path::PathBuf;
 
 /// Persistent + interactive UI state for Gaming Profiles & Safe Export/Import.
 pub struct OptimizerProfilesUiState {
+    simple_draft: Option<ProfileDraft>,
     pub store: ProfileStore,
     pub library: ProfileLibrary,
     pub store_warning: Option<StoreLoadWarning>,
@@ -74,6 +75,7 @@ impl OptimizerProfilesUiState {
         let first_id = library.profiles.first().map(|p| p.id.clone());
         let second_id = library.profiles.get(1).map(|p| p.id.clone());
         Self {
+            simple_draft: None,
             store,
             library,
             store_warning,
@@ -276,6 +278,12 @@ fn compat_status_badge(
     lang: Language,
 ) -> (&'static str, SeverityTone) {
     match (status, lang) {
+        (EntryCompatibilityStatus::SupportedWithWorkerChecks, Language::English) => {
+            ("Supported · checks required", SeverityTone::Info)
+        }
+        (EntryCompatibilityStatus::SupportedWithWorkerChecks, Language::Arabic) => {
+            ("مدعوم بعد التحقق", SeverityTone::Info)
+        }
         (EntryCompatibilityStatus::EligibleSimulationReady, Language::English) => {
             ("Eligible (Simulation)", SeverityTone::Ok)
         }
@@ -393,6 +401,328 @@ fn localized_profile_description(profile: &OptimizerProfile, lang: Language) -> 
 }
 
 /// Main renderer for `OptimizerSubView::Profiles`.
+#[derive(Default)]
+struct ProfileDraft {
+    id: Option<String>,
+    name: String,
+    description: String,
+    entries: pcdx_optimizer::Selection,
+}
+
+#[cfg(test)]
+mod simple_profile_tests {
+    use super::*;
+    use pcdx_optimizer::scan::{Observation, Reading, Status};
+
+    #[test]
+    fn simple_profile_roundtrip_review_and_conflict_leave_other_drafts_intact() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-profile-roundtrip-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
+        let mut draft = ProfileDraft {
+            name: "Test profile".into(),
+            ..Default::default()
+        };
+        draft.entries.insert("visual.animation".into(), true);
+        let first = draft.save(&mut state.profiles, &state.catalog).unwrap();
+        draft.id = Some(first.id.clone());
+        draft.entries.insert("visual.animation".into(), false);
+        let saved = draft.save(&mut state.profiles, &state.catalog).unwrap();
+        let reopened = OptimizerProfilesUiState::load_from_dir(dir.clone(), &state.catalog);
+        assert_eq!(
+            reopened.library.get(&saved.id).unwrap().to_selection(),
+            draft.entries
+        );
+        let known = |key: &str, val: bool| Observation {
+            status: Status::Known,
+            rows: vec![Reading {
+                key: key.into(),
+                detail: String::new(),
+                enabled: Some(val),
+            }],
+        };
+        state.scan = Some(Scan::from([
+            ("os".into(), known("26300", true)),
+            ("gaming".into(), known("gate", false)),
+            ("animation".into(), known("MinAnimate", true)),
+        ]));
+        assert!(state
+            .review_saved_profile(&saved, Language::English)
+            .is_ok());
+        assert_eq!(state.selections, draft.entries);
+        assert!(state
+            .review_saved_profile(&saved, Language::English)
+            .is_err());
+        assert_eq!(state.selections, draft.entries);
+        state.selections.clear();
+        let mut invalid = saved;
+        invalid
+            .entries
+            .push(pcdx_optimizer::profiles::ProfileTweakEntry {
+                id: "svc.windefend".into(),
+                desired: false,
+            });
+        assert!(state
+            .review_saved_profile(&invalid, Language::English)
+            .is_err());
+        assert!(state.selections.is_empty() && state.typed_selections.is_empty());
+        draft.entries.remove("visual.animation");
+        draft.entries.insert("gaming.mode".into(), true);
+        assert!(!draft
+            .save(&mut state.profiles, &state.catalog)
+            .unwrap()
+            .to_selection()
+            .contains_key("visual.animation"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+impl ProfileDraft {
+    fn save(
+        &self,
+        profiles: &mut OptimizerProfilesUiState,
+        catalog: &Catalog,
+    ) -> Result<OptimizerProfile, pcdx_optimizer::profiles::ProfileError> {
+        let mut next = profiles.library.clone();
+        let now = now_utc_string();
+        let saved = if let Some(id) = &self.id {
+            next.rename(id, &self.name, &self.description, &now)?;
+            next.update_entries(id, &self.entries, catalog, &now)?
+        } else {
+            next.create_custom(&self.name, &self.description, &self.entries, catalog, &now)?
+        };
+        profiles.store.save(&next)?;
+        profiles.library = next;
+        profiles.selected_profile_id = Some(saved.id.clone());
+        profiles.edit_synced_id = None;
+        Ok(saved)
+    }
+}
+
+pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    let shaped = |en, ar| rtl::visual_str(lang, tr_logical(lang, en, ar));
+    let mut review = None;
+    rtl::card_scope(ui, lang, |ui| {
+        rtl::heading(
+            ui,
+            lang,
+            tr_logical(lang, "Gaming Profiles", "ملفات الألعاب"),
+        );
+        if let Some((tone, en, ar)) = &state.profiles.last_feedback {
+            rtl::pill(
+                ui,
+                lang,
+                *tone,
+                if lang == Language::Arabic { ar } else { en },
+            );
+        }
+        if let Some(mut draft) = state.profiles.simple_draft.take() {
+            rtl::small(
+                ui,
+                lang,
+                tr_logical(lang, "Profile name", "اسم الملف"),
+                Palette::TEXT_SECONDARY,
+            );
+            ui.text_edit_singleline(&mut draft.name);
+            ui.add(
+                TextEdit::singleline(&mut state.profiles.search_query)
+                    .hint_text(shaped("Find a setting", "ابحث عن إعداد")),
+            );
+            let query = state.profiles.search_query.trim().to_lowercase();
+            egui::ScrollArea::vertical()
+                .id_salt("simple-profile-entries")
+                .max_height(350.0)
+                .show(ui, |ui| {
+                    for d in state.catalog.values() {
+                        let editable = pcdx_optimizer::adapters::has_production_adapter(&d.id)
+                            && !crate::ui::screens_optimizer::is_multi_state_tweak(&d.id);
+                        if !editable && !draft.entries.contains_key(&d.id) {
+                            continue;
+                        }
+                        let title = crate::ui::screens_optimizer::plain_tweak_title(d, lang);
+                        if !title.to_lowercase().contains(&query) && !d.id.contains(&query) {
+                            continue;
+                        }
+                        ui.push_id(&d.id, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
+                                for (v, en, ar) in [
+                                    (None, "Not included", "غير مشمول"),
+                                    (Some(true), "On", "تشغيل"),
+                                    (Some(false), "Off", "إيقاف"),
+                                ] {
+                                    let allowed = v.is_none()
+                                        || (editable
+                                            && !(v == Some(false)
+                                                && matches!(
+                                                    d.id.as_str(),
+                                                    "power.balanced" | "power.performance"
+                                                )));
+                                    if rtl::button_styled(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Tab,
+                                        tr_logical(lang, en, ar),
+                                        draft.entries.get(&d.id).copied() == v,
+                                        allowed,
+                                        None,
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(on) = v {
+                                            if d.id == "power.balanced" {
+                                                draft.entries.remove("power.performance");
+                                            }
+                                            if d.id == "power.performance" {
+                                                draft.entries.remove("power.balanced");
+                                            }
+                                            draft.entries.insert(d.id.clone(), on);
+                                        } else {
+                                            draft.entries.remove(&d.id);
+                                        }
+                                    }
+                                }
+                            })
+                        });
+                    }
+                });
+            let (save, apply, cancel) = rtl::row_wrapped(ui, lang, |ui| {
+                (
+                    ui.button(shaped("Save profile", "حفظ الملف")).clicked(),
+                    ui.button(shaped("Save and review changes", "حفظ ومراجعة التغييرات"))
+                        .clicked(),
+                    ui.button(shaped("Cancel", "إلغاء")).clicked(),
+                )
+            });
+            if save || apply {
+                match draft.save(&mut state.profiles, &state.catalog) {
+                    Ok(p) => {
+                        state.profiles.set_feedback(
+                            SeverityTone::Ok,
+                            "Profile saved.",
+                            "تم حفظ الملف.",
+                        );
+                        if apply {
+                            review = Some(p);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.bilingual();
+                        state.profiles.set_feedback(
+                            SeverityTone::Critical,
+                            msg.en.clone(),
+                            msg.ar.clone(),
+                        );
+                        state.profiles.simple_draft = Some(draft);
+                    }
+                }
+            } else if !cancel {
+                state.profiles.simple_draft = Some(draft);
+            }
+        } else {
+            if rtl::button_styled(
+                ui,
+                lang,
+                ButtonVariant::Primary,
+                tr_logical(lang, "New profile", "ملف جديد"),
+                false,
+                true,
+                None,
+                None,
+            )
+            .clicked()
+            {
+                state.profiles.simple_draft = Some(ProfileDraft::default());
+                state.profiles.search_query.clear();
+            }
+            let mut edit = None;
+            let mut duplicate = None;
+            for p in &state.profiles.library.profiles {
+                ui.push_id(&p.id, |ui| {
+                    subcard_frame(false).show(ui, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            &localized_profile_title(p, lang),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            if ui
+                                .button(shaped("Review changes", "مراجعة التغييرات"))
+                                .clicked()
+                            {
+                                review = Some(p.clone());
+                            }
+                            ui.menu_button("⋮", |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !p.read_only_baseline,
+                                        egui::Button::new(shaped("Edit", "تعديل")),
+                                    )
+                                    .clicked()
+                                {
+                                    edit = Some(p.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button(shaped("Duplicate", "نسخ")).clicked() {
+                                    duplicate = Some(p.id.clone());
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    })
+                });
+            }
+            if let Some(p) = edit {
+                let entries = p.to_selection();
+                state.profiles.simple_draft = Some(ProfileDraft {
+                    id: Some(p.id),
+                    name: p.name,
+                    description: p.description,
+                    entries,
+                });
+                state.profiles.search_query.clear();
+            }
+            if let Some(id) = duplicate {
+                let mut next = state.profiles.library.clone();
+                match next.duplicate(&id, None, &now_utc_string()).and_then(|p| {
+                    state.profiles.store.save(&next)?;
+                    Ok(p)
+                }) {
+                    Ok(p) => {
+                        state.profiles.library = next;
+                        state.profiles.selected_profile_id = Some(p.id);
+                        state.profiles.set_feedback(
+                            SeverityTone::Ok,
+                            "Profile copied.",
+                            "تم نسخ الملف.",
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.bilingual();
+                        state.profiles.set_feedback(
+                            SeverityTone::Critical,
+                            msg.en.clone(),
+                            msg.ar.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    });
+    if let Some(p) = review {
+        if let Err(message) = state.review_saved_profile(&p, lang) {
+            state
+                .profiles
+                .set_feedback(SeverityTone::Warn, message.clone(), message);
+        }
+    }
+}
+
 pub fn render_profiles_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
     state.profiles.sync_editor_fields();
 
@@ -1336,7 +1666,7 @@ fn render_compatibility_summary_pills(
         );
 
         let cond_txt = if lang == Language::Arabic {
-            format!("مشروط (معاينة فقط): {}", report.conditional_count)
+            format!("مشروط: {}", report.conditional_count)
         } else {
             format!("Conditional: {}", report.conditional_count)
         };

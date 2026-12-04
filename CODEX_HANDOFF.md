@@ -1,5 +1,9 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### Simple gaming profiles
+
+Simple View now supports creating, editing, duplicating and saving three-state profiles. Omitting a setting removes it from the profile. Saving uses the existing atomic profile store. Review validates the complete selection before staging it in Tweaks and opening the existing Apply confirmation. No profile silently replaces a staged draft, converts a per-adapter setting into a boolean, or disables a running service immediately. Advanced import/export and simulation are retained. Targeted Release regression passed (1/1), including reopening a saved profile and rejecting a mixed protected selection without partial staging. Evidence: `target/r650-profile-focused-20261204T082254608Z.log`. Actual protected worker execution is pending guest acceptance.
+
 ### Portable packaging regression, December 4
 
 The fixed-revision run at `e66b18a` passed all three Clippy checks and the Bluetooth regression. Root Release tests continued until a Windows PowerShell child could not resolve its built-in file hashing command. The portable packager now imports Utility and Security from the running PowerShell installation. The actual packaging regression passed in isolation, including SHA-256 and Authenticode checks. The interrupted run log is `target/recovery-validation-20261203T215751813Z/test-root.log`. Consolidated verification of the next application checkpoint is outstanding. ETW runtime acceptance is explicitly pending final validation.

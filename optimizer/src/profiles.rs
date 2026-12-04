@@ -195,6 +195,7 @@ impl std::error::Error for ProfileError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntryCompatibilityStatus {
+    SupportedWithWorkerChecks,
     EligibleSimulationReady,
     EligibleAdapterUnavailable,
     ConditionalPreviewOnly,
@@ -1056,7 +1057,16 @@ pub fn analyze_compatibility(
                     }
                 }
                 Status::Known => {
-                    if def.class == Class::Conditional {
+                    if crate::adapters::has_production_adapter(&def.id) {
+                        if def.class == Class::Conditional {
+                            report.conditional_count += 1;
+                        } else {
+                            report.eligible_ready_count += 1;
+                        }
+                        (EntryCompatibilityStatus::SupportedWithWorkerChecks,
+                         "A reversible Windows adapter is available. Review the target, device requirements and recovery checks before applying.".into(),
+                         "يتوفر مسار قابل للتراجع في ويندوز. راجع الهدف ومتطلبات الجهاز والاسترداد قبل التطبيق.".into())
+                    } else if def.class == Class::Conditional {
                         report.conditional_count += 1;
                         (
                             EntryCompatibilityStatus::ConditionalPreviewOnly,
