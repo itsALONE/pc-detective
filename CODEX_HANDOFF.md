@@ -1,5 +1,9 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### Portable packaging regression, December 4
+
+The fixed-revision run at `e66b18a` passed all three Clippy checks and the Bluetooth regression. Root Release tests continued until a Windows PowerShell child could not resolve its built-in file hashing command. The portable packager now imports Utility and Security from the running PowerShell installation. The actual packaging regression passed in isolation, including SHA-256 and Authenticode checks. The interrupted run log is `target/recovery-validation-20261203T215751813Z/test-root.log`. Consolidated verification of the next application checkpoint is outstanding. ETW runtime acceptance is explicitly pending final validation.
+
 ## R6_5_0 validation resumed, December 4
 
 The working tree at `fbbf084` was clean. A fixed-source run (`target/recovery-validation-20261203T214830685Z`) passed formatting and Clippy on all three packages and both companion Release suites. The root suite stopped on the Phase 4A Bluetooth fixture: it supplied an unreadable inventory but expected verified absence. The updated probe enumerates present Bluetooth devices through CIM. The fixture now supplies a known empty list for absence, with separate assertions for unavailable, unknown and denied reads. A read-only live CIM query succeeded with zero present devices.
