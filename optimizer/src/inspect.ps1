@@ -56,6 +56,7 @@ Probe 'os' {
     $os = Get-CimInstance Win32_OperatingSystem
     Row $os.BuildNumber $os.Caption ($os.ProductType -eq 1)
 }
+Probe 'boot' { Row 'utc' ((Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')) }
 Probe 'edition' { Row (Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID) 'Windows client edition' }
 Probe 'cpu' { Get-CimInstance Win32_Processor | ForEach-Object { Row $_.Manufacturer "$($_.Name); cores=$($_.NumberOfCores); logical=$($_.NumberOfLogicalProcessors)" } }
 Probe 'gpu' { Get-CimInstance Win32_VideoController | ForEach-Object { Row $_.AdapterCompatibility $_.Name } }

@@ -225,6 +225,7 @@ fn headless_multi_resolution_bilingual_redesign_render_smoke() {
         ram_total_mb: Some(6144),
         cpu_pct: Some(2.4),
         disk_io_mbps: Some(0.12),
+        ..Default::default()
     });
     state.benchmark.library.system_after = Some(SystemResourceSnapshot {
         captured_at_utc: "2026-12-01 12:10:00 UTC".into(),
@@ -236,6 +237,7 @@ fn headless_multi_resolution_bilingual_redesign_render_smoke() {
         ram_total_mb: Some(6144),
         cpu_pct: Some(1.9),
         disk_io_mbps: Some(0.05),
+        ..Default::default()
     });
 
     let ctx = egui::Context::default();

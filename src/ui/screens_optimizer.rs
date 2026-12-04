@@ -79,6 +79,7 @@ pub use recovery_controls::{format_uac_launch_error, ApplyOutcomeSummary, Recove
 pub struct OptimizerHostContext<'a> {
     pub session_store: Option<&'a GameSessionStore>,
     pub latest_frame: Option<&'a TelemetryFrame>,
+    pub recent_frames: Option<&'a std::collections::VecDeque<TelemetryFrame>>,
     pub events: &'a [WindowsSystemEvent],
     pub inventory: Option<&'a HardwareInventory>,
     pub latest_network: Option<&'a NetworkTelemetrySample>,
@@ -2096,6 +2097,13 @@ impl OptimizerUiState {
     }
 
     fn refresh_after_worker(&mut self) {
+        let applied = self
+            .live_recovery
+            .last_apply_outcome()
+            .filter(|o| self.live_recovery.last_apply_succeeded() && o.applied_count > 0)
+            .and_then(|o| o.tx_id);
+        self.benchmark
+            .record_transactions(applied, &self.live_recovery.restored_production_ids);
         if self.disable_auto_scan_for_test {
             return;
         }

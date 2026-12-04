@@ -3328,6 +3328,7 @@ impl PcDetectiveApp {
                             let host_ctx = OptimizerHostContext {
                                 session_store: Some(&self.session_store),
                                 latest_frame: self.history.back(),
+                                recent_frames: Some(&self.history),
                                 events: &self.events,
                                 inventory: self.inventory.as_ref(),
                                 latest_network: self.network_history.back(),

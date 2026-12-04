@@ -31,7 +31,62 @@ pub enum BenchmarkViewTab {
 
 pub use crate::diagnostics::v7_benchmark::SystemResourceSnapshot;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SeriesStage {
+    Before,
+    #[default]
+    After,
+    Rebooted,
+    Restored,
+}
+
+impl SeriesStage {
+    fn label(self, lang: Language) -> &'static str {
+        match self {
+            Self::Before => tr_logical(lang, "Before", "قبل التحسين"),
+            Self::After => tr_logical(lang, "After", "بعد التحسين"),
+            Self::Rebooted => tr_logical(lang, "After reboot", "بعد إعادة التشغيل"),
+            Self::Restored => tr_logical(lang, "After rollback", "بعد الاستعادة"),
+        }
+    }
+
+    fn existing(self, state: &BenchmarkLibraryState) -> Option<&SystemResourceSnapshot> {
+        match self {
+            Self::Before => state.system_before.as_ref(),
+            Self::After => state.system_after.as_ref(),
+            Self::Rebooted => state.system_rebooted.as_ref(),
+            Self::Restored => state.system_restored.as_ref(),
+        }
+    }
+
+    fn available(self, state: &BenchmarkLibraryState, boot: Option<&str>) -> bool {
+        if self.existing(state).is_some() {
+            return false;
+        }
+        match self {
+            Self::Before => true,
+            Self::After => state.system_before.is_some(),
+            Self::Rebooted => state
+                .system_after
+                .as_ref()
+                .and_then(|s| s.boot_utc.as_deref())
+                .zip(boot)
+                .is_some_and(|(old, now)| old != now),
+            Self::Restored => {
+                state.system_after.is_some()
+                    && !state.series_transactions.is_empty()
+                    && state
+                        .series_transactions
+                        .is_subset(&state.restored_transactions)
+            }
+        }
+    }
+}
+
 pub struct OptimizerBenchmarkUiState {
+    stage: SeriesStage,
+    workload: String,
+    confirm_clear: bool,
     pub(crate) baseline_selection_changed: bool,
     pub store: BenchmarkStore,
     pub library: BenchmarkLibraryState,
@@ -58,6 +113,13 @@ impl OptimizerBenchmarkUiState {
         let selected_baseline_ids: BTreeSet<String> =
             library.baseline_session_ids.iter().cloned().collect();
         Self {
+            stage: SeriesStage::After,
+            workload: library
+                .system_before
+                .as_ref()
+                .map(|s| s.workload.clone())
+                .unwrap_or_default(),
+            confirm_clear: false,
             baseline_selection_changed: false,
             store,
             library,
@@ -77,14 +139,23 @@ impl OptimizerBenchmarkUiState {
         }
     }
 
-    fn save_system_pair(
-        &mut self,
-        before: Option<SystemResourceSnapshot>,
-        after: Option<SystemResourceSnapshot>,
-    ) {
+    pub(super) fn record_transactions(&mut self, applied: Option<u64>, restored: &[u64]) {
+        if self.library.system_before.is_none() || self.library.system_restored.is_some() {
+            return;
+        }
         let mut next = self.library.clone();
-        next.system_before = before;
-        next.system_after = after;
+        let mut changed = applied.is_some_and(|id| id > 0 && next.series_transactions.insert(id));
+        for id in restored {
+            if next.series_transactions.contains(id) {
+                changed |= next.restored_transactions.insert(*id);
+            }
+        }
+        if changed {
+            self.save_library(next);
+        }
+    }
+
+    fn save_library(&mut self, next: BenchmarkLibraryState) {
         match self.store.save(&next) {
             Ok(()) => self.library = next,
             Err(error) => {
@@ -329,12 +400,6 @@ pub fn render_benchmark_subview(
         });
     });
 
-    if state.benchmark.active_tab == BenchmarkViewTab::SystemResources {
-        ui.add_space(8.0);
-        render_system_resource_comparison(ui, state, lang, host);
-        return;
-    }
-
     if let Some(ref warn) = state.benchmark.store_warning.clone() {
         ui.add_space(6.0);
         subcard_frame(false).show(ui, |ui| {
@@ -377,6 +442,12 @@ pub fn render_benchmark_subview(
                 });
             });
         });
+    }
+
+    if state.benchmark.active_tab == BenchmarkViewTab::SystemResources {
+        ui.add_space(8.0);
+        render_system_resource_comparison(ui, state, lang, host);
+        return;
     }
 
     ui.add_space(8.0);
@@ -1193,53 +1264,103 @@ fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, 
     });
 }
 
+fn boot_identity(state: &OptimizerUiState) -> Option<&str> {
+    let obs = state.scan.as_ref()?.get("boot")?;
+    if obs.status != pcdx_optimizer::scan::Status::Known {
+        return None;
+    }
+    let row = obs.rows.first()?;
+    (row.key == "utc" && chrono::DateTime::parse_from_rfc3339(&row.detail).is_ok())
+        .then_some(row.detail.as_str())
+}
+
+// Reuse collector history. Skip duplicate, stale, future or non-finite readings.
+fn sample_window(
+    samples: impl Iterator<Item = (i64, f32, f64)>,
+    now: i64,
+) -> (usize, i64, Option<f32>, Option<f64>) {
+    let (mut first, mut last) = (None, None);
+    let (mut n, mut cpu, mut disk) = (0usize, 0.0f64, 0.0f64);
+    for (ts, c, d) in samples {
+        if !(now.saturating_sub(30_000)..=now).contains(&ts)
+            || last.is_some_and(|p| ts <= p)
+            || !(0.0..=100.0).contains(&c)
+            || !d.is_finite()
+            || d < 0.0
+        {
+            continue;
+        }
+        first.get_or_insert(ts);
+        last = Some(ts);
+        n += 1;
+        cpu += f64::from(c);
+        disk += d;
+    }
+    let span = last.zip(first).map_or(0, |(l, f)| l - f);
+    let valid = n >= 3 && span >= 10_000 && last.is_some_and(|l| now - l <= 5_000);
+    (
+        n,
+        span,
+        valid.then(|| (cpu / n as f64) as f32),
+        valid.then(|| disk / n as f64),
+    )
+}
+
 fn capture_live_system_snapshot(
     state: &OptimizerUiState,
     host: &OptimizerHostContext<'_>,
-) -> SystemResourceSnapshot {
-    let (mut process_count, mut thread_count, mut handle_count) = (0u32, 0u32, 0u32);
-    #[cfg(target_os = "windows")]
-    {
-        use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
-        let mut perf = PERFORMANCE_INFORMATION {
-            cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetPerformanceInfo(&mut perf, perf.cb) }.is_ok() {
-            process_count = perf.ProcessCount;
-            thread_count = perf.ThreadCount;
-            handle_count = perf.HandleCount;
-        }
-    }
+) -> Result<SystemResourceSnapshot, String> {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut perf = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetPerformanceInfo(&mut perf, perf.cb) }.map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now();
+    let (sample_count, sample_span_ms, cpu_pct, disk_io_mbps) = sample_window(
+        host.recent_frames.into_iter().flatten().map(|f| {
+            (
+                f.timestamp_unix_ms,
+                f.cpu_total_pct,
+                f.disk_total_read_mbps + f.disk_total_write_mbps,
+            )
+        }),
+        now.timestamp_millis(),
+    );
+    let frame = host.latest_frame.filter(|f| {
+        (0..=5000).contains(&now.timestamp_millis().saturating_sub(f.timestamp_unix_ms))
+    });
     let running_services = state
         .scan
         .as_ref()
         .and_then(|s| s.get("services"))
-        .map(|obs| {
-            obs.rows
+        .filter(|o| o.status == pcdx_optimizer::scan::Status::Known && !o.rows.is_empty())
+        .map(|o| {
+            o.rows
                 .iter()
-                .filter(|r| r.detail.contains("runtime=Running"))
+                .filter(|r| r.detail.ends_with("runtime=Running"))
                 .count()
         });
-    let ram_used_mb = host.latest_frame.map(|f| f.memory.in_use_physical_mb);
-    let ram_total_mb = host.latest_frame.map(|f| f.memory.total_physical_mb);
-    let cpu_pct = host.latest_frame.map(|f| f.cpu_total_pct);
-    let disk_io_mbps = host
-        .latest_frame
-        .map(|f| f.disk_total_read_mbps + f.disk_total_write_mbps);
-    SystemResourceSnapshot {
-        captured_at_utc: chrono::Utc::now()
-            .format("%Y-%m-%d %H:%M:%S UTC")
-            .to_string(),
-        process_count,
-        thread_count,
-        handle_count,
-        running_services,
-        ram_used_mb,
-        ram_total_mb,
+    Ok(SystemResourceSnapshot {
+        captured_at_utc: now.to_rfc3339(),
+        process_count: perf.ProcessCount,
+        thread_count: perf.ThreadCount,
+        handle_count: perf.HandleCount,
+        sample_count,
+        sample_span_ms,
         cpu_pct,
         disk_io_mbps,
-    }
+        running_services,
+        boot_utc: boot_identity(state).map(str::to_owned),
+        inventory_utc: state.scan_timestamp_utc.clone(),
+        power_scheme: state
+            .hardware
+            .as_ref()
+            .and_then(|h| h.active_power_plan.clone()),
+        workload: state.benchmark.workload.trim().to_owned(),
+        ram_used_mb: frame.map(|f| f.memory.in_use_physical_mb),
+        ram_total_mb: frame.map(|f| f.memory.total_physical_mb),
+    })
 }
 
 fn render_system_resource_comparison(
@@ -1261,61 +1382,59 @@ fn render_system_resource_comparison(
                     ),
                     Palette::TEXT_PRIMARY,
                 );
-                if rtl::button_styled_with_min_width(
-                    ui,
-                    lang,
-                    ButtonVariant::Primary,
-                    tr_logical(lang, "Capture Before Snapshot", "حفظ لقطة قبل التحسين"),
-                    false,
-                    state.benchmark.library.system_before.is_none(),
-                    None,
-                    None,
-                    Some(160.0),
-                )
-                .clicked()
-                {
-                    let snapshot = capture_live_system_snapshot(state, host);
-                    state.benchmark.save_system_pair(Some(snapshot), None);
-                }
-                if rtl::button_styled_with_min_width(
-                    ui,
-                    lang,
-                    ButtonVariant::Primary,
-                    tr_logical(lang, "Capture After Snapshot", "حفظ لقطة بعد التحسين"),
-                    false,
-                    state.benchmark.library.system_before.is_some(),
-                    None,
-                    Some(tr_logical(
-                        lang,
-                        "Capture a Before snapshot first.",
-                        "احفظ لقطة «قبل التحسين» أولاً.",
-                    )),
-                    Some(156.0),
-                )
-                .clicked()
-                {
-                    let snapshot = capture_live_system_snapshot(state, host);
-                    state.benchmark.save_system_pair(state.benchmark.library.system_before.clone(), Some(snapshot));
-                }
-                if (state.benchmark.library.system_before.is_some()
-                    || state.benchmark.library.system_after.is_some())
-                    && rtl::button_styled_with_min_width(
-                        ui,
-                        lang,
-                        ButtonVariant::Secondary,
-                        tr_logical(lang, "Clear", "مسح"),
-                        false,
-                        true,
-                        None,
-                        None,
-                        Some(64.0),
-                    )
-                    .clicked()
-                {
-                    state.benchmark.save_system_pair(None, None);
+                for stage in [SeriesStage::Before, SeriesStage::After, SeriesStage::Rebooted, SeriesStage::Restored] {
+                    let label = stage.label(lang);
+                    if rtl::segmented_option(ui,lang,label,stage == state.benchmark.stage,true,None,None).clicked() {
+                        state.benchmark.stage = stage;
+                    }
                 }
             });
-
+            let stage = if state.benchmark.library.system_before.is_none() { SeriesStage::Before } else { state.benchmark.stage };
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::small(ui, lang, tr_logical(lang,"Workload / open apps", "الحمل والبرامج المفتوحة"), Palette::TEXT_SECONDARY);
+                ui.add(TextEdit::singleline(&mut state.benchmark.workload).char_limit(200));
+                let can_capture = stage.available(&state.benchmark.library, boot_identity(state)) && !state.is_scanning();
+                let capture = format!("{} · {}", tr_logical(lang, "Capture", "حفظ لقطة"), stage.label(lang));
+                if rtl::button_styled_with_min_width(ui,lang,ButtonVariant::Primary,&capture,false,can_capture,None,None,Some(125.0)).clicked() {
+                    match capture_live_system_snapshot(state, host) {
+                        Ok(snapshot) => {
+                            let mut next = state.benchmark.library.clone();
+                            match stage {
+                                SeriesStage::Before => next.system_before = Some(snapshot),
+                                SeriesStage::After => next.system_after = Some(snapshot),
+                                SeriesStage::Rebooted => next.system_rebooted = Some(snapshot),
+                                SeriesStage::Restored => next.system_restored = Some(snapshot),
+                            }
+                            state.benchmark.save_library(next);
+                        }
+                        Err(e) => state.benchmark.last_feedback = Some((SeverityTone::Critical,format!("Windows counters unavailable: {e}"),format!("تعذّرت قراءة عدادات ويندوز: {e}"))),
+                    }
+                }
+                if state.benchmark.library.system_before.is_some() && rtl::button(ui,lang,tr_logical(lang,"Clear series", "مسح سلسلة القياسات")).clicked() { state.benchmark.confirm_clear = true; }
+                if state.benchmark.confirm_clear {
+                    if rtl::button(ui,lang,tr_logical(lang,"Confirm clear", "تأكيد المسح")).clicked() {
+                        let mut next = state.benchmark.library.clone();
+                        next.system_before=None; next.system_after=None; next.system_rebooted=None; next.system_restored=None;
+                        next.series_transactions.clear(); next.restored_transactions.clear();
+                        state.benchmark.save_library(next); state.benchmark.confirm_clear=false;
+                    }
+                    if rtl::button(ui,lang,tr_logical(lang,"Cancel", "إلغاء")).clicked() {state.benchmark.confirm_clear=false;}
+                }
+            });
+            if stage == SeriesStage::Rebooted || stage == SeriesStage::Restored {
+                rtl::small(ui,lang,tr_logical(lang,"After reboot needs a later boot than the After capture. After rollback needs a verified recovery receipt for every tracked application transaction.", "تتطلب لقطة إعادة التشغيل إقلاعاً لاحقاً للقطة «بعد التحسين». وتتطلب لقطة الاستعادة إيصالاً يؤكد استعادة كل معاملة تتبّعها التطبيق."),Palette::TEXT_MUTED);
+            }
+            for snapshot in state.benchmark.library.system_before.iter().chain(stage.existing(&state.benchmark.library).filter(|_| stage != SeriesStage::Before)) {
+                let info = format!("{} · {} {} / {:.1}s · {}: {} · {}: {} · {}",
+                    snapshot.captured_at_utc, snapshot.sample_count,tr_logical(lang,"samples","عينة"),snapshot.sample_span_ms as f64/1000.0,
+                    tr_logical(lang,"Power plan","خطة الطاقة"),snapshot.power_scheme.as_deref().unwrap_or("—"),
+                    tr_logical(lang,"Service inventory","فحص الخدمات"),snapshot.inventory_utc.as_deref().unwrap_or("—"),snapshot.workload);
+                rtl::small(ui,lang,&info,Palette::TEXT_SECONDARY);
+            }
+            if !state.benchmark.library.series_transactions.is_empty() {
+                let ids = state.benchmark.library.series_transactions.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                rtl::small(ui,lang,&format!("{} {ids}",tr_logical(lang,"Tracked transactions","المعاملات المتتبّعة")),Palette::TEXT_SECONDARY);
+            }
             ui.add_space(6.0);
             rtl::small(
                 ui,
@@ -1329,7 +1448,7 @@ fn render_system_resource_comparison(
             );
 
             ui.add_space(8.0);
-            match (&state.benchmark.library.system_before, &state.benchmark.library.system_after) {
+            match (&state.benchmark.library.system_before, stage.existing(&state.benchmark.library).filter(|_| stage != SeriesStage::Before)) {
                 (None, _) => {
                     subcard_frame(false).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
@@ -1350,9 +1469,9 @@ fn render_system_resource_comparison(
                     subcard_frame(true).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
                             let hdr = if lang == Language::Arabic {
-                                format!("لقطة قبل التحسين محفوظة ({}) — طبّق تحسيناتك ثم التقط لقطة «بعد التحسين».", before.captured_at_utc)
+                                format!("لقطة قبل التحسين محفوظة ({}).", before.captured_at_utc)
                             } else {
-                                format!("Before snapshot captured ({}) — apply tweaks, then click Capture After Snapshot.", before.captured_at_utc)
+                                format!("Before snapshot captured ({}).", before.captured_at_utc)
                             };
                             rtl::strong(ui, lang, &hdr, Palette::ACCENT_PURPLE_SOFT);
                             ui.add_space(4.0);
@@ -1370,9 +1489,9 @@ fn render_system_resource_comparison(
                     subcard_frame(true).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
                             let hdr = if lang == Language::Arabic {
-                                format!("المقارنة الفعلية: قبل ({}) ← بعد ({})", before.captured_at_utc, after.captured_at_utc)
+                                format!("المقارنة الفعلية: قبل ({}) ← بعد ({})", before.captured_at_utc, format_args!("{} {}", stage.label(lang), after.captured_at_utc))
                             } else {
-                                format!("Measured System Comparison: Before ({}) -> After ({})", before.captured_at_utc, after.captured_at_utc)
+                                format!("Measured System Comparison: Before ({}) -> After ({})", before.captured_at_utc, format_args!("{} {}", stage.label(lang), after.captured_at_utc))
                             };
                             rtl::strong(ui, lang, &hdr, Palette::ACCENT_EMERALD);
                             ui.add_space(6.0);
@@ -1440,4 +1559,50 @@ fn render_system_metric_row(
         }
     });
     ui.add_space(3.0);
+}
+
+#[cfg(test)]
+mod system_series_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_distinct_window_and_independent_stage_receipts() {
+        let samples = [
+            (5000, 100., 8.),
+            (10_000, 10., 2.),
+            (10_000, 99., 9.),
+            (15_000, 20., 4.),
+            (20_000, 30., 6.),
+            (21_000, 5., 1.),
+        ];
+        assert_eq!(
+            sample_window(samples.into_iter(), 20_000),
+            (4, 15_000, Some(40.), Some(5.))
+        );
+        assert!(sample_window(samples.into_iter(), 40_000).2.is_none());
+        assert!(sample_window([(20_000, 0., 0.)].into_iter(), 20_000)
+            .3
+            .is_none());
+        let snapshot = SystemResourceSnapshot {
+            boot_utc: Some("boot1".into()),
+            ..Default::default()
+        };
+        let mut state = BenchmarkLibraryState::default();
+        assert!(!SeriesStage::After.available(&state, None));
+        state.system_before = Some(snapshot.clone());
+        state.system_after = Some(snapshot);
+        assert!(!SeriesStage::Rebooted.available(&state, Some("boot1")));
+        assert!(!SeriesStage::Rebooted.available(&state, None));
+        assert!(SeriesStage::Rebooted.available(&state, Some("boot2")));
+        state.series_transactions.extend([3, 4]);
+        state.restored_transactions.extend([4, 9]);
+        assert!(!SeriesStage::Restored.available(&state, None));
+        state.restored_transactions.insert(3);
+        assert!(SeriesStage::Restored.available(&state, None));
+        state.system_restored = Some(SystemResourceSnapshot::default());
+        let decoded: BenchmarkLibraryState =
+            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!SeriesStage::Restored.available(&decoded, None));
+        assert_eq!(decoded.series_transactions, state.series_transactions);
+    }
 }

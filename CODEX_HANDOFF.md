@@ -1,5 +1,10 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### Persistent resource comparisons and rollback receipts
+
+Resource comparisons now store four capture stages, sample count and duration, workload, power plan, inventory time and tracked transaction IDs. Recovery comparisons require matching successful production rollback receipts. Legacy baseline loading, receipt rejection, repeated sampling and stage prerequisites passed with all 27 library tests in target/r650-series-receipts-20261204T131728987Z.log. Reboot and actual protected rollback are pending guest acceptance.
+
+
 ### Simple gaming profiles
 
 Simple View now supports creating, editing, duplicating and saving three-state profiles. Omitting a setting removes it from the profile. Saving uses the existing atomic profile store. Review validates the complete selection before staging it in Tweaks and opening the existing Apply confirmation. No profile silently replaces a staged draft, converts a per-adapter setting into a boolean, or disables a running service immediately. Advanced import/export and simulation are retained. Targeted Release regression passed (1/1), including reopening a saved profile and rejecting a mixed protected selection without partial staging. Evidence: `target/r650-profile-focused-20261204T082254608Z.log`. Actual protected worker execution is pending guest acceptance.

@@ -1834,8 +1834,20 @@ pub struct SavedBenchmarkComparison {
     pub report: BenchmarkComparisonReport,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemResourceSnapshot {
+    #[serde(default)]
+    pub sample_count: usize,
+    #[serde(default)]
+    pub sample_span_ms: i64,
+    #[serde(default)]
+    pub boot_utc: Option<String>,
+    #[serde(default)]
+    pub inventory_utc: Option<String>,
+    #[serde(default)]
+    pub power_scheme: Option<String>,
+    #[serde(default)]
+    pub workload: String,
     pub captured_at_utc: String,
     pub process_count: u32,
     pub thread_count: u32,
@@ -1853,6 +1865,14 @@ pub struct BenchmarkLibraryState {
     pub system_before: Option<SystemResourceSnapshot>,
     #[serde(default)]
     pub system_after: Option<SystemResourceSnapshot>,
+    #[serde(default)]
+    pub system_rebooted: Option<SystemResourceSnapshot>,
+    #[serde(default)]
+    pub system_restored: Option<SystemResourceSnapshot>,
+    #[serde(default)]
+    pub series_transactions: std::collections::BTreeSet<u64>,
+    #[serde(default)]
+    pub restored_transactions: std::collections::BTreeSet<u64>,
     pub baseline_session_ids: Vec<String>,
     pub annotations: BTreeMap<String, SessionConditionAnnotations>,
     pub history: Vec<SavedBenchmarkComparison>,
@@ -2016,6 +2036,7 @@ mod system_snapshot_store_tests {
             ram_total_mb: Some(6100),
             cpu_pct: None,
             disk_io_mbps: Some(0.0),
+            ..Default::default()
         };
         state.system_before = Some(before.clone());
         state.system_after = Some(SystemResourceSnapshot {

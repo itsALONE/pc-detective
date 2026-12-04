@@ -117,6 +117,7 @@ struct OperationReport {
     structured: Option<StructuredReportSummary>,
     detail: String,
     ok: bool,
+    restored_production_ids: Vec<u64>,
     canary_preflight: Option<bool>,
     prepared_ok: bool,
     setup_monitoring_ok: bool,
@@ -129,6 +130,7 @@ pub(super) struct Controls {
     job: Option<Receiver<Result<OperationReport, String>>>,
     active_op: Option<&'static str>,
     last_op: Option<String>,
+    pub(super) restored_production_ids: Vec<u64>,
     summary: Option<(String, String)>,
     structured: Option<StructuredReportSummary>,
     report_detail: Option<String>,
@@ -154,6 +156,7 @@ impl Default for Controls {
             job: None,
             active_op: None,
             last_op: None,
+            restored_production_ids: Vec::new(),
             summary: None,
             structured: None,
             report_detail: None,
@@ -408,10 +411,64 @@ fn parse_apply_outcome(raw: &str) -> Option<ApplyOutcomeSummary> {
     })
 }
 
+fn restored_ids(op: &str, raw: &str) -> Option<Vec<u64>> {
+    let raw = raw.trim();
+    if op == "all" {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+        if rows.is_empty() {
+            return None;
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for row in rows {
+            let id = row.get("tx_id")?.as_u64()?;
+            if id == 0
+                || row.get("final_state")?.as_str()? != "RolledBack"
+                || !row.get("conflict_resource")?.is_null()
+                || !ids.insert(id)
+            {
+                return None;
+            }
+        }
+        return Some(ids.into_iter().collect());
+    }
+    let (english, arabic) = raw.split_once(" / ")?;
+    let (number, suffix) = match op {
+        "last" => (
+            english.strip_prefix("Rolled back transaction #")?,
+            "تم التراجع عن المعاملة #",
+        ),
+        "selected" => (
+            english
+                .strip_prefix("Transaction #")?
+                .strip_suffix(" restored")?,
+            "تمت استعادة المعاملة #",
+        ),
+        _ => return None,
+    };
+    let id: u64 = number.parse().ok()?;
+    (id > 0 && arabic.strip_prefix(suffix) == Some(number)).then_some(vec![id])
+}
+
 fn summarize_worker_json(
     op: &str,
     raw: &str,
 ) -> (bool, String, String, Option<StructuredReportSummary>) {
+    if matches!(op, "last" | "selected" | "all") {
+        return match restored_ids(op, raw) {
+            Some(ids) => (
+                true,
+                format!("Restored {} verified transaction(s).", ids.len()),
+                format!("تم التحقق من استعادة {} معاملة.", ids.len()),
+                None,
+            ),
+            None => (
+                false,
+                "Could not verify the rollback receipt.".into(),
+                "تعذّر التحقق من إيصال استعادة التغييرات.".into(),
+                None,
+            ),
+        };
+    }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
         if val.get("recovery_required").and_then(|v| v.as_bool()) == Some(true) {
             return (
@@ -716,59 +773,11 @@ fn summarize_worker_json(
                 None,
             );
         }
-        if op == "last" {
-            return (
-                true,
-                "Original settings restored for the most recent optimization.".into(),
-                "تم التراجع عن آخر تحسين واستعادة الإعدادات الأصلية بدقة.".into(),
-                None,
-            );
-        }
-        if op == "selected" {
-            return (
-                true,
-                "Original settings restored for the selected transaction.".into(),
-                "تمت استعادة الإعدادات الأصلية للمعاملة المحددة.".into(),
-                None,
-            );
-        }
-        if op == "all" {
-            return (
-                true,
-                "All recorded PC Detective X settings have been restored.".into(),
-                "تمت استعادة جميع إعدادات PC Detective X المسجلة.".into(),
-                None,
-            );
-        }
         // Never leak raw JSON from any other JSON response into the user-facing banner.
         return (
             true,
             "Recovery check completed. Expand Technical Details if needed.".into(),
             "اكتمل فحص الاسترداد. يمكنك فتح «التفاصيل التقنية» عند الحاجة.".into(),
-            None,
-        );
-    }
-    if op == "last" {
-        return (
-            true,
-            "Original settings restored for the most recent optimization.".into(),
-            "تم التراجع عن آخر تحسين واستعادة الإعدادات الأصلية بدقة.".into(),
-            None,
-        );
-    }
-    if op == "selected" {
-        return (
-            true,
-            "Original settings restored for the selected transaction.".into(),
-            "تمت استعادة الإعدادات الأصلية للمعاملة المحددة.".into(),
-            None,
-        );
-    }
-    if op == "all" {
-        return (
-            true,
-            "All recorded PC Detective X settings have been restored.".into(),
-            "تمت استعادة جميع إعدادات PC Detective X المسجلة.".into(),
             None,
         );
     }
@@ -1108,8 +1117,10 @@ impl Controls {
                 Ok(result) => {
                     let finished_op = self.active_op.map(str::to_owned);
                     let now_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    self.restored_production_ids.clear();
                     match result {
                         Ok(report) => {
+                            self.restored_production_ids = report.restored_production_ids;
                             if let Some(ready) = report.canary_preflight {
                                 self.preflight_seen = ready;
                             }
@@ -2111,6 +2122,7 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
             structured,
             detail,
             ok,
+            restored_production_ids: Vec::new(),
             canary_preflight: Some(ready),
             prepared_ok: false,
             setup_monitoring_ok: false,
@@ -2125,7 +2137,7 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
             .ok()
             .and_then(|v| v.get("recovery_ready").and_then(|r| r.as_bool()))
             == Some(true);
-    let prepared_ok = (op == "prepare" && ok) || setup_recovery_ready;
+    let prepared_ok = store == "recovery" && ((op == "prepare" && ok) || setup_recovery_ready);
     let apply_outcome = if op == "apply" {
         parse_apply_outcome(&detail)
     } else {
@@ -2136,8 +2148,13 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
         summary_en,
         summary_ar,
         structured,
-        detail,
         ok,
+        restored_production_ids: if store == "recovery" && ok {
+            restored_ids(op, &detail).unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+        detail,
         canary_preflight: None,
         prepared_ok,
         setup_monitoring_ok,
@@ -2260,6 +2277,35 @@ fn run_action(op: &str, store: &str, tx_arg: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_receipts_require_complete_consistent_ids() {
+        let good = r#"[{"tx_id":7,"final_state":"RolledBack","conflict_resource":null}]"#;
+        assert_eq!(restored_ids("all", good), Some(vec![7]));
+        for bad in [
+            "{}",
+            "[]",
+            "OK",
+            &good.replace("RolledBack", "Committed"),
+            &good.replace("null", "\"svc\""),
+        ] {
+            assert!(!summarize_worker_json("all", bad).0);
+        }
+        assert_eq!(
+            restored_ids(
+                "last",
+                "Rolled back transaction #8 / تم التراجع عن المعاملة #8"
+            ),
+            Some(vec![8])
+        );
+        assert!(
+            !summarize_worker_json(
+                "selected",
+                "Transaction #8 restored / تمت استعادة المعاملة #7"
+            )
+            .0
+        );
+    }
 
     #[test]
     fn monitoring_consent_requires_a_verified_setup_receipt() {
