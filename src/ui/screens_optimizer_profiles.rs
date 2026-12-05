@@ -897,7 +897,7 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                                 {
                                     edit = Some(p.clone());
                                 }
-                                ui.menu_button("⋮", |ui| {
+                                ui.menu_button(shaped("More", "المزيد"), |ui| {
                                     if ui
                                         .add_enabled(
                                             !p.read_only_baseline,

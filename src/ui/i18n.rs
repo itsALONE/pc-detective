@@ -208,6 +208,16 @@ pub fn auto_isolate_technical_tokens(input: &str) -> String {
                     end += 1;
                     continue;
                 }
+                // Bridge apostrophe inside English possessives/names (e.g. "Khorvie's PowerPlan")
+                if cur == '\''
+                    && end > start
+                    && chars[end - 1].is_ascii_alphanumeric()
+                    && end + 1 < chars.len()
+                    && chars[end + 1].is_ascii_alphanumeric()
+                {
+                    end += 1;
+                    continue;
+                }
                 // Bridge single space across multi-word technical expressions like
                 // "Kernel-Power Event ID 41", "45.5 °C", "1,500 MB", "RTX 4070 Ti".
                 if cur == ' ' && end + 1 < chars.len() && is_tech_start(&chars, end + 1) {

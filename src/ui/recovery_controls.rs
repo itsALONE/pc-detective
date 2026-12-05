@@ -1369,9 +1369,9 @@ impl Controls {
                         });
 
                         let adv_label = if self.advanced_open {
-                            tr_logical(lang, "Advanced ▴", "متقدم ▴")
+                            tr_logical(lang, "Advanced -", "متقدم -")
                         } else {
-                            tr_logical(lang, "Advanced ▾", "متقدم ▾")
+                            tr_logical(lang, "Advanced +", "متقدم +")
                         };
                         if rtl::button_styled_with_min_width(
                             ui,
