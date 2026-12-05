@@ -1020,31 +1020,44 @@ pub fn analyze_compatibility(
                 }
                 Status::Unknown => {
                     if scan.is_none() {
-                        if def.class == Class::Conditional {
+                        if crate::adapters::has_production_adapter(&def.id) {
+                            if def.class == Class::Conditional {
+                                report.conditional_count += 1;
+                            } else {
+                                report.eligible_ready_count += 1;
+                            }
+                            (
+                                EntryCompatibilityStatus::SupportedWithWorkerChecks,
+                                "Reversible Windows setting — refresh system state to verify live compatibility before applying."
+                                    .to_string(),
+                                "إعداد ويندوز قابل للاسترداد — حدّث حالة النظام للتحقق من التوافق الفعلي قبل التطبيق."
+                                    .to_string(),
+                            )
+                        } else if def.class == Class::Conditional {
                             report.conditional_count += 1;
                             (
                                 EntryCompatibilityStatus::ConditionalPreviewOnly,
-                                "Conditional tweak (preview-only until scan and qualification gates complete)."
+                                "Conditional setting without a production write adapter (preview-only)."
                                     .to_string(),
-                                "تحسين مشروط (للمعاينة فقط حتى اكتمال الفحص وبوابات التأهيل)."
+                                "إعداد مشروط دون محوّل تطبيق فعلي (للمعاينة فقط)."
                                     .to_string(),
                             )
                         } else if has_executable_adapter(&def.id) {
                             report.eligible_ready_count += 1;
                             (
                                 EntryCompatibilityStatus::EligibleSimulationReady,
-                                "Eligible setting — run read-only scan to verify live state for Dry Run."
+                                "Eligible setting — run read-only scan to verify live state."
                                     .to_string(),
-                                "إعداد مؤهل — شغّل الفحص للقراءة فقط للتحقق من الحالة الحالية للمعاينة."
+                                "إعداد مؤهل — شغّل الفحص للقراءة فقط للتحقق من الحالة الحالية."
                                     .to_string(),
                             )
                         } else {
                             report.unavailable_or_unsupported_count += 1;
                             (
                                 EntryCompatibilityStatus::EligibleAdapterUnavailable,
-                                "No verified executable adapter available in current phase."
+                                "No verified executable adapter available for this setting."
                                     .to_string(),
-                                "لا يتوفر محوّل تنفيذ موثّق في المرحلة الحالية.".to_string(),
+                                "لا يتوفر محوّل تنفيذ موثّق لهذا الإعداد.".to_string(),
                             )
                         }
                     } else {
@@ -1070,27 +1083,27 @@ pub fn analyze_compatibility(
                         report.conditional_count += 1;
                         (
                             EntryCompatibilityStatus::ConditionalPreviewOnly,
-                            "Conditional setting — inspectable in Dry Run preview only; requires qualification before future execution."
+                            "Conditional setting without a production write adapter (inspectable in preview only)."
                                 .to_string(),
-                            "إعداد مشروط — متاح للمعاينة الجافة فقط ويتطلب استيفاء بوابات التأهيل قبل أي تنفيذ مستقبلي."
+                            "إعداد مشروط دون محوّل تطبيق فعلي (متاح للمعاينة فقط)."
                                 .to_string(),
                         )
                     } else if has_executable_adapter(&def.id) {
                         report.eligible_ready_count += 1;
                         (
                             EntryCompatibilityStatus::EligibleSimulationReady,
-                            "Eligible for Dry Run and isolated simulation (real Windows writes remain disabled)."
+                            "Eligible for isolated simulation preview."
                                 .to_string(),
-                            "مؤهل للمعاينة الجافة والمحاكاة المعزولة (التعديلات الفعلية معطّلة)."
+                            "مؤهل لمعاينة المحاكاة المعزولة."
                                 .to_string(),
                         )
                     } else {
                         report.unavailable_or_unsupported_count += 1;
                         (
                             EntryCompatibilityStatus::EligibleAdapterUnavailable,
-                            "No verified executable adapter available in current phase."
+                            "No verified executable adapter available for this setting."
                                 .to_string(),
-                            "لا يتوفر محوّل تنفيذ موثّق في المرحلة الحالية.".to_string(),
+                            "لا يتوفر محوّل تنفيذ موثّق لهذا الإعداد.".to_string(),
                         )
                     }
                 }
