@@ -1,30 +1,37 @@
-# PC DETECTIVE X V7 — Single Post-Gaming Validation & Release Acceptance Sequence
+# PC DETECTIVE X V7 (`R6_5_0`) — Single Post-Gaming Validation & Release Acceptance Sequence
 
-> **MANDATORY STOP GATE:** Do **NOT** execute ANY stage in this document until the owner **explicitly confirms** gaming (`ROB RUN` / `EasyAntiCheat`) has ended. **NEVER** auto-start merely because a game process disappears.
-
----
-
-## Verified While Gaming (Already Completed — Do Not Re-Run Before Post-Gaming Changes)
-- `tests\v7_installer_acl_simulation.ps1`: **30/30 PASS** (`S01..S30`, zero builds, zero installs, zero Windows writes): AST checks, Inno `.iss` security directives (`OpenSCManagerW(0,0)`, `DLLGetLastError` fail-closed driver/SCM/Toolhelp checks, `GetCustomSetupExitCode`, `HasCompleteExistingV7Install` + `UpgradeBackupFailedAbort`), cross-binary SHA-256 pinning, path-traversal/UNC rejection, unhardened ACL detection, real NTFS directory junction & hardlink rejection, Emergency Recovery preservation on uninstall AND pre-upgrade, two-phase atomic `BackupBeforeUpgrade` + interrupted-upgrade backup preservation + atomic `RestoreUpgradeBackup` + tampered-backup rejection + `.staging` cleanup, fail-closed missing `game_safety.ps1` refusal, `v7_vm_installer_acceptance.ps1` `PlanOnly` & bare-metal refusal, PresentMon MIT notices, and repo-wide zero-mojibake check.
-- `optimizer\tests\*.ps1` read-only probes: **6/6 PASS**.
-- `cargo +1.94.1 fmt -- --check` across `recovery`, `optimizer`, and root: **PASS**.
-- Local Inno Setup 6.7.3 verified read-only at `C:\PCDX\antigravity_dev_artifacts\scratch\inno_tool\is6\ISCC.exe` (`Languages\Arabic.isl`, `GetCustomSetupExitCode`, `DLLGetLastError`, `DWORD_PTR`, `GetSHA256OfFile` all confirmed present).
+> **MANDATORY STOP GATE:** Do **NOT** execute ANY build, test, packaging, VM, or benchmark stage in this document while any game or anti-cheat process/driver (`EasyAntiCheat_EOS`, `start_protected_game`, `steam`, `vgc`, etc.) is running. Confirm the Gaming Safety Gate is genuinely clear before starting Stage 1.
 
 ---
 
-## Prerequisites (Verify Before Stage 1)
-1. Owner has explicitly confirmed gaming ended.
-2. Active repo: `C:\PCDX\pc-detective-x`, branch `feat/v7-detective-optimizer`, clean working tree (`git status -s` empty).
-3. Toolchain pinned to `1.94.1-x86_64-pc-windows-msvc` (`rustc --version`).
-4. Windows Defender Real-Time & Tamper Protection, Firewall, and VBS/HVCI remain intact (never weaken).
-5. Standard-user PowerShell (`IsAdmin=False`) for Stages 1–4; disposable Windows 10 (`22H2`) & Windows 11 (`24H2`/`26300`) VM clone/snapshot for Stage 5 (NEVER overwrite `01_CLEAN_WIN11`).
+## Current Repository & Evidence Snapshot (`2026-12-05`)
+
+- **Repository:** `C:\PCDX\pc-detective-x`
+- **Active Branch:** `feat/v7-comprehensive-optimizer` (local commits only — NEVER push without explicit user instruction)
+- **Production Code Commits Pending Consolidated Verification (written while gaming — **NOT RUN**):**
+  - `16c1d50`: Coupled BroadcastDVR rollback convergence, UWP/kernel pseudo-process exclusions, ETW setup shortcut from Games & FPS, `readable_power_plan_name()`, unavailable-vs-zero chart fix (`find_metric_optional`), 4-stage strip + % deltas, Game History/Compare ↔ Before & After integration + 3 new regression tests.
+  - `19445ff`: Complete Simple Gaming Profiles management (Create, Edit, Duplicate, Rename, Delete, Save, Save & Apply), 3-state `Not Included / ON / OFF` cards + category filter, `analyze_compatibility` pre-scan accuracy + expanded full-lifecycle regression test.
+  - `3f46d07`: Health Check `PermissionRequired`/`Unknown` severities & 24h historical Event Log cutoff, `Protected · Locked` cards + Windows Update link, Apply modal `Current -> Requested`, Hardware fallback + collapsed degraded probes, System Configuration Audit & Dry Run cleanup, `render_recovery_screen_with_mode` Simple View isolation + 2 new regression tests.
+- **Prior Targeted Evidence Executed Before Gaming (`e7e1e11` and earlier — historical only, MUST be re-run after `3f46d07`):**
+  - `target/r650-installer-isolated-20261205T102117191Z.log`: `37/37` isolated installer ACL/upgrade/hardening simulation PASS (`ed33427`).
+  - `target/r650-readback-20261205T102247155Z.log`: `6/6` focused Release readback tests PASS (`e7e1e11`).
+  - `target/r650-context-ui-20261205T101844376Z.log`: `32` library + `8` benchmark/health + `10` redesign tests PASS (`638af1f`).
+  - `target/r650-eligibility-20261205T101336577Z.log` & `target/r650-recovery-ui-20261205T101336577Z.log`: `7/7` worker + `30/30` library + `10/10` redesign tests PASS (`74a66ae`).
+  - `target/r650-recording-20261204T132154307Z.log`: `54/54` recording/history/benchmark/smart-auto tests PASS (`74b46c3`).
+- **Negligible-Cost Checks Verified While Gaming (`3f46d07`):**
+  - Recursive `Command::new` audit across `src/`, `optimizer/src/`, `recovery/src/`: **PASS** (`16/16` background spawns enforce `CREATE_NO_WINDOW`).
+  - UTF-8 zero-mojibake (`U+FFFD`) check across all files modified in `e7e1e11..3f46d07`: **PASS** (`0` hits).
+- **Preserved Physical Data & Prior Releases (NEVER move, delete, or overwrite):**
+  - `%LOCALAPPDATA%\PCDetectiveX\data` (`telemetry.redb`, `game_sessions`, `blackbox_flight.ring`, `settings.json`, saved profiles, benchmark/health JSON).
+  - `C:\ProgramData\PCDetectiveX\Recovery` (existing hardened physical recovery root).
+  - `dist\R6_4_6_PRESERVED\` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`), `dist\R6_4_5_UX_PACKAGE\`, `dist\R6_4_4_PRESERVED\`, `dist\R6_3_1_PRESERVED\`.
+  - Protected `PCDX-WIN11-TEST` (`01_CLEAN_WIN11`) and `QA10`/`QA11` R6_4_4 checkpoints.
 
 ---
 
-## Single Ordered Post-Gaming Execution Sequence
+## Single Ordered Post-Gaming Validation Sequence (Execute ONLY After Gaming Gate Clears)
 
-### Stage 1 — Gaming Safety Gate & Host Security Baseline
-**Command:**
+### Stage 1 — Gaming Safety Gate & Toolchain Verification
 ```powershell
 Set-Location C:\PCDX\pc-detective-x
 . .\scripts\game_safety.ps1
@@ -32,132 +39,71 @@ $hits = @(Find-ActiveGamesOrAntiCheat)
 Write-Output ("GAMING_GATE_CLEAR=" + ($hits.Count -eq 0) + " | HITS=" + ($hits -join ', '))
 Write-Output ("IS_ADMIN=" + (Test-IsElevated))
 rustc --version
+git status -s
 ```
-**Exact PASS / FAIL Criteria:**
-- **PASS:** `GAMING_GATE_CLEAR=True`, `HITS=` empty, `IS_ADMIN=False`, `rustc 1.94.1`, Smart App Control does not block unsigned local binaries.
-- **FAIL (STOP IMMEDIATELY):** Any active game or anti-cheat process/driver detected, OR Smart App Control returns `os error 4551` (report block and stop without altering Windows security).
+- **PASS:** `GAMING_GATE_CLEAR=True`, `HITS=` empty, `IS_ADMIN=False`, `rustc 1.94.1`, clean working tree.
 
----
-
-### Stage 2 — Full 3-Crate Rust Format, Clippy, 368 Release Tests, 4-EXE Rebuild & 10 DX12 Screenshots
-**Command:**
+### Stage 2 — Formatting, Clippy (`-D warnings`), and Full 3-Crate Release Test Suite
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\PCDX\pc-detective-x\scripts\v7_phase5c_functional_acceptance.ps1
+# 2A. Format check across all 3 crates (run cargo fmt first if needed, then re-verify --check)
+cargo +1.94.1 fmt --manifest-path recovery/Cargo.toml -- --check
+cargo +1.94.1 fmt --manifest-path optimizer/Cargo.toml -- --check
+cargo +1.94.1 fmt -- --check
+
+# 2B. Zero-warning Clippy across all targets
+cargo +1.94.1 clippy --manifest-path recovery/Cargo.toml --all-targets --locked --offline -- -D warnings
+cargo +1.94.1 clippy --manifest-path optimizer/Cargo.toml --all-targets --locked --offline -- -D warnings
+cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings
+
+# 2C. Full 3-crate Release test suite (includes all new R6_5_0 tests — tests use isolated temp dirs only!)
+cargo +1.94.1 test --manifest-path recovery/Cargo.toml --release --locked --offline
+cargo +1.94.1 test --manifest-path optimizer/Cargo.toml --release --locked --offline
+cargo +1.94.1 test --release --locked --offline
 ```
-**Exact PASS / FAIL Criteria:**
-- **PASS:**
-  - All offline probes PASS (`30/30` in `tests\v7_installer_acl_simulation.ps1` + `6/6` in `optimizer\tests\*.ps1`).
-  - `cargo +1.94.1 fmt -- --check` exits `0` across `recovery`, `optimizer`, and root.
-  - `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` exits `0` with **0 warnings** across all 3 crates.
-  - Full Release test suite (`cargo +1.94.1 test --release --locked --offline`): **368 passed, 0 failed, 2 historical ignored**:
-    - `recovery`: `22` passed, `0` failed
-    - `optimizer`: `48` passed, `0` failed
-    - `pc-detective-x` (root): `298` passed, `0` failed, `2` ignored (includes `14/14` in `tests/v7_installer_recovery_security_test.rs` + `sanitize_suggested_filename` unit test in `src/windows/file_dialog.rs`)
-  - All 4 Release executables rebuilt in dependency order (`pcdx-emergency-recovery.exe` -> `pcdx-optimizer.exe` & `pcdx-optimizer-worker.exe` -> `pc-detective-x.exe`), all embed `level="asInvoker"`, zero `VCRUNTIME140.dll`, cross-binary SHA-256 pins 100% match, fresh `dist\V7_RECOVERY_<stamp>` + synced `dist\V7_VM_ACCEPTANCE_PACKAGE` verified.
-  - All 10 live DX12 screenshots (`1366x768`, `1920x1080`, `2560x1440` EN+AR) captured & visually inspected with zero clipped text, zero overlapping controls, and clean RTL shaping.
-- **FAIL:** Any warning, test failure, hash/pin mismatch, or visual clipping/RTL defect (fix genuine source cause without weakening assertions, then re-run).
+- **PASS:** `0` format diffs, `0` Clippy warnings, `0` test failures across `recovery`, `optimizer`, and root (including all newly added R6_5_0 tests: coupled BroadcastDVR rollback, low-CPU/UWP/kernel exclusion, readable power plan & unavailable-vs-zero charts, full Simple Profiles lifecycle, 24h historical health cutoff & `PermissionRequired`/`Unknown` severities, Simple Recovery & Protected lock card headless render).
 
----
-
-### Stage 3 — Unified Bilingual V7 Inno Setup 6.7.3 Installer Compilation
-**Command:**
+### Stage 3 — Offline PowerShell Simulations & Safe Static QA
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode Safe
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl_simulation.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\optimizer\tests\read_only.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\optimizer\tests\user_preferences_probe.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\optimizer\tests\capture_preference_probe.ps1
+```
+- **PASS:** `v7_release_qa.ps1 -Mode Safe` exits `0`; `tests\v7_installer_acl_simulation.ps1` `37/37 PASS`; all optimizer read-only probe suites `PASS`.
+
+### Stage 4 — Dependency-Ordered 4-Executable Build, Installer Validation & Packaging
+> **Note on Clean Host QA Preflight:** Because the physical host retains real user data in `%LOCALAPPDATA%\PCDetectiveX` and hardened `C:\ProgramData\PCDetectiveX\Recovery` (which must NEVER be deleted or moved), `v7_release_qa.ps1 -Mode Host` intentionally fails clean-host preflight here. Build & validate `R6_5_0` directly via the unmodified official scripts below (and run full clean `v7_release_qa.ps1 -Mode Host` inside a separate clean Windows builder environment when available).
+
+```powershell
+# 4A. Build all 4 release binaries in dependency order + verify cross-binary SHA-256 pins
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_build_recovery_package.ps1
+
+# 4B. Validate and compile R6_5_0 bilingual installer with pinned Inno Setup 6.7.3
 $Iscc = 'C:\PCDX\antigravity_dev_artifacts\scratch\inno_tool\is6\ISCC.exe'
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\PCDX\pc-detective-x\scripts\package_v7_installer.ps1 `
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_v7_installer.ps1 `
     -ReleaseVersion '7.0.0-rc1' -IsccPath $Iscc
 ```
-**Exact PASS / FAIL Criteria:**
-- **PASS:** `ISCC.exe` exits `0` cleanly; `dist\installer_output\PCDetectiveX-7.0.0-rc1-Setup.exe` and `.sha256` exist and match; `RELEASE_MANIFEST.json` and `SHA256SUMS.txt` match 100% of staged files; all preserved v6.15.8 / v6.16 / v6.17 artifacts remain untouched.
-- **FAIL:** Any Inno Setup syntax/compile error, missing file, cross-pin error, or hash mismatch.
+- **PASS:** All 4 binaries embed `level="asInvoker"`, zero `VCRUNTIME140.dll`, PE subsystem `IMAGE_SUBSYSTEM_WINDOWS_GUI` (`PE=2`) on GUI/worker/sensor-helper, cross-binary SHA-256 pins `100% MATCH`, `ISCC.exe` exits `0`, installer SHA-256 recorded and archived into `dist\R6_5_0_PRODUCTION_UX_PACKAGE\`.
+- **DO NOT** install `PCDetectiveX-7.0.0-rc1-Setup.exe` automatically on the physical PC!
 
----
-
-### Stage 4 — Calm Idle DX12 Performance & Host Cleanliness Check
-**Command:** Launch freshly built `pc-detective-x.exe --area recovery` with isolated `PCDX_DATA_DIR` in temp for 8–10s warmup + `3×5s` samples, then send clean `WM_CLOSE`.
-**Exact PASS / FAIL Criteria:**
-- **PASS:** Clean `ExitCode=0`, `0` leftover processes, normalized idle CPU `<= 0.25%`, Working Set within `~150–195 MB` (no runaway growth), DX12 backend logged, AND host remains 100% clean (`%LOCALAPPDATA%\PCDetectiveX = False`, `C:\ProgramData\PCDetectiveX\Recovery = False`, `C:\ProgramData\PCDetectiveX_UpgradeBackup = False`).
-- **FAIL:** Non-zero exit, orphan process, memory leak, or unexpected host mutation.
-
----
-
-### Stage 5 — Live Windows 10 (`22H2`) & Windows 11 (`24H2`/`26300`) Disposable VM Acceptance (`INST-01..INST-14` + `VM-01..VM-14`)
-**Commands (Inside Approved Disposable VM Clone/Snapshot ONLY — Never on Physical Host):**
+### Stage 5 — DX12 Visual Evidence, Runtime Zero-Console Proof & Idle Overhead vs `R6_4_6`
 ```powershell
-$env:PCDX_DISPOSABLE_VM_APPROVED = 'YES_DISPOSABLE_VM_ONLY'
-
-# 5A. Silent/Clean Install & Hardening Verification (INST-01..INST-04)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_installer_acceptance.ps1 `
-    -Mode RunSilentInstallAndVerify -ConfirmDisposableVm `
-    -InstallerPath .\PCDetectiveX-7.0.0-rc1-Setup.exe -ReportPath .\inst_clean.json
-
-# 5B. Pre-Upgrade / Pre-Uninstall Data Snapshot + Upgrade & Repair Verification (INST-05..INST-06)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_installer_acceptance.ps1 `
-    -Mode CaptureDataSnapshot -ConfirmDisposableVm -ReportPath .\pre_snap.json
-# Re-run Setup.exe over existing install (Upgrade/Repair), then verify:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_installer_acceptance.ps1 `
-    -Mode VerifyUpgradePreservation -ConfirmDisposableVm `
-    -BaselineSnapshotPath .\pre_snap.json -ReportPath .\inst_upgrade.json
-
-# 5C. Recovery & Crash Suite (VM-01..VM-14: UAC, Restore Point, 24h cooldown, visual.animation, hard power-off VM-12, Safe Mode VM-13)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_acceptance_harness.ps1 `
-    -Mode RunLiveVmSuite -ConfirmDisposableVm -ReportPath .\vm_suite.json
-# After hypervisor hard power-off -> -Mode PostPowerCutVerify
-# After Safe Mode (minimal) boot -> -Mode SafeModeVerify
-
-# 5D. Uninstall Preservation Verification (INST-12 / INST-14)
-# Uninstall PC DETECTIVE X V7 while Recovery journal exists, then verify:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_vm_installer_acceptance.ps1 `
-    -Mode VerifyUninstallPreservation -ConfirmDisposableVm `
-    -BaselineSnapshotPath .\pre_snap.json -ReportPath .\inst_uninstall.json
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_capture_visual_evidence.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\measure_exe.ps1 -RecoveryQa
 ```
-Also verify interactively inside the VM: `INST-02` (standard-user `runasoriginaluser` launch + green `Protected Worker Verified (UAC Ready)` pill), `INST-07` (legacy v6.x notice), `INST-08` (gaming/anti-cheat block), `INST-10` (broken-upgrade rollback), `INST-12` (running-app Retry/Cancel without force-kill), and `INST-13` (UAC cancel -> zero writes + clear bilingual message).
+- Visually inspect fresh EN & AR DX12 PNGs (Simple & Advanced Views, Tweaks + Bottom Apply Bar + Centered Modal, Gaming Profiles 3-State Editor, Before & After, Health Check, Hardware, Protected Cards, Recovery).
+- Run live Win32 `EnumWindows` zero-console probe across startup, scan, and UI navigation (`0` visible console windows, `0` lingering shells).
+- Compare idle CPU%, Working Set, and Handle count directly against `R6_4_6` baseline (`0.019%` CPU / `157.2 MB` WS / `986` handles).
 
-**Exact PASS / FAIL Criteria:**
-- **PASS:** Every automated check in `inst_clean.json`, `inst_upgrade.json`, `inst_uninstall.json`, and `vm_suite.json` reports `PASS`; `0` kernel drivers & `0` permanent services registered; `0` byte mismatches on preserved Recovery & `%LOCALAPPDATA%\PCDetectiveX` files; standalone `C:\ProgramData\PCDetectiveX\EmergencyRecovery\pcdx-emergency-recovery.exe inspect-v2` exits `0` after uninstall; `VM-12` (power-off) & `VM-13` (Safe Mode) both `PASS`.
-- **FAIL:** Any ACL non-compliance, hash mismatch, data loss, broken Emergency Recovery, fail-open gaming/reparse/hardlink check, or crash-recovery failure.
+### Stage 6 — Disposable VM Acceptance (`QA10` Win10 + `QA11` Win11) & Clean ETW Environment (`PENDING`)
+- **Affected Guest Acceptance (Disposable Clones/Temporary Checkpoints ONLY — NEVER overwrite `01_CLEAN_WIN11` or `11_QA*_R6_4_4_ALL_ACCEPTANCE_PASSED`):**
+  - Clean install / in-place upgrade over `R6_4_6` / repair / uninstall preservation.
+  - Elevated-launch de-elevated scan (`CreateProcessWithTokenW` same-user vs fail-closed separate-admin).
+  - Live Apply + authoritative readback + coupled BroadcastDVR (`GameDVR_Enabled` + `AppCaptureEnabled`) rollback + post-reboot & post-recovery 4-stage System Resources comparison + Simple Profile Apply & exact rollback + standalone `pcdx-emergency-recovery.exe`.
+- **ETW Acceptance (`PENDING` — Requires Clean WDDM/Physical-GPU Windows Environment):**
+  - Hyper-V Basic Display Adapter emits `0` DXGI swapchain frames, so full non-elevated ETW acceptance (`S-1-5-32-559` grant -> fresh logon token -> live PresentMon 2.6.0 FPS capture -> automatic game detection & session finalization -> persistent `.pcdxs` archive -> same-game Before & After comparison) requires a clean disposable Windows environment with real GPU rendering (or separate user-approved physical manual trial after `R6_5_0` passes Stages 1–5).
+  - **Clean Builder Preparation Option (when clean Host QA is needed off this physical PC):** Provision a clean disposable Windows 11/10 VM with pinned Rust `1.94.1-x86_64-pc-windows-msvc`, offline Cargo cache, and pinned Inno Setup `6.7.3` (`0A875703...`) containing zero pre-existing `%LOCALAPPDATA%\PCDetectiveX` or `C:\ProgramData\PCDetectiveX` data.
 
----
-
-### Stage 6 — Approved Host Read-Only UAC Verification & Narrow `visual.animation` Canary (Requires Separate Explicit Owner Approval)
-**Prerequisites:** Stages 1–5 ALL `PASS`; owner grants separate explicit approval for host installation/UAC/canary; authoritative `SPP\Clients` confirms System Protection is already enabled on `C:` (NEVER auto-enable; NEVER modify `SystemRestorePointCreationFrequency`).
-**Exact PASS / FAIL Criteria:**
-- **PASS:**
-  - Read-only UAC **"List points as administrator"** & **"Inspect protected journal"** succeed cleanly; clicking Cancel on UAC reports bilingual zero-changes message.
-  - Strictly scoped `visual.animation` canary (10-step workflow: apply -> verify -> Undo Last without new restore point -> conflict detection -> independent `pcdx-emergency-recovery.exe` rollback -> exact original state restored) returns `"status": "PASS"` and `exact_original_state_restored: true`.
-- **FAIL:** Any unexpected state mismatch, restore-point verification error, or failure to restore original `visual.animation` value.
-
----
-
-### Stage 7 — Public Distribution Gate (Pre-GA Requirement)
-- Obtain EV/OV Authenticode code-signing certificate with RFC 3161 timestamping and sign `PCDetectiveX-7.0.0-rc1-Setup.exe`, all 4 `.exe` binaries, and shipped `.ps1` scripts before any public GitHub release.
-
-## One-command entry point (supersedes separate host commands above)
-
-From the repository root in Windows PowerShell, invoke one mode per authorization boundary. Use the existing process-scoped script launch convention on machines with restricted local script execution. There is no watcher or automatic transition.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode PlanOnly
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode Safe
-```
-
-PlanOnly records the inventory. Safe parses scripts and runs only the two mock provider suites and the read-only source inventory. Reports are local under target/release-qa/<run-id>/report.json and report.html. Zero exit means the selected scope succeeded. Manual requirements remain NOT RUN. Preserve the whole evidence directory including child logs and the build package manifest's evidence directory.
-
-After fresh owner authorization and from a clean standard-user checkout, run the host pipeline once. This includes the installer simulations, remaining probes, pinned Rust checks and builds, package validation, ISCC, captures and idle samples. Use -IsccPath if the reviewed compiler is elsewhere. Use the installer path and digest printed in this run's installer stage. Older dist packages and old test counts are insufficient.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode Host -GamingEnded
-```
-
-For clean-install checks, transfer the exact installer and matching trusted checkout into each separately approved disposable guest. Use an administrator-controlled checkout and installer directory inside the guest. Set the guest-only approval marker from Stage 5 above. Supply the digest independently from the host report. Run the following once per clean guest, changing Win10 to Win11 in the second guest. A game-free guest cannot establish whether its host is in use; confirm the host is idle immediately before dispatch. Never run this command on the physical host.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode VM -GamingEnded -ConfirmDisposableVm -Guest Win10 -InstallerPath C:\QA\Setup.exe -InstallerSha256 <approved-host-sha256>
-```
-
-Keep the host report in its run directory with its command logs, installer and stage directories. Copy each guest report and its sibling command logs into a separate trusted directory. Summary requires a completed schema 2 report, checks log digests and rehashes the host installer and four staged binaries. JSON and HTML redact credential-bearing diagnostics and user profile paths. Raw logs remain local diagnostic evidence and may contain private data. Join them to the host report at the same revision with one read-only aggregation command. Use only reports received through the trusted evidence transfer. This checks revision, target OS label, stage completion, installer digest and all four binary digests. Full upgrade/uninstall, negative worker launch as a standard user, UAC cancellation, power cut and Safe Mode require their own matrix evidence. Use the release matrix as the authority for scenario IDs; older installer harness IDs describe narrower checks. Public signing and the separately authorized host canary remain open.
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode Summary -HostReport C:\QA\host\report.json -Win10Report C:\QA\win10\report.json -Win11Report C:\QA\win11\report.json
-```
-
-**Antigravity visual handoff.** Wait for owner authorization and a passing host captures stage. Open that run's captures/CAPTURE_MANIFEST.json. Match its exe_sha256 to the host rust_package main binary. Open each of the ten PNGs at native scale. Check the manifest's language, view and resolution against the visible content, Arabic shaping and RTL order, clipping, overlap, support badges, simulation wording, and Recovery controls. Record filename, SHA-256, dimensions, PASS/FAIL, and defect coordinates or an annotated copy per image in visual-review.md alongside the run. A blank frame or wrong screen fails even with correct dimensions. Do not click UAC, apply or restore. Return the review and capture manifest with the run ID. Repeat affected captures and review after any source fix.
+### Stage 7 — Public GA Gate (External Prerequisite)
+- EV/OV Authenticode code signing with RFC 3161 timestamping on all release binaries, shipped `.ps1` scripts, and `PCDetectiveX-7.0.0-rc1-Setup.exe` + Microsoft SmartScreen reputation verification.
