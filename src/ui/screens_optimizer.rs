@@ -769,6 +769,49 @@ mod readback_tests {
     }
 
     #[test]
+    fn unconfirmed_readback_retries_once_and_preserves_newer_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-readback-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
+        let id = REG_NETWORK_THROTTLING_RESOURCE;
+        let key = ui.catalog[id].target.clone();
+        ui.typed_selections.insert(id.into(), "20".into());
+        ui.submitted_specs = ui.typed_selections.clone();
+        ui.reconcile_on_readback = true;
+        ui.retry_readback_once = true;
+        ui.scan = Some(Scan::from([(
+            id.into(),
+            observed(Status::Known, &key, &["DWord 10"]),
+        )]));
+        ui.reconcile_submitted_specs();
+        assert!(ui.rescan_queued && ui.reconcile_on_readback && !ui.retry_readback_once);
+        ui.rescan_queued = false;
+        ui.reconcile_submitted_specs();
+        assert!(!ui.rescan_queued && ui.readback_unconfirmed.contains(id));
+        assert_eq!(ui.typed_selections[id], "20");
+        ui.scan = Some(Scan::from([(
+            id.into(),
+            observed(Status::Known, &key, &["DWord 20"]),
+        )]));
+        ui.submitted_specs = ui.typed_selections.clone();
+        ui.reconcile_on_readback = true;
+        ui.typed_selections.insert(id.into(), "10".into());
+        ui.reconcile_submitted_specs();
+        assert_eq!(ui.typed_selections[id], "10");
+        ui.submitted_specs.insert(id.into(), "20".into());
+        ui.typed_selections.insert(id.into(), "20".into());
+        ui.reconcile_on_readback = true;
+        ui.reconcile_submitted_specs();
+        assert!(ui.typed_selections.is_empty());
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn reenable_requires_a_supported_single_disabled_optional_service() {
         let cat = catalog().unwrap();
         let svc = &cat["svc.xblgamesave"];
@@ -2037,6 +2080,8 @@ pub struct OptimizerUiState {
     rescan_queued: bool,
     submitted_specs: BTreeMap<String, String>,
     reconcile_on_readback: bool,
+    retry_readback_once: bool,
+    readback_unconfirmed: BTreeSet<String>,
     pub scan_requested_once: bool,
 
     live_recovery: recovery_controls::Controls,
@@ -2097,6 +2142,8 @@ impl OptimizerUiState {
             rescan_queued: false,
             submitted_specs: BTreeMap::new(),
             reconcile_on_readback: false,
+            retry_readback_once: false,
+            readback_unconfirmed: BTreeSet::new(),
             scan_requested_once: false,
             live_recovery: Default::default(),
             host_recovery_status: None,
@@ -2171,6 +2218,7 @@ impl OptimizerUiState {
         }
         self.reconcile_on_readback =
             self.live_recovery.last_apply_succeeded() && !self.submitted_specs.is_empty();
+        self.retry_readback_once = self.reconcile_on_readback;
         self.trigger_async_readonly_scan();
         self.trigger_async_recovery_probe();
     }
@@ -2183,17 +2231,33 @@ impl OptimizerUiState {
             .effective_live_pending_spec_entries()
             .into_iter()
             .collect();
+        let can_retry = std::mem::take(&mut self.retry_readback_once);
+        self.readback_unconfirmed.clear();
         for (id, submitted) in std::mem::take(&mut self.submitted_specs) {
-            if pending.contains_key(&id) {
+            let typed_match = self.typed_selections.get(&id) == Some(&submitted);
+            let bool_match = !self.typed_selections.contains_key(&id)
+                && self
+                    .selections
+                    .get(&id)
+                    .is_some_and(|v| (if *v { "1" } else { "0" }) == submitted);
+            if !typed_match && !bool_match {
                 continue;
             }
-            if self.typed_selections.get(&id) == Some(&submitted) {
-                self.typed_selections.remove(&id);
-            } else if let Some(desired) = self.selections.get(&id) {
-                if (if *desired { "1" } else { "0" }) == submitted {
-                    self.selections.remove(&id);
+            if pending.contains_key(&id) {
+                if can_retry {
+                    self.submitted_specs.insert(id, submitted);
+                } else {
+                    self.readback_unconfirmed.insert(id);
                 }
+            } else if typed_match {
+                self.typed_selections.remove(&id);
+            } else {
+                self.selections.remove(&id);
             }
+        }
+        if !self.submitted_specs.is_empty() {
+            self.reconcile_on_readback = true;
+            self.rescan_queued = true;
         }
     }
 
@@ -5707,10 +5771,7 @@ pub fn render_optimizer_apply_bar(
     let busy = state.live_recovery.is_busy();
     let worker_ok = state.live_recovery.worker_verified();
     let recovery_ready = state.is_live_recovery_ready();
-    let gaming_blocked = state
-        .hardware
-        .as_ref()
-        .is_some_and(|h| h.gaming_active == Some(true));
+    let gaming = state.hardware.as_ref().and_then(|h| h.gaming_active);
     let state_unknown = state.scan.is_none()
         || state.is_scanning()
         || state.scan_error.is_some()
@@ -5728,7 +5789,13 @@ pub fn render_optimizer_apply_bar(
             "Waiting for system state check to complete before applying changes.",
             "بانتظار اكتمال فحص حالة النظام قبل السماح بالتطبيق.",
         ))
-    } else if gaming_blocked {
+    } else if gaming.is_none() {
+        Some(tr_logical(
+            lang,
+            "Gaming safety could not be verified. Refresh system state.",
+            "تعذّر التحقق من أمان اللعب. حدّث حالة النظام.",
+        ))
+    } else if gaming == Some(true) {
         Some(tr_logical(
             lang,
             "Blocked by Gaming Safety Gate — close active games or anti-cheat before applying.",
@@ -5759,6 +5826,19 @@ pub fn render_optimizer_apply_bar(
     let can_apply = disabled_reason.is_none();
 
     rtl::card_scope(ui, lang, |ui| {
+        let missed = live_staged_specs
+            .iter()
+            .filter(|(id, _)| state.readback_unconfirmed.contains(id))
+            .count();
+        if missed > 0 {
+            let explanation = tr_logical(lang,"Windows readback could not confirm these selections. They remain staged for review.","تعذّر تأكيد هذه الاختيارات بقراءة ويندوز. بقيت معلّقة للمراجعة.");
+            rtl::small(
+                ui,
+                lang,
+                &format!("{explanation} ({missed})"),
+                Palette::ACCENT_AMBER,
+            );
+        }
         // Post-Apply verified outcome summary (if an apply just finished)
         let mut dismiss_outcome = false;
         if let Some(outcome) = state.live_recovery.last_apply_outcome() {
@@ -7196,24 +7276,7 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                 }
 
                 // Real Windows Apply button is ALWAYS DISABLED in Phase 4A!
-                let _ = rtl::button_styled(
-                    ui,
-                    lang,
-                    ButtonVariant::Destructive,
-                    tr_logical(
-                        lang,
-                        "Apply to Real Windows (Disabled — Pending VM Acceptance)",
-                        "تطبيق فعلي على ويندوز (معطّل حتى قبول الجهاز الافتراضي)",
-                    ),
-                    false,
-                    false,
-                    None,
-                    Some(tr_logical(
-                        lang,
-                        "Real Windows mutations remain locked until VM-01..VM-14 acceptance passes in a disposable Windows 10/11 VM",
-                        "التعديلات الفعلية على ويندوز مقفلة حتى اجتياز اختبارات القبول VM-01..VM-14 داخل جهاز افتراضي مؤقت",
-                    )),
-                );
+                rtl::small(ui,lang,tr_logical(lang,"To apply supported changes, review them in Tweaks.","لتطبيق التغييرات المدعومة، راجعها في شاشة التحسينات."),Palette::TEXT_SECONDARY);
             });
 
             if let Some(ref err) = state.sim_error {

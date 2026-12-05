@@ -1,20 +1,30 @@
 # R6_5_0 implementation and acceptance
 
-The inherited source checkpoint is `04eb140`. This checklist records the reviewed state of the interrupted implementation. An unchecked item still requires implementation or evidence.
+The preserved development baseline is `04eb140`. The table is the current status. Dated entries below record the evidence available at earlier revisions. “Tested” identifies the specific evidence available, including tests with simulated inputs. “Pending” requires additional work or runtime evidence.
 
-| Phase | Status and acceptance requirement |
-|---|---|
-| 0 | Preserved R6_4_6 installer verified by SHA-256. Existing physical restoration receipt checked, no new restoration. |
-| 1 | Correct logging group SID, permission-aware PresentMon errors, explicit recording consent, group verification, and separate recovery inspection. Pending installed-worker UAC and fresh sign-in token tests on a disposable guest. Elevated-launch scan needs runtime verification. |
-| 2 | Supported game selection replaces arbitrary high CPU/RAM attachment; Roblox recognized. Pending real frame and auto-save proofs with consent. |
-| 3–4 | Atomic store now includes before/after snapshots; legacy libraries load without losing session baselines. Post-reboot and recovered stages, repeated sampling, conditions, transaction links and session retention require verification. |
-| 5–6 | Post-apply readback and refresh coalescing under development. Verify stale scan, cancellation, concurrent edits, policy/absence, partial failure and exact recovery. |
-| 7 | Simple three-state editor and atomic save, duplicate, edit and review through Tweaks. Advanced import/export retained. Known supported adapters distinguished in compatibility reporting. Targeted save/reopen and all-or-nothing staging regression passed. Visual and real-worker acceptance pending. |
-| 8–11 | Review Health Check, Hardware and Simple/Advanced routes. |
-| 12–14 | Reconcile 145 rows, service dependencies, Xbox, protected readbacks and recovery readiness. Retain protected worker checks. |
-| 15–17 | Validate both GUI languages, console visibility, installer branding and ACL regression. |
-| 18 | Attribute process changes to actual running services and report overhead without changing host settings. |
-| 19–20 | Rebuild all four executables and installer, run Release QA and affected disposable-guest tests, inspect fresh screenshots; manual physical testing after verified package. |
+| Phase | Implementation and test status | Pending acceptance |
+|---|---|---|
+| 0 · Baseline | Tested. Preserved R6_4_6 hash and previous physical restoration receipts recorded. | None for this baseline. |
+| 1 · First launch | Implemented. Authenticated caller, logging-group SID 559, verified membership, separate recovery check, consent and skip. Receipt and SID regressions passed. | Installed-worker approval, fresh logon token and elevated-launch read-only scan in a disposable guest. |
+| 2 · Automatic recording | Implemented. Supported game detection, explicit monitoring consent, local auto-save, bounded retry and manual stop. Smart Auto and archive regressions passed. | Actual non-elevated ETW frames and saved gameplay using R6_5_0. |
+| 3 · System snapshots | Implemented. Before, immediate After, later boot and verified rollback stages, atomic storage, repeated telemetry, settling interval, workload and power plan. Stage and persistence tests passed. | Measured series spanning real guest reboot and rollback. |
+| 4 · Game comparisons | Implemented. At first checkpoint the archive records the observed hardware, plan and tracked transactions. Legacy sessions retain unknown conditions. Protected benchmark baselines and game archive reopening tested. | Real matched gameplay sessions and upgrade retention. |
+| 5 · Apply interface | Implemented. Pinned physical-right action in both languages, centered review including linked effects and existing worker authorization. Headless bilingual resolution tests passed. | Current DX12 images and interactive guest confirmation/cancellation. |
+| 6 · State synchronization | Implemented. Explicit absence and typed readback, queued refresh, one bounded follow-up scan and retention of newer edits. | Verified readback after a live guest transaction. |
+| 7 · Gaming profiles | Implemented. Shared tweak card presentation, three selection states, atomic save, duplication, review before applying, protected entries rejected as a group. Round-trip regression passed. | Live profile application and exact recovery in a disposable guest. |
+| 8 · Health | Implemented. Separate Windows protection and protected-journal verification, explicit access denial, demand-start service handling and historical issue comparisons. Health/benchmark suite passed. | Interactive Windows 10/11 comparison. |
+| 9 · Hardware | Implemented. Storage and available capacity, named power plan and verified Bluetooth inventory. Capabilities remain in Advanced. Read-only and GUI checks recorded below. | Actual bilingual layout on candidate executable. |
+| 10 · System configuration audit | Implemented. Advanced navigation and translated audit title. | Candidate GUI inspection. |
+| 11 · Dry Run | Implemented. Simulation and plan review remain in Advanced. | Candidate GUI inspection. |
+| 12 · Eligibility | Implemented. All 145 catalog entries reconciled with worker support. Xbox and Spooler keep per-target inventory checks on disabling or stopping. Confirmed disabled targets can be staged for manual startup. | OS-specific dependency, warning and rollback acceptance. |
+| 13 · Security and protection | Implemented. 44 protected entries, actual service/task/policy state or uncertainty, fixed user-initiated Windows Security settings link. Policy/readback tests passed. | Desktop navigation and live state comparison. |
+| 14 · Recovery | Implemented. Readiness distinguishes authenticated session verification from historical metadata. Simple controls and Advanced recovery use the existing protected worker. Rollback receipt parsing and seven UI states tested. | Actual protected transactions, conflicts, and emergency recovery. |
+| 15 · Global UI | Implemented. Bilingual Simple/Advanced render regressions span supported resolutions. | Fresh English and Arabic images, visual review. |
+| 16 · Console windows | Implemented hidden child launches for diagnostic PowerShell, PresentMon, worker and installer helpers. | Runtime observation of startup, scan, capture and privileged operations. |
+| 17 · Installer | Implemented. Branding, bilingual setup and verified component pins. 37/37 offline installer simulations passed after isolating the upgrade fixture. | Rebuild candidate and test install/upgrade on the appropriate disposable machines. |
+| 18 · Overhead | Implemented service-host PID grouping in the existing enumeration. Snapshot comparisons count shared hosts once and identify changed running services. Isolated PID regressions passed. | Actual idle/active overhead and paired workload comparison. |
+| 19 · Consolidated QA | Targeted Release suites recorded below. | Consolidated three-package build, clean Host QA, ETW and affected guest scenarios. Clean Host QA on this installation is blocked by existing PCDX data. |
+| 20 · Release | R6_4_6 and its evidence preserved. | Hash-bound R6_5_0 candidate, visual review, acceptance/signing disposition and manual physical testing. |
 
 ### December 3 checkpoint evidence
 
@@ -39,3 +49,5 @@ The inherited source checkpoint is `04eb140`. This checklist records the reviewe
 - Phases 3/7/8/12/13/18: comparisons offer a 60-second settling interval, distinct service-host process counts and names of services entering or leaving the running set. The fixed read-only inventory reuses a single Win32_Service enumeration. Profiles share the Tweaks card frame, title and description. Windows Security opens only from an explicit button. Eligible disabled Xbox/printing services can stage manual startup safely, including when disabling remains blocked. Health handles a completely unreadable catalog. Passed 32 library, 8 benchmark/health and 10 redesign tests in target/r650-context-ui-20261205T101844376Z.log. The extracted PowerShell service-host probe also distinguished a shared PID and rejected an unknown PID. Timing and operating system acceptance remain pending.
 
 - Phases 16–17, installer simulation: the S19 upgrade fixture inherited the protected production RecoveryRoot and received access denied, so its dependent S20/S21 fixtures had no backup. All simulated helper calls now supply a temporary recovery root. Independent verified rerun: 37/37 passed in target/r650-installer-isolated-20261205T102117191Z.log (first run 34/37). Production helper ACLs are unchanged. Installer manifest now labels visual.animation as the host canary scope. No installer was executed.
+
+- Phase 6: one follow-up scan allows delayed Windows readback. The application preserves newer user edits, keeps unmatched requests staged, and reports unconfirmed results. Unknown gaming safety blocks Apply. Six focused Release tests passed in target/r650-readback-20261205T102247155Z.log. The phase table now separates implementation evidence from runtime acceptance.

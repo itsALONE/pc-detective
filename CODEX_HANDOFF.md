@@ -1,5 +1,10 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### Retry authoritative readback once and retain unverified selections
+
+Phase 6: one follow-up scan allows delayed Windows readback. The application preserves newer user edits, keeps unmatched requests staged, and reports unconfirmed results. Unknown gaming safety blocks Apply. Six focused Release tests passed in target/r650-readback-20261205T102247155Z.log. The phase table now separates implementation evidence from runtime acceptance.
+
+
 ### Isolate upgrade rehearsals from installed recovery data
 
 Phases 16–17, installer simulation: the S19 upgrade fixture inherited the protected production RecoveryRoot and received access denied, so its dependent S20/S21 fixtures had no backup. All simulated helper calls now supply a temporary recovery root. Independent verified rerun: 37/37 passed in target/r650-installer-isolated-20261205T102117191Z.log (first run 34/37). Production helper ACLs are unchanged. Installer manifest now labels visual.animation as the host canary scope. No installer was executed.
