@@ -5,7 +5,7 @@ $ProgressPreference = 'SilentlyContinue'
 [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
 $env:PSModulePath = Join-Path $PSHOME 'Modules'
 if (Test-IsElevated) { throw 'Standard-user inspection required' }
-$queries = [Console]::In.ReadToEnd() | ConvertFrom-Json
+if ($null -eq $queries) { $queries = [Console]::In.ReadToEnd() | ConvertFrom-Json }
 $scan = @{}
 function Row($key, $detail, $enabled = $null) {
     [ordered]@{key=[string]$key; detail=[string]$detail; enabled=$enabled}

@@ -657,10 +657,8 @@ fn zero_simple_view_technical_clutter_across_all_15_categories_en_and_ar() {
 fn simple_recovery_hides_simulation_sandbox_and_protected_cards_show_locked_state() {
     use pc_detective_x::ui::screens_optimizer::render_recovery_screen_with_mode;
 
-    let dir = std::env::temp_dir().join(format!(
-        "pcdx_simple_recovery_clean_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("pcdx_simple_recovery_clean_{}", std::process::id()));
     let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
     state.disable_auto_scan_for_test = true;
     let mut scan = sample_scan();

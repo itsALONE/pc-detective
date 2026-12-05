@@ -1,5 +1,8 @@
 use crate::settings::Language;
-use crate::ui::i18n::{shape_arabic_for_egui, wrap_and_shape_arabic_with_measurer};
+use crate::ui::i18n::{
+    contains_arabic, shape_arabic_for_egui, shape_embedded_arabic_in_ltr,
+    wrap_and_shape_arabic_with_measurer,
+};
 use crate::ui::theme::{ButtonVariant, Palette, SeverityTone};
 use egui::{
     text::LayoutJob, Align, Color32, Direction, FontId, Layout, Response, RichText, Rounding,
@@ -61,7 +64,13 @@ pub fn row_inline<R>(ui: &mut Ui, lang: Language, add_contents: impl FnOnce(&mut
 /// Shapes a logical string once for immediate-mode widget labels (buttons, tabs, table headers).
 pub fn visual_str(lang: Language, logical: &str) -> String {
     match lang {
-        Language::English => logical.to_string(),
+        Language::English => {
+            if contains_arabic(logical) {
+                shape_embedded_arabic_in_ltr(logical)
+            } else {
+                logical.to_string()
+            }
+        }
         Language::Arabic => shape_arabic_for_egui(logical),
     }
 }
@@ -79,10 +88,17 @@ pub fn wrapped_job(
     let mut job = LayoutJob::default();
     match lang {
         Language::English => {
+            let shaped_ltr;
+            let text = if contains_arabic(logical) {
+                shaped_ltr = shape_embedded_arabic_in_ltr(logical);
+                shaped_ltr.as_str()
+            } else {
+                logical
+            };
             job.halign = Align::LEFT;
             job.wrap.max_width = max_width.max(40.0);
             job.append(
-                logical,
+                text,
                 0.0,
                 TextFormat {
                     font_id,

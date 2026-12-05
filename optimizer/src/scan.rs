@@ -603,11 +603,13 @@ mod win32_deelevate {
 
         let ps_exe = pcdx_recovery::gaming::system_powershell()?;
         let ps_str = ps_exe.to_string_lossy();
-        let full_cmd = format!(
-            "{} -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -Command {}",
-            quote_win_arg(&ps_str),
-            quote_win_arg(script)
-        );
+        let full_cmd = deelevated_command_line(&ps_str);
+        let stdin_payload = build_deelevated_stdin_payload(script, input_bytes)?;
+        let ps_wide: Vec<u16> = ps_exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
         let mut cmd_wide: Vec<u16> = std::ffi::OsStr::new(&full_cmd)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -644,7 +646,7 @@ mod win32_deelevate {
             CreateProcessWithTokenW(
                 primary_tok.0,
                 0,
-                null(),
+                ps_wide.as_ptr(),
                 cmd_wide.as_mut_ptr(),
                 CREATE_NO_WINDOW,
                 null(),
@@ -673,13 +675,13 @@ mod win32_deelevate {
         let err_thread = std::thread::spawn(move || read_all_handle(err_handle));
 
         let mut offset = 0usize;
-        while offset < input_bytes.len() {
+        while offset < stdin_payload.len() {
             let mut written = 0u32;
             let ok = unsafe {
                 WriteFile(
                     in_w.0,
-                    input_bytes[offset..].as_ptr(),
-                    (input_bytes.len() - offset) as u32,
+                    stdin_payload[offset..].as_ptr(),
+                    (stdin_payload.len() - offset) as u32,
                     &mut written,
                     null_mut(),
                 )
@@ -703,5 +705,63 @@ mod win32_deelevate {
         drop(out_r);
         drop(err_r);
         Ok((exit_code == 0, stdout, stderr))
+    }
+
+    /// `CreateProcessWithTokenW` enforces a hard 1,024-character limit on `lpCommandLine`.
+    /// Keep the command line short and feed the compiled read-only script + queries over our
+    /// private anonymous stdin pipe.
+    pub(super) fn deelevated_command_line(ps_exe: &str) -> String {
+        format!(
+            "{} -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -Command {}",
+            quote_win_arg(ps_exe),
+            quote_win_arg(
+                "[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); & ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"
+            )
+        )
+    }
+
+    pub(super) fn build_deelevated_stdin_payload(
+        script: &str,
+        input_bytes: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let input_str = std::str::from_utf8(input_bytes)
+            .map_err(|e| format!("invalid inspection input: {e}"))?;
+        let escaped_json = input_str.replace('\'', "''");
+        let mut payload = String::with_capacity(escaped_json.len() + script.len() + 48);
+        payload.push_str("$queries = '");
+        payload.push_str(&escaped_json);
+        payload.push_str("' | ConvertFrom-Json\n");
+        payload.push_str(script);
+        Ok(payload.into_bytes())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win32_deelevate::{build_deelevated_stdin_payload, deelevated_command_line};
+
+    #[test]
+    fn deelevated_command_line_stays_well_under_create_process_with_token_limit() {
+        let cmd =
+            deelevated_command_line(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        // CreateProcessWithTokenW rejects lpCommandLine > 1024 UTF-16 chars (win32=87).
+        assert!(
+            cmd.encode_utf16().count() < 512,
+            "deelevated command line too long for CreateProcessWithTokenW: {} chars",
+            cmd.encode_utf16().count()
+        );
+        assert!(cmd.contains("-WindowStyle Hidden"));
+        assert!(cmd.contains("[Text.UTF8Encoding]::new($false)"));
+    }
+
+    #[test]
+    fn deelevated_stdin_payload_embeds_escaped_queries_and_script() {
+        let queries = br#"[{"id":"a'b","source":"Registry","target":"HKCU:\\Test"}]"#;
+        let script = "if (Test-IsElevated) { throw 'Standard-user inspection required' }";
+        let bytes = build_deelevated_stdin_payload(script, queries).expect("payload");
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert!(text.starts_with("$queries = '[{\"id\":\"a''b\""));
+        assert!(text.contains("| ConvertFrom-Json\n"));
+        assert!(text.ends_with(script));
     }
 }

@@ -1158,7 +1158,10 @@ fn render_comparison_report_cards(
     });
 }
 
-fn find_metric_optional(report: &BenchmarkComparisonReport, key: &str) -> (Option<f64>, Option<f64>) {
+fn find_metric_optional(
+    report: &BenchmarkComparisonReport,
+    key: &str,
+) -> (Option<f64>, Option<f64>) {
     report
         .metrics
         .iter()
@@ -1169,7 +1172,11 @@ fn find_metric_optional(report: &BenchmarkComparisonReport, key: &str) -> (Optio
 
 fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: Language) {
     let entries = [
-        (1.0, tr_logical(lang, "Avg FPS", "متوسط FPS"), find_metric_optional(report, "avg_fps")),
+        (
+            1.0,
+            tr_logical(lang, "Avg FPS", "متوسط FPS"),
+            find_metric_optional(report, "avg_fps"),
+        ),
         (
             2.0,
             tr_logical(lang, "1% Low", "أدنى 1%"),
@@ -1260,9 +1267,21 @@ fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: 
 
 fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: Language) {
     let entries = [
-        (1.0, "P50", find_metric_optional(report, "p50_frame_time_ms")),
-        (2.0, "P95", find_metric_optional(report, "p95_frame_time_ms")),
-        (3.0, "P99", find_metric_optional(report, "p99_frame_time_ms")),
+        (
+            1.0,
+            "P50",
+            find_metric_optional(report, "p50_frame_time_ms"),
+        ),
+        (
+            2.0,
+            "P95",
+            find_metric_optional(report, "p95_frame_time_ms"),
+        ),
+        (
+            3.0,
+            "P99",
+            find_metric_optional(report, "p99_frame_time_ms"),
+        ),
     ];
     let mut before_vec = Vec::new();
     let mut after_vec = Vec::new();

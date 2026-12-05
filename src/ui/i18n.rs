@@ -437,6 +437,31 @@ pub fn is_already_visually_shaped(input: &str) -> bool {
     has_presentation
 }
 
+/// Shapes and reorders embedded Arabic runs inside an LTR-base string (such as diagnostic JSON
+/// containing `"message_ar"` rendered in English mode) while keeping surrounding LTR syntax intact.
+/// Idempotent and zero-overhead for pure ASCII/English strings.
+pub fn shape_embedded_arabic_in_ltr(input: &str) -> String {
+    if input.is_empty() || !contains_arabic(input) {
+        return input.to_string();
+    }
+    if is_already_visually_shaped(input) {
+        return strip_bidi_controls(input);
+    }
+    let shaped = shape_arabic_logical(input);
+    let mut out = String::with_capacity(shaped.len());
+    for (idx, line) in shaped.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if contains_arabic(line) {
+            out.push_str(&reorder_ltr_isolate_for_egui(line));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Converts logical Arabic / mixed text into single-pass visual-order shaped text for `egui`.
 /// Idempotent: calling this function twice on an already-shaped string will NOT reverse it again.
 pub fn shape_arabic_for_egui(input: &str) -> String {

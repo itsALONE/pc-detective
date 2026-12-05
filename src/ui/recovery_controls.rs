@@ -2071,7 +2071,7 @@ impl Controls {
                     ),
                     Palette::TEXT_SECONDARY,
                 );
-                rtl::small(ui, lang, detail, Palette::TEXT_MUTED);
+                render_diagnostic_detail(ui, detail);
             }
         });
 
@@ -2282,6 +2282,58 @@ fn run_action(op: &str, store: &str, tx_arg: &str) -> Result<String, String> {
         }
     }
     report.read()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiagnosticDetailLine {
+    Ltr(String),
+    ArabicField { key: String, value: String },
+}
+
+fn split_diagnostic_detail_lines(detail: &str) -> Vec<DiagnosticDetailLine> {
+    let pretty = serde_json::from_str::<serde_json::Value>(detail.trim())
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok());
+    let source = pretty.as_deref().unwrap_or(detail);
+    let mut lines = Vec::new();
+    for line in source.lines() {
+        if crate::ui::i18n::contains_arabic(line) {
+            let trimmed = line.trim();
+            if let Some((key_part, val_part)) = trimmed.split_once(": ") {
+                let val_no_comma = val_part.trim_end_matches(',');
+                if let Ok(decoded) = serde_json::from_str::<String>(val_no_comma) {
+                    if crate::ui::i18n::contains_arabic(&decoded) {
+                        lines.push(DiagnosticDetailLine::ArabicField {
+                            key: format!("{key_part}:"),
+                            value: decoded,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        lines.push(DiagnosticDetailLine::Ltr(line.to_owned()));
+    }
+    lines
+}
+
+fn render_diagnostic_detail(ui: &mut Ui, detail: &str) {
+    let entries = split_diagnostic_detail_lines(detail);
+    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+        for entry in entries {
+            match entry {
+                DiagnosticDetailLine::Ltr(line) => {
+                    rtl::small(ui, Language::English, &line, Palette::TEXT_MUTED);
+                }
+                DiagnosticDetailLine::ArabicField { key, value } => {
+                    rtl::small(ui, Language::English, &key, Palette::TEXT_SECONDARY);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                        rtl::small(ui, Language::Arabic, &value, Palette::TEXT_MUTED);
+                    });
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2703,5 +2755,74 @@ mod tests {
             c.ui_state(Some(&unsup), Language::English).0,
             RecoveryUiState::Unavailable
         );
+    }
+
+    #[test]
+    fn inspect_protected_journal_message_ar_renders_shaped_arabic_without_raw_base_letters() {
+        let raw_json = r#"{"status":"Verified","store_exists":true,"acl_restrictive_admin_only":true,"integrity_verified":true,"transaction_count":0,"message_en":"Protected recovery directory exists with valid admin ACLs; no recovery journal has been created yet.","message_ar":"مجلد الاسترداد المحمي موجود بصلاحيات مسؤول صحيحة، ولم يُنشأ سجل استرداد بعد."}"#;
+        let entries = split_diagnostic_detail_lines(raw_json);
+        assert!(
+            entries.iter().any(|e| matches!(e, DiagnosticDetailLine::ArabicField { key, value } if key.contains("message_ar") && value.contains("مجلد الاسترداد"))),
+            "expected dedicated ArabicField entry for message_ar: {entries:?}"
+        );
+
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let full = ctx.run(raw_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_diagnostic_detail(ui, raw_json);
+            });
+        });
+        fn collect(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        collect(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rendered = String::new();
+        for clipped in &full.shapes {
+            collect(&clipped.shape, &mut rendered);
+        }
+        let has_presentation = rendered.chars().any(|c| {
+            ('\u{FB50}'..='\u{FDFF}').contains(&c) || ('\u{FE70}'..='\u{FEFF}').contains(&c)
+        });
+        let has_unshaped_base = rendered
+            .chars()
+            .any(|c| ('\u{0621}'..='\u{064A}').contains(&c));
+        assert!(
+            has_presentation,
+            "message_ar must be reshaped into connected Arabic presentation forms: {rendered}"
+        );
+        assert!(
+            !has_unshaped_base,
+            "message_ar must never leak unshaped disconnected Arabic base letters to egui: {rendered}"
+        );
+        assert!(rendered.contains("\"message_ar\":"));
+        assert!(rendered.contains("\"status\": \"Verified\""));
+
+        // Also verify general English-mode embedded Arabic shaping helper directly
+        let shaped_ltr =
+            rtl::visual_str(Language::English, r#""message_ar": "سجل الاسترداد المحمي""#);
+        assert!(
+            !shaped_ltr
+                .chars()
+                .any(|c| ('\u{0621}'..='\u{064A}').contains(&c)),
+            "English-mode visual_str must shape embedded Arabic: {shaped_ltr}"
+        );
+        assert!(shaped_ltr.starts_with("\"message_ar\": "));
     }
 }

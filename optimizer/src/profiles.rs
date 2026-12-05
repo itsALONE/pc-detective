@@ -1092,10 +1092,8 @@ pub fn analyze_compatibility(
                         report.eligible_ready_count += 1;
                         (
                             EntryCompatibilityStatus::EligibleSimulationReady,
-                            "Eligible for isolated simulation preview."
-                                .to_string(),
-                            "مؤهل لمعاينة المحاكاة المعزولة."
-                                .to_string(),
+                            "Eligible for isolated simulation preview.".to_string(),
+                            "مؤهل لمعاينة المحاكاة المعزولة.".to_string(),
                         )
                     } else {
                         report.unavailable_or_unsupported_count += 1;

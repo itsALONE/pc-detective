@@ -68,7 +68,10 @@ impl HealthSeverity {
     }
 
     pub fn is_unverified(self) -> bool {
-        matches!(self, Self::Unavailable | Self::PermissionRequired | Self::Unknown)
+        matches!(
+            self,
+            Self::Unavailable | Self::PermissionRequired | Self::Unknown
+        )
     }
 }
 
@@ -1492,10 +1495,7 @@ mod recovery_status_tests {
                 SystemRestoreAvailability::AccessDenied,
                 HealthSeverity::PermissionRequired,
             ),
-            (
-                SystemRestoreAvailability::Unknown,
-                HealthSeverity::Unknown,
-            ),
+            (SystemRestoreAvailability::Unknown, HealthSeverity::Unknown),
             (
                 SystemRestoreAvailability::SystemProtectionDisabled,
                 HealthSeverity::Warning,

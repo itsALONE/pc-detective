@@ -417,107 +417,6 @@ struct ProfileDraft {
     entries: pcdx_optimizer::Selection,
 }
 
-#[cfg(test)]
-mod simple_profile_tests {
-    use super::*;
-    use pcdx_optimizer::scan::{Observation, Reading, Status};
-
-    #[test]
-    fn simple_profile_roundtrip_review_and_conflict_leave_other_drafts_intact() {
-        let dir = std::env::temp_dir().join(format!(
-            "pcdx-profile-roundtrip-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
-        let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
-        let mut draft = ProfileDraft {
-            name: "Test profile".into(),
-            ..Default::default()
-        };
-        draft.entries.insert("visual.animation".into(), true);
-        let first = draft.save(&mut state.profiles, &state.catalog).unwrap();
-        draft.id = Some(first.id.clone());
-        draft.entries.insert("visual.animation".into(), false);
-        let saved = draft.save(&mut state.profiles, &state.catalog).unwrap();
-        let reopened = OptimizerProfilesUiState::load_from_dir(dir.clone(), &state.catalog);
-        assert_eq!(
-            reopened.library.get(&saved.id).unwrap().to_selection(),
-            draft.entries
-        );
-        let known = |key: &str, val: bool| Observation {
-            status: Status::Known,
-            rows: vec![Reading {
-                key: key.into(),
-                detail: String::new(),
-                enabled: Some(val),
-            }],
-        };
-        state.scan = Some(Scan::from([
-            ("os".into(), known("26300", true)),
-            ("gaming".into(), known("gate", false)),
-            ("animation".into(), known("MinAnimate", true)),
-        ]));
-        assert!(state
-            .review_saved_profile(&saved, Language::English)
-            .is_ok());
-        assert_eq!(state.selections, draft.entries);
-        assert!(state
-            .review_saved_profile(&saved, Language::English)
-            .is_err());
-        assert_eq!(state.selections, draft.entries);
-        state.selections.clear();
-        let mut invalid = saved;
-        invalid
-            .entries
-            .push(pcdx_optimizer::profiles::ProfileTweakEntry {
-                id: "svc.windefend".into(),
-                desired: false,
-            });
-        assert!(state
-            .review_saved_profile(&invalid, Language::English)
-            .is_err());
-        assert!(state.selections.is_empty() && state.typed_selections.is_empty());
-        draft.entries.remove("visual.animation");
-        draft.entries.insert("gaming.mode".into(), true);
-        let updated = draft.save(&mut state.profiles, &state.catalog).unwrap();
-        assert!(!updated.to_selection().contains_key("visual.animation"));
-        assert_eq!(updated.to_selection().get("gaming.mode"), Some(&true));
-
-        // Duplicate -> Rename -> Delete -> Verify persistence across store reload
-        let mut lib = state.profiles.library.clone();
-        let copy = lib
-            .duplicate(&updated.id, None, "2026-12-05T12:00:00Z")
-            .unwrap();
-        let renamed = lib
-            .rename(
-                &copy.id,
-                "Competitive Low Latency",
-                "My personal tweaks",
-                "2026-12-05T12:01:00Z",
-            )
-            .unwrap();
-        assert_eq!(renamed.name, "Competitive Low Latency");
-        assert_eq!(renamed.description, "My personal tweaks");
-        // Not Included settings remain absent after duplicate & rename (never coerced to OFF)
-        assert!(!renamed.to_selection().contains_key("visual.animation"));
-        state.profiles.store.save(&lib).unwrap();
-        let reloaded = OptimizerProfilesUiState::load_from_dir(dir.clone(), &state.catalog);
-        assert_eq!(
-            reloaded.library.get(&copy.id).unwrap().name,
-            "Competitive Low Latency"
-        );
-
-        let removed = lib.delete(&copy.id).unwrap();
-        assert_eq!(removed.id, copy.id);
-        state.profiles.store.save(&lib).unwrap();
-        let after_delete = OptimizerProfilesUiState::load_from_dir(dir.clone(), &state.catalog);
-        assert!(after_delete.library.get(&copy.id).is_none());
-        assert!(after_delete.library.get(&updated.id).is_some());
-
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
 impl ProfileDraft {
     fn save(
         &self,
@@ -620,10 +519,7 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                         let inc_lbl = if lang == Language::Arabic {
                             format!("{} إعداد مشمول (البقية غير مشمولة)", draft.entries.len())
                         } else {
-                            format!(
-                                "{} included (all others Not Included)",
-                                draft.entries.len()
-                            )
+                            format!("{} included (all others Not Included)", draft.entries.len())
                         };
                         rtl::pill(ui, lang, SeverityTone::Info, &inc_lbl);
                     });
@@ -3022,4 +2918,105 @@ fn render_import_panel(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language
             );
         });
     });
+}
+
+#[cfg(test)]
+mod simple_profile_tests {
+    use super::*;
+    use pcdx_optimizer::scan::{Observation, Reading, Status};
+
+    #[test]
+    fn simple_profile_roundtrip_review_and_conflict_leave_other_drafts_intact() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-profile-roundtrip-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
+        let mut draft = ProfileDraft {
+            name: "Test profile".into(),
+            ..Default::default()
+        };
+        draft.entries.insert("visual.animation".into(), true);
+        let first = draft.save(&mut state.profiles, &state.catalog).unwrap();
+        draft.id = Some(first.id.clone());
+        draft.entries.insert("visual.animation".into(), false);
+        let saved = draft.save(&mut state.profiles, &state.catalog).unwrap();
+        let reopened = OptimizerProfilesUiState::load_from_dir(dir.clone(), &state.catalog);
+        assert_eq!(
+            reopened.library.get(&saved.id).unwrap().to_selection(),
+            draft.entries
+        );
+        let known = |key: &str, val: bool| Observation {
+            status: Status::Known,
+            rows: vec![Reading {
+                key: key.into(),
+                detail: String::new(),
+                enabled: Some(val),
+            }],
+        };
+        state.scan = Some(Scan::from([
+            ("os".into(), known("26300", true)),
+            ("gaming".into(), known("gate", false)),
+            ("animation".into(), known("MinAnimate", true)),
+        ]));
+        assert!(state
+            .review_saved_profile(&saved, Language::English)
+            .is_ok());
+        assert_eq!(state.selections, draft.entries);
+        assert!(state
+            .review_saved_profile(&saved, Language::English)
+            .is_err());
+        assert_eq!(state.selections, draft.entries);
+        state.selections.clear();
+        let mut invalid = saved;
+        invalid
+            .entries
+            .push(pcdx_optimizer::profiles::ProfileTweakEntry {
+                id: "svc.windefend".into(),
+                desired: false,
+            });
+        assert!(state
+            .review_saved_profile(&invalid, Language::English)
+            .is_err());
+        assert!(state.selections.is_empty() && state.typed_selections.is_empty());
+        draft.entries.remove("visual.animation");
+        draft.entries.insert("gaming.mode".into(), true);
+        let updated = draft.save(&mut state.profiles, &state.catalog).unwrap();
+        assert!(!updated.to_selection().contains_key("visual.animation"));
+        assert_eq!(updated.to_selection().get("gaming.mode"), Some(&true));
+
+        // Duplicate -> Rename -> Delete -> Verify persistence across store reload
+        let mut lib = state.profiles.library.clone();
+        let copy = lib
+            .duplicate(&updated.id, None, "2026-12-05T12:00:00Z")
+            .unwrap();
+        let renamed = lib
+            .rename(
+                &copy.id,
+                "Competitive Low Latency",
+                "My personal tweaks",
+                "2026-12-05T12:01:00Z",
+            )
+            .unwrap();
+        assert_eq!(renamed.name, "Competitive Low Latency");
+        assert_eq!(renamed.description, "My personal tweaks");
+        // Not Included settings remain absent after duplicate & rename (never coerced to OFF)
+        assert!(!renamed.to_selection().contains_key("visual.animation"));
+        state.profiles.store.save(&lib).unwrap();
+        let reloaded = OptimizerProfilesUiState::load_from_dir(dir.clone(), &state.catalog);
+        assert_eq!(
+            reloaded.library.get(&copy.id).unwrap().name,
+            "Competitive Low Latency"
+        );
+
+        let removed = lib.delete(&copy.id).unwrap();
+        assert_eq!(removed.id, copy.id);
+        state.profiles.store.save(&lib).unwrap();
+        let after_delete = OptimizerProfilesUiState::load_from_dir(dir.clone(), &state.catalog);
+        assert!(after_delete.library.get(&copy.id).is_none());
+        assert!(after_delete.library.get(&updated.id).is_some());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

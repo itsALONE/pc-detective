@@ -5946,8 +5946,8 @@ fn auto_selection_never_tracks_busy_desktop_apps_or_memory_compression() {
 #[test]
 fn low_cpu_gpu_bound_games_detected_while_uwp_utilities_and_kernel_pseudo_procs_excluded() {
     use pc_detective_x::diagnostics::game_perf::{
-        classify_process_candidate, detect_supported_game_candidate, rank_all_non_system_candidates,
-        select_auto_game_candidate, ProcessCandidateKind,
+        classify_process_candidate, detect_supported_game_candidate,
+        rank_all_non_system_candidates, select_auto_game_candidate, ProcessCandidateKind,
     };
     let mut uwp_photos = game_proc(401, "Photos.exe", 10, 45.0);
     uwp_photos.exe_path =
@@ -5961,8 +5961,8 @@ fn low_cpu_gpu_bound_games_detected_while_uwp_utilities_and_kernel_pseudo_procs_
     let mut vmmem = game_proc(404, "vmmem", 1, 60.0);
     vmmem.exe_path = String::new();
     let mut term = game_proc(405, "WindowsTerminal.exe", 10, 30.0);
-    term.exe_path = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe"
-        .into();
+    term.exe_path =
+        r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe".into();
 
     assert_eq!(
         classify_process_candidate(&uwp_photos, 777),
@@ -5990,7 +5990,9 @@ fn low_cpu_gpu_bound_games_detected_while_uwp_utilities_and_kernel_pseudo_procs_
     assert!(detect_supported_game_candidate(&non_games, 777, Some(401)).is_none());
     let all_non_sys = rank_all_non_system_candidates(&non_games, 777);
     assert!(
-        !all_non_sys.iter().any(|(p, _)| p.pid == 403 || p.pid == 404),
+        !all_non_sys
+            .iter()
+            .any(|(p, _)| p.pid == 403 || p.pid == 404),
         "Kernel/virtual pseudo-processes must never appear in non-system candidate lists"
     );
 

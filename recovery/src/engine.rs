@@ -2367,10 +2367,7 @@ mod phase3_tests {
             .unwrap();
         engine.rollback_transaction(tx, &[], &mut adapter).unwrap();
         assert_eq!(engine.state(tx).unwrap(), TransactionState::RolledBack);
-        assert_eq!(
-            adapter.values.get(&gamedvr),
-            Some(&Some(Value::Integer(1)))
-        );
+        assert_eq!(adapter.values.get(&gamedvr), Some(&Some(Value::Integer(1))));
         assert_eq!(adapter.values.get(&appcap), Some(&Some(Value::Integer(1))));
 
         // Case 2: External change to gamedvr BEFORE rollback starts MUST still fail closed!
@@ -2404,7 +2401,9 @@ mod phase3_tests {
             )
             .unwrap();
         // External tool flips gamedvr back to 1 before rollback begins: preflight MUST reject!
-        adapter2.values.insert(gamedvr.clone(), Some(Value::Integer(1)));
+        adapter2
+            .values
+            .insert(gamedvr.clone(), Some(Value::Integer(1)));
         let err = engine2
             .rollback_transaction(tx2, &[], &mut adapter2)
             .unwrap_err();

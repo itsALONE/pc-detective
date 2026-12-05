@@ -3606,13 +3606,20 @@ fn protected_lock_reason(def: &Definition, lang: Language) -> &'static str {
             "Locked for BitLocker drive encryption safety — manage only in Windows Control Panel.",
             "مقفل لحماية تشفير BitLocker — يُدار فقط من لوحة تحكم ويندوز.",
         )
-    } else if id.contains("update") || id.contains("uhssvc") || id.contains("reboot") || id.contains("remediation") {
+    } else if id.contains("update")
+        || id.contains("uhssvc")
+        || id.contains("reboot")
+        || id.contains("remediation")
+    {
         tr_logical(
             lang,
             "Locked for Windows security updates and servicing — manage in Windows Update settings.",
             "مقفل لتحديثات أمان وصيانة ويندوز — يُدار من إعدادات تحديث ويندوز.",
         )
-    } else if id.starts_with("reg.allow") || id.starts_with("reg.exclude") || id == "background.policy" {
+    } else if id.starts_with("reg.allow")
+        || id.starts_with("reg.exclude")
+        || id == "background.policy"
+    {
         tr_logical(
             lang,
             "Locked Group Policy setting — PC Detective X never overrides Windows Group Policy.",
@@ -3624,7 +3631,10 @@ fn protected_lock_reason(def: &Definition, lang: Language) -> &'static str {
             "Locked for Windows activation and licensing integrity.",
             "مقفل للحفاظ على سلامة التنشيط والتراخيص في ويندوز.",
         )
-    } else if id.contains("codexsandbox") || id.contains("keyboardfilter") || id.contains("netlogon") {
+    } else if id.contains("codexsandbox")
+        || id.contains("keyboardfilter")
+        || id.contains("netlogon")
+    {
         tr_logical(
             lang,
             "Locked security isolation or domain sign-in service.",
@@ -4208,7 +4218,9 @@ fn render_tweaks_subview(
                         {
                             use windows::{
                                 core::w,
-                                Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+                                Win32::UI::{
+                                    Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+                                },
                             };
                             let result = unsafe {
                                 ShellExecuteW(
@@ -4236,7 +4248,9 @@ fn render_tweaks_subview(
                         {
                             use windows::{
                                 core::w,
-                                Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+                                Win32::UI::{
+                                    Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+                                },
                             };
                             let result = unsafe {
                                 ShellExecuteW(
@@ -4566,49 +4580,58 @@ fn render_unified_power_plan_card(
                 ui.add_space(8.0);
 
                 rtl::row_wrapped(ui, lang, |ui| {
-                    let bal_disabled = tr_logical(
-                        lang,
-                        "Balanced power plan is not installed on this PC.",
-                        "خطة الطاقة «متوازن» غير مثبتة على هذا الجهاز.",
-                    );
-                    let perf_disabled = tr_logical(
-                        lang,
-                        "High Performance power plan is not installed on this PC.",
-                        "خطة «أداء عالٍ» غير مثبتة على هذا الجهاز.",
-                    );
-                    if rtl::segmented_option(
-                        ui,
-                        lang,
-                        tr_logical(lang, "Balanced", "متوازن"),
-                        effective_balanced,
-                        has_balanced,
-                        Some(tr_logical(
+                    if state.is_scanning() && state.scan.is_none() {
+                        rtl::pill(
+                            ui,
                             lang,
-                            "Stage Balanced Windows power plan (does not apply until Apply Changes).",
-                            "تجهيز خطة الطاقة «متوازن» (لا تُطبّق إلا عند الضغط على تطبيق التغييرات).",
-                        )),
-                        Some(bal_disabled),
-                    )
-                    .clicked()
-                    {
-                        *power_plan_action = Some("power.balanced");
-                    }
-                    if rtl::segmented_option(
-                        ui,
-                        lang,
-                        tr_logical(lang, "High Performance", "أداء عالٍ"),
-                        effective_perf,
-                        has_perf,
-                        Some(tr_logical(
+                            SeverityTone::Neutral,
+                            tr_logical(lang, "Checking…", "جارٍ الفحص…"),
+                        );
+                    } else {
+                        let bal_disabled = tr_logical(
                             lang,
-                            "Stage High Performance Windows power plan (does not apply until Apply Changes).",
-                            "تجهيز خطة الطاقة «أداء عالٍ» (لا تُطبّق إلا عند الضغط على تطبيق التغييرات).",
-                        )),
-                        Some(perf_disabled),
-                    )
-                    .clicked()
-                    {
-                        *power_plan_action = Some("power.performance");
+                            "Balanced power plan is not installed on this PC.",
+                            "خطة الطاقة «متوازن» غير مثبتة على هذا الجهاز.",
+                        );
+                        let perf_disabled = tr_logical(
+                            lang,
+                            "High Performance power plan is not installed on this PC.",
+                            "خطة «أداء عالٍ» غير مثبتة على هذا الجهاز.",
+                        );
+                        if rtl::segmented_option(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Balanced", "متوازن"),
+                            effective_balanced,
+                            has_balanced,
+                            Some(tr_logical(
+                                lang,
+                                "Stage Balanced Windows power plan (does not apply until Apply Changes).",
+                                "تجهيز خطة الطاقة «متوازن» (لا تُطبّق إلا عند الضغط على تطبيق التغييرات).",
+                            )),
+                            Some(bal_disabled),
+                        )
+                        .clicked()
+                        {
+                            *power_plan_action = Some("power.balanced");
+                        }
+                        if rtl::segmented_option(
+                            ui,
+                            lang,
+                            tr_logical(lang, "High Performance", "أداء عالٍ"),
+                            effective_perf,
+                            has_perf,
+                            Some(tr_logical(
+                                lang,
+                                "Stage High Performance Windows power plan (does not apply until Apply Changes).",
+                                "تجهيز خطة الطاقة «أداء عالٍ» (لا تُطبّق إلا عند الضغط على تطبيق التغييرات).",
+                            )),
+                            Some(perf_disabled),
+                        )
+                        .clicked()
+                        {
+                            *power_plan_action = Some("power.performance");
+                        }
                     }
 
                     let det_lbl = if expanded {
@@ -5160,6 +5183,9 @@ fn render_multi_state_tweak_card(
                 };
             }
         }
+    } else if state.is_scanning() {
+        current_label = tr_logical(lang, "Checking…", "جارٍ الفحص…").to_owned();
+        unavailable_reason = None;
     } else {
         current_label = tr_logical(lang, "Not checked yet", "لم يُفحص بعد").to_owned();
         unavailable_reason = Some(
@@ -5252,7 +5278,14 @@ fn render_multi_state_tweak_card(
 
                 ui.add_space(8.0);
                 rtl::row_wrapped(ui, lang, |ui| {
-                    if !options.is_empty() && unavailable_reason.is_none() {
+                    if state.scan.is_none() && state.is_scanning() {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Neutral,
+                            tr_logical(lang, "Checking…", "جارٍ الفحص…"),
+                        );
+                    } else if !options.is_empty() && unavailable_reason.is_none() {
                         if let Some(ref rk) = resource_key {
                             for (opt_spec, opt_label) in &options {
                                 let selected = active_spec
@@ -5476,13 +5509,6 @@ fn render_single_tweak_card(
                                 tr_logical(lang, "Unavailable", "غير متاح")
                             },
                         );
-                    } else if matches!(plain_state, PlainToggleState::Checking) {
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(lang, "Checking…", "جارٍ الفحص…"),
-                            Palette::TEXT_MUTED,
-                        );
                     }
                 });
 
@@ -5522,7 +5548,12 @@ fn render_single_tweak_card(
                         is_pending,
                         Some(toggle_tip),
                         unavailable_reason.as_deref(),
-                    ).0 } else if def.class == Class::Protected {
+                    )
+                    .0
+                    } else if matches!(plain_state, PlainToggleState::Checking) {
+                        rtl::pill(ui, lang, SeverityTone::Neutral, &current_state_label);
+                        false
+                    } else if def.class == Class::Protected {
                         let obs_tone = protected_observation_tone(def, &card.observed);
                         rtl::pill(ui, lang, obs_tone, &current_state_label);
                         false
@@ -7687,8 +7718,8 @@ pub fn render_recovery_screen_with_mode(
 
     // 2. Optional Collapsed Simulation Sandbox (Advanced View only — kept out of Simple View)
     if adv_view {
-    ui.add_space(10.0);
-    card_frame().show(ui, |ui| {
+        ui.add_space(10.0);
+        card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
             egui::CollapsingHeader::new(rtl::rich(
                 lang,
@@ -8140,4 +8171,91 @@ pub fn render_recovery_screen_with_mode(
             });
         });
     });
+}
+
+#[cfg(test)]
+mod checking_state_tests {
+    use super::*;
+
+    fn collect_shapes_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        walk(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn loading_state_renders_neutral_checking_never_off_or_not_checked_yet() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-checking-state-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
+        state.disable_auto_scan_for_test = true;
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        state.scan = None;
+        state.pending_scan_rx = Some(rx);
+        assert!(state.is_scanning());
+
+        let ctx = egui::Context::default();
+        for (group, lang) in [
+            (OptimizerCategoryGroup::Gaming, Language::English),
+            (OptimizerCategoryGroup::Gaming, Language::Arabic),
+            (OptimizerCategoryGroup::CpuPower, Language::English),
+        ] {
+            state.group_filter = group;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 1400.0),
+                )),
+                ..Default::default()
+            };
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let host = OptimizerHostContext {
+                        view_mode: UiViewMode::Simple,
+                        apply_bar_pinned_externally: false,
+                        ..Default::default()
+                    };
+                    render_optimizer_screen_with_context(ui, &mut state, lang, &host);
+                });
+            });
+            let text = collect_shapes_text(&full.shapes);
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            assert!(
+                !lines.contains(&"OFF"),
+                "Checking state ({group:?}, {lang:?}) must never render OFF toggle labels: {text}"
+            );
+            assert!(
+                !text.contains("Not checked yet"),
+                "Checking state ({group:?}, {lang:?}) must never show amber Not checked yet: {text}"
+            );
+            if lang == Language::English {
+                assert!(
+                    text.contains("Checking…"),
+                    "Checking state ({group:?}, EN) must show neutral Checking… pill: {text}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
