@@ -190,8 +190,20 @@ pub struct SessionTelemetryAggregate {
     pub has_vram: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedOptimizerContext {
+    pub recorded_at_ms: i64,
+    pub scan_utc: Option<String>,
+    pub power_plan: Option<String>,
+    pub cpu_model: Option<String>,
+    pub gpu_model: Option<String>,
+    pub tracked_transaction_ids: Vec<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedSessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimizer_context: Option<RecordedOptimizerContext>,
     pub session_id: String,
     pub schema_version: u32,
     pub game_name: String,
@@ -1101,6 +1113,7 @@ pub fn build_summary_for_record_with_mode(
 
     let excl_ref = focused_summary.or(primary_ref);
     SavedSessionSummary {
+        optimizer_context: None,
         session_id: session_id.clone(),
         schema_version: GAME_SESSION_SCHEMA_VERSION,
         game_name: session.identity.name.clone(),

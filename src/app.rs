@@ -2056,15 +2056,19 @@ impl PcDetectiveApp {
             self.flush_async_checkpoints(policy, now_ms);
         }
         while let Some(mut outgoing) = self.game_detective.pending_finalize_queue.pop_front() {
-            let existing_pin = self
+            if let Some(previous) = self
                 .session_store
                 .list_summaries()
                 .iter()
                 .find(|s| s.session_id == outgoing.summary.session_id)
-                .map(|s| (s.pinned, s.pinned_at_unix_ms))
-                .unwrap_or((false, None));
-            outgoing.summary.pinned = existing_pin.0;
-            outgoing.summary.pinned_at_unix_ms = existing_pin.1;
+            {
+                outgoing.summary.pinned = previous.pinned;
+                outgoing.summary.pinned_at_unix_ms = previous.pinned_at_unix_ms;
+                outgoing
+                    .summary
+                    .optimizer_context
+                    .clone_from(&previous.optimizer_context);
+            }
             let active_id = self
                 .game_detective
                 .active_session
@@ -2155,7 +2159,7 @@ impl PcDetectiveApp {
                     .unwrap_or((false, None));
                 let history_slice = self.history.make_contiguous();
                 let save_lw = self.settings.smart_auto_save_lightweight_normal;
-                if let Some(rec) = self.game_detective.build_persist_record_with_mode(
+                if let Some(mut rec) = self.game_detective.build_persist_record_with_mode(
                     status,
                     now_ms,
                     history_slice,
@@ -2166,6 +2170,33 @@ impl PcDetectiveApp {
                     is_auto,
                     save_lw,
                 ) {
+                    // Freeze conditions at the first saved checkpoint. A later inspection of
+                    // this PC must never retrofit new hardware or power settings onto old runs.
+                    rec.summary.optimizer_context = match &existing_entry {
+                        Some(entry) => entry.optimizer_context.clone(),
+                        None => {
+                            let library = &self.optimizer_ui.benchmark.library;
+                            Some(crate::storage::game_sessions::RecordedOptimizerContext {
+                                recorded_at_ms: now_ms,
+                                scan_utc: self.optimizer_ui.scan_timestamp_utc.clone(),
+                                power_plan: self
+                                    .optimizer_ui
+                                    .hardware
+                                    .as_ref()
+                                    .and_then(|h| h.active_power_plan.clone()),
+                                cpu_model: self.inventory.as_ref().map(|i| i.cpu_brand.clone()),
+                                gpu_model: history_slice
+                                    .last()
+                                    .map(|f| f.gpu.model_name.clone())
+                                    .filter(|s| !s.trim().is_empty()),
+                                tracked_transaction_ids: library
+                                    .series_transactions
+                                    .difference(&library.restored_transactions)
+                                    .copied()
+                                    .collect(),
+                            })
+                        }
+                    };
                     let suppress_empty_restart_artifact = existing_entry.is_none()
                         && rec.summary.trigger_kind == SessionTriggerKind::SmartAutoNormal
                         && rec.summary.duration_ms < MIN_SMART_AUTO_NORMAL_PERSIST_MS
@@ -3280,8 +3311,7 @@ impl PcDetectiveApp {
         if self.optimizer_ui.take_setup_monitoring_succeeded() {
             self.etw_permission_state = crate::windows::inspect_etw_monitoring_permission();
             self.settings.monitoring_setup_completed = true;
-            self.settings.presentmon_live_capture_enabled = true;
-            self.settings.smart_auto_capture_enabled = true;
+            self.settings.enable_automatic_session_recording();
             if self.etw_permission_state == crate::windows::EtwMonitoringPermissionState::Ready {
                 self.settings.first_launch_setup_dismissed = true;
             }
@@ -9027,8 +9057,8 @@ impl PcDetectiveApp {
                         ),
                         EtwMonitoringPermissionState::NotConfigured => tr_logical(
                             lang,
-                            "Complete one-time setup to enable automatic live FPS recording under your standard Windows account (no \"Run as Administrator\" needed) and verify protected Recovery.",
-                            "أكمل الإعداد لمرة واحدة لتفعيل تسجيل معدل الإطارات (FPS) تلقائياً بحسابك العادي دون الحاجة لتشغيل البرنامج كمسؤول، وللتحقق من جاهزية الاسترداد المحمي.",
+                            "Allow automatic FPS recording and local session saving for supported games. Windows asks once for monitoring permission and checks Recovery.",
+                            "اسمح بتسجيل إطارات الألعاب المدعومة وحفظ جلساتها محلياً. سيطلب ويندوز الموافقة على صلاحية المراقبة ويتحقق من جاهزية الاسترداد.",
                         ),
                         EtwMonitoringPermissionState::Ready => tr_logical(lang, "Automatically record FPS and save sessions when a supported game runs?", "هل تريد تسجيل معدل الإطارات وحفظ الجلسات تلقائياً عند تشغيل لعبة مدعومة؟"),
                     };
@@ -9037,8 +9067,7 @@ impl PcDetectiveApp {
                     rtl::row_wrapped(ui, lang, |ui| {
                         if self.etw_permission_state == EtwMonitoringPermissionState::Ready &&
                             rtl::button(ui, lang, tr_logical(lang, "Enable automatic recording", "تفعيل التسجيل التلقائي")).clicked() {
-                            self.settings.presentmon_live_capture_enabled = true;
-                            self.settings.smart_auto_capture_enabled = true;
+                            self.settings.enable_automatic_session_recording();
                             self.settings.first_launch_setup_dismissed = true;
                         }
                         if self.etw_permission_state == EtwMonitoringPermissionState::NotConfigured {

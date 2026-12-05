@@ -343,7 +343,7 @@ fn test_v610_settings_defaults_and_isolated_directory_name() {
 fn test_v610_persist_restart_and_reopen_full_fidelity() {
     let dir = TempTestDir::new("restart_reopen");
     let now_ms = 1_770_000_000_000_i64;
-    let rec = build_synthetic_record(
+    let mut rec = build_synthetic_record(
         "cod.exe",
         4200,
         1,
@@ -358,6 +358,15 @@ fn test_v610_persist_restart_and_reopen_full_fidelity() {
     );
     let session_id = rec.summary.session_id.clone();
     let expected_fps = rec.summary.avg_fps.expect("avg_fps");
+    let context = pc_detective_x::storage::game_sessions::RecordedOptimizerContext {
+        recorded_at_ms: now_ms,
+        scan_utc: None,
+        power_plan: Some("Custom scheme".into()),
+        cpu_model: None,
+        gpu_model: None,
+        tracked_transaction_ids: vec![7, 12],
+    };
+    rec.summary.optimizer_context = Some(context.clone());
     let expected_episodes = rec.correlated_episodes.len();
     assert!(expected_episodes >= 1);
 
@@ -377,6 +386,7 @@ fn test_v610_persist_restart_and_reopen_full_fidelity() {
     let reopened = store2
         .load_session(&session_id)
         .expect("load reopened session");
+    assert_eq!(reopened.summary.optimizer_context, Some(context));
     assert_eq!(reopened.summary.game_name, "cod.exe");
     assert_eq!(reopened.summary.status, SavedSessionStatus::Completed);
     assert!((reopened.summary.avg_fps.unwrap() - expected_fps).abs() < 1e-6);

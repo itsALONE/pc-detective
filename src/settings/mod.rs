@@ -308,6 +308,12 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn enable_automatic_session_recording(&mut self) {
+        self.presentmon_live_capture_enabled = true;
+        self.smart_auto_capture_enabled = true;
+        self.smart_auto_save_lightweight_normal = true;
+    }
+
     pub fn active_intervals(&self) -> SamplingIntervals {
         self.custom_intervals
             .clone()

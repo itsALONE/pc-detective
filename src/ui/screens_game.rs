@@ -3979,6 +3979,10 @@ fn render_tab15_status_strip(
                     rtl::pill(ui, lang, SeverityTone::Ok, &fps_pill);
                 }
 
+                // The dedicated Game Selection and Live FPS pages own manual capture controls.
+                if !view_mode.is_advanced() || state.viewed_saved_session.is_some() {
+                    return;
+                }
                 // Quick Primary Action aligned cleanly on the strip
                 let has_active_game = state
                     .active_session

@@ -7,11 +7,10 @@
 
 use crate::diagnostics::v7_benchmark::{
     compare_benchmark_groups, BenchmarkComparisonReport, BenchmarkLibraryState,
-    BenchmarkNetworkMetrics, BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning,
-    BenchmarkVerdict, CaptureQualityTier, ConditionVerificationStatus, MetricOutcome,
-    SavedBenchmarkComparison, SessionConditionAnnotations, StatisticalConfidence,
+    BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning, BenchmarkVerdict,
+    CaptureQualityTier, ConditionVerificationStatus, MetricOutcome, SavedBenchmarkComparison,
+    SessionConditionAnnotations, StatisticalConfidence,
 };
-use crate::diagnostics::v7_health_check::read_current_gpu_driver_version_readonly;
 use crate::settings::Language;
 use crate::ui::i18n::tr_logical;
 use crate::ui::rtl;
@@ -71,7 +70,12 @@ impl SeriesStage {
                 .as_ref()
                 .and_then(|s| s.boot_utc.as_deref())
                 .zip(boot)
-                .is_some_and(|(old, now)| old != now),
+                .and_then(|(old, now)| {
+                    chrono::DateTime::parse_from_rfc3339(old)
+                        .ok()
+                        .zip(chrono::DateTime::parse_from_rfc3339(now).ok())
+                })
+                .is_some_and(|(old, now)| now > old),
             Self::Restored => {
                 state.system_after.is_some()
                     && !state.series_transactions.is_empty()
@@ -102,7 +106,6 @@ pub struct OptimizerBenchmarkUiState {
     pub edit_graphics: String,
     pub edit_fps_cap: String,
     pub save_label_input: String,
-    pub cached_driver_version: Option<String>,
     pub last_feedback: Option<(SeverityTone, String, String)>,
 }
 
@@ -134,7 +137,6 @@ impl OptimizerBenchmarkUiState {
             edit_graphics: String::new(),
             edit_fps_cap: String::new(),
             save_label_input: String::new(),
-            cached_driver_version: None,
             last_feedback: None,
         }
     }
@@ -197,28 +199,11 @@ impl OptimizerBenchmarkUiState {
     /// Collect available comparable runs from the live `GameSessionStore` (and any explicit test runs).
     pub fn collect_available_runs(
         &mut self,
-        state_hw_power: Option<&str>,
         host: &OptimizerHostContext<'_>,
     ) -> Vec<BenchmarkRunSnapshot> {
-        if self.cached_driver_version.is_none() {
-            self.cached_driver_version = read_current_gpu_driver_version_readonly();
-        }
         let mut runs = Vec::new();
         if let Some(store) = host.session_store {
             let summaries = store.list_summaries();
-            let linked_net = host
-                .last_ping
-                .map(BenchmarkNetworkMetrics::from_ping_result);
-            let default_cpu = host.inventory.map(|i| i.cpu_brand.clone());
-            let default_gpu = host
-                .latest_frame
-                .map(|f| f.gpu.model_name.clone())
-                .filter(|s| !s.trim().is_empty());
-            let bg_count = host
-                .latest_frame
-                .map(|f| f.top_processes.len())
-                .filter(|&n| n > 0);
-
             for summary in summaries {
                 let mut ann = self
                     .library
@@ -226,23 +211,14 @@ impl OptimizerBenchmarkUiState {
                     .get(&summary.session_id)
                     .cloned()
                     .unwrap_or_default();
-                if ann.cpu_model.is_none() {
-                    ann.cpu_model = default_cpu.clone();
-                }
-                if ann.gpu_model.is_none() {
-                    ann.gpu_model = default_gpu.clone();
-                }
-                if ann.gpu_driver_version.is_none() {
-                    ann.gpu_driver_version = self.cached_driver_version.clone();
-                }
-                if ann.active_power_plan.is_none() {
-                    ann.active_power_plan = state_hw_power.map(ToString::to_string);
+                if let Some(context) = &summary.optimizer_context {
+                    ann.cpu_model = ann.cpu_model.or_else(|| context.cpu_model.clone());
+                    ann.gpu_model = ann.gpu_model.or_else(|| context.gpu_model.clone());
+                    ann.active_power_plan =
+                        ann.active_power_plan.or_else(|| context.power_plan.clone());
                 }
                 runs.push(BenchmarkRunSnapshot::from_saved_summary(
-                    summary,
-                    &ann,
-                    linked_net.clone(),
-                    bg_count,
+                    summary, &ann, None, None,
                 ));
             }
         }
@@ -326,13 +302,7 @@ pub fn render_benchmark_subview(
     lang: Language,
     host: &OptimizerHostContext<'_>,
 ) {
-    let active_power = state
-        .hardware
-        .as_ref()
-        .and_then(|h| h.active_power_plan.clone());
-    let runs = state
-        .benchmark
-        .collect_available_runs(active_power.as_deref(), host);
+    let runs = state.benchmark.collect_available_runs(host);
     let run_map: BTreeMap<String, BenchmarkRunSnapshot> = runs
         .iter()
         .map(|r| (r.session_id.clone(), r.clone()))
@@ -1584,16 +1554,18 @@ mod system_series_tests {
             .3
             .is_none());
         let snapshot = SystemResourceSnapshot {
-            boot_utc: Some("boot1".into()),
+            boot_utc: Some("2026-12-01T12:00:00Z".into()),
             ..Default::default()
         };
         let mut state = BenchmarkLibraryState::default();
         assert!(!SeriesStage::After.available(&state, None));
         state.system_before = Some(snapshot.clone());
         state.system_after = Some(snapshot);
-        assert!(!SeriesStage::Rebooted.available(&state, Some("boot1")));
+        assert!(!SeriesStage::Rebooted.available(&state, Some("2026-12-01T12:00:00Z")));
         assert!(!SeriesStage::Rebooted.available(&state, None));
-        assert!(SeriesStage::Rebooted.available(&state, Some("boot2")));
+        assert!(SeriesStage::Rebooted.available(&state, Some("2026-12-02T12:00:00Z")));
+        assert!(!SeriesStage::Rebooted.available(&state, Some("2026-12-01T11:00:00Z")));
+        assert!(!SeriesStage::Rebooted.available(&state, Some("invalid")));
         state.series_transactions.extend([3, 4]);
         state.restored_transactions.extend([4, 9]);
         assert!(!SeriesStage::Restored.available(&state, None));

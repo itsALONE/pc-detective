@@ -949,6 +949,12 @@ pub(crate) fn render_subpage_session_history(
 
                             ui.add_space(4.0);
 
+                            if let Some(context) = &s.optimizer_context {
+                                if !context.tracked_transaction_ids.is_empty() {
+                                    let ids = context.tracked_transaction_ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                                    rtl::small(ui, lang, &format!("{} {ids}", tr_logical(lang, "Tracked optimizer transactions at save", "معاملات التحسين المتتبّعة عند الحفظ")), Palette::TEXT_SECONDARY);
+                                }
+                            }
                             // Row 2: Core KPIs (use NBSP in Arabic RTL so numbers/units never split across lines,
                             // while preserving exact ASCII space formatting for English KPIs)
                             let unit_sp = if lang == Language::Arabic { "\u{00A0}" } else { " " };
