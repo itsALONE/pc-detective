@@ -652,3 +652,83 @@ fn zero_simple_view_technical_clutter_across_all_15_categories_en_and_ar() {
         }
     }
 }
+
+#[test]
+fn simple_recovery_hides_simulation_sandbox_and_protected_cards_show_locked_state() {
+    use pc_detective_x::ui::screens_optimizer::render_recovery_screen_with_mode;
+
+    let dir = std::env::temp_dir().join(format!(
+        "pcdx_simple_recovery_clean_{}",
+        std::process::id()
+    ));
+    let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
+    state.disable_auto_scan_for_test = true;
+    let mut scan = sample_scan();
+    scan.get_mut("services").unwrap().rows.push(r(
+        "WinDefend",
+        "startup=Auto; delayed=False; runtime=Running",
+        Some(true),
+    ));
+    state.apply_scan_result(scan, "2026-12-05T00:00:00Z".into());
+
+    let ctx = egui::Context::default();
+    for lang in [Language::English, Language::Arabic] {
+        let raw = RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_recovery_screen_with_mode(ui, &mut state, lang, UiViewMode::Simple);
+            });
+        });
+        let mut texts = String::new();
+        for clipped in &out.shapes {
+            if let egui::epaint::Shape::Text(ref t) = clipped.shape {
+                texts.push_str(t.galley.text());
+                texts.push('\n');
+            }
+        }
+        assert!(
+            !texts.contains("Simulation Sandbox"),
+            "Simple Recovery ({lang:?}) must keep Simulation Sandbox inside Advanced View"
+        );
+        assert!(
+            !texts.contains("Animation Test Journal"),
+            "Simple Recovery ({lang:?}) must keep Animation Test Journal inside Advanced View"
+        );
+    }
+
+    // Verify Security & Protection renders Protected · Locked + verified WinDefend state in English
+    state.group_filter = OptimizerCategoryGroup::SecurityProtection;
+    let raw = RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1920.0, 1080.0),
+        )),
+        ..Default::default()
+    };
+    let out = ctx.run(raw, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let host = OptimizerHostContext {
+                view_mode: UiViewMode::Simple,
+                apply_bar_pinned_externally: false,
+                ..Default::default()
+            };
+            render_optimizer_screen_with_context(ui, &mut state, Language::English, &host);
+        });
+    });
+    let mut sec_texts = String::new();
+    for clipped in &out.shapes {
+        if let egui::epaint::Shape::Text(ref t) = clipped.shape {
+            sec_texts.push_str(t.galley.text());
+            sec_texts.push('\n');
+        }
+    }
+    assert!(sec_texts.contains("Protected · Locked"));
+    assert!(sec_texts.contains("Running"));
+    let _ = std::fs::remove_dir_all(dir);
+}

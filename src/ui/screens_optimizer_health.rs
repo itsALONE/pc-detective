@@ -132,8 +132,18 @@ fn severity_badge(sev: HealthSeverity, lang: Language) -> (&'static str, Severit
         (HealthSeverity::Advisory, Language::Arabic) => ("ملاحظة", SeverityTone::Info),
         (HealthSeverity::Warning, Language::English) => ("Warning", SeverityTone::Warn),
         (HealthSeverity::Warning, Language::Arabic) => ("تحذير", SeverityTone::Warn),
-        (HealthSeverity::Critical, Language::English) => ("Critical", SeverityTone::Critical),
-        (HealthSeverity::Critical, Language::Arabic) => ("حرج", SeverityTone::Critical),
+        (HealthSeverity::Critical, Language::English) => {
+            ("Requires attention", SeverityTone::Critical)
+        }
+        (HealthSeverity::Critical, Language::Arabic) => ("يتطلب انتباهاً", SeverityTone::Critical),
+        (HealthSeverity::PermissionRequired, Language::English) => {
+            ("Permission required", SeverityTone::Info)
+        }
+        (HealthSeverity::PermissionRequired, Language::Arabic) => {
+            ("يتطلب إذناً", SeverityTone::Info)
+        }
+        (HealthSeverity::Unknown, Language::English) => ("Unknown", SeverityTone::Neutral),
+        (HealthSeverity::Unknown, Language::Arabic) => ("غير معروف", SeverityTone::Neutral),
         (HealthSeverity::Unavailable, Language::English) => ("Unavailable", SeverityTone::Neutral),
         (HealthSeverity::Unavailable, Language::Arabic) => ("غير متاح", SeverityTone::Neutral),
     }
@@ -166,6 +176,7 @@ pub fn render_health_check_subview(
     lang: Language,
     host: &OptimizerHostContext<'_>,
 ) {
+    let adv_view = host.view_mode.is_advanced();
     // 0. Header & Explicit Single-Shot Refresh Controls
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
@@ -173,35 +184,31 @@ pub fn render_health_check_subview(
                 rtl::subheading(
                     ui,
                     lang,
-                    tr_logical(
-                        lang,
-                        "Post-Tweak Health Check (100% Read-Only)",
-                        "فحص سلامة النظام بعد التحسين (قراءة فقط 100%)",
-                    ),
+                    tr_logical(lang, "System Health Check", "فحص سلامة النظام"),
                     Palette::ACCENT_CYAN,
                 );
                 rtl::pill(
                     ui,
                     lang,
                     SeverityTone::Ok,
-                    tr_logical(
-                        lang,
-                        "ZERO AUTO-REPAIR • ZERO AUTO-ROLLBACK",
-                        "صفر إصلاح تلقائي • صفر تراجع تلقائي",
-                    ),
+                    tr_logical(lang, "Read-only check", "فحص للقراءة فقط"),
                 );
             });
             ui.add_space(4.0);
-            rtl::label_colored(
-                ui,
-                lang,
+            let intro = if adv_view {
                 tr_logical(
                     lang,
-                    "Inspects Network, Audio, GPU driver, essential Windows services, critical Event Log findings, pending restart state, optimizer targets, and Recovery availability on explicit request only. Compares against your saved Health Baseline to separate pre-existing issues from newly observed changes.",
-                    "يفحص الشبكة والصوت وتعريف البطاقة والخدمات الأساسية وسجلات الأحداث الحرجة وإعادة التشغيل المعلّقة وأهداف المحسّن وجاهزية الاسترداد عند الطلب الصريح فقط. يقارن مع خط أساس السلامة للتمييز بين المشاكل السابقة والمستجدة دون أي إصلاح تلقائي.",
-                ),
-                Palette::TEXT_SECONDARY,
-            );
+                    "Inspects Network, Audio, GPU driver, essential Windows services, recent Event Log findings, pending restart state, optimizer targets, and Recovery status on explicit request only. Compares against your saved Health Baseline without automatic repairs.",
+                    "يفحص الشبكة والصوت وتعريف البطاقة والخدمات الأساسية وسجلات الأحداث الحديثة وإعادة التشغيل المعلّقة وأهداف المحسّن وجاهزية الاسترداد عند الطلب فقط، ويقارن مع خط أساس السلامة دون أي تعديلات تلقائية.",
+                )
+            } else {
+                tr_logical(
+                    lang,
+                    "Checks your network, audio, graphics driver, core Windows services, recent system errors, and recovery readiness — strictly read-only without changing anything.",
+                    "يفحص الشبكة والصوت وتعريف البطاقة وخدمات ويندوز الأساسية والأخطاء الحديثة وجاهزية الاسترداد للقراءة فقط دون تعديل أي إعداد.",
+                )
+            };
+            rtl::label_colored(ui, lang, intro, Palette::TEXT_SECONDARY);
             ui.add_space(8.0);
             rtl::row_wrapped(ui, lang, |ui| {
                 let run_lbl = if state.health.is_checking() {
@@ -429,11 +436,7 @@ pub fn render_health_check_subview(
                 rtl::subheading(
                     ui,
                     lang,
-                    tr_logical(
-                        lang,
-                        "8-Domain System Health Results",
-                        "نتائج فحص مجالات السلامة الثمانية",
-                    ),
+                    tr_logical(lang, "System Health Overview", "ملخص سلامة النظام"),
                     Palette::ACCENT_CYAN,
                 );
                 rtl::pill(ui, lang, ov_tone, ov_lbl);

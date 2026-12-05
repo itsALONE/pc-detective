@@ -3592,6 +3592,82 @@ fn can_reenable_guarded_service(def: &Definition, scan: &Scan, obs: &Observation
         && UiServiceSnapshot::from_obs(obs).is_some_and(|s| !s.is_enabled())
 }
 
+fn protected_lock_reason(def: &Definition, lang: Language) -> &'static str {
+    let id = def.id.as_str();
+    if id.contains("windefend") || id.contains("wdnis") {
+        tr_logical(
+            lang,
+            "Locked for antivirus protection — manage only through Windows Security.",
+            "مقفل لحماية مكافحة الفيروسات — يُدار فقط من إعدادات أمن ويندوز.",
+        )
+    } else if id.contains("bdesvc") {
+        tr_logical(
+            lang,
+            "Locked for BitLocker drive encryption safety — manage only in Windows Control Panel.",
+            "مقفل لحماية تشفير BitLocker — يُدار فقط من لوحة تحكم ويندوز.",
+        )
+    } else if id.contains("update") || id.contains("uhssvc") || id.contains("reboot") || id.contains("remediation") {
+        tr_logical(
+            lang,
+            "Locked for Windows security updates and servicing — manage in Windows Update settings.",
+            "مقفل لتحديثات أمان وصيانة ويندوز — يُدار من إعدادات تحديث ويندوز.",
+        )
+    } else if id.starts_with("reg.allow") || id.starts_with("reg.exclude") || id == "background.policy" {
+        tr_logical(
+            lang,
+            "Locked Group Policy setting — PC Detective X never overrides Windows Group Policy.",
+            "إعداد سياسة مجموعة مقفل — لا يتجاوز PC Detective X سياسات مجموعة ويندوز أبداً.",
+        )
+    } else if id.contains("license") || id.contains("svcrestart") {
+        tr_logical(
+            lang,
+            "Locked for Windows activation and licensing integrity.",
+            "مقفل للحفاظ على سلامة التنشيط والتراخيص في ويندوز.",
+        )
+    } else if id.contains("codexsandbox") || id.contains("keyboardfilter") || id.contains("netlogon") {
+        tr_logical(
+            lang,
+            "Locked security isolation or domain sign-in service.",
+            "خدمة مقفلة لعزل الأمان أو تسجيل الدخول على النطاق.",
+        )
+    } else {
+        tr_logical(
+            lang,
+            "Protected Windows system setting — shown read-only so critical protection is never weakened.",
+            "إعداد نظام محمي في ويندوز — يُعرض للقراءة فقط حتى لا تضعف الحماية الأساسية.",
+        )
+    }
+}
+
+fn protected_observation_tone(def: &Definition, obs: &Observation) -> SeverityTone {
+    use pcdx_optimizer::catalog::Source;
+    match obs.status {
+        Status::AccessDenied => SeverityTone::Info,
+        Status::Unavailable | Status::Unsupported | Status::Unknown => SeverityTone::Neutral,
+        Status::PolicyControlled => SeverityTone::Info,
+        Status::Known => match def.source {
+            Source::Service => match UiServiceSnapshot::from_obs(obs) {
+                Some(svc) if svc.running || svc.is_enabled() => SeverityTone::Ok,
+                Some(_) => SeverityTone::Warn,
+                None => SeverityTone::Neutral,
+            },
+            Source::Registry => match obs
+                .rows
+                .first()
+                .map(|r| DwordReading::from_rows(std::iter::once(r.detail.as_str())))
+            {
+                Some(DwordReading::Value(_)) => SeverityTone::Info,
+                _ => SeverityTone::Neutral,
+            },
+            _ => match obs.rows.first().and_then(|r| r.enabled) {
+                Some(true) => SeverityTone::Ok,
+                Some(false) => SeverityTone::Warn,
+                None => SeverityTone::Neutral,
+            },
+        },
+    }
+}
+
 fn plain_state_for_tweak(
     def: &Definition,
     obs: &Observation,
@@ -3620,9 +3696,7 @@ fn plain_state_for_tweak(
     };
     if def.class == Class::Protected {
         return (
-            PlainToggleState::Unavailable(
-                tr_logical(lang, "Protected Windows setting", "إعداد محمي في ويندوز").into(),
-            ),
+            PlainToggleState::Unavailable(protected_lock_reason(def, lang).into()),
             protected_observation_label(def, obs, lang),
         );
     }
@@ -4120,34 +4194,64 @@ fn render_tweaks_subview(
             rtl::card_scope(ui, lang, |ui| {
                 rtl::small(ui, lang, &count_line, Palette::TEXT_MUTED);
                 if viewing_protected_group {
-                    if rtl::button(
-                        ui,
-                        lang,
-                        tr_logical(
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        if rtl::button(
+                            ui,
                             lang,
-                            "Open Windows Security settings",
-                            "فتح إعدادات أمن ويندوز",
-                        ),
-                    )
-                    .clicked()
-                    {
-                        use windows::{
-                            core::w,
-                            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-                        };
-                        let result = unsafe {
-                            ShellExecuteW(
-                                None,
-                                w!("open"),
-                                w!("ms-settings:windowsdefender"),
-                                None,
-                                None,
-                                SW_SHOWNORMAL,
-                            )
-                        };
-                        let code = result.0 as isize;
-                        state.security_page_error = (code <= 32).then(|| code.to_string());
-                    }
+                            tr_logical(
+                                lang,
+                                "Open Windows Security settings",
+                                "فتح إعدادات أمن ويندوز",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            use windows::{
+                                core::w,
+                                Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+                            };
+                            let result = unsafe {
+                                ShellExecuteW(
+                                    None,
+                                    w!("open"),
+                                    w!("ms-settings:windowsdefender"),
+                                    None,
+                                    None,
+                                    SW_SHOWNORMAL,
+                                )
+                            };
+                            let code = result.0 as isize;
+                            state.security_page_error = (code <= 32).then(|| code.to_string());
+                        }
+                        if rtl::button(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Open Windows Update settings",
+                                "فتح إعدادات تحديث ويندوز",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            use windows::{
+                                core::w,
+                                Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+                            };
+                            let result = unsafe {
+                                ShellExecuteW(
+                                    None,
+                                    w!("open"),
+                                    w!("ms-settings:windowsupdate"),
+                                    None,
+                                    None,
+                                    SW_SHOWNORMAL,
+                                )
+                            };
+                            let code = result.0 as isize;
+                            state.security_page_error = (code <= 32).then(|| code.to_string());
+                        }
+                    });
                     if let Some(code) = &state.security_page_error {
                         rtl::small(
                             ui,
@@ -5365,7 +5469,7 @@ fn render_single_tweak_card(
                                 SeverityTone::Warn
                             },
                             if def.class == Class::Protected {
-                                tr_logical(lang, "Protected", "محمي")
+                                tr_logical(lang, "Protected · Locked", "محمي · مقفل")
                             } else if def.class == Class::Informational {
                                 tr_logical(lang, "Read-only", "للقراءة فقط")
                             } else {
@@ -5418,7 +5522,11 @@ fn render_single_tweak_card(
                         is_pending,
                         Some(toggle_tip),
                         unavailable_reason.as_deref(),
-                    ).0 } else {
+                    ).0 } else if def.class == Class::Protected {
+                        let obs_tone = protected_observation_tone(def, &card.observed);
+                        rtl::pill(ui, lang, obs_tone, &current_state_label);
+                        false
+                    } else {
                         rtl::small(ui, lang, &current_state_label, Palette::TEXT_SECONDARY);
                         false
                     };
@@ -6028,6 +6136,32 @@ pub fn render_optimizer_apply_bar(
                                     .get(base_id)
                                     .map(|d| plain_tweak_title(d, lang))
                                     .unwrap_or(base_id);
+                                let cur_lbl = state.scan.as_ref().and_then(|scan| {
+                                    state.catalog.get(base_id).map(|d| {
+                                        let obs = pcdx_optimizer::scan::observe(d, scan);
+                                        if let Some(svc) = UiServiceSnapshot::from_obs(&obs) {
+                                            svc.plain_label(lang)
+                                        } else {
+                                            match obs.status {
+                                                Status::Known => match obs.toggle() {
+                                                    Some(true) => {
+                                                        tr_logical(lang, "Enabled", "مفعّل").into()
+                                                    }
+                                                    Some(false) => {
+                                                        tr_logical(lang, "Disabled", "معطّل").into()
+                                                    }
+                                                    None => tr_logical(
+                                                        lang,
+                                                        "Current setting",
+                                                        "الإعداد الحالي",
+                                                    )
+                                                    .into(),
+                                                },
+                                                other => status_label_logical(other, lang).into(),
+                                            }
+                                        }
+                                    })
+                                });
                                 let target_lbl = if val_spec == "1" && !is_multi_state_tweak(base_id)
                                 {
                                     tr_logical(lang, "Enabled (ON)", "مفعّل (تشغيل)").to_owned()
@@ -6036,10 +6170,17 @@ pub fn render_optimizer_apply_bar(
                                 } else {
                                     format_typed_target_label(id, val_spec, lang)
                                 };
-                                if lang == Language::Arabic {
-                                    format!("• {title} ← {target_lbl}")
-                                } else {
-                                    format!("• {title} -> {target_lbl}")
+                                match (cur_lbl, lang) {
+                                    (Some(cur), Language::Arabic) => {
+                                        format!("• {title}: {cur} ← {target_lbl}")
+                                    }
+                                    (Some(cur), Language::English) => {
+                                        format!("• {title}: {cur} -> {target_lbl}")
+                                    }
+                                    (None, Language::Arabic) => format!("• {title} ← {target_lbl}"),
+                                    (None, Language::English) => {
+                                        format!("• {title} -> {target_lbl}")
+                                    }
                                 }
                             };
                             rtl::small(ui, lang, &name, Palette::TEXT_SECONDARY);
@@ -6179,7 +6320,7 @@ pub fn render_optimizer_apply_bar(
                     "مراجعة التغييرات المعلّقة وإنشاء نقطة استعادة وتطبيقها بأمان عبر UAC.",
                 )),
                 disabled_reason,
-                Some(142.0),
+                Some(160.0),
             )
             .clicked()
             {
@@ -6317,18 +6458,83 @@ fn render_hardware_subview(
                 rtl::heading(
                     ui,
                     lang,
-                    tr_logical(lang, "Smart Hardware Detection", "كشف العتاد الذكي"),
+                    tr_logical(lang, "Hardware Overview", "معلومات العتاد"),
                 );
-                rtl::label_colored(
-                    ui,
-                    lang,
-                    tr_logical(
+                if host.inventory.is_some() || host.latest_frame.is_some() {
+                    ui.add_space(6.0);
+                    let mut live_facts: Vec<(&str, &str, String)> = Vec::new();
+                    if let Some(inv) = host.inventory {
+                        live_facts.push(("Windows OS", "نظام التشغيل", inv.os_version.clone()));
+                        live_facts.push((
+                            "Processor (CPU)",
+                            "المعالج (CPU)",
+                            format!(
+                                "{} ({}C / {}T)",
+                                inv.cpu_brand, inv.physical_cores, inv.logical_cores
+                            ),
+                        ));
+                    }
+                    if let Some(frame) = host.latest_frame {
+                        if !frame.gpu.model_name.trim().is_empty() {
+                            live_facts.push((
+                                "Graphics (GPU)",
+                                "بطاقة الرسوميات (GPU)",
+                                frame.gpu.model_name.clone(),
+                            ));
+                        }
+                        if frame.memory.total_physical_mb > 0 {
+                            live_facts.push((
+                                "Memory (RAM)",
+                                "الذاكرة (RAM)",
+                                format!(
+                                    "{:.1} GB ({:.1} GB in use)",
+                                    frame.memory.total_physical_mb as f64 / 1024.0,
+                                    frame.memory.in_use_physical_mb as f64 / 1024.0
+                                ),
+                            ));
+                        }
+                    }
+                    let cols = responsive_cols(ui, 360.0, 2);
+                    for chunk in live_facts.chunks(cols) {
+                        ui.columns(cols, |columns| {
+                            for (i, (en, ar, val)) in chunk.iter().enumerate() {
+                                subcard_frame(false).show(&mut columns[i], |ui| {
+                                    rtl::card_scope(ui, lang, |ui| {
+                                        rtl::small(
+                                            ui,
+                                            lang,
+                                            tr_logical(lang, en, ar),
+                                            Palette::TEXT_MUTED,
+                                        );
+                                        rtl::strong(ui, lang, val, Palette::TEXT_PRIMARY);
+                                    });
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                    rtl::small(
+                        ui,
                         lang,
-                        "No read-only hardware scan loaded yet. Click 'Refresh System State' above to inspect hardware and capabilities safely.",
-                        "لم يتم تحميل فحص العتاد بعد. اضغط «تحديث حالة النظام» في الأعلى لفحص العتاد والقدرات للقراءة فقط.",
-                    ),
-                    Palette::TEXT_MUTED,
-                );
+                        tr_logical(
+                            lang,
+                            "Full optimizer compatibility profile loads automatically after Refresh System State.",
+                            "يكتمل ملف التوافق المفصّل تلقائياً بعد تحديث حالة النظام.",
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                } else {
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "No read-only hardware scan loaded yet. Click 'Refresh System State' in the sidebar to inspect CPU, GPU, RAM, storage, and power settings safely.",
+                            "لم يتم تحميل فحص العتاد بعد. اضغط «تحديث حالة النظام» في القائمة الجانبية لفحص المعالج والبطاقة والذاكرة والتخزين وخطة الطاقة بأمان.",
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                }
             });
         });
         return;
@@ -6535,27 +6741,26 @@ fn render_hardware_subview(
 
             if !hw.degraded_probes.is_empty() {
                 ui.add_space(8.0);
-                rtl::strong(
-                    ui,
+                egui::CollapsingHeader::new(rtl::rich(
                     lang,
                     tr_logical(
                         lang,
-                        "Probes with Non-Known Status (Distinguished Honestly):",
-                        "المجسات ذات الحالة غير المرصودة (مميّزة بدقة):",
+                        "Technical Details: Unverified Hardware Probes",
+                        "التفاصيل التقنية: مجسات العتاد غير المؤكدة",
                     ),
-                    Palette::ACCENT_AMBER,
-                );
-                for (probe_name, st) in &hw.degraded_probes {
-                    rtl::small(
-                        ui,
-                        lang,
-                        &format!(
-                            "• {probe_name}: {} ({st:?})",
-                            status_label_logical(*st, lang)
-                        ),
-                        Palette::TEXT_SECONDARY,
-                    );
-                }
+                ))
+                .id_salt("pcdx_hw_degraded_probes")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (probe_name, st) in &hw.degraded_probes {
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!("• {probe_name}: {}", status_label_logical(*st, lang)),
+                            Palette::TEXT_SECONDARY,
+                        );
+                    }
+                });
             }
         });
     });
@@ -6639,7 +6844,27 @@ fn render_detective_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lan
                     ),
                 );
                 for (st_name, cnt) in &report.counts_by_status {
-                    rtl::pill(ui, lang, SeverityTone::Neutral, &format!("{st_name}: {cnt}"));
+                    let localized_st = match (st_name.as_str(), lang) {
+                        ("Known", Language::English) => "Observed",
+                        ("Known", Language::Arabic) => "مرصود",
+                        ("Unavailable", Language::English) => "Unavailable",
+                        ("Unavailable", Language::Arabic) => "غير متاح",
+                        ("Unsupported", Language::English) => "Unsupported",
+                        ("Unsupported", Language::Arabic) => "غير مدعوم",
+                        ("PolicyControlled", Language::English) => "Policy Managed",
+                        ("PolicyControlled", Language::Arabic) => "خاضع لسياسة",
+                        ("AccessDenied", Language::English) => "Permission Required",
+                        ("AccessDenied", Language::Arabic) => "يتطلب إذناً",
+                        ("Unknown", Language::English) => "Unknown",
+                        ("Unknown", Language::Arabic) => "غير معروف",
+                        (other, _) => other,
+                    };
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Neutral,
+                        &format!("{localized_st}: {cnt}"),
+                    );
                 }
             });
         });
@@ -6720,23 +6945,75 @@ fn render_detective_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lan
             } else {
                 for f in filtered {
                     let (kind_lbl, tone) = finding_kind_label(f.kind, lang);
+                    let display_title = state
+                        .catalog
+                        .get(&f.id)
+                        .map(|d| plain_tweak_title(d, lang))
+                        .unwrap_or(f.id.as_str());
+                    let practical_meaning = match f.kind {
+                        FindingKind::CustomPowerPlanActive => tr_logical(
+                            lang,
+                            "Your PC uses a custom power plan; PC Detective X preserves it unless you explicitly choose Balanced or High Performance.",
+                            "يستخدم جهازك خطة طاقة مخصصة؛ يحافظ عليها البرنامج إلا إذا اخترت تبديلها صراحةً.",
+                        ),
+                        FindingKind::PolicyControlled => tr_logical(
+                            lang,
+                            "Windows Group Policy manages this setting, so PC Detective X keeps it read-only to avoid policy conflicts.",
+                            "تتحكم سياسة المجموعة في ويندوز بهذا الإعداد، لذا يبقى للقراءة فقط لتفادي التعارض.",
+                        ),
+                        FindingKind::AccessDenied => tr_logical(
+                            lang,
+                            "Windows restricted standard-user read access; this does not mean the feature is disabled.",
+                            "قيّد ويندوز قراءة هذا الإعداد بالمستخدم العادي؛ وهذا لا يعني أنه معطّل.",
+                        ),
+                        FindingKind::MissingHardwareCapability => tr_logical(
+                            lang,
+                            "The related hardware or app is not present on this PC, so changing this setting is not needed.",
+                            "العتاد أو التطبيق المرتبط غير موجود على هذا الجهاز، لذا لا داعي لتعديل هذا الإعداد.",
+                        ),
+                        FindingKind::UnsupportedEnvironment => tr_logical(
+                            lang,
+                            "Not applicable to this Windows edition or build, so it is safely skipped.",
+                            "غير منطبق على إصدار ويندوز الحالي، لذا يتم تجاوزه بأمان.",
+                        ),
+                        FindingKind::MultiInstanceTarget => tr_logical(
+                            lang,
+                            "Windows runs multiple instances of this component; inspect carefully before making changes.",
+                            "يشغّل ويندوز عدة نُسخ من هذا المكوّن؛ راجع الحالة قبل إجراء أي تغيير.",
+                        ),
+                        FindingKind::ProtectedTargetObserved => tr_logical(
+                            lang,
+                            "Critical Windows security, update, or licensing setting — shown read-only for transparency.",
+                            "إعداد حرج لأمان أو تحديثات أو تراخيص ويندوز — يُعرض للقراءة فقط للشفافية.",
+                        ),
+                    };
                     subcard_frame(false).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
                             rtl::row_wrapped(ui, lang, |ui| {
                                 rtl::pill(ui, lang, tone, kind_lbl);
-                                rtl::strong(ui, lang, &f.id, Palette::TEXT_PRIMARY);
-                                rtl::small(
-                                    ui,
-                                    lang,
-                                    &format!("Evidence: {}", f.evidence_source),
-                                    Palette::ACCENT_CYAN,
-                                );
+                                rtl::strong(ui, lang, display_title, Palette::TEXT_PRIMARY);
                             });
                             let summary = match lang {
                                 Language::English => f.summary.en.as_str(),
                                 Language::Arabic => f.summary.ar.as_str(),
                             };
                             rtl::label_colored(ui, lang, summary, Palette::TEXT_SECONDARY);
+                            rtl::small(ui, lang, practical_meaning, Palette::TEXT_MUTED);
+                            ui.push_id(&f.id, |ui| {
+                                egui::CollapsingHeader::new(rtl::rich(
+                                    lang,
+                                    tr_logical(lang, "Technical Details", "التفاصيل التقنية"),
+                                ))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        &format!("ID: {} | Evidence: {}", f.id, f.evidence_source),
+                                        Palette::TEXT_MUTED,
+                                    );
+                                });
+                            });
                         });
                     });
                     ui.add_space(4.0);
@@ -7020,7 +7297,11 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                     } else {
                         SeverityTone::Neutral
                     },
-                    &format!("dry_run_valid={}", plan.dry_run_valid),
+                    if plan.dry_run_valid {
+                        tr_logical(lang, "Plan Validated", "الخطة صالحة")
+                    } else {
+                        tr_logical(lang, "No Executable Plan", "لا توجد خطة قابلة للتنفيذ")
+                    },
                 );
                 rtl::pill(
                     ui,
@@ -7030,25 +7311,40 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                     } else {
                         SeverityTone::Warn
                     },
-                    &format!("all_items_eligible={}", plan.all_items_eligible),
-                );
-                rtl::pill(
-                    ui,
-                    lang,
-                    SeverityTone::Neutral,
-                    &format!(
-                        "checkpoint_verified={} | authorized={}",
-                        plan.recovery_checkpoint_verified, plan.authorized_for_execution
-                    ),
+                    if plan.all_items_eligible {
+                        tr_logical(lang, "All Selected Items Eligible", "جميع الاختيارات مؤهلة")
+                    } else {
+                        tr_logical(lang, "Contains Conditional / Blocked Items", "تتضمن عناصر مشروطة أو محجوبة")
+                    },
                 );
             });
             ui.add_space(4.0);
-            rtl::small(
-                ui,
+            egui::CollapsingHeader::new(rtl::rich(
                 lang,
-                &format!("Plan SHA-256 Digest: {}", plan.plan_digest),
-                Palette::TEXT_MUTED,
-            );
+                tr_logical(lang, "Technical Details", "التفاصيل التقنية"),
+            ))
+            .id_salt("pcdx_review_plan_tech_details")
+            .default_open(false)
+            .show(ui, |ui| {
+                rtl::small(
+                    ui,
+                    lang,
+                    &format!(
+                        "dry_run_valid={} | all_items_eligible={} | checkpoint_verified={} | authorized={}",
+                        plan.dry_run_valid,
+                        plan.all_items_eligible,
+                        plan.recovery_checkpoint_verified,
+                        plan.authorized_for_execution
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    &format!("Plan SHA-256 Digest: {}", plan.plan_digest),
+                    Palette::TEXT_MUTED,
+                );
+            });
         });
     });
 
@@ -7274,8 +7570,8 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
                 lang,
                 tr_logical(
                     lang,
-                    "Execution Controls (Simulation Only — Real Writes Disabled)",
-                    "أدوات التنفيذ (محاكاة فقط — الكتابة الفعلية معطّلة)",
+                    "Isolated Simulation Sandbox (Zero Windows Writes)",
+                    "صندوق المحاكاة المعزول (صفر تعديلات على ويندوز)",
                 ),
                 Palette::TEXT_PRIMARY,
             );
@@ -7332,8 +7628,22 @@ fn render_review_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Langua
     });
 }
 
-/// Main entry point for the Recovery workspace (`AppArea::Recovery`).
+/// Main entry point for the Recovery workspace (`AppArea::Recovery`) kept compatible with
+/// existing headless tests (defaults to Advanced diagnostic visibility).
 pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    render_recovery_screen_with_mode(ui, state, lang, UiViewMode::Advanced);
+}
+
+/// View-mode-aware entry point for `AppArea::Recovery`: Simple View prioritizes Recovery
+/// readiness, Restore All Settings, and Advanced Recovery while keeping QA/simulation sandbox
+/// and test-journal tools strictly inside Advanced View.
+pub fn render_recovery_screen_with_mode(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    view_mode: UiViewMode,
+) {
+    let adv_view = view_mode.is_advanced();
     if !state.recovery_probe_requested_once
         && state.host_recovery_status.is_none()
         && !state.disable_auto_scan_for_test
@@ -7362,10 +7672,11 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
                 tr_logical(lang, "Recovery & Restore", "الاسترداد واستعادة النظام"),
             );
             ui.add_space(6.0);
-            refresh_recovery_now = state.live_recovery.render_simplified(
+            refresh_recovery_now = state.live_recovery.render_simplified_for_mode(
                 ui,
                 lang,
                 state.host_recovery_status.as_ref(),
+                adv_view,
             );
         });
     });
@@ -7374,9 +7685,9 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
         state.trigger_async_readonly_scan();
     }
 
+    // 2. Optional Collapsed Simulation Sandbox (Advanced View only — kept out of Simple View)
+    if adv_view {
     ui.add_space(10.0);
-
-    // 2. Optional Collapsed Simulation Sandbox (for offline testing without cluttering default Recovery view)
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
             egui::CollapsingHeader::new(rtl::rich(
@@ -7789,6 +8100,7 @@ pub fn render_recovery_screen(ui: &mut Ui, state: &mut OptimizerUiState, lang: L
             });
         });
     });
+    } // end if adv_view
 
     ui.add_space(6.0);
 

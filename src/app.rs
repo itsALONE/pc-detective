@@ -42,7 +42,7 @@ use crate::ui::screens_game::{
 };
 use crate::ui::screens_optimizer::{
     render_optimizer_apply_bar, render_optimizer_screen_with_context,
-    render_optimizer_sidebar_for_view, render_recovery_screen, OptimizerCategoryGroup,
+    render_optimizer_sidebar_for_view, render_recovery_screen_with_mode, OptimizerCategoryGroup,
     OptimizerHostContext, OptimizerSubView, OptimizerUiState,
 };
 use crate::ui::theme::{
@@ -3385,7 +3385,12 @@ impl PcDetectiveApp {
                             }
                         }
                         AppArea::Recovery => {
-                            render_recovery_screen(ui, &mut self.optimizer_ui, lang);
+                            render_recovery_screen_with_mode(
+                                ui,
+                                &mut self.optimizer_ui,
+                                lang,
+                                self.settings.view_mode,
+                            );
                         }
                         AppArea::Detective => match self.active_tab {
                             ScreenTab::CommandCenter => self.render_command_center(ui),

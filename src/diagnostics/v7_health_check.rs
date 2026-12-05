@@ -58,11 +58,17 @@ pub enum HealthSeverity {
     Warning,
     Critical,
     Unavailable,
+    PermissionRequired,
+    Unknown,
 }
 
 impl HealthSeverity {
     pub fn is_issue(self) -> bool {
         matches!(self, Self::Warning | Self::Critical)
+    }
+
+    pub fn is_unverified(self) -> bool {
+        matches!(self, Self::Unavailable | Self::PermissionRequired | Self::Unknown)
     }
 }
 
@@ -314,7 +320,11 @@ pub fn evaluate_health_snapshot(
             summary: e.summary.clone(),
         })
         .collect();
-    items.push(build_events_item(&crit_events, inputs.events.len()));
+    items.push(build_events_item(
+        &crit_events,
+        inputs.events.len(),
+        &checked_at_utc,
+    ));
 
     // 6. Pending restart status
     let pending_restart = !inputs.pending_restart_reasons.is_empty();
@@ -357,9 +367,9 @@ pub fn evaluate_health_snapshot(
     let overall_severity = items
         .iter()
         .map(|i| i.severity)
-        .filter(|s| *s != HealthSeverity::Unavailable)
+        .filter(|s| !s.is_unverified())
         .max()
-        .unwrap_or(HealthSeverity::Unavailable);
+        .unwrap_or(HealthSeverity::Unknown);
 
     let seq = HEALTH_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     HealthCheckSnapshot {
@@ -701,6 +711,7 @@ fn build_essential_services_item(services: &[ServiceProbeState]) -> HealthCheckI
 fn build_events_item(
     crit_events: &[HealthCriticalEventSummary],
     total_events_inspected: usize,
+    checked_at_utc: &str,
 ) -> HealthCheckItem {
     if crit_events.is_empty() {
         HealthCheckItem {
@@ -715,12 +726,58 @@ fn build_events_item(
             recommendation_ar: "مجموعة سجلات الأحداث المسترجعة خالية من الأخطاء الحرجة.".into(),
         }
     } else {
-        let crit_lvl1 = crit_events.iter().filter(|e| e.level == 1).count();
+        // Real Windows Event Log timestamps (>= 2020-01-01) older than 24h are classified as
+        // historical advisories so old past incidents do not falsely grade a healthy PC Critical.
+        const REAL_EPOCH_FLOOR_MS: i64 = 1_577_836_800_000;
+        const RECENT_WINDOW_MS: i64 = 86_400_000;
+        let checked_ms = chrono::DateTime::parse_from_rfc3339(checked_at_utc)
+            .ok()
+            .map(|dt| dt.timestamp_millis());
+        let is_historical = |ts_ms: i64| -> bool {
+            checked_ms.is_some_and(|now_ms| {
+                now_ms >= REAL_EPOCH_FLOOR_MS
+                    && ts_ms >= REAL_EPOCH_FLOOR_MS
+                    && now_ms.saturating_sub(ts_ms) > RECENT_WINDOW_MS
+            })
+        };
+
+        let recent_events: Vec<&HealthCriticalEventSummary> = crit_events
+            .iter()
+            .filter(|e| !is_historical(e.timestamp_unix_ms))
+            .collect();
+        let historical_count = crit_events.len().saturating_sub(recent_events.len());
+
         let top_ids: Vec<String> = crit_events
             .iter()
             .take(4)
             .map(|e| format!("{} #{}", e.provider_name, e.event_id))
             .collect();
+
+        if recent_events.is_empty() {
+            return HealthCheckItem {
+                id: "health.critical_events".into(),
+                domain: HealthDomain::CriticalEvents,
+                severity: HealthSeverity::Advisory,
+                title_en: format!(
+                    "{historical_count} Historical Event Log Entry(ies) (>24h Old)"
+                ),
+                title_ar: format!(
+                    "{historical_count} أحداث تاريخية في سجل ويندوز (أقدم من 24 ساعة)"
+                ),
+                detail_en: format!(
+                    "No critical errors occurred in the last 24 hours. Older historical entries: {}. Historical events do not indicate an active fault.",
+                    top_ids.join(", ")
+                ),
+                detail_ar: format!(
+                    "لم تقع أخطاء حرجة خلال آخر 24 ساعة. السجلات الأقدم: {}. الأحداث التاريخية لا تعني وجود عطل نشط حالياً.",
+                    top_ids.join("، ")
+                ),
+                recommendation_en: "No action needed unless you are currently experiencing freezes or crashes.".into(),
+                recommendation_ar: "لا حاجة لأي إجراء إلا إذا كنت تواجه تجمداً أو أعطالاً حالياً.".into(),
+            };
+        }
+
+        let crit_lvl1 = recent_events.iter().filter(|e| e.level == 1).count();
         HealthCheckItem {
             id: "health.critical_events".into(),
             domain: HealthDomain::CriticalEvents,
@@ -730,12 +787,12 @@ fn build_events_item(
                 HealthSeverity::Warning
             },
             title_en: format!(
-                "{} Critical/Error Event Log Finding(s) Observed",
-                crit_events.len()
+                "{} Recent Critical/Error Event Log Finding(s) Observed",
+                recent_events.len()
             ),
             title_ar: format!(
-                "تم رصد {} حدثاً حرجاً أو خطأً في سجل أحداث ويندوز",
-                crit_events.len()
+                "تم رصد {} حدثاً حرجاً أو خطأً حديثاً في سجل أحداث ويندوز",
+                recent_events.len()
             ),
             detail_en: format!(
                 "Recent entries include: {}. Event presence alone does not prove causation by a tweak.",
@@ -823,18 +880,18 @@ fn build_recovery_item(inputs: &HealthProbeInputs) -> HealthCheckItem {
             "أفاد ويندوز بأن استعادة النظام غير متاحة على هذا الجهاز.",
         ),
         Some(AccessDenied) => (
-            HealthSeverity::Unavailable,
+            HealthSeverity::PermissionRequired,
             "Permission needed to verify System Protection",
             "يلزم إذن للتحقق من حماية النظام",
-            "Windows restricted the read-only check. Open Recovery to verify availability.",
-            "قيّد ويندوز صلاحية الفحص. افتح الاسترداد للتحقق من توفر الحماية.",
+            "Windows restricted the standard-user check. This does NOT mean System Protection is disabled — open Recovery to verify with administrator approval.",
+            "قيّد ويندوز الفحص بحساب المستخدم العادي. هذا لا يعني أن حماية النظام معطّلة — افتح الاسترداد للتحقق بصلاحية المسؤول.",
         ),
         Some(Unknown) | None => (
-            HealthSeverity::Unavailable,
+            HealthSeverity::Unknown,
             "System Protection has not been verified",
             "لم يتم التحقق من حماية النظام",
-            "Refresh Health Check to read the current Windows status.",
-            "حدّث فحص السلامة لقراءة الحالة الحالية في ويندوز.",
+            "Refresh Health Check or open Recovery to read the current Windows status.",
+            "حدّث فحص السلامة أو افتح الاسترداد لقراءة الحالة الحالية في ويندوز.",
         ),
     };
     HealthCheckItem {
@@ -1433,11 +1490,11 @@ mod recovery_status_tests {
         for (availability, severity) in [
             (
                 SystemRestoreAvailability::AccessDenied,
-                HealthSeverity::Unavailable,
+                HealthSeverity::PermissionRequired,
             ),
             (
                 SystemRestoreAvailability::Unknown,
-                HealthSeverity::Unavailable,
+                HealthSeverity::Unknown,
             ),
             (
                 SystemRestoreAvailability::SystemProtectionDisabled,
@@ -1455,5 +1512,39 @@ mod recovery_status_tests {
             assert_eq!(item.severity, severity);
             assert!(!item.title_en.contains("Recovery Ready"));
         }
+    }
+
+    #[test]
+    fn historical_critical_events_older_than_24h_do_not_grade_healthy_pc_critical() {
+        // Check time: 2026-12-05T12:00:00Z
+        let checked_at = "2026-12-05T12:00:00Z";
+        let checked_ms = chrono::DateTime::parse_from_rfc3339(checked_at)
+            .unwrap()
+            .timestamp_millis();
+        let old_ev = HealthCriticalEventSummary {
+            fingerprint: "Microsoft-Windows-Kernel-Power:41".into(),
+            record_id: 901,
+            provider_name: "Microsoft-Windows-Kernel-Power".into(),
+            event_id: 41,
+            level: 1,
+            timestamp_unix_ms: checked_ms - (72 * 3_600 * 1_000),
+            summary: "Historical unclean reboot 3 days ago".into(),
+        };
+        let hist_item = build_events_item(&[old_ev], 50, checked_at);
+        assert_eq!(hist_item.severity, HealthSeverity::Advisory);
+        assert!(!hist_item.severity.is_issue());
+
+        let recent_ev = HealthCriticalEventSummary {
+            fingerprint: "Microsoft-Windows-Kernel-Power:41".into(),
+            record_id: 902,
+            provider_name: "Microsoft-Windows-Kernel-Power".into(),
+            event_id: 41,
+            level: 1,
+            timestamp_unix_ms: checked_ms - (3_600 * 1_000),
+            summary: "Recent critical event 1 hour ago".into(),
+        };
+        let recent_item = build_events_item(&[recent_ev], 50, checked_at);
+        assert_eq!(recent_item.severity, HealthSeverity::Critical);
+        assert!(recent_item.severity.is_issue());
     }
 }

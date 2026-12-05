@@ -2078,13 +2078,14 @@ impl Controls {
         request_refresh
     }
 
-    pub(super) fn render_simplified(
+    pub(super) fn render_simplified_for_mode(
         &mut self,
         ui: &mut Ui,
         lang: Language,
         host: Option<&HostRecoveryReadOnlyStatus>,
+        adv_view: bool,
     ) -> bool {
-        self.render_compact_panel(ui, lang, host, 0, true)
+        self.render_compact_panel(ui, lang, host, 0, adv_view)
     }
 
     fn start_with_arg(&mut self, op: &'static str, store: &'static str, tx_arg: String) {

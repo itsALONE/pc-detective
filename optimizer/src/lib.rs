@@ -113,7 +113,7 @@ pub fn cards<'a>(
                 documented_default
             },
             last_recorded_change: None,
-            history: "Unknown origin; Phase 3 live host writes remain disabled until VM acceptance",
+            history: "Unknown origin; read-only system observation",
             advanced_expanded: false,
         });
     }
