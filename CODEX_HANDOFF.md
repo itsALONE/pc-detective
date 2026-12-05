@@ -1,5 +1,10 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### Isolate upgrade rehearsals from installed recovery data
+
+Phases 16–17, installer simulation: the S19 upgrade fixture inherited the protected production RecoveryRoot and received access denied, so its dependent S20/S21 fixtures had no backup. All simulated helper calls now supply a temporary recovery root. Independent verified rerun: 37/37 passed in target/r650-installer-isolated-20261205T102117191Z.log (first run 34/37). Production helper ACLs are unchanged. Installer manifest now labels visual.animation as the host canary scope. No installer was executed.
+
+
 ### Share tweak cards and identify service host changes in resource comparisons
 
 Phases 3/7/8/12/13/18: comparisons offer a 60-second settling interval, distinct service-host process counts and names of services entering or leaving the running set. The fixed read-only inventory reuses a single Win32_Service enumeration. Profiles share the Tweaks card frame, title and description. Windows Security opens only from an explicit button. Eligible disabled Xbox/printing services can stage manual startup safely, including when disabling remains blocked. Health handles a completely unreadable catalog. Passed 32 library, 8 benchmark/health and 10 redesign tests in target/r650-context-ui-20261205T101844376Z.log. The extracted PowerShell service-host probe also distinguished a shared PID and rejected an unknown PID. Timing and operating system acceptance remain pending.

@@ -45,6 +45,10 @@ function Invoke-Scenario {
 
 function Invoke-ChildPs {
     param([Parameter(Mandatory)][string[]]$Arguments)
+    # A simulated installation must never inherit the production ProgramData recovery root.
+    if ($Arguments -contains $HardenPs1 -and $Arguments -notcontains '-RecoveryRoot') {
+        $Arguments += @('-RecoveryRoot', (Join-Path $tmpRoot 'isolated_recovery'))
+    }
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {

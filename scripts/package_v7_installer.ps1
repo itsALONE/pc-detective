@@ -266,7 +266,7 @@ $manifest = [ordered]@{
     install_target           = 'C:\Program Files\PC Detective X'
     kernel_drivers_installed = 0
     permanent_services       = 0
-    real_write_allowlist     = @('visual.animation')
+    host_canary_scope        = @('visual.animation')
     files                    = $fileMap
 }
 [IO.File]::WriteAllText((Join-Path $OutDir 'RELEASE_MANIFEST.json'), ($manifest | ConvertTo-Json -Depth 6), [Text.UTF8Encoding]::new($false))
