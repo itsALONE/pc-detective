@@ -546,46 +546,57 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                         if !title.to_lowercase().contains(&query) && !d.id.contains(&query) {
                             continue;
                         }
-                        ui.push_id(&d.id, |ui| {
-                            rtl::row_wrapped(ui, lang, |ui| {
+                        crate::ui::screens_optimizer::tweak_card_frame(
+                            draft.entries.contains_key(&d.id),
+                        )
+                        .show(ui, |ui| {
+                            ui.push_id(&d.id, |ui| {
                                 rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
-                                for (v, en, ar) in [
-                                    (None, "Not included", "غير مشمول"),
-                                    (Some(true), "On", "تشغيل"),
-                                    (Some(false), "Off", "إيقاف"),
-                                ] {
-                                    let allowed = v.is_none()
-                                        || (editable
-                                            && !(v == Some(false)
-                                                && matches!(
-                                                    d.id.as_str(),
-                                                    "power.balanced" | "power.performance"
-                                                )));
-                                    if rtl::button_styled(
-                                        ui,
-                                        lang,
-                                        ButtonVariant::Tab,
-                                        tr_logical(lang, en, ar),
-                                        draft.entries.get(&d.id).copied() == v,
-                                        allowed,
-                                        None,
-                                        None,
-                                    )
-                                    .clicked()
-                                    {
-                                        if let Some(on) = v {
-                                            if d.id == "power.balanced" {
-                                                draft.entries.remove("power.performance");
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    crate::ui::screens_optimizer::plain_tweak_description(d, lang),
+                                    Palette::TEXT_SECONDARY,
+                                );
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    for (v, en, ar) in [
+                                        (None, "Not included", "غير مشمول"),
+                                        (Some(true), "On", "تشغيل"),
+                                        (Some(false), "Off", "إيقاف"),
+                                    ] {
+                                        let allowed = v.is_none()
+                                            || (editable
+                                                && !(v == Some(false)
+                                                    && matches!(
+                                                        d.id.as_str(),
+                                                        "power.balanced" | "power.performance"
+                                                    )));
+                                        if rtl::button_styled(
+                                            ui,
+                                            lang,
+                                            ButtonVariant::Tab,
+                                            tr_logical(lang, en, ar),
+                                            draft.entries.get(&d.id).copied() == v,
+                                            allowed,
+                                            None,
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            if let Some(on) = v {
+                                                if d.id == "power.balanced" {
+                                                    draft.entries.remove("power.performance");
+                                                }
+                                                if d.id == "power.performance" {
+                                                    draft.entries.remove("power.balanced");
+                                                }
+                                                draft.entries.insert(d.id.clone(), on);
+                                            } else {
+                                                draft.entries.remove(&d.id);
                                             }
-                                            if d.id == "power.performance" {
-                                                draft.entries.remove("power.balanced");
-                                            }
-                                            draft.entries.insert(d.id.clone(), on);
-                                        } else {
-                                            draft.entries.remove(&d.id);
                                         }
                                     }
-                                }
+                                })
                             })
                         });
                     }

@@ -769,6 +769,34 @@ mod readback_tests {
     }
 
     #[test]
+    fn reenable_requires_a_supported_single_disabled_optional_service() {
+        let cat = catalog().unwrap();
+        let svc = &cat["svc.xblgamesave"];
+        let mut scan = Scan::new();
+        let mut os = observed(Status::Known, "22631", &["Windows 11"]);
+        os.rows[0].enabled = Some(true);
+        scan.insert("os".into(), os);
+        let disabled = "startup=Disabled; delayed=False; runtime=Stopped";
+        let obs = observed(Status::Known, &svc.target, &[disabled]);
+        assert!(can_reenable_guarded_service(svc, &scan, &obs));
+        assert!(!can_reenable_guarded_service(
+            svc,
+            &scan,
+            &observed(Status::Known, &svc.target, &[disabled, disabled])
+        ));
+        assert!(!can_reenable_guarded_service(
+            svc,
+            &scan,
+            &observed(Status::AccessDenied, &svc.target, &[disabled])
+        ));
+        assert!(!can_reenable_guarded_service(
+            &cat["svc.windefend"],
+            &scan,
+            &obs
+        ));
+    }
+
+    #[test]
     fn protected_policy_distinguishes_absent_zero_unknown_and_denied() {
         let cat = catalog().unwrap();
         let def = &cat["reg.allowgamedvr"];
@@ -2002,6 +2030,7 @@ pub struct OptimizerUiState {
     pub scan: Option<Scan>,
     pub scan_timestamp_utc: Option<String>,
     pub scan_error: Option<String>,
+    security_page_error: Option<String>,
     pub hardware: Option<HardwareProfile>,
     pub detective: Option<DetectiveReport>,
     pending_scan_rx: Option<Receiver<Result<(Scan, String), String>>>,
@@ -2061,6 +2090,7 @@ impl OptimizerUiState {
             scan: None,
             scan_timestamp_utc: None,
             scan_error: None,
+            security_page_error: None,
             hardware: None,
             detective: None,
             pending_scan_rx: None,
@@ -2259,8 +2289,14 @@ impl OptimizerUiState {
             }
             let obs = pcdx_optimizer::scan::observe(def, scan);
             let (status, _) = plain_state_for_tweak(def, &obs, Some(scan), false, lang);
-            let PlainToggleState::Ready { display_on, .. } = status else {
-                return Err(unavailable());
+            let display_on = match status {
+                PlainToggleState::Ready { display_on, .. } => display_on,
+                PlainToggleState::Unavailable(_)
+                    if entry.desired && can_reenable_guarded_service(def, scan, &obs) =>
+                {
+                    false
+                }
+                _ => return Err(unavailable()),
             };
             if is_any_production_service(id) {
                 if display_on != entry.desired {
@@ -3376,6 +3412,34 @@ fn verified_explicit_bool(def: &Definition, obs: &Observation, scan: &Scan) -> O
     obs.toggle()
 }
 
+pub(super) fn plain_tweak_description(def: &Definition, lang: Language) -> &str {
+    if let Some(meta) = optimizer_tweak_meta::plain_meta_for(&def.id) {
+        return meta.short(lang);
+    }
+    match lang {
+        Language::English => &def.explanation.en,
+        Language::Arabic => &def.explanation.ar,
+    }
+}
+
+pub(super) fn tweak_card_frame(pending: bool) -> egui::Frame {
+    card_frame()
+        .fill(if pending {
+            Color32::from_rgb(24, 20, 38)
+        } else {
+            Palette::BG_CARD
+        })
+        .stroke(egui::Stroke::new(
+            if pending { 1.3 } else { 1.0 },
+            if pending {
+                Palette::BORDER_STRONG
+            } else {
+                Palette::BORDER_SUBTLE
+            },
+        ))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+}
+
 pub(super) fn plain_tweak_title(def: &Definition, lang: Language) -> &str {
     if let Some(meta) = optimizer_tweak_meta::plain_meta_for(&def.id) {
         return meta.title(lang);
@@ -3424,6 +3488,19 @@ fn protected_observation_label(def: &Definition, obs: &Observation, lang: Langua
         }
         .into(),
     }
+}
+
+fn can_reenable_guarded_service(def: &Definition, scan: &Scan, obs: &Observation) -> bool {
+    matches!(
+        def.id.as_str(),
+        "svc.spooler"
+            | "svc.xblauthmanager"
+            | "svc.xblgamesave"
+            | "svc.xboxgipsvc"
+            | "svc.xboxnetapisvc"
+    ) && pcdx_optimizer::scan::supported(def, scan)
+        && matches!(obs.rows.as_slice(), [_])
+        && UiServiceSnapshot::from_obs(obs).is_some_and(|s| !s.is_enabled())
 }
 
 fn plain_state_for_tweak(
@@ -3953,6 +4030,51 @@ fn render_tweaks_subview(
         .show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::small(ui, lang, &count_line, Palette::TEXT_MUTED);
+                if viewing_protected_group {
+                    if rtl::button(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Open Windows Security settings",
+                            "فتح إعدادات أمن ويندوز",
+                        ),
+                    )
+                    .clicked()
+                    {
+                        use windows::{
+                            core::w,
+                            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+                        };
+                        let result = unsafe {
+                            ShellExecuteW(
+                                None,
+                                w!("open"),
+                                w!("ms-settings:windowsdefender"),
+                                None,
+                                None,
+                                SW_SHOWNORMAL,
+                            )
+                        };
+                        let code = result.0 as isize;
+                        state.security_page_error = (code <= 32).then(|| code.to_string());
+                    }
+                    if let Some(code) = &state.security_page_error {
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "{} ({code})",
+                                tr_logical(
+                                    lang,
+                                    "Windows could not open Settings",
+                                    "تعذّر فتح إعدادات ويندوز"
+                                )
+                            ),
+                            Palette::ACCENT_AMBER,
+                        );
+                    }
+                }
             });
         });
     ui.add_space(6.0);
@@ -5110,21 +5232,7 @@ fn render_single_tweak_card(
         card.desired.is_some_and(|want| explicit_bool != Some(want))
     };
 
-    let card_stroke = if is_pending {
-        egui::Stroke::new(1.3, Palette::BORDER_STRONG)
-    } else {
-        egui::Stroke::new(1.0, Palette::BORDER_SUBTLE)
-    };
-    let card_fill = if is_pending {
-        Color32::from_rgb(24, 20, 38)
-    } else {
-        Palette::BG_CARD
-    };
-
-    card_frame()
-        .fill(card_fill)
-        .stroke(card_stroke)
-        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+    tweak_card_frame(is_pending)
         .show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 // Header row: Name + relevant status badge ONLY (Pending / Higher Impact / Protected / Unavailable)
@@ -5172,14 +5280,7 @@ fn render_single_tweak_card(
                 });
 
                 // Concise 1-line description (plain language!)
-                let short_desc = if let Some(m) = plain_meta {
-                    m.short(lang)
-                } else {
-                    match lang {
-                        Language::English => def.explanation.en.as_str(),
-                        Language::Arabic => def.explanation.ar.as_str(),
-                    }
-                };
+                let short_desc = plain_tweak_description(def, lang);
                 ui.add_space(3.0);
                 rtl::small(ui, lang, short_desc, Palette::TEXT_MUTED);
 
@@ -5245,6 +5346,13 @@ fn render_single_tweak_card(
                         }
                     }
 
+                    if !toggle_enabled && !is_scanning && scan_opt.is_some_and(|scan| can_reenable_guarded_service(def, scan, &card.observed)) {
+                        let pending = staged_typed == Some("manual:keep");
+                        let label = if pending { tr_logical(lang,"Undo selection","إلغاء الاختيار") } else { tr_logical(lang,"Allow manual startup","السماح بالبدء اليدوي") };
+                        if rtl::button(ui,lang,label).clicked() {
+                            *typed_action = Some((def.id.clone(), (!pending).then(|| "manual:keep".to_owned())));
+                        }
+                    }
                     let det_lbl = if expanded {
                         tr_logical(lang, "Details -", "التفاصيل -")
                     } else {

@@ -91,6 +91,7 @@ pub struct OptimizerBenchmarkUiState {
     stage: SeriesStage,
     workload: String,
     confirm_clear: bool,
+    settling: Option<(SeriesStage, std::time::Instant)>,
     pub(crate) baseline_selection_changed: bool,
     pub store: BenchmarkStore,
     pub library: BenchmarkLibraryState,
@@ -123,6 +124,7 @@ impl OptimizerBenchmarkUiState {
                 .map(|s| s.workload.clone())
                 .unwrap_or_default(),
             confirm_clear: false,
+            settling: None,
             baseline_selection_changed: false,
             store,
             library,
@@ -1276,6 +1278,25 @@ fn sample_window(
     )
 }
 
+fn service_host_inventory(scan: &pcdx_optimizer::scan::Scan) -> Option<BTreeMap<String, u32>> {
+    let obs = scan.get("service-hosts")?;
+    if obs.status != pcdx_optimizer::scan::Status::Known || obs.rows.is_empty() {
+        return None;
+    }
+    let mut hosts = BTreeMap::new();
+    for row in &obs.rows {
+        let pid = row.detail.parse::<u32>().ok().filter(|p| *p > 0)?;
+        if row.key.is_empty() || hosts.insert(row.key.to_ascii_lowercase(), pid).is_some() {
+            return None;
+        }
+    }
+    Some(hosts)
+}
+
+fn service_host_count(hosts: &BTreeMap<String, u32>) -> usize {
+    hosts.values().collect::<BTreeSet<_>>().len()
+}
+
 fn capture_live_system_snapshot(
     state: &OptimizerUiState,
     host: &OptimizerHostContext<'_>,
@@ -1313,6 +1334,7 @@ fn capture_live_system_snapshot(
         });
     Ok(SystemResourceSnapshot {
         captured_at_utc: now.to_rfc3339(),
+        service_hosts: state.scan.as_ref().and_then(service_host_inventory),
         process_count: perf.ProcessCount,
         thread_count: perf.ThreadCount,
         handle_count: perf.HandleCount,
@@ -1356,6 +1378,7 @@ fn render_system_resource_comparison(
                     let label = stage.label(lang);
                     if rtl::segmented_option(ui,lang,label,stage == state.benchmark.stage,true,None,None).clicked() {
                         state.benchmark.stage = stage;
+                        state.benchmark.settling = None;
                     }
                 }
             });
@@ -1364,8 +1387,21 @@ fn render_system_resource_comparison(
                 rtl::small(ui, lang, tr_logical(lang,"Workload / open apps", "الحمل والبرامج المفتوحة"), Palette::TEXT_SECONDARY);
                 ui.add(TextEdit::singleline(&mut state.benchmark.workload).char_limit(200));
                 let can_capture = stage.available(&state.benchmark.library, boot_identity(state)) && !state.is_scanning();
-                let capture = format!("{} · {}", tr_logical(lang, "Capture", "حفظ لقطة"), stage.label(lang));
-                if rtl::button_styled_with_min_width(ui,lang,ButtonVariant::Primary,&capture,false,can_capture,None,None,Some(125.0)).clicked() {
+                let remaining = state.benchmark.settling.filter(|(s,_)| *s == stage)
+                    .map(|(_,start)| 60u64.saturating_sub(start.elapsed().as_secs()));
+                let label = match remaining {
+                    None => format!("{} · {}",tr_logical(lang,"Prepare capture","تهيئة القياس"), stage.label(lang)),
+                    Some(0) => format!("{} · {}",tr_logical(lang,"Save snapshot","حفظ اللقطة"), stage.label(lang)),
+                    Some(secs) => format!("{} {secs} s",tr_logical(lang,"Settling","استقرار النظام")),
+                };
+                if remaining.is_some_and(|s| s > 0) { ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); }
+                let clicked = rtl::button_styled_with_min_width(ui,lang,ButtonVariant::Primary,&label,false,can_capture && remaining.is_none_or(|r| r==0),None,None,Some(125.0)).clicked();
+                if clicked && remaining.is_none() {
+                    state.benchmark.settling = Some((stage,std::time::Instant::now()));
+                    state.trigger_async_readonly_scan();
+                }
+                if clicked && remaining == Some(0) {
+                    state.benchmark.settling = None;
                     match capture_live_system_snapshot(state, host) {
                         Ok(snapshot) => {
                             let mut next = state.benchmark.library.clone();
@@ -1385,7 +1421,7 @@ fn render_system_resource_comparison(
                     if rtl::button(ui,lang,tr_logical(lang,"Confirm clear", "تأكيد المسح")).clicked() {
                         let mut next = state.benchmark.library.clone();
                         next.system_before=None; next.system_after=None; next.system_rebooted=None; next.system_restored=None;
-                        next.series_transactions.clear(); next.restored_transactions.clear();
+                        next.series_transactions.clear(); next.restored_transactions.clear(); state.benchmark.settling = None;
                         state.benchmark.save_library(next); state.benchmark.confirm_clear=false;
                     }
                     if rtl::button(ui,lang,tr_logical(lang,"Cancel", "إلغاء")).clicked() {state.benchmark.confirm_clear=false;}
@@ -1465,6 +1501,15 @@ fn render_system_resource_comparison(
                             };
                             rtl::strong(ui, lang, &hdr, Palette::ACCENT_EMERALD);
                             ui.add_space(6.0);
+                            if let (Some(old), Some(new)) = (&before.service_hosts,&after.service_hosts) {
+                                render_system_metric_row(ui, lang, tr_logical(lang,"Distinct processes hosting running services","العمليات المستضيفة لخدمات نشطة"),Some(service_host_count(old) as f64),Some(service_host_count(new) as f64),"",false);
+                                for (first, second, en, ar) in [(old,new,"No longer running","لم تعد نشطة"),(new,old,"Newly running","أصبحت نشطة")] {
+                                    let names: Vec<_> = first.keys().filter(|name| !second.contains_key(*name)).cloned().collect();
+                                    if !names.is_empty() {
+                                        rtl::small(ui,lang,&format!("{} · {}",tr_logical(lang,en,ar),names.join(", ")),Palette::TEXT_SECONDARY);
+                                    }
+                                }
+                            }
                             render_system_metric_row(ui, lang, tr_logical(lang, "Processes", "العمليات"), Some(before.process_count as f64), Some(after.process_count as f64), "", false);
                             render_system_metric_row(ui, lang, tr_logical(lang, "Threads", "الخيوط"), Some(before.thread_count as f64), Some(after.thread_count as f64), "", false);
                             render_system_metric_row(ui, lang, tr_logical(lang, "Handles", "المقابض"), Some(before.handle_count as f64), Some(after.handle_count as f64), "", false);
@@ -1535,6 +1580,32 @@ fn render_system_metric_row(
 mod system_series_tests {
     use super::*;
 
+    #[test]
+    fn shared_service_processes_are_counted_once_and_bad_inventory_stays_unknown() {
+        use pcdx_optimizer::scan::{Observation, Reading, Scan, Status};
+        let mut scan = Scan::new();
+        assert!(service_host_inventory(&scan).is_none());
+        let rows = ["ServiceA", "ServiceB"]
+            .into_iter()
+            .map(|s| Reading {
+                key: s.into(),
+                detail: "318".into(),
+                enabled: None,
+            })
+            .collect();
+        scan.insert(
+            "service-hosts".into(),
+            Observation {
+                status: Status::Known,
+                rows,
+            },
+        );
+        let inventory = service_host_inventory(&scan).unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(service_host_count(&inventory), 1);
+        scan.get_mut("service-hosts").unwrap().rows[1].detail = "0".into();
+        assert!(service_host_inventory(&scan).is_none());
+    }
     #[test]
     fn fresh_distinct_window_and_independent_stage_receipts() {
         let samples = [

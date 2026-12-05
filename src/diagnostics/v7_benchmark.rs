@@ -1836,6 +1836,9 @@ pub struct SavedBenchmarkComparison {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemResourceSnapshot {
+    /// Process IDs identify shared service hosts only within this single observation.
+    #[serde(default)]
+    pub service_hosts: Option<BTreeMap<String, u32>>,
     #[serde(default)]
     pub sample_count: usize,
     #[serde(default)]

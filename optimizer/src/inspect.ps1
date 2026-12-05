@@ -103,6 +103,13 @@ Probe 'xbox' {
 }
 Probe 'services' {
     $allSvcs = @(Get-CimInstance Win32_Service)
+    Probe 'service-hosts' {
+        foreach ($svc in $allSvcs) {
+            if ($svc.State -ne 'Running') { continue }
+            if ([uint32]$svc.ProcessId -eq 0) { throw 'Running service process ID unavailable' }
+            Row $svc.Name $svc.ProcessId
+        }
+    }
     $startCodeMap = @{ 0 = 'Boot'; 1 = 'System'; 2 = 'Auto'; 3 = 'Manual'; 4 = 'Disabled' }
     foreach ($s in $allSvcs) {
         $startMode = [string]$s.StartMode

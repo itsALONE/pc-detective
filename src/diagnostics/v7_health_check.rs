@@ -784,7 +784,7 @@ fn build_optimizer_targets_item(scan: Option<&Scan>, catalog: Option<&Catalog>) 
     HealthCheckItem {
         id: "health.optimizer_targets".into(),
         domain: HealthDomain::OptimizerTargets,
-        severity: if denied > 0 {
+        severity: if known == 0 && policy == 0 { HealthSeverity::Unavailable } else if denied > 0 {
             HealthSeverity::Advisory
         } else {
             HealthSeverity::Healthy
@@ -793,8 +793,8 @@ fn build_optimizer_targets_item(scan: Option<&Scan>, catalog: Option<&Catalog>) 
         title_ar: format!("تم فحص فهرس المحسّن ({} هدفاً للقراءة فقط)", c.len()),
         detail_en: format!("Known: {known} • Policy Controlled: {policy} • Unavailable/Other: {unavail} • Access Denied: {denied}."),
         detail_ar: format!("مرصود: {known} • خاضع لسياسة: {policy} • غير متاح/أخرى: {unavail} • وصول مرفوض: {denied}."),
-        recommendation_en: "Review Tweak Detective for policy overrides or custom power plans; zero settings were modified.".into(),
-        recommendation_ar: "راجع محقق التعديلات لعرض تجاوزات السياسات أو خطط الطاقة المخصصة؛ لم يتم تعديل أي إعداد.".into(),
+        recommendation_en: "Open System Configuration Audit in Advanced View to review policies and custom power plans.".into(),
+        recommendation_ar: "افتح تدقيق إعدادات النظام في العرض المتقدم لمراجعة السياسات وخطط الطاقة المخصصة.".into(),
     }
 }
 

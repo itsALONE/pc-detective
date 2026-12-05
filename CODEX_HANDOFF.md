@@ -1,5 +1,10 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### Share tweak cards and identify service host changes in resource comparisons
+
+Phases 3/7/8/12/13/18: comparisons offer a 60-second settling interval, distinct service-host process counts and names of services entering or leaving the running set. The fixed read-only inventory reuses a single Win32_Service enumeration. Profiles share the Tweaks card frame, title and description. Windows Security opens only from an explicit button. Eligible disabled Xbox/printing services can stage manual startup safely, including when disabling remains blocked. Health handles a completely unreadable catalog. Passed 32 library, 8 benchmark/health and 10 redesign tests in target/r650-context-ui-20261205T101844376Z.log. The extracted PowerShell service-host probe also distinguished a shared PID and rejected an unknown PID. Timing and operating system acceptance remain pending.
+
+
 ### Verify protected recovery receipts and make service status explicit
 
 Phase 5/6/12/13/14: the purple Apply action stays on the right in both languages. Confirmation uses a centered, scrollable window. Protected rows display actual startup, task or policy observations. Unknown values no longer render as OFF. Recovery requires a verified worker receipt in this session; visible files or an old timestamp cannot establish integrity. Missing applied counts or transaction/restore point receipts fail verification. Xbox package lookup errors fail closed for a system-wide service, explicit stop targets take the same inventory gate as disabling, and unreadable service snapshots cannot default to Stopped. Worker 7/7, root library 30/30 and bilingual headless redesign 10/10 passed in target/r650-{eligibility,recovery-ui}-20261205T101336577Z.log. Real protected writes remain guest-only acceptance.
