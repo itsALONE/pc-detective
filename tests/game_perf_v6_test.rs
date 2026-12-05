@@ -5942,3 +5942,66 @@ fn auto_selection_never_tracks_busy_desktop_apps_or_memory_compression() {
     list.push(roblox);
     assert_eq!(select_auto_game_candidate(&list, 777).unwrap().pid, 312);
 }
+
+#[test]
+fn low_cpu_gpu_bound_games_detected_while_uwp_utilities_and_kernel_pseudo_procs_excluded() {
+    use pc_detective_x::diagnostics::game_perf::{
+        classify_process_candidate, detect_supported_game_candidate, rank_all_non_system_candidates,
+        select_auto_game_candidate, ProcessCandidateKind,
+    };
+    let mut uwp_photos = game_proc(401, "Photos.exe", 10, 45.0);
+    uwp_photos.exe_path =
+        r"C:\Program Files\WindowsApps\Microsoft.Windows.Photos_2026.1\Photos.exe".into();
+    let mut uwp_snip = game_proc(402, "SnippingTool.exe", 10, 35.0);
+    uwp_snip.exe_path =
+        r"C:\Program Files\WindowsApps\Microsoft.ScreenSketch_11.2409\SnippingTool\SnippingTool.exe"
+            .into();
+    let mut mem_comp = game_proc(403, "MemCompression", 1, 25.0);
+    mem_comp.exe_path = String::new();
+    let mut vmmem = game_proc(404, "vmmem", 1, 60.0);
+    vmmem.exe_path = String::new();
+    let mut term = game_proc(405, "WindowsTerminal.exe", 10, 30.0);
+    term.exe_path = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe"
+        .into();
+
+    assert_eq!(
+        classify_process_candidate(&uwp_photos, 777),
+        ProcessCandidateKind::ExcludedUtilityOrLauncher
+    );
+    assert_eq!(
+        classify_process_candidate(&uwp_snip, 777),
+        ProcessCandidateKind::ExcludedUtilityOrLauncher
+    );
+    assert_eq!(
+        classify_process_candidate(&mem_comp, 777),
+        ProcessCandidateKind::SystemProcess
+    );
+    assert_eq!(
+        classify_process_candidate(&vmmem, 777),
+        ProcessCandidateKind::SystemProcess
+    );
+    assert_eq!(
+        classify_process_candidate(&term, 777),
+        ProcessCandidateKind::ExcludedUtilityOrLauncher
+    );
+
+    let non_games = vec![uwp_photos, uwp_snip, mem_comp, vmmem, term];
+    assert!(select_auto_game_candidate(&non_games, 777).is_none());
+    assert!(detect_supported_game_candidate(&non_games, 777, Some(401)).is_none());
+    let all_non_sys = rank_all_non_system_candidates(&non_games, 777);
+    assert!(
+        !all_non_sys.iter().any(|(p, _)| p.pid == 403 || p.pid == 404),
+        "Kernel/virtual pseudo-processes must never appear in non-system candidate lists"
+    );
+
+    // Low-CPU (1.2% CPU, well below 20%) GPU-bound Steam library game must still be detected!
+    let mut low_cpu_game = game_proc(512, "HollowKnight.exe", 40, 1.2);
+    low_cpu_game.working_set_mb = 1450;
+    low_cpu_game.exe_path =
+        r"D:\SteamLibrary\steamapps\common\Hollow Knight\HollowKnight.exe".into();
+    let mut combined = non_games;
+    combined.push(low_cpu_game);
+    let det = detect_supported_game_candidate(&combined, 777, Some(512))
+        .expect("Low-CPU Steam game must be detected without needing >=20% CPU");
+    assert_eq!(det.identity.pid, 512);
+}

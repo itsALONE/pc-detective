@@ -1,7 +1,7 @@
 use crate::collectors::{CollectorCommand, ProcessTelemetry, TelemetryFrame, TrackedGameIdentity};
 use crate::diagnostics::game_perf::{
     attach_disk_latency_to_correlated, build_game_session_summary,
-    build_incident_inspector_with_mode, build_plain_game_diagnosis,
+    build_incident_inspector_with_mode, build_plain_game_diagnosis, classify_process_candidate,
     correlate_episodes_with_telemetry_and_events, correlate_spikes_with_telemetry,
     detect_best_smart_auto_candidate, diagnose_game_session_with_meta,
     discover_presentmon_candidates, filter_focused_gameplay_samples,
@@ -795,6 +795,7 @@ pub struct GameDetectiveState {
     pub live_dirty_frames: bool,
     pub live_header_seen: bool,
     pub export_report_requested: bool,
+    pub open_optimizer_benchmark_requested: bool,
     pub export_status_banner: Option<(String, bool)>,
     // V6.4 Smart Gameplay Analysis & Streaming Full-Session Aggregator state
     pub analysis_scope: AnalysisScope,
@@ -908,6 +909,7 @@ impl Default for GameDetectiveState {
             live_dirty_frames: false,
             live_header_seen: false,
             export_report_requested: false,
+            open_optimizer_benchmark_requested: false,
             export_status_banner: None,
             analysis_scope: AnalysisScope::FocusedGameplay,
             gameplay_segment: None,
@@ -988,10 +990,10 @@ fn smart_auto_reason_from_capture_state(
     match state.live_capture_state {
         LiveCaptureState::AccessDenied => Some((
             format!(
-                "PresentMon ETW access denied for {game_name} (PID {pid}): run as Administrator or add account to 'Performance Log Users'"
+                "Live FPS permission required for {game_name} (PID {pid}): open Settings -> Monitoring & Recovery Permissions and run one-time setup (Performance Log Users)"
             ),
             format!(
-                "تم رفض صلاحية ETW لالتقاط {game_name} (PID {pid}): شغّل البرنامج كمسؤول أو أضف حسابك إلى Performance Log Users"
+                "يلزم إعداد صلاحية قياس الإطارات للعبة {game_name} (PID {pid}): افتح «الإعدادات ← صلاحيات المراقبة والاسترداد» واضغط «إكمال الإعداد» لمرة واحدة"
             ),
         )),
         LiveCaptureState::ProviderMissing => Some((
@@ -4418,18 +4420,34 @@ fn render_subpage_live_fps_monitor(
                 rtl::empty_state(
                     ui,
                     lang,
-                    SeverityTone::Critical,
+                    SeverityTone::Warn,
                     tr_logical(
                         lang,
-                        "ETW Permission Required for Live FPS",
-                        "يتطلب قياس ETW صلاحية مسؤول للمراقبة الحية",
+                        "One-Time Live FPS Permission Setup Needed",
+                        "يلزم إكمال إعداد صلاحية قياس الإطارات لمرة واحدة",
                     ),
                     tr_logical(
                         lang,
-                        "Windows restricted ETW real-time session access. Run PC DETECTIVE X as Administrator or add your account to Performance Log Users, or import a PresentMon CSV file in Advanced Settings below.",
-                        "قيّد ويندوز الوصول المباشر لجلسة ETW. شغّل البرنامج كمسؤول أو أضف حسابك لمجموعة Performance Log Users، أو استورد ملف CSV من الإعدادات المتقدمة أدناه.",
+                        "Windows requires Performance Log Users permission to stream live PresentMon FPS under your standard account. Open Settings -> Monitoring & Recovery Permissions to complete one-time setup (then sign out and back in once).",
+                        "يتطلب ويندوز صلاحية مجموعة Performance Log Users لتسجيل إطارات PresentMon بحسابك العادي دون تشغيل كمسؤول. افتح «الإعدادات ← صلاحيات المراقبة والاسترداد» لإكمال الإعداد لمرة واحدة ثم سجّل الخروج وأعد الدخول.",
                     ),
                 );
+                ui.add_space(4.0);
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(lang, "Open Permissions Setup", "فتح إعداد الصلاحيات"),
+                    false,
+                    true,
+                    None,
+                    None,
+                    Some(168.0),
+                )
+                .clicked()
+                {
+                    *navigate_tab = Some(ScreenTab::SettingsAndPerformance);
+                }
             } else if matches!(
                 state.live_capture_state,
                 LiveCaptureState::ProviderMissing
@@ -5755,7 +5773,10 @@ fn render_process_selection_card(
     } else {
         rank_game_process_candidates(procs, self_pid)
             .into_iter()
-            .map(|p| (p, ProcessCandidateKind::LikelyGame))
+            .map(|p| {
+                let kind = classify_process_candidate(&p, self_pid);
+                (p, kind)
+            })
             .collect()
     };
 

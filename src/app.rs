@@ -2183,7 +2183,11 @@ impl PcDetectiveApp {
                                     .optimizer_ui
                                     .hardware
                                     .as_ref()
-                                    .and_then(|h| h.active_power_plan.clone()),
+                                    .and_then(|h| h.active_power_plan.as_deref())
+                                    .and_then(
+                                        crate::ui::screens_optimizer::readable_power_plan_name,
+                                    )
+                                    .map(str::to_owned),
                                 cpu_model: self.inventory.as_ref().map(|i| i.cpu_brand.clone()),
                                 gpu_model: history_slice
                                     .last()
@@ -3601,6 +3605,24 @@ impl PcDetectiveApp {
                                     }
                                 }
                                 self.sync_game_session_persistence(false);
+                                if self.game_detective.open_optimizer_benchmark_requested {
+                                    self.game_detective.open_optimizer_benchmark_requested = false;
+                                    self.active_area = AppArea::Optimizer;
+                                    self.optimizer_ui.sub_view = OptimizerSubView::Benchmark;
+                                    self.optimizer_ui.benchmark.active_tab =
+                                        crate::ui::screens_optimizer_benchmark::BenchmarkViewTab::GameplayFps;
+                                    if let (Some(a), Some(b)) = (
+                                        self.game_detective.compare_session_a_id.clone(),
+                                        self.game_detective.compare_session_b_id.clone(),
+                                    ) {
+                                        if a != b {
+                                            self.optimizer_ui.benchmark.selected_baseline_ids.clear();
+                                            self.optimizer_ui.benchmark.selected_candidate_ids.clear();
+                                            self.optimizer_ui.benchmark.selected_baseline_ids.insert(a);
+                                            self.optimizer_ui.benchmark.selected_candidate_ids.insert(b);
+                                        }
+                                    }
+                                }
                                 if let Some(target) = nav {
                                     self.active_tab = target;
                                 }

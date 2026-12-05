@@ -3652,6 +3652,10 @@ pub fn classify_process_candidate(p: &ProcessTelemetry, self_pid: u32) -> Proces
         "lsass.exe",
         "smss.exe",
         "memory compression",
+        "memcompression",
+        "vmmem",
+        "vmmemwsl",
+        "wslhost.exe",
         "secure system",
         "registry",
         "system",
@@ -3821,12 +3825,30 @@ pub fn classify_process_candidate(p: &ProcessTelemetry, self_pid: u32) -> Proces
     let lower_name = p.name.to_ascii_lowercase();
     let lower_path = p.exe_path.to_ascii_lowercase();
 
+    // Kernel/virtual pseudo-processes (empty path and no .exe image name) are never user apps or games.
+    if lower_path.trim().is_empty() && !lower_name.ends_with(".exe") {
+        return ProcessCandidateKind::SystemProcess;
+    }
+
     if excluded_apps
         .iter()
         .any(|s| s.eq_ignore_ascii_case(&p.name))
         || lower_path.contains("\\windows\\system32\\")
         || lower_path.contains("\\windows\\syswow64\\")
         || lower_path.contains("\\windows\\systemapps\\")
+        || lower_path.contains("\\windowsapps\\microsoft.windows.")
+        || lower_path.contains("\\windowsapps\\microsoft.screensketch")
+        || lower_path.contains("\\windowsapps\\microsoft.paint")
+        || lower_path.contains("\\windowsapps\\microsoft.clipchamp")
+        || lower_path.contains("\\windowsapps\\microsoft.bing")
+        || lower_path.contains("\\windowsapps\\microsoft.yourphone")
+        || lower_path.contains("\\windowsapps\\microsoft.xboxgamingoverlay")
+        || lower_path.contains("\\windowsapps\\microsoft.gethelp")
+        || lower_path.contains("\\windowsapps\\microsoft.zunemusic")
+        || lower_path.contains("\\windowsapps\\microsoft.zunevideo")
+        || lower_path.contains("\\windowsapps\\microsoft.store")
+        || lower_path.contains("\\windowsapps\\microsoft.desktopappinstaller")
+        || lower_path.contains("\\windowsapps\\openai.")
         || lower_path.contains("\\wallpaper_engine\\")
         || lower_path.contains("\\steam\\bin\\")
         || lower_path.contains("\\easyanticheat\\")
@@ -6301,10 +6323,10 @@ impl LiveCaptureState {
                 format!("توقف الالتقاط الحي بشكل نظيف{suffix_ar}")
             }
             (LiveCaptureState::AccessDenied, Language::English) => format!(
-                "AccessDenied: Windows ETW frame tracing requires Administrator privileges or membership in the 'Performance Log Users' group. Use Offline PresentMon CSV Import below or run elevated explicitly.{suffix_en}"
+                "Live FPS permission required: open Settings -> Monitoring & Recovery Permissions and run one-time setup (adds your account to Performance Log Users, SID S-1-5-32-559, then sign out and back in once).{suffix_en}"
             ),
             (LiveCaptureState::AccessDenied, Language::Arabic) => format!(
-                "صلاحيات غير كافية (AccessDenied): يتطلب تتبع ETW للإطارات صلاحيات المسؤول (Administrator) أو العضوية في مجموعة Performance Log Users. يمكنك استخدام استيراد ملف PresentMon CSV بدون صلاحيات مرتفعة.{suffix_ar}"
+                "يلزم إعداد صلاحية المراقبة الحية: افتح «الإعدادات ← صلاحيات المراقبة والاسترداد» واضغط «إكمال الإعداد» لمرة واحدة (يضيف حسابك لمجموعة Performance Log Users بمعرّف S-1-5-32-559 ثم سجّل الخروج وأعد الدخول مرة واحدة).{suffix_ar}"
             ),
             (LiveCaptureState::Unsupported, Language::English) => format!(
                 "Unsupported binary: executable does not expose required PresentMon console capture options (--process_id / --output_stdout){suffix_en}"

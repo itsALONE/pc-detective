@@ -107,6 +107,7 @@ pub struct OptimizerBenchmarkUiState {
     pub edit_graphics: String,
     pub edit_fps_cap: String,
     pub save_label_input: String,
+    pub game_filter_query: String,
     pub last_feedback: Option<(SeverityTone, String, String)>,
 }
 
@@ -139,6 +140,7 @@ impl OptimizerBenchmarkUiState {
             edit_graphics: String::new(),
             edit_fps_cap: String::new(),
             save_label_input: String::new(),
+            game_filter_query: String::new(),
             last_feedback: None,
         }
     }
@@ -216,8 +218,13 @@ impl OptimizerBenchmarkUiState {
                 if let Some(context) = &summary.optimizer_context {
                     ann.cpu_model = ann.cpu_model.or_else(|| context.cpu_model.clone());
                     ann.gpu_model = ann.gpu_model.or_else(|| context.gpu_model.clone());
-                    ann.active_power_plan =
-                        ann.active_power_plan.or_else(|| context.power_plan.clone());
+                    ann.active_power_plan = ann.active_power_plan.or_else(|| {
+                        context
+                            .power_plan
+                            .as_deref()
+                            .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
+                            .map(str::to_owned)
+                    });
                 }
                 runs.push(BenchmarkRunSnapshot::from_saved_summary(
                     summary, &ann, None, None,
@@ -444,6 +451,17 @@ pub fn render_benchmark_subview(
                     format!("Available Sessions: {}", runs.len())
                 };
                 rtl::pill(ui, lang, SeverityTone::Neutral, &cnt_lbl);
+                if !runs.is_empty() {
+                    let filter_hint = rtl::visual_str(
+                        lang,
+                        tr_logical(lang, "Filter by game name...", "تصفية حسب اللعبة..."),
+                    );
+                    ui.add(
+                        TextEdit::singleline(&mut state.benchmark.game_filter_query)
+                            .desired_width(170.0)
+                            .hint_text(filter_hint.as_str()),
+                    );
+                }
                 if rtl::button_styled(
                     ui,
                     lang,
@@ -511,7 +529,13 @@ pub fn render_benchmark_subview(
                     });
                 });
             } else {
+                let filter_q = state.benchmark.game_filter_query.trim().to_ascii_lowercase();
                 for run in &runs {
+                    if !filter_q.is_empty()
+                        && !run.conditions.game_name.to_ascii_lowercase().contains(&filter_q)
+                    {
+                        continue;
+                    }
                     let in_base = state.benchmark.selected_baseline_ids.contains(&run.session_id);
                     let in_cand = state
                         .benchmark
@@ -543,6 +567,14 @@ pub fn render_benchmark_subview(
                                     _ => tr_logical(lang, "No FPS data", "بلا بيانات إطارات").to_string(),
                                 };
                                 rtl::pill(ui, lang, SeverityTone::Info, &fps_lbl);
+                                if let Some(plan) = run
+                                    .conditions
+                                    .active_power_plan
+                                    .as_deref()
+                                    .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
+                                {
+                                    rtl::pill(ui, lang, SeverityTone::Neutral, plan);
+                                }
                                 let quality_lbl =
                                     capture_quality_label(run.conditions.capture_quality, lang);
                                 let meta = if lang == Language::Arabic {
@@ -1126,24 +1158,43 @@ fn render_comparison_report_cards(
     });
 }
 
-fn find_metric(report: &BenchmarkComparisonReport, key: &str) -> (f64, f64) {
+fn find_metric_optional(report: &BenchmarkComparisonReport, key: &str) -> (Option<f64>, Option<f64>) {
     report
         .metrics
         .iter()
         .find(|m| m.key == key)
-        .map(|m| {
-            (
-                m.baseline_mean.unwrap_or(0.0),
-                m.candidate_mean.unwrap_or(0.0),
-            )
-        })
-        .unwrap_or((0.0, 0.0))
+        .map(|m| (m.baseline_mean, m.candidate_mean))
+        .unwrap_or((None, None))
 }
 
 fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: Language) {
-    let (avg_a, avg_b) = find_metric(report, "avg_fps");
-    let (l1_a, l1_b) = find_metric(report, "low_1_pct_fps");
-    let (l01_a, l01_b) = find_metric(report, "low_0_1_pct_fps");
+    let entries = [
+        (1.0, tr_logical(lang, "Avg FPS", "متوسط FPS"), find_metric_optional(report, "avg_fps")),
+        (
+            2.0,
+            tr_logical(lang, "1% Low", "أدنى 1%"),
+            find_metric_optional(report, "low_1_pct_fps"),
+        ),
+        (
+            3.0,
+            tr_logical(lang, "0.1% Low", "أدنى 0.1%"),
+            find_metric_optional(report, "low_0_1_pct_fps"),
+        ),
+    ];
+    let mut before_vec = Vec::new();
+    let mut after_vec = Vec::new();
+    let mut unavailable_names = Vec::new();
+    for (x, lbl, (a, b)) in entries {
+        if let Some(v) = a {
+            before_vec.push(Bar::new(x - 0.18, v).width(0.32));
+        }
+        if let Some(v) = b {
+            after_vec.push(Bar::new(x + 0.18, v).width(0.32));
+        }
+        if a.is_none() || b.is_none() {
+            unavailable_names.push(lbl);
+        }
+    }
 
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
@@ -1158,40 +1209,75 @@ fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: 
                 Palette::ACCENT_CYAN,
             );
             ui.add_space(4.0);
-            let before_bars = BarChart::new(vec![
-                Bar::new(0.82, avg_a).width(0.32),
-                Bar::new(1.82, l1_a).width(0.32),
-                Bar::new(2.82, l01_a).width(0.32),
-            ])
-            .name("Before (Baseline)")
-            .color(Color32::from_rgb(56, 189, 248));
-            let after_bars = BarChart::new(vec![
-                Bar::new(1.18, avg_b).width(0.32),
-                Bar::new(2.18, l1_b).width(0.32),
-                Bar::new(3.18, l01_b).width(0.32),
-            ])
-            .name("After (Candidate)")
-            .color(Color32::from_rgb(16, 185, 129));
+            if before_vec.is_empty() && after_vec.is_empty() {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "FPS metrics unavailable for the selected sessions (not plotted as 0).",
+                        "قياسات الإطارات غير متاحة للجلسات المحددة (لا تُعرض كقيمة صفر).",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            } else {
+                let before_bars = BarChart::new(before_vec)
+                    .name("Before (Baseline)")
+                    .color(Color32::from_rgb(56, 189, 248));
+                let after_bars = BarChart::new(after_vec)
+                    .name("After (Candidate)")
+                    .color(Color32::from_rgb(16, 185, 129));
 
-            Plot::new("v7_bench_fps_plot")
-                .height(190.0)
-                .legend(Legend::default())
-                .allow_drag(false)
-                .allow_zoom(false)
-                .allow_scroll(false)
-                .include_y(0.0)
-                .show(ui, |plot_ui| {
-                    plot_ui.bar_chart(before_bars);
-                    plot_ui.bar_chart(after_bars);
-                });
+                Plot::new("v7_bench_fps_plot")
+                    .height(190.0)
+                    .legend(Legend::default())
+                    .allow_drag(false)
+                    .allow_zoom(false)
+                    .allow_scroll(false)
+                    .include_y(0.0)
+                    .show(ui, |plot_ui| {
+                        plot_ui.bar_chart(before_bars);
+                        plot_ui.bar_chart(after_bars);
+                    });
+                if !unavailable_names.is_empty() {
+                    let note = if lang == Language::Arabic {
+                        format!(
+                            "مؤشرات غير متاحة (مستبعدة من الرسم ولم تُعرض كصفر): {}",
+                            unavailable_names.join("، ")
+                        )
+                    } else {
+                        format!(
+                            "Unavailable metrics omitted (never plotted as 0): {}",
+                            unavailable_names.join(", ")
+                        )
+                    };
+                    rtl::small(ui, lang, &note, Palette::TEXT_MUTED);
+                }
+            }
         });
     });
 }
 
 fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: Language) {
-    let (p50_a, p50_b) = find_metric(report, "p50_frame_time_ms");
-    let (p95_a, p95_b) = find_metric(report, "p95_frame_time_ms");
-    let (p99_a, p99_b) = find_metric(report, "p99_frame_time_ms");
+    let entries = [
+        (1.0, "P50", find_metric_optional(report, "p50_frame_time_ms")),
+        (2.0, "P95", find_metric_optional(report, "p95_frame_time_ms")),
+        (3.0, "P99", find_metric_optional(report, "p99_frame_time_ms")),
+    ];
+    let mut before_vec = Vec::new();
+    let mut after_vec = Vec::new();
+    let mut unavailable_names = Vec::new();
+    for (x, lbl, (a, b)) in entries {
+        if let Some(v) = a {
+            before_vec.push(Bar::new(x - 0.18, v).width(0.32));
+        }
+        if let Some(v) = b {
+            after_vec.push(Bar::new(x + 0.18, v).width(0.32));
+        }
+        if a.is_none() || b.is_none() {
+            unavailable_names.push(lbl);
+        }
+    }
 
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
@@ -1206,32 +1292,51 @@ fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, 
                 Palette::ACCENT_AMBER,
             );
             ui.add_space(4.0);
-            let before_bars = BarChart::new(vec![
-                Bar::new(0.82, p50_a).width(0.32),
-                Bar::new(1.82, p95_a).width(0.32),
-                Bar::new(2.82, p99_a).width(0.32),
-            ])
-            .name("Before (ms)")
-            .color(Color32::from_rgb(245, 158, 11));
-            let after_bars = BarChart::new(vec![
-                Bar::new(1.18, p50_b).width(0.32),
-                Bar::new(2.18, p95_b).width(0.32),
-                Bar::new(3.18, p99_b).width(0.32),
-            ])
-            .name("After (ms)")
-            .color(Color32::from_rgb(139, 92, 246));
+            if before_vec.is_empty() && after_vec.is_empty() {
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Frame-time percentiles unavailable for the selected sessions (not plotted as 0).",
+                        "نسب زمن الإطار غير متاحة للجلسات المحددة (لا تُعرض كقيمة صفر).",
+                    ),
+                    Palette::TEXT_MUTED,
+                );
+            } else {
+                let before_bars = BarChart::new(before_vec)
+                    .name("Before (ms)")
+                    .color(Color32::from_rgb(245, 158, 11));
+                let after_bars = BarChart::new(after_vec)
+                    .name("After (ms)")
+                    .color(Color32::from_rgb(139, 92, 246));
 
-            Plot::new("v7_bench_ft_plot")
-                .height(190.0)
-                .legend(Legend::default())
-                .allow_drag(false)
-                .allow_zoom(false)
-                .allow_scroll(false)
-                .include_y(0.0)
-                .show(ui, |plot_ui| {
-                    plot_ui.bar_chart(before_bars);
-                    plot_ui.bar_chart(after_bars);
-                });
+                Plot::new("v7_bench_ft_plot")
+                    .height(190.0)
+                    .legend(Legend::default())
+                    .allow_drag(false)
+                    .allow_zoom(false)
+                    .allow_scroll(false)
+                    .include_y(0.0)
+                    .show(ui, |plot_ui| {
+                        plot_ui.bar_chart(before_bars);
+                        plot_ui.bar_chart(after_bars);
+                    });
+                if !unavailable_names.is_empty() {
+                    let note = if lang == Language::Arabic {
+                        format!(
+                            "نسب غير متاحة (مستبعدة من الرسم ولم تُعرض كصفر): {}",
+                            unavailable_names.join("، ")
+                        )
+                    } else {
+                        format!(
+                            "Unavailable percentiles omitted (never plotted as 0): {}",
+                            unavailable_names.join(", ")
+                        )
+                    };
+                    rtl::small(ui, lang, &note, Palette::TEXT_MUTED);
+                }
+            }
         });
     });
 }
@@ -1348,7 +1453,9 @@ fn capture_live_system_snapshot(
         power_scheme: state
             .hardware
             .as_ref()
-            .and_then(|h| h.active_power_plan.clone()),
+            .and_then(|h| h.active_power_plan.as_deref())
+            .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
+            .map(str::to_owned),
         workload: state.benchmark.workload.trim().to_owned(),
         ram_used_mb: frame.map(|f| f.memory.in_use_physical_mb),
         ram_total_mb: frame.map(|f| f.memory.total_physical_mb),
@@ -1430,10 +1537,43 @@ fn render_system_resource_comparison(
             if stage == SeriesStage::Rebooted || stage == SeriesStage::Restored {
                 rtl::small(ui,lang,tr_logical(lang,"After reboot needs a later boot than the After capture. After rollback needs a verified recovery receipt for every tracked application transaction.", "تتطلب لقطة إعادة التشغيل إقلاعاً لاحقاً للقطة «بعد التحسين». وتتطلب لقطة الاستعادة إيصالاً يؤكد استعادة كل معاملة تتبّعها التطبيق."),Palette::TEXT_MUTED);
             }
+            // Compact 4-stage progress strip showing which persistent stages are recorded
+            ui.add_space(4.0);
+            rtl::row_wrapped(ui, lang, |ui| {
+                for st in [
+                    SeriesStage::Before,
+                    SeriesStage::After,
+                    SeriesStage::Rebooted,
+                    SeriesStage::Restored,
+                ] {
+                    let saved = st.existing(&state.benchmark.library).is_some();
+                    let pill_txt = if saved {
+                        format!("✓ {}", st.label(lang))
+                    } else {
+                        format!("○ {}", st.label(lang))
+                    };
+                    rtl::pill(
+                        ui,
+                        lang,
+                        if saved {
+                            SeverityTone::Ok
+                        } else {
+                            SeverityTone::Neutral
+                        },
+                        &pill_txt,
+                    );
+                }
+            });
+            ui.add_space(4.0);
             for snapshot in state.benchmark.library.system_before.iter().chain(stage.existing(&state.benchmark.library).filter(|_| stage != SeriesStage::Before)) {
+                let clean_plan = snapshot
+                    .power_scheme
+                    .as_deref()
+                    .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
+                    .unwrap_or("—");
                 let info = format!("{} · {} {} / {:.1}s · {}: {} · {}: {} · {}",
                     snapshot.captured_at_utc, snapshot.sample_count,tr_logical(lang,"samples","عينة"),snapshot.sample_span_ms as f64/1000.0,
-                    tr_logical(lang,"Power plan","خطة الطاقة"),snapshot.power_scheme.as_deref().unwrap_or("—"),
+                    tr_logical(lang,"Power plan","خطة الطاقة"),clean_plan,
                     tr_logical(lang,"Service inventory","فحص الخدمات"),snapshot.inventory_utc.as_deref().unwrap_or("—"),snapshot.workload);
                 rtl::small(ui,lang,&info,Palette::TEXT_SECONDARY);
             }
@@ -1463,8 +1603,8 @@ fn render_system_resource_comparison(
                                 lang,
                                 tr_logical(
                                     lang,
-                                    "No system snapshot captured yet. Click 'Capture Before Snapshot' before applying tweaks, then 'Capture After Snapshot' afterward to compare real Windows processes, threads, handles, running services, RAM, and CPU.",
-                                    "لم يتم حفظ لقطة نظام بعد. اضغط «حفظ لقطة قبل التحسين» قبل تطبيق التغييرات، ثم «حفظ لقطة بعد التحسين» بعدها لمقارنة العمليات والخيوط والمقابض والخدمات والذاكرة والمعالج.",
+                                    "No system snapshot captured yet. Click 'Prepare capture · Before' before applying tweaks, wait for the 60-second settle window, and save your persistent baseline. Snapshots remain saved across application and Windows restarts.",
+                                    "لم يتم حفظ لقطة نظام بعد. اضغط «تهيئة القياس · قبل التحسين» قبل تطبيق التغييرات، وانتظر استقرار النظام لمدة 60 ثانية ثم احفظ اللقطة. تبقى اللقطات محفوظة حتى بعد إغلاق التطبيق أو إعادة تشغيل ويندوز.",
                                 ),
                                 Palette::TEXT_MUTED,
                             );
@@ -1542,10 +1682,15 @@ fn render_system_metric_row(
     let delta_text = match (before, after) {
         (Some(b), Some(a)) => {
             let d = a - b;
-            if decimal {
-                format!("{d:+.2}{unit}")
+            let pct_suffix = if b.abs() > 0.001 {
+                format!(" ({:+.1}%)", (d / b) * 100.0)
             } else {
-                format!("{d:+.0}{unit}")
+                String::new()
+            };
+            if decimal {
+                format!("{d:+.2}{unit}{pct_suffix}")
+            } else {
+                format!("{d:+.0}{unit}{pct_suffix}")
             }
         }
         _ => "—".to_owned(),
@@ -1647,5 +1792,105 @@ mod system_series_tests {
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(!SeriesStage::Restored.available(&decoded, None));
         assert_eq!(decoded.series_transactions, state.series_transactions);
+    }
+
+    #[test]
+    fn readable_power_plan_and_optional_chart_metrics_distinguish_unavailable_from_zero() {
+        use crate::ui::screens_optimizer::readable_power_plan_name;
+        assert_eq!(
+            readable_power_plan_name(
+                "Power Scheme GUID: a284b342-d427-4254-9f46-3f850b1a2dc2  (Khorvie's PowerPlan) *"
+            ),
+            Some("Khorvie's PowerPlan")
+        );
+        assert_eq!(readable_power_plan_name("Balanced"), Some("Balanced"));
+        assert_eq!(
+            readable_power_plan_name("Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e"),
+            None
+        );
+
+        use crate::diagnostics::v7_benchmark::{
+            AaNoiseFloor, BenchmarkMetricDelta, MetricDirection,
+        };
+        let report = BenchmarkComparisonReport {
+            verdict: BenchmarkVerdict::InsufficientEvidence,
+            statistical_confidence: StatisticalConfidence::Insufficient,
+            condition_verification: ConditionVerificationStatus::MissingCriticalMetadata,
+            paired_analysis_used: false,
+            baseline_run_count: 1,
+            candidate_run_count: 1,
+            contains_synthetic_fixtures: false,
+            noise_floor: AaNoiseFloor {
+                calibrated_from_aa: false,
+                aa_run_count: 1,
+                avg_fps_noise_pct: 2.0,
+                low_1_pct_noise_pct: 3.5,
+                low_0_1_pct_noise_pct: 5.0,
+                frame_time_noise_pct: 3.0,
+                stutter_rate_noise_abs: 0.5,
+                explanation_en: String::new(),
+                explanation_ar: String::new(),
+            },
+            validity_blockers_en: Vec::new(),
+            validity_blockers_ar: Vec::new(),
+            missing_critical_metadata_en: Vec::new(),
+            missing_critical_metadata_ar: Vec::new(),
+            missing_metadata_notes_en: Vec::new(),
+            missing_metadata_notes_ar: Vec::new(),
+            methodology_summary_en: String::new(),
+            methodology_summary_ar: String::new(),
+            verdict_explanation_en: String::new(),
+            verdict_explanation_ar: String::new(),
+            metrics: vec![
+                BenchmarkMetricDelta {
+                    key: "avg_fps".into(),
+                    label_en: "Avg FPS".into(),
+                    label_ar: "متوسط FPS".into(),
+                    unit: "FPS".into(),
+                    direction: MetricDirection::HigherIsBetter,
+                    baseline_mean: Some(120.0),
+                    candidate_mean: Some(132.0),
+                    baseline_stddev: None,
+                    candidate_stddev: None,
+                    delta_abs: Some(12.0),
+                    delta_pct: Some(10.0),
+                    noise_threshold_pct: Some(2.0),
+                    noise_threshold_abs: None,
+                    paired_t_stat: None,
+                    outcome: MetricOutcome::Improved,
+                    note_en: None,
+                    note_ar: None,
+                },
+                BenchmarkMetricDelta {
+                    key: "low_0_1_pct_fps".into(),
+                    label_en: "0.1% Low".into(),
+                    label_ar: "أدنى 0.1%".into(),
+                    unit: "FPS".into(),
+                    direction: MetricDirection::HigherIsBetter,
+                    baseline_mean: None,
+                    candidate_mean: Some(0.0),
+                    baseline_stddev: None,
+                    candidate_stddev: None,
+                    delta_abs: None,
+                    delta_pct: None,
+                    noise_threshold_pct: Some(5.0),
+                    noise_threshold_abs: None,
+                    paired_t_stat: None,
+                    outcome: MetricOutcome::Unavailable,
+                    note_en: None,
+                    note_ar: None,
+                },
+            ],
+        };
+        assert_eq!(
+            find_metric_optional(&report, "avg_fps"),
+            (Some(120.0), Some(132.0))
+        );
+        // Unavailable baseline MUST stay None (never coerced to 0.0), distinct from Some(0.0)!
+        assert_eq!(
+            find_metric_optional(&report, "low_0_1_pct_fps"),
+            (None, Some(0.0))
+        );
+        assert_eq!(find_metric_optional(&report, "missing_key"), (None, None));
     }
 }

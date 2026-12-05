@@ -3476,6 +3476,31 @@ fn verified_explicit_bool(def: &Definition, obs: &Observation, scan: &Scan) -> O
     obs.toggle()
 }
 
+/// Extracts a clean human-readable Windows power plan name from either a raw `powercfg /list`
+/// line (`Power Scheme GUID: <guid>  (Khorvie's PowerPlan) *`) or an already-clean plan name.
+/// Never leaks raw `Power Scheme GUID:` prefixes or bare GUID strings into consumer views.
+pub(crate) fn readable_power_plan_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((_, after_open)) = trimmed.split_once('(') {
+        if let Some((inside, _)) = after_open.rsplit_once(')') {
+            let name = inside.trim();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    if trimmed
+        .to_ascii_lowercase()
+        .starts_with("power scheme guid:")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 pub(super) fn plain_tweak_description(def: &Definition, lang: Language) -> &str {
     if let Some(meta) = optimizer_tweak_meta::plain_meta_for(&def.id) {
         return meta.short(lang);
@@ -4379,6 +4404,13 @@ fn render_unified_power_plan_card(
         tr_logical(lang, "Balanced", "متوازن").to_owned()
     } else if active_is_perf {
         tr_logical(lang, "High Performance", "أداء عالٍ").to_owned()
+    } else if let Some(custom_name) = state
+        .hardware
+        .as_ref()
+        .and_then(|h| h.active_power_plan.as_deref())
+        .and_then(readable_power_plan_name)
+    {
+        custom_name.to_owned()
     } else {
         tr_logical(lang, "Custom Windows Plan", "خطة طاقة مخصصة").to_owned()
     };
@@ -4416,6 +4448,13 @@ fn render_unified_power_plan_card(
                             SeverityTone::Warn,
                             tr_logical(lang, "Unavailable", "غير متاح"),
                         );
+                    } else if schemes.is_some() && !active_is_balanced && !active_is_perf {
+                        let custom_pill = if lang == Language::Arabic {
+                            format!("النشط: {current_plan_label}")
+                        } else {
+                            format!("Active: {current_plan_label}")
+                        };
+                        rtl::pill(ui, lang, SeverityTone::Info, &custom_pill);
                     }
                 });
                 ui.add_space(3.0);
@@ -6412,12 +6451,7 @@ fn render_hardware_subview(
                     "خطة الطاقة النشطة",
                     hw.active_power_plan
                         .as_deref()
-                        .and_then(|line| {
-                            line.split_once('(')?
-                                .1
-                                .rsplit_once(')')
-                                .map(|(name, _)| name)
-                        })
+                        .and_then(readable_power_plan_name)
                         .unwrap_or_else(|| tr_logical(lang, "Name unavailable", "الاسم غير متاح"))
                         .to_owned(),
                 ),

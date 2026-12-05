@@ -81,6 +81,15 @@ pub trait ResourceAdapter {
             AdapterRead::Error(m) => Err(m),
         }
     }
+
+    /// Returns `true` ONLY when restoring `restored` during the current rollback pass causes
+    /// Windows to synchronously mirror `target` back to its recorded original value (for example
+    /// Windows BroadcastDVR coupling between `reg.appcaptureenabled` and `reg.gamedvr-enabled`).
+    /// Preflight before any rollback write remains strictly unmodified so external modifications
+    /// always fail closed with `Error::Conflict`.
+    fn is_coupled_rollback_peer(&self, _restored: &ResourceId, _target: &ResourceId) -> bool {
+        false
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1185,6 +1194,7 @@ impl RecoveryEngine {
             plan.push((i, phase, s.clone()));
         }
 
+        let mut restored_in_pass: Vec<ResourceId> = Vec::new();
         for (i, phase, s) in plan {
             if phase == StepPhase::Ready {
                 self.record(EngineEvent::Skip(tx_id, i))?;
@@ -1195,12 +1205,16 @@ impl RecoveryEngine {
                 #[cfg(test)]
                 self.inject(EngineFault::AfterUndoIntent)?;
             }
+            let coupled_converged = restored_in_pass
+                .iter()
+                .any(|prior| adapter.is_coupled_rollback_peer(prior, &s.change.id));
             let needs_restore = match adapter.read(&s.change.id) {
                 AdapterRead::Observed {
                     value,
                     policy_controlled: false,
                 } if value == s.change.desired
-                    || (phase != StepPhase::Applied && value == s.original) =>
+                    || ((phase != StepPhase::Applied || coupled_converged)
+                        && value == s.original) =>
                 {
                     value != s.original
                 }
@@ -1237,6 +1251,7 @@ impl RecoveryEngine {
                         detail: "adapter state mismatch after restore".into(),
                     });
                 }
+                restored_in_pass.push(s.change.id.clone());
             }
             self.record(EngineEvent::Undone(tx_id, i))?;
         }
@@ -2279,5 +2294,120 @@ mod phase3_tests {
         let h_rollback_attack = snapshot_dir_hashes(&dir.0);
         assert!(RecoveryEngine::inspect_with_keystore(&dir.0, &dpapi, &acl).is_err());
         assert_eq!(snapshot_dir_hashes(&dir.0), h_rollback_attack);
+    }
+
+    #[test]
+    fn coupled_broadcast_dvr_rollback_converges_cleanly_while_external_change_still_conflicts() {
+        struct CoupledDvrAdapter {
+            values: BTreeMap<ResourceId, Option<Value>>,
+        }
+        impl ResourceAdapter for CoupledDvrAdapter {
+            fn read(&self, id: &ResourceId) -> AdapterRead {
+                AdapterRead::Observed {
+                    value: self.values.get(id).cloned().flatten(),
+                    policy_controlled: false,
+                }
+            }
+            fn apply(
+                &mut self,
+                id: &ResourceId,
+                desired: &Option<Value>,
+            ) -> std::result::Result<(), String> {
+                self.values.insert(id.clone(), desired.clone());
+                // Simulate Windows BroadcastDVR mirroring AppCaptureEnabled=1 -> GameDVR_Enabled=1.
+                if id.as_str() == "reg.appcaptureenabled" && *desired == Some(Value::Integer(1)) {
+                    let gamedvr = ResourceId::new("reg.gamedvr-enabled").unwrap();
+                    self.values.insert(gamedvr, Some(Value::Integer(1)));
+                }
+                Ok(())
+            }
+            fn is_coupled_rollback_peer(&self, restored: &ResourceId, target: &ResourceId) -> bool {
+                matches!(
+                    (restored.as_str(), target.as_str()),
+                    ("reg.appcaptureenabled", "reg.gamedvr-enabled")
+                        | ("reg.gamedvr-enabled", "reg.appcaptureenabled")
+                )
+            }
+        }
+
+        let gamedvr = ResourceId::new("reg.gamedvr-enabled").unwrap();
+        let appcap = ResourceId::new("reg.appcaptureenabled").unwrap();
+
+        // Case 1: Both originally 1 -> disabled to 0 -> rollback restores appcap=1 which mirrors
+        // gamedvr=1 before gamedvr step runs. Rollback must converge cleanly without Conflict!
+        let dir = TempDir::new("coupled-dvr-rollback");
+        let key = SecretKey32::from_bytes([0x61; 32]);
+        let mut engine = RecoveryEngine::create(&dir.0, &key).unwrap();
+        let mut adapter = CoupledDvrAdapter {
+            values: BTreeMap::from([
+                (gamedvr.clone(), Some(Value::Integer(1))),
+                (appcap.clone(), Some(Value::Integer(1))),
+            ]),
+        };
+        let tx = engine
+            .apply_transaction(
+                digest_hex(),
+                "S-1-5-21-100-200-300-1001".into(),
+                None,
+                valid_rp(13),
+                vec![
+                    Change {
+                        id: gamedvr.clone(),
+                        desired: Some(Value::Integer(0)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: appcap.clone(),
+                        desired: Some(Value::Integer(0)),
+                        requires: vec![],
+                    },
+                ],
+                &mut adapter,
+            )
+            .unwrap();
+        engine.rollback_transaction(tx, &[], &mut adapter).unwrap();
+        assert_eq!(engine.state(tx).unwrap(), TransactionState::RolledBack);
+        assert_eq!(
+            adapter.values.get(&gamedvr),
+            Some(&Some(Value::Integer(1)))
+        );
+        assert_eq!(adapter.values.get(&appcap), Some(&Some(Value::Integer(1))));
+
+        // Case 2: External change to gamedvr BEFORE rollback starts MUST still fail closed!
+        let dir2 = TempDir::new("coupled-dvr-external-conflict");
+        let mut engine2 = RecoveryEngine::create(&dir2.0, &key).unwrap();
+        let mut adapter2 = CoupledDvrAdapter {
+            values: BTreeMap::from([
+                (gamedvr.clone(), Some(Value::Integer(1))),
+                (appcap.clone(), Some(Value::Integer(1))),
+            ]),
+        };
+        let tx2 = engine2
+            .apply_transaction(
+                digest_hex(),
+                "S-1-5-21-100-200-300-1001".into(),
+                None,
+                valid_rp(14),
+                vec![
+                    Change {
+                        id: gamedvr.clone(),
+                        desired: Some(Value::Integer(0)),
+                        requires: vec![],
+                    },
+                    Change {
+                        id: appcap.clone(),
+                        desired: Some(Value::Integer(0)),
+                        requires: vec![],
+                    },
+                ],
+                &mut adapter2,
+            )
+            .unwrap();
+        // External tool flips gamedvr back to 1 before rollback begins: preflight MUST reject!
+        adapter2.values.insert(gamedvr.clone(), Some(Value::Integer(1)));
+        let err = engine2
+            .rollback_transaction(tx2, &[], &mut adapter2)
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict(id) if id == gamedvr));
     }
 }

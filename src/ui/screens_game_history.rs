@@ -766,6 +766,28 @@ pub(crate) fn render_subpage_session_history(
                     let all_sums = store.list_summaries().to_vec();
                     enter_compare_view_safely(state, &all_sums, store.root_dir());
                 }
+                if ui
+                    .push_id("hist_hdr_open_before_after", |ui| {
+                        rtl::btn_secondary(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Open in Before & After",
+                                "فتح في مقارنة قبل وبعد",
+                            ),
+                            Some(tr_logical(
+                                lang,
+                                "Open Optimizer -> Before & After to compare recorded gameplay sessions before and after optimizations",
+                                "فتح المحسّن ← قبل وبعد لمقارنة جلسات اللعب المسجّلة قبل التحسين وبعده",
+                            )),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    state.open_optimizer_benchmark_requested = true;
+                }
             });
         });
     });
@@ -950,9 +972,40 @@ pub(crate) fn render_subpage_session_history(
                             ui.add_space(4.0);
 
                             if let Some(context) = &s.optimizer_context {
+                                let mut parts: Vec<String> = Vec::new();
+                                if let Some(plan) = context
+                                    .power_plan
+                                    .as_deref()
+                                    .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
+                                {
+                                    parts.push(format!(
+                                        "{}: {plan}",
+                                        tr_logical(lang, "Power plan", "خطة الطاقة")
+                                    ));
+                                }
                                 if !context.tracked_transaction_ids.is_empty() {
-                                    let ids = context.tracked_transaction_ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-                                    rtl::small(ui, lang, &format!("{} {ids}", tr_logical(lang, "Tracked optimizer transactions at save", "معاملات التحسين المتتبّعة عند الحفظ")), Palette::TEXT_SECONDARY);
+                                    let ids = context
+                                        .tracked_transaction_ids
+                                        .iter()
+                                        .map(u64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    parts.push(format!(
+                                        "{}: {ids}",
+                                        tr_logical(
+                                            lang,
+                                            "Optimizer transactions",
+                                            "معاملات التحسين"
+                                        )
+                                    ));
+                                }
+                                if !parts.is_empty() {
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        &parts.join(" · "),
+                                        Palette::TEXT_SECONDARY,
+                                    );
                                 }
                             }
                             // Row 2: Core KPIs (use NBSP in Arabic RTL so numbers/units never split across lines,
@@ -1738,6 +1791,28 @@ pub(crate) fn render_subpage_compare_sessions(
                     .clicked()
                 {
                     state.active_subpage = GameSubPage::SessionHistory;
+                }
+                if ui
+                    .push_id("cmp_btn_open_optimizer_ba", |ui| {
+                        rtl::btn_primary(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Open in Optimizer Before & After",
+                                "فتح في قبل وبعد (المحسّن)",
+                            ),
+                            Some(tr_logical(
+                                lang,
+                                "Send Session A (Before) and Session B (After) into Optimizer -> Before & After for statistical multi-run comparison",
+                                "إرسال الجلسة أ (قبل) والجلسة ب (بعد) إلى المحسّن ← قبل وبعد للتحليل الإحصائي",
+                            )),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    state.open_optimizer_benchmark_requested = true;
                 }
             });
 

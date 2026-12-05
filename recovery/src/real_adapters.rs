@@ -1450,6 +1450,14 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
             }
         }
     }
+
+    fn is_coupled_rollback_peer(&self, restored: &ResourceId, target: &ResourceId) -> bool {
+        matches!(
+            (restored.as_str(), target.as_str()),
+            (APPCAPTURE_ENABLED_RESOURCE, GAMEDVR_ENABLED_RESOURCE)
+                | (GAMEDVR_ENABLED_RESOURCE, APPCAPTURE_ENABLED_RESOURCE)
+        )
+    }
 }
 
 /// Reads only Task/Settings/Enabled. The schema default applies after the
