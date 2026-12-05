@@ -769,6 +769,34 @@ mod readback_tests {
     }
 
     #[test]
+    fn protected_policy_distinguishes_absent_zero_unknown_and_denied() {
+        let cat = catalog().unwrap();
+        let def = &cat["reg.allowgamedvr"];
+        for (detail, label) in [
+            ("Absent", "Policy not configured"),
+            ("DWord 0", "Configured policy value 0"),
+            ("String 0", "Policy value unavailable"),
+        ] {
+            assert_eq!(
+                protected_observation_label(
+                    def,
+                    &observed(Status::PolicyControlled, &def.target, &[detail]),
+                    Language::English
+                ),
+                label
+            );
+        }
+        assert_ne!(
+            protected_observation_label(
+                def,
+                &observed(Status::AccessDenied, &def.target, &["DWord 0"]),
+                Language::English
+            ),
+            "Configured policy value 0"
+        );
+    }
+
+    #[test]
     fn dword_matches_only_explicit_typed_or_absent_evidence_for_the_target() {
         for (status, key, details, spec, matches) in [
             (Status::Known, "scope", vec!["Absent"], "absent", true),
@@ -858,6 +886,10 @@ pub fn is_higher_impact_service(id: &str) -> bool {
             | "svc.wdiservicehost"
             | "svc.wdisystemhost"
             | "svc.spooler"
+            | "svc.xblauthmanager"
+            | "svc.xblgamesave"
+            | "svc.xboxgipsvc"
+            | "svc.xboxnetapisvc"
             | "svc.wpnuserservice"
             | "svc.sysmain"
             | "svc.wsearch"
@@ -3354,6 +3386,46 @@ pub(super) fn plain_tweak_title(def: &Definition, lang: Language) -> &str {
     }
 }
 
+fn protected_observation_label(def: &Definition, obs: &Observation, lang: Language) -> String {
+    use pcdx_optimizer::catalog::Source;
+    if !matches!(obs.status, Status::Known | Status::PolicyControlled) {
+        return status_label_logical(obs.status, lang).into();
+    }
+    let [row] = obs.rows.as_slice() else {
+        return tr_logical(lang, "No single verified value", "لا توجد قيمة واحدة مؤكدة").into();
+    };
+    match def.source {
+        Source::Service => UiServiceSnapshot::from_obs(obs)
+            .map(|svc| svc.plain_label(lang))
+            .unwrap_or_else(|| {
+                tr_logical(
+                    lang,
+                    "Service status unavailable",
+                    "تعذّرت قراءة حالة الخدمة",
+                )
+                .into()
+            }),
+        Source::Registry => match DwordReading::from_rows(std::iter::once(row.detail.as_str())) {
+            DwordReading::Absent => {
+                tr_logical(lang, "Policy not configured", "لم تُضبط السياسة").into()
+            }
+            DwordReading::Value(n) => format!(
+                "{} {n}",
+                tr_logical(lang, "Configured policy value", "قيمة السياسة المضبوطة")
+            ),
+            DwordReading::Unknown => {
+                tr_logical(lang, "Policy value unavailable", "قيمة السياسة غير متاحة").into()
+            }
+        },
+        _ => match row.enabled {
+            Some(true) => tr_logical(lang, "Enabled", "مفعّل"),
+            Some(false) => tr_logical(lang, "Disabled", "معطّل"),
+            None => tr_logical(lang, "State unknown", "الحالة غير معروفة"),
+        }
+        .into(),
+    }
+}
+
 fn plain_state_for_tweak(
     def: &Definition,
     obs: &Observation,
@@ -3381,15 +3453,11 @@ fn plain_state_for_tweak(
         );
     };
     if def.class == Class::Protected {
-        let reason = tr_logical(
-            lang,
-            "Protected Windows safety setting — cannot be modified.",
-            "إعداد أمان محمي في ويندوز — لا يمكن تعديله.",
-        )
-        .to_owned();
         return (
-            PlainToggleState::Unavailable(reason),
-            tr_logical(lang, "Protected", "محمي").to_owned(),
+            PlainToggleState::Unavailable(
+                tr_logical(lang, "Protected Windows setting", "إعداد محمي في ويندوز").into(),
+            ),
+            protected_observation_label(def, obs, lang),
         );
     }
     if def.class == Class::Informational {
@@ -5138,7 +5206,7 @@ fn render_single_tweak_card(
                         "Stages this change only — Windows is not modified until you click Apply Changes.",
                         "يجهّز هذا التغيير فقط — لا يُعدّل ويندوز إلا عند الضغط على «تطبيق التغييرات».",
                     );
-                    let (toggled, _resp) = rtl::toggle_switch(
+                    let toggled = if toggle_enabled { rtl::toggle_switch(
                         ui,
                         lang,
                         checked,
@@ -5146,7 +5214,10 @@ fn render_single_tweak_card(
                         is_pending,
                         Some(toggle_tip),
                         unavailable_reason.as_deref(),
-                    );
+                    ).0 } else {
+                        rtl::small(ui, lang, &current_state_label, Palette::TEXT_SECONDARY);
+                        false
+                    };
                     if toggled {
                         let next_val = !checked;
                         if is_prod_svc {
@@ -5671,10 +5742,14 @@ pub fn render_optimizer_apply_bar(
 
         // Pre-Apply Confirmation Card (plain-language list + auto-included linked changes + recovery guarantees)
         if state.confirm_apply_live && !live_staged_specs.is_empty() {
-            subcard_frame(true)
-                .fill(Color32::from_rgb(24, 19, 39))
-                .stroke(egui::Stroke::new(1.2, Palette::BORDER_STRONG))
-                .show(ui, |ui| {
+            egui::Window::new(tr_logical(lang, "Confirm changes", "تأكيد التغييرات"))
+                .id(egui::Id::new("pcdx_confirm_optimizer_apply"))
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .frame(subcard_frame(true).fill(Color32::from_rgb(24, 19, 39)))
+                .collapsible(false).movable(false).resizable(false).title_bar(false)
+                .default_width(420.0).max_height((ui.ctx().screen_rect().height() * 0.72).max(150.0))
+                .vscroll(true)
+                .show(ui.ctx(), |ui| {
                     rtl::card_scope(ui, lang, |ui| {
                         rtl::strong(
                             ui,
@@ -5857,7 +5932,33 @@ pub fn render_optimizer_apply_bar(
         }
 
         // Main Persistent Footer Strip: Pending count + Reset Selections + Apply Changes
-        rtl::row_wrapped(ui, lang, |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 32.0),
+            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
+            let apply_label = if busy && state.live_recovery.active_op() == Some("apply") {
+                tr_logical(lang, "Applying…", "جارٍ التطبيق…")
+            } else {
+                tr_logical(lang, "Apply Changes", "تطبيق التغييرات")
+            };
+            if rtl::button_styled_with_min_width(
+                ui,
+                lang,
+                ButtonVariant::Primary,
+                apply_label,
+                state.confirm_apply_live,
+                can_apply,
+                Some(tr_logical(
+                    lang,
+                    "Review your pending changes, create a Windows Restore Point, and apply safely via UAC.",
+                    "مراجعة التغييرات المعلّقة وإنشاء نقطة استعادة وتطبيقها بأمان عبر UAC.",
+                )),
+                disabled_reason,
+                Some(142.0),
+            )
+            .clicked()
+            {
+                state.confirm_apply_live = !state.confirm_apply_live;
+            }
+
             let count = live_staged_specs.len();
             let pending_label = if count == 0 {
                 tr_logical(lang, "0 pending changes", "0 تغييرات معلّقة").to_owned()
@@ -5901,31 +6002,6 @@ pub fn render_optimizer_apply_bar(
             .clicked()
             {
                 state.clear_all_selections();
-            }
-
-            let apply_label = if busy && state.live_recovery.active_op() == Some("apply") {
-                tr_logical(lang, "Applying…", "جارٍ التطبيق…")
-            } else {
-                tr_logical(lang, "Apply Changes", "تطبيق التغييرات")
-            };
-            if rtl::button_styled_with_min_width(
-                ui,
-                lang,
-                ButtonVariant::Primary,
-                apply_label,
-                state.confirm_apply_live,
-                can_apply,
-                Some(tr_logical(
-                    lang,
-                    "Review your pending changes, create a Windows Restore Point, and apply safely via UAC.",
-                    "مراجعة التغييرات المعلّقة وإنشاء نقطة استعادة وتطبيقها بأمان عبر UAC.",
-                )),
-                disabled_reason,
-                Some(142.0),
-            )
-            .clicked()
-            {
-                state.confirm_apply_live = !state.confirm_apply_live;
             }
 
             if let Some(reason) = disabled_reason {

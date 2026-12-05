@@ -123,6 +123,17 @@ enum ApplyTarget {
 }
 
 impl ApplyTarget {
+    fn disables_or_stops_service(&self) -> bool {
+        self.as_bool() == Some(false)
+            || matches!(
+                self,
+                Self::Service {
+                    stop_if_running: true,
+                    ..
+                }
+            )
+    }
+
     fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
@@ -565,9 +576,9 @@ fn check_capability_absent_for_disable(kind: &str) -> Result<(), String> {
             "$p=@(Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { $_.Name -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax' -and $_.DriverName -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|Microsoft Software Printer Driver|OneNote|Fax' }); Write-Output $p.Count"
         }
         "xbox" => {
-            "$x=@('Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay' | ForEach-Object { Get-AppxPackage -Name $_ -ErrorAction SilentlyContinue }); Write-Output $x.Count"
+            "$ErrorActionPreference='Stop'; $x=@('Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay' | ForEach-Object { Get-AppxPackage -AllUsers -Name $_ -ErrorAction Stop }); Write-Output $x.Count"
         }
-        _ => return Ok(()),
+        _ => return Err(format!("Unknown capability probe: {kind}")),
     };
     let out = pcdx_recovery::gaming::background_powershell()?
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -751,7 +762,10 @@ fn execute(args: &[String]) -> Result<String, String> {
             inspected.verify_journal().map_err(|e| e.to_string())?;
         }
         // Check capability absence gates for spooler/xbox before disabling
-        if selections.get("svc.spooler").and_then(ApplyTarget::as_bool) == Some(false) {
+        if selections
+            .get("svc.spooler")
+            .is_some_and(ApplyTarget::disables_or_stops_service)
+        {
             check_capability_absent_for_disable("printers")?;
         }
         if [
@@ -761,8 +775,11 @@ fn execute(args: &[String]) -> Result<String, String> {
             "svc.xboxnetapisvc",
         ]
         .iter()
-        .any(|id| selections.get(*id).and_then(ApplyTarget::as_bool) == Some(false))
-        {
+        .any(|id| {
+            selections
+                .get(*id)
+                .is_some_and(ApplyTarget::disables_or_stops_service)
+        }) {
             check_capability_absent_for_disable("xbox")?;
         }
 
@@ -1154,10 +1171,12 @@ fn plan_apply_changes(
                 return Err(format!("Expected Service target for '{id}'"));
             };
             let cur_runtime = match &current_val {
-                Some(Value::Text(s)) => ServiceSnapshot::parse(s)
-                    .map(|sn| sn.runtime)
-                    .unwrap_or(ServiceRuntimeState::Stopped),
-                _ => ServiceRuntimeState::Stopped,
+                Some(Value::Text(s)) => {
+                    ServiceSnapshot::parse(s)
+                        .ok_or_else(|| format!("Unparseable service snapshot for '{id}'"))?
+                        .runtime
+                }
+                _ => return Err(format!("Missing service snapshot for '{id}'")),
             };
             let desired_runtime = if *stop_if_running {
                 ServiceRuntimeState::Stopped
@@ -1629,6 +1648,20 @@ mod tests {
 
     #[test]
     fn parse_apply_spec_supports_expanded_modes_and_enforces_explicit_nic_guid() {
+        for id in [
+            "svc.spooler",
+            "svc.xblauthmanager",
+            "svc.xblgamesave",
+            "svc.xboxgipsvc",
+            "svc.xboxnetapisvc",
+        ] {
+            for target in ["manual:stop", "auto:stop", "disabled:keep", "disabled:stop"] {
+                assert!(parse_apply_spec(&format!("{id}={target}")).unwrap()[id]
+                    .disables_or_stops_service());
+            }
+            assert!(!parse_apply_spec(&format!("{id}=manual:keep")).unwrap()[id]
+                .disables_or_stops_service());
+        }
         // 4 service startup modes + explicit :keep (startup-only) vs :stop
         let svc_spec = parse_apply_spec(
             "svc.bthserv=disabled:keep,svc.btagservice=disabled:stop,svc.nvdisplay-containerlocalsystem=manual:keep,svc.wsearch=auto-delayed:keep",

@@ -1,5 +1,10 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### Verify protected recovery receipts and make service status explicit
+
+Phase 5/6/12/13/14: the purple Apply action stays on the right in both languages. Confirmation uses a centered, scrollable window. Protected rows display actual startup, task or policy observations. Unknown values no longer render as OFF. Recovery requires a verified worker receipt in this session; visible files or an old timestamp cannot establish integrity. Missing applied counts or transaction/restore point receipts fail verification. Xbox package lookup errors fail closed for a system-wide service, explicit stop targets take the same inventory gate as disabling, and unreadable service snapshots cannot default to Stopped. Worker 7/7, root library 30/30 and bilingual headless redesign 10/10 passed in target/r650-{eligibility,recovery-ui}-20261205T101336577Z.log. Real protected writes remain guest-only acceptance.
+
+
 ### Preserve recording-time optimizer context for game session comparisons
 
 Phases 1–4: first-launch consent enables local automatic recording and saving. New session checkpoints retain the observed hardware, power scheme and tracked transaction IDs. Historical comparisons no longer import current ping, process count or hardware. Saved sessions without these fields remain usable. Post-reboot comparisons require a strictly later parsed boot time. The completed log target/r650-recording-20261204T132154307Z.log records 27 library, 11 game history, 8 benchmark/health and 8 smart-auto regressions passed (54 total). Real ETW, reboot and recovery remain pending.

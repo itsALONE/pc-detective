@@ -352,28 +352,30 @@ fn is_installed_in_program_files() -> bool {
 
 fn parse_apply_outcome(raw: &str) -> Option<ApplyOutcomeSummary> {
     let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-    let applied = val
-        .get("applied_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-    let unchanged = val
-        .get("unchanged_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-    let blocked = val
-        .get("blocked_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-    let failed = val
-        .get("failed_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
+    let applied = usize::try_from(val.get("applied_count")?.as_u64()?).ok()?;
+    let count = |field: &str| -> Option<usize> {
+        match val.get(field) {
+            None => Some(0),
+            Some(value) => usize::try_from(value.as_u64()?).ok(),
+        }
+    };
+    let unchanged = count("unchanged_count")?;
+    let blocked = count("blocked_count")?;
+    let failed = count("failed_count")?;
     let tx_id = val.get("tx_id").and_then(|v| v.as_u64()).filter(|&n| n > 0);
     let rp_seq = val
         .get("restore_point_sequence")
         .and_then(|v| v.as_u64())
         .filter(|&n| n > 0);
-    let ok = failed == 0 && val.get("recovery_required").and_then(|v| v.as_bool()) != Some(true);
+    if applied > 0 && (tx_id.is_none() || rp_seq.is_none()) {
+        return None;
+    }
+    if applied == 0 && unchanged == 0 && failed == 0 && blocked == 0 {
+        return None;
+    }
+    let ok = failed == 0
+        && (applied > 0 || unchanged > 0)
+        && val.get("recovery_required").and_then(|v| v.as_bool()) != Some(true);
     let summary_en = {
         let mut parts = vec![format!(
             "Changes applied successfully — {applied} setting(s) updated."
@@ -469,6 +471,17 @@ fn summarize_worker_json(
             ),
         };
     }
+    if op == "apply" {
+        return match parse_apply_outcome(raw) {
+            Some(outcome) if outcome.ok => (true, outcome.summary_en, outcome.summary_ar, None),
+            _ => (
+                false,
+                "Applied changes could not be verified. Inspect Recovery before retrying.".into(),
+                "تعذّر التحقق من تطبيق التغييرات. راجع الاسترداد قبل إعادة المحاولة.".into(),
+                None,
+            ),
+        };
+    }
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
         if val.get("recovery_required").and_then(|v| v.as_bool()) == Some(true) {
             return (
@@ -507,11 +520,6 @@ fn summarize_worker_json(
                 "لم تكتمل تهيئة الاسترداد. افتح «التفاصيل التقنية» لمعلومات التشخيص.".into(),
                 None,
             );
-        }
-        if op == "apply" {
-            if let Some(outcome) = parse_apply_outcome(raw) {
-                return (outcome.ok, outcome.summary_en, outcome.summary_ar, None);
-            }
         }
         if op == "points" {
             if let Some(arr) = val.as_array() {
@@ -781,11 +789,14 @@ fn summarize_worker_json(
             None,
         );
     }
-    if op == "setup-monitoring" {
+    if matches!(
+        op,
+        "prepare" | "point" | "points" | "history" | "setup-monitoring"
+    ) {
         return (
             false,
-            "Windows returned no verifiable monitoring permission report.".into(),
-            "تعذّر التحقق من تقرير صلاحية المراقبة الذي أعاده ويندوز.".into(),
+            "Windows returned no verifiable operation report.".into(),
+            "تعذّر التحقق من تقرير العملية الذي أعاده ويندوز.".into(),
             None,
         );
     }
@@ -869,19 +880,6 @@ impl Controls {
             );
             if prot_explicitly_bad {
                 return false;
-            }
-            let prot_ok = matches!(
-                &h.protection,
-                Ok(info) if info.availability == SystemRestoreAvailability::Available
-            );
-            if prot_ok && h.key_file_exists && h.journal_file_exists && h.seal_file_exists {
-                return true;
-            }
-            // Standard user cannot inspect admin-only C:\ProgramData\PCDetectiveX\Recovery directly;
-            // honor previously verified Recovery readiness when the protected dir exists and
-            // System Protection is not explicitly disabled/unavailable.
-            if h.programdata_dir_exists && self.verified_recovery_ready_utc.is_some() {
-                return true;
             }
         }
         self.prepared_in_session
@@ -1124,8 +1122,10 @@ impl Controls {
                             if let Some(ready) = report.canary_preflight {
                                 self.preflight_seen = ready;
                             }
+                            if matches!(report.op.as_str(), "prepare" | "setup-monitoring") {
+                                self.prepared_in_session = report.prepared_ok;
+                            }
                             if report.prepared_ok {
-                                self.prepared_in_session = true;
                                 self.verified_recovery_ready_utc = Some(now_utc.clone());
                             }
                             if report.setup_monitoring_ok {
@@ -1162,6 +1162,12 @@ impl Controls {
                         }
                         Err(e) => {
                             let (en, ar) = sanitize_user_facing_error(&e);
+                            if matches!(
+                                finished_op.as_deref(),
+                                Some("prepare" | "setup-monitoring")
+                            ) {
+                                self.prepared_in_session = false;
+                            }
                             if finished_op.as_deref() == Some("apply") {
                                 self.last_apply_outcome = Some(ApplyOutcomeSummary {
                                     ok: false,
@@ -1199,6 +1205,9 @@ impl Controls {
                     ctx.request_repaint_after(std::time::Duration::from_millis(200))
                 }
                 Err(_) => {
+                    if matches!(self.active_op, Some("prepare" | "setup-monitoring")) {
+                        self.prepared_in_session = false;
+                    }
                     self.last_op = self.active_op.map(str::to_owned);
                     self.report_ok = Some(false);
                     self.report_shown_at = Some(std::time::Instant::now());
@@ -2307,6 +2316,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn previous_ready_timestamp_or_visible_files_cannot_verify_journal_integrity() {
+        let mut c = Controls::default();
+        c.set_worker_boundary(Some(Ok(())));
+        c.seed_verified_ready_from_settings(Some("2026-12-03T10:00:00Z"));
+        let mut h = host_status_with_availability(SystemRestoreAvailability::Available);
+        h.programdata_dir_exists = true;
+        h.key_file_exists = true;
+        h.seal_file_exists = true;
+        h.journal_file_exists = true;
+        assert!(!c.is_recovery_ready(Some(&h)));
+        c.prepared_in_session = true;
+        assert!(c.is_recovery_ready(Some(&h)));
+        assert!(!c.is_recovery_ready(Some(&host_status_with_availability(
+            SystemRestoreAvailability::SystemProtectionDisabled
+        ))));
+    }
+    #[test]
+    fn apply_requires_real_counts_and_both_transaction_and_restore_point() {
+        for raw in [
+            "{}",
+            "done",
+            r#"{"applied_count":1}"#,
+            r#"{"applied_count":1,"tx_id":2}"#,
+            r#"{"applied_count":0}"#,
+            r#"{"applied_count":1,"tx_id":2,"restore_point_sequence":5,"failed_count":"0"}"#,
+        ] {
+            assert!(!summarize_worker_json("apply", raw).0, "{raw}");
+        }
+        assert!(!summarize_worker_json("prepare", "done").0);
+    }
     #[test]
     fn monitoring_consent_requires_a_verified_setup_receipt() {
         for raw in [
