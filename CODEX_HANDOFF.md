@@ -1,5 +1,35 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### R6_5_0 Hybrid Instant Live FPS Capture (No-Restart Fallback) & Installer Opt-In Task — Post-Gaming Verified Build (`bb28e81` -> `bb992d9` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
+
+**Gaming Safety Gate:** **CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits, zero games/anti-cheat processes or drivers running, `gameoverlayui64` closed; `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off`). Zero auto-installation, zero physical Windows modifications, zero remote `git push`.
+
+#### 1. Final Fixes & Visual Review Polish (`bb992d9`)
+- Aligned `ReadFile`/`WriteFile` `overlapped` FFI parameter type (`*mut c_void`) in `optimizer/src/fps_stream.rs` to match `optimizer/src/scan.rs` cleanly (`0` Clippy warnings).
+- Fixed two test-only call signatures in `tests/v7_r6_5_0_hybrid_instant_fps_test.rs` and formatted all 3 crates (`cargo +1.94.1 fmt`).
+- Replaced the left-aligned `egui::CollapsingHeader` on `Games & FPS -> FPS` (`Advanced PresentMon Source, CSV Fallback & Spike Thresholds`) with `rtl::collapsing_section` after visual inspection of `18_instant_fps_fallback_ar.png` so Arabic RTL is 100% flush-right.
+
+#### 2. Consolidated Verification Results & Final Artifacts (`bb992d9`)
+- **Formatting (`cargo +1.94.1 fmt -- --check`, 3 crates):** **PASS** (`0` diffs).
+- **Clippy (`cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings`, 3 crates):** **PASS** (`0` warnings).
+- **Full 3-Crate Release Test Suite (`--release --locked --offline`, via `v7_build_recovery_package.ps1`):** **PASS — `455 passed, 0 failed, 3 ignored`** (`recovery` `36/0/1`, `optimizer` `63/0/0` incl. 3 new `fps_stream` Win32 Named Pipe loopback + x64 ABI tests, `root` `356/0/2` incl. 4 new `v7_r6_5_0_hybrid_instant_fps_test` tests; evidence `target/recovery-validation-20261206T123026404Z`).
+- **Safe Static QA (`v7_release_qa.ps1 -Mode Safe`):** **PASS** (`target/release-qa/331778a01fef428f8ec514387676e655/report.json`).
+- **Offline Installer ACL / Hardening / Upgrade / `S-1-5-32-559` Simulation (`tests/v7_installer_acl_simulation.ps1`):** **PASS (`39 passed, 0 failed`, `S01..S42`)**.
+- **Optimizer Read-Only Probe (`optimizer/tests/read_only.ps1`):** **PASS**.
+- **Verified 4-EXE Dependency-Ordered Build (`dist/V7_RECOVERY_20261206T123026404Z`) & `R6_5_0` Bilingual Installer (`Inno Setup 6.7.3`):**
+  - **Installer (`9,052,726` bytes):** `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`  
+    **SHA-256:** `9875A9C26EA310EA0023B3AD64A6022B12692958ACD5C1EB77083F486D104ADF`
+  - `pc-detective-x.exe` (`PE=2`, `asInvoker`, `18,107,904` B): `B4312D053F9D78045D67F02B8E488422D18059B49E92053DF1D914AC1885B8C8`
+  - `pcdx-optimizer-worker.exe` (`PE=2`, `asInvoker`, `1,682,944` B): `58872D05D7405249C41022FC4D417F9CA40DC5CF45A6EAFAAFB71D00ADBCD6D1`
+  - `pcdx-emergency-recovery.exe` (`PE=3`, `asInvoker`, `1,292,800` B): `BE78DFFFF42ADC19D9311F47B8D025B6037949CDA755744F2B850E1137BC74CF`
+  - `pcdx-optimizer.exe` (`PE=3`, `asInvoker`, `952,320` B): `791D64642BAA1C44B33810C0B37304C533577A936189BF929BDCDE9F035F30A8`
+- **Fresh `1920x1080` DX12 Review Pack (`C:\PCDX\visual_evidence\r6_5_0_review_pack\`):** **PASS (`18/18` PNGs — existing `01`–`16` intact + new `17_instant_fps_fallback_en.png` & `18_instant_fps_fallback_ar.png` captured via `PCDX_DEMO_ETW_STATE=pending_signout` and visually verified spotless)**.
+- **Live Zero-Console Runtime Proof (`EnumWindows` polling over live GUI + Optimizer scan):** **PASS (`PE=2` on GUI/worker, `46` polls, `0` visible console windows, `0` lingering children)**.
+- **Preservation Confirmed:** `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`), `%LOCALAPPDATA%\PCDetectiveX\data`, hardened `C:\ProgramData\PCDetectiveX\Recovery`, and all 3 Hyper-V VMs (`Off`) remain **100% UNTOUCHED**.
+- **Verdict:** **GO for manual physical installation & live FPS testing by the user**; **NO-GO for Public GA** until clean-builder VM acceptance, real-GPU live ETW/instant capture confirmation, and EV/OV Authenticode code signing complete.
+
+---
+
 ### R6_5_0 Hybrid Instant Live FPS Capture (No-Restart Fallback) & Installer Opt-In Permission Task — Implemented While Gaming (`bb28e81` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
 
 **Gaming Safety Gate:** **ACTIVE — USER CURRENTLY GAMING** (Steam `4644`, `gameoverlayui64` `31988`, active game/anti-cheat session reported by user; `IS_ADMIN=False`). Strictly **ZERO** `cargo build`/`check`/`test`/`clippy`/`fmt`, ZERO Inno Setup compilation, ZERO Hyper-V operations, ZERO PresentMon/ETW captures, ZERO DX12 screenshots, ZERO heavy disk/hash scans, ZERO physical Windows modifications, and ZERO remote `git push`.

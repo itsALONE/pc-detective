@@ -1,20 +1,29 @@
-# PC DETECTIVE X V7 (`R6_5_0`) — Post-Gaming Validation & Release Acceptance Queue (`2026-12-06`)
+# PC DETECTIVE X V7 (`R6_5_0`) — Post-Gaming Validation & Release Acceptance Results (`2026-12-06`)
 
-> **CURRENT GAMING SAFETY GATE STATUS (`bb28e81`):** **ACTIVE — USER CURRENTLY GAMING.**  
-> Commit **`bb28e81`** (Hybrid Instant Live FPS Capture No-Restart Fallback + Optional Non-Fatal `S-1-5-32-559` Installer Task) was implemented strictly with negligible-cost static audits ONLY (`UTF-8`, `PowerShell AST`, `CREATE_NO_WINDOW`, `.iss` directive review = **PASS**). **ALL Cargo builds/tests, installer packaging, and DX12 screenshot captures for `bb28e81` are `NOT RUN` and queued below for immediate execution once the user closes the game.**  
-> Prior verified `47f56fc` installer (`0BD32AA7DB7B19986E43EB6EE028D811D552948CDA7F52F7A4444438115304E6`) and `16/16` review pack remain preserved untouched until `bb28e81` completes the queue below.
+> **GAMING SAFETY GATE STATUS (`bb992d9`):** **VERIFIED CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits, zero active games or anti-cheat processes/drivers, `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off`). All post-gaming validation stages (`PG-1` through `PG-5` + live zero-console proof) **PASSED** on `feat/v7-comprehensive-optimizer` at **`bb992d9`** (building on `bb28e81`).
 
 ---
 
-## Queued Post-Gaming Validation Steps for `bb28e81` (Run in Order After Game Exits)
+## Verified Post-Gaming Execution Summary (`bb992d9` — `2026-12-06`)
 
-| Step | Scope | Status (`bb28e81`) | Exact Command / Evidence Target |
+| Step | Scope | Status (`bb992d9`) | Verified Evidence |
 |---|---|---|---|
-| **PG-1** | Verify Gaming Safety Gate clear (`GAMING_GATE_CLEAR=True`, no active game/anti-cheat) | **PENDING** | `powershell -NoProfile -ExecutionPolicy Bypass -Command ". .\scripts\game_safety.ps1; Find-ActiveGamesOrAntiCheat"` |
-| **PG-2** | 3-Crate `fmt --check`, `clippy --all-targets --locked --offline -- -D warnings`, full Release test suite (incl. new `pcdx_optimizer::fps_stream` loopback pipe tests & `tests/v7_r6_5_0_hybrid_instant_fps_test.rs`), and dependency-ordered 4-EXE build | **NOT RUN** | `.\scripts\v7_build_recovery_package.ps1` (verifies `fmt`, `clippy -D warnings`, all 3 crate Release tests, and cross-pinned 4 EXEs) |
-| **PG-3** | Safe Static QA (`-Mode Safe`), `39/39` Installer ACL & `S-1-5-32-559` Simulation (`S01..S42`), and `optimizer/tests/read_only.ps1` | **NOT RUN** | `.\scripts\v7_release_qa.ps1 -Mode Safe`; `.\tests\v7_installer_acl_simulation.ps1`; `.\optimizer\tests\read_only.ps1` |
-| **PG-4** | Rebuild bilingual `R6_5_0` Inno Setup `6.7.3` installer (with optional `perflogusers` task) into `dist\R6_5_0_PRODUCTION_UX_PACKAGE\` and record verified SHA-256 digests | **NOT RUN** | `.\scripts\package_v7_installer.ps1 -IsccPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' -InstallerOutputDir 'C:\PCDX\pc-detective-x\dist\R6_5_0_PRODUCTION_UX_PACKAGE'` |
-| **PG-5** | Capture & visually inspect fresh `1920x1080` live DX12 EN & AR screenshots of the new `Start Live FPS Now (No Restart)` / `بدء قياس الفريمات الآن (بدون إعادة تشغيل)` UI (`PCDX_DEMO_ETW_STATE=pending_signout`) in `C:\PCDX\visual_evidence\r6_5_0_review_pack\` | **NOT RUN** | Launch freshly built `pc-detective-x.exe` with `PCDX_DEMO_ETW_STATE=pending_signout` & `PCDX_SCREENSHOT_BMP` -> save `17_instant_fps_fallback_en.png` & `18_instant_fps_fallback_ar.png`, visually verify both |
+| **PG-1** | Gaming Safety Gate (`Find-ActiveGamesOrAntiCheat`), `rustc 1.94.1`, Git baseline (`bb28e81` -> `bb992d9`) | **PASS** | `0` active games or anti-cheat processes/drivers (`IS_ADMIN=False`, clean working tree) |
+| **PG-2** | 3-Crate `fmt --check`, `clippy --all-targets --locked --offline -- -D warnings`, full Release test suite (`fps_stream` + `v7_r6_5_0_hybrid_instant_fps_test`), and 4-EXE build | **PASS** | `12/12` PASS in `v7_build_recovery_package.ps1` (`0` diffs, `0` warnings, **`455 passed, 0 failed, 3 ignored`**: `recovery 36/0/1`, `optimizer 63/0/0`, `root 356/0/2`, package `dist/V7_RECOVERY_20261206T123026404Z`) |
+| **PG-3** | Safe Static QA (`-Mode Safe`), `39/39` Installer ACL & `S-1-5-32-559` Simulation (`S01..S42`), and `optimizer/tests/read_only.ps1` | **PASS** | Safe QA `331778a01fef428f8ec514387676e655/report.json` (`PASS`), ACL sim **`39/39 PASS`**, `read_only.ps1` `PASS` |
+| **PG-4** | Bilingual `R6_5_0` Inno Setup `6.7.3` installer (with optional non-fatal `perflogusers` task) into `dist\R6_5_0_PRODUCTION_UX_PACKAGE\` + verified SHA-256 digests | **PASS** | `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,052,726` B), **SHA-256 `9875A9C26EA310EA0023B3AD64A6022B12692958ACD5C1EB77083F486D104ADF`**; `RELEASE_MANIFEST.json` & `SHA256SUMS.txt` synced |
+| **PG-5** | Fresh `1920x1080` live DX12 EN & AR screenshots (`17_instant_fps_fallback_en.png`, `18_instant_fps_fallback_ar.png`) + live zero-console proof (`EnumWindows`) | **PASS** | `18/18` PNGs in `C:\PCDX\visual_evidence\r6_5_0_review_pack\` (`17`/`18` visually verified spotless incl. flush-right Arabic RTL collapsible section); `PE=2` on GUI/worker, `46` polls, `0` visible console windows, `0` lingering children |
+
+---
+
+## Verified `R6_5_0` Binary & Installer Digests (`bb992d9`)
+
+- `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,052,726` B): `9875A9C26EA310EA0023B3AD64A6022B12692958ACD5C1EB77083F486D104ADF`
+- `pc-detective-x.exe` (`PE=2`, `18,107,904` B): `B4312D053F9D78045D67F02B8E488422D18059B49E92053DF1D914AC1885B8C8`
+- `pcdx-optimizer-worker.exe` (`PE=2`, `1,682,944` B): `58872D05D7405249C41022FC4D417F9CA40DC5CF45A6EAFAAFB71D00ADBCD6D1`
+- `pcdx-emergency-recovery.exe` (`PE=3`, `1,292,800` B): `BE78DFFFF42ADC19D9311F47B8D025B6037949CDA755744F2B850E1137BC74CF`
+- `pcdx-optimizer.exe` (`PE=3`, `952,320` B): `791D64642BAA1C44B33810C0B37304C533577A936189BF929BDCDE9F035F30A8`
+- **Preserved `R6_4_6` Baseline (100% Untouched):** `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`)
 
 ---
 

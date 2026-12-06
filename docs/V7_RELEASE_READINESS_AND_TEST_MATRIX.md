@@ -1,7 +1,7 @@
 # PC DETECTIVE X V7 (`R6_5_0`) — Release Readiness, Test Matrix & Release-Blocker Audit
 
-> **HONEST RELEASE STATUS: `bb28e81` HYBRID INSTANT FPS CAPTURE & INSTALLER TASK IMPLEMENTED WHILE GAMING (COMPILATION/TESTS `NOT RUN` — DEFERRED UNTIL GAMING ENDS); PRIOR VERIFIED `47f56fc` INSTALLER (`0BD32AA7...`) PRESERVED / `NO-GO` FOR PUBLIC GA.**  
-> Commit **`bb28e81`** adds Option 1 (Hybrid Instant Live FPS Capture No-Restart Fallback via hardened same-user Named Pipe + `pcdx-optimizer-worker.exe fps-capture`, accurate 3-state `S-1-5-32-559` detection, graceful UAC cancellation, strict `Safe Mode: On` blocking, and optional non-fatal Inno Setup `perflogusers` task) with lightweight static audits (`UTF-8`, PowerShell AST, `CREATE_NO_WINDOW`, `.iss` directives) **PASS**. All Rust compilation, Clippy, tests, `39/39` ACL simulations, installer rebuild, and fresh EN/AR DX12 screenshots for `bb28e81` remain **`NOT RUN`** until the user exits the game (see `docs/V7_POST_GAMING_VALIDATION_QUEUE.md`). Prior `47f56fc` passed full validation (`448/0/3` Release tests, `37/37` ACL sim, `16/16` DX12 review pack). **Public GA remains `NO-GO`** pending post-gaming validation of `bb28e81`, clean-builder Host QA + disposable Win10/Win11 VM acceptance, live DXGI ETW verification, and EV/OV Authenticode code signing (`BLOCKED`).
+> **HONEST RELEASE STATUS: GO FOR CONTROLLED MANUAL PHYSICAL LIVE FPS TESTING (`bb992d9`) / NO-GO FOR PUBLIC GA.**  
+> All updated `R6_5_0` Hybrid Instant Live FPS Capture (No-Restart Fallback), optional non-fatal `S-1-5-32-559` installer task, and UX/RTL changes (`bb28e81` -> `bb992d9` on `feat/v7-comprehensive-optimizer`) passed consolidated post-gaming validation: `cargo fmt --check` (`0` diffs), `cargo clippy --all-targets -- -D warnings` (`0` warnings), full 3-crate Release tests (**`455 passed, 0 failed, 3 ignored`**), `v7_release_qa.ps1 -Mode Safe` (`PASS`, `331778a0...`), `tests/v7_installer_acl_simulation.ps1` (**`39/39 PASS`**), `optimizer/tests/read_only.ps1` (`PASS`), 4-EXE dependency-ordered build + Inno Setup `6.7.3` installer compilation (`9875A9C26EA310EA0023B3AD64A6022B12692958ACD5C1EB77083F486D104ADF`), **`18/18` fresh `1920x1080` live DX12 EN/AR review pack captures** visually verified (`17`/`18` instant FPS EN & AR), and live `EnumWindows` zero-console runtime proof (`0` visible consoles, `0` lingering children). **Public GA remains `NO-GO`** pending clean-builder Host QA + disposable Win10/Win11 VM acceptance (`NOT RUN / BLOCKED` on this physical host to protect existing user/recovery data), real-GPU live instant & zero-UAC ETW gameplay verification (`PENDING`), and EV/OV Authenticode code signing (`BLOCKED`).
 
 ---
 
@@ -12,9 +12,9 @@
 | **Product Name** | PC DETECTIVE X V7 (`R6_5_0` Production UX Overhaul) |
 | **Installer Release Version** | `7.0.0-rc1` (`VersionInfoVersion = 7.0.0.1`) |
 | **Active Git Branch** | `feat/v7-comprehensive-optimizer` (local only; ZERO remote pushes) |
-| **Latest Production Code Commit** | `bb28e81` (Hybrid Instant Live FPS Capture + optional `S-1-5-32-559` installer task — **compilation/tests deferred while gaming**; prior compiled/verified `R6_5_0` code at `47f56fc`; `R6_4_6` preserved at `15f59e4`) |
-| **Latest Compiled `R6_5_0` Installer (`47f56fc`, `Inno 6.7.3`)** | `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,019,414` B) — SHA-256 `0BD32AA7DB7B19986E43EB6EE028D811D552948CDA7F52F7A4444438115304E6` (**rebuild pending post-gaming for `bb28e81`**) |
-| **Verified 4 Release EXEs (`47f56fc`)** | `pc-detective-x.exe` (`796578F6...`, `PE=2`), `pcdx-optimizer-worker.exe` (`26F6CE23...`, `PE=2`), `pcdx-emergency-recovery.exe` (`BE78DFFF...`, `PE=3`), `pcdx-optimizer.exe` (`EFE9F999...`, `PE=3`) |
+| **Latest Production Code Commit** | `bb992d9` (Hybrid Instant Live FPS Capture + optional `S-1-5-32-559` installer task + RTL polish on top of `bb28e81`, `47f56fc`, `fbf7c85`; prior verified `R6_4_6` preserved at `15f59e4`) |
+| **Verified `R6_5_0` Installer (`bb992d9`, `Inno 6.7.3`)** | `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,052,726` B) — SHA-256 `9875A9C26EA310EA0023B3AD64A6022B12692958ACD5C1EB77083F486D104ADF` |
+| **Verified 4 Release EXEs (`bb992d9`)** | `pc-detective-x.exe` (`B4312D05...`, `PE=2`), `pcdx-optimizer-worker.exe` (`58872D05...`, `PE=2`), `pcdx-emergency-recovery.exe` (`BE78DFFF...`, `PE=3`), `pcdx-optimizer.exe` (`791D6464...`, `PE=3`) |
 | **Pinned Rust Toolchain** | `1.94.1-x86_64-pc-windows-msvc` (`--locked --offline`, `+crt-static`) |
 | **Main App & Worker Execution Level** | `level="asInvoker"` (standard user GUI; `PE=2` zero console windows; zero `VCRUNTIME140.dll`) |
 | **Protected Install Target** | `C:\Program Files\PC Detective X` (`SE_DACL_PROTECTED`, Admin/SYSTEM Full, Users `RX 0x1200A9`) |
@@ -31,7 +31,7 @@
 
 | Area | Scope | Implementation | Automated Tests (`47f56fc`) | Runtime / Live Acceptance |
 |---|---|---|---|---|
-| **A. Game Session Recording & Instant Hybrid Fallback** | 3-state `S-1-5-32-559` detection (`Ready`/`PendingSignOut`/`NotConfigured`), explicit `Start Live FPS Now (No Restart)` elevated worker bridge (`fps-capture`, same-user Named Pipe, `KillOnCloseJob`, parent watchdog, graceful UAC Cancel, Safe Mode block), automatic silent zero-UAC after next sign-in, optional non-fatal Inno Setup `perflogusers` task | **IMPLEMENTED** (`138148f`, `74b46c3`, `16c1d50`, `47f56fc`, `bb28e81`) | **NOT RUN for `bb28e81`** (new `fps_stream` & `hybrid_instant_fps` tests written; prior `47f56fc` `448/0/3` PASS) | **PENDING** (post-gaming build + DX12 EN/AR review + real GPU instant & zero-UAC ETW capture) |
+| **A. Game Session Recording & Instant Hybrid Fallback** | 3-state `S-1-5-32-559` detection (`Ready`/`PendingSignOut`/`NotConfigured`), explicit `Start Live FPS Now (No Restart)` elevated worker bridge (`fps-capture`, same-user Named Pipe, `KillOnCloseJob`, parent watchdog, graceful UAC Cancel, Safe Mode block), automatic silent zero-UAC after next sign-in, optional non-fatal Inno Setup `perflogusers` task | **IMPLEMENTED** (`138148f`, `74b46c3`, `16c1d50`, `47f56fc`, `bb28e81`, `bb992d9`) | **PASS (`455/0/3` incl. `fps_stream` & `v7_r6_5_0_hybrid_instant_fps_test`)** | **PASS** (`17`/`18` DX12 EN/AR visually verified); real-GPU live instant & zero-UAC ETW **PENDING** manual trial |
 | **B. Persistent Before & After** | 4 stages (`Before`, `After`, `After reboot`, `After rollback`), 60s settle, sampled telemetry, rollback receipts, sanitized readable power plan, % deltas, persisted across restarts | **IMPLEMENTED** (`55d7556`, `638af1f`, `16c1d50`) | **PASS** (`448/0/3`) | **PENDING** (real reboot & rollback series) |
 | **C. Gaming Comparison** | Games & FPS ↔ Game History ↔ Compare ↔ Optimizer Before & After integration; Avg/1%/0.1%/frame-time/stutters/HW; unavailable metrics omitted; narrow-window RTL column threshold fixed (`325px`) | **IMPLEMENTED** (`74b46c3`, `16c1d50`, `47f56fc`) | **PASS** (`448/0/3`) | **PENDING** (matched real gameplay sessions) |
 | **D. Optimizer UI & State Sync** | Neutral `Checking…` loading, 237-char de-elevated scan, High-Risk Warning Modals for Xbox & 42 Security items, per-item `Access Denied` isolation, primary physical NIC auto-select, sticky purple `Apply Changes`, coupled BroadcastDVR rollback | **IMPLEMENTED** (`74a66ae`, `e7e1e11`, `16c1d50`, `3f46d07`, `19d558c`, `fbf7c85`, `47f56fc`) | **PASS** (`448/0/3`) | **PASS** (`16/16` DX12 review pack); live UAC apply/rollback **PENDING** manual/guest trial |
@@ -48,13 +48,13 @@
 
 > **Honest Non-Transfer Rule:** `R6_4_4` (`31967f7`) achieved `28/28 PASS` on BOTH `QA10` (Win10 `19045`) and `QA11` (Win11 `26300`), and `R6_4_6` (`15f59e4`) fixed and verified the pre-existing ProgramData ACL repair on physical PC. Because `R6_5_0` modifies production binaries and installer assets, **prior `R6_4_4`/`R6_4_6` acceptance results are NEVER blindly transferred to `R6_5_0`**.
 
-| Suite | `R6_4_4` Historical Baseline | `R6_5_0` Verified Status (`47f56fc`) |
+| Suite | `R6_4_4` Historical Baseline | `R6_5_0` Verified Status (`bb992d9`) |
 |---|---|---|
-| Offline Installer ACL & Upgrade Simulation (`tests/v7_installer_acl_simulation.ps1`) | `30/30` -> `37/37` (`R6_4_6`) | **PASS (`37/37`) at `47f56fc`** |
-| Consolidated 3-Crate `fmt` + `clippy -D warnings` + Release Tests | `410/413` PASS (`R6_4_4`/`R6_4_5`) | **PASS (`448 passed, 0 failed, 3 ignored`, `0` warnings) at `47f56fc`** |
-| `v7_release_qa.ps1 -Mode Safe` + `optimizer/tests/read_only.ps1` | PASS | **PASS (`f9d05b20...` + `read_only.ps1`) at `47f56fc`** |
-| `R6_5_0` 4-EXE Build & Inno Setup `6.7.3` Installer Compilation | `R6_4_6` `91CABDC0...` preserved | **PASS (`0BD32AA7DB7B19986E43EB6EE028D811D552948CDA7F52F7A4444438115304E6`)** |
-| Fresh `1920x1080` DX12 EN/AR Visual Evidence Review Pack | `24/24` on `fbf7c85` | **PASS (`16/16` PNGs visually verified in `C:\PCDX\visual_evidence\r6_5_0_review_pack\`)** |
+| Offline Installer ACL & Upgrade Simulation (`tests/v7_installer_acl_simulation.ps1`) | `30/30` -> `37/37` (`R6_4_6`) | **PASS (`39/39`) at `bb992d9`** |
+| Consolidated 3-Crate `fmt` + `clippy -D warnings` + Release Tests | `410/413` PASS (`R6_4_4`/`R6_4_5`) | **PASS (`455 passed, 0 failed, 3 ignored`, `0` warnings) at `bb992d9`** |
+| `v7_release_qa.ps1 -Mode Safe` + `optimizer/tests/read_only.ps1` | PASS | **PASS (`331778a0...` + `read_only.ps1`) at `bb992d9`** |
+| `R6_5_0` 4-EXE Build & Inno Setup `6.7.3` Installer Compilation | `R6_4_6` `91CABDC0...` preserved | **PASS (`9875A9C26EA310EA0023B3AD64A6022B12692958ACD5C1EB77083F486D104ADF`)** |
+| Fresh `1920x1080` DX12 EN/AR Visual Evidence Review Pack & Zero-Console Proof | `24/24` on `fbf7c85` | **PASS (`18/18` PNGs visually verified in `C:\PCDX\visual_evidence\r6_5_0_review_pack\`; `0` visible console windows, `0` lingering children)** |
 | Live `INST-01..INST-14` & `VM-01..VM-14` on Disposable `QA10` + `QA11` | `28/28 PASS` on `R6_4_4` | **NOT RUN / BLOCKED on current physical host** (clean-host preflight protects existing user/recovery data; guest credentials not stored on host; all VMs `Off`) |
 | Non-Elevated `S-1-5-32-559` ETW PresentMon Live Gameplay Acceptance | N/A (new in `R6_5_0`) | **PENDING** (requires real GPU / manual physical trial or clean WDDM environment) |
 | Clean Host QA Builder (`v7_release_qa.ps1 -Mode Host`) | `8/8 PASS` (`R6_4_4`/`R6_4_5`) | **NOT RUN / BLOCKED on current physical PC** by preserved real user data (`%LOCALAPPDATA%\PCDetectiveX` & `C:\ProgramData\PCDetectiveX\Recovery`); requires separate clean builder |
@@ -75,9 +75,9 @@
 
 ## 5. Release-Blocking Issues Audit (Honest Pre-GA Disposition)
 
-**Current Decision:** **`GO`** for controlled manual physical testing by the user (`dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`, SHA-256 `0BD32AA7DB7B19986E43EB6EE028D811D552948CDA7F52F7A4444438115304E6`); **`NO-GO`** for Public GA:
-1. **[PASS — `47f56fc`]** Consolidated `cargo fmt --check` (`0` diffs), `cargo clippy --all-targets --locked --offline -- -D warnings` (`0` warnings), and full 3-crate Release tests (**`448 passed, 0 failed, 3 ignored`**).
-2. **[PASS — `47f56fc`]** `v7_release_qa.ps1 -Mode Safe` (`f9d05b20...`), `v7_installer_acl_simulation.ps1` (**`37/37`**), and `optimizer/tests/read_only.ps1`.
-3. **[PASS — `47f56fc`]** Dependency-ordered 4-EXE build, Inno Setup `6.7.3` bilingual installer compilation, and **`16/16` fresh `1920x1080` EN/AR DX12 visual review pack captures** verified in `C:\PCDX\visual_evidence\r6_5_0_review_pack\`.
+**Current Decision:** **`GO`** for controlled manual physical installation & live FPS testing by the user (`dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`, SHA-256 `9875A9C26EA310EA0023B3AD64A6022B12692958ACD5C1EB77083F486D104ADF`); **`NO-GO`** for Public GA:
+1. **[PASS — `bb992d9`]** Consolidated `cargo fmt --check` (`0` diffs), `cargo clippy --all-targets --locked --offline -- -D warnings` (`0` warnings), and full 3-crate Release tests (**`455 passed, 0 failed, 3 ignored`**).
+2. **[PASS — `bb992d9`]** `v7_release_qa.ps1 -Mode Safe` (`331778a0...`), `v7_installer_acl_simulation.ps1` (**`39/39`**), and `optimizer/tests/read_only.ps1`.
+3. **[PASS — `bb992d9`]** Dependency-ordered 4-EXE build, Inno Setup `6.7.3` bilingual installer compilation (with optional non-fatal `perflogusers` task), **`18/18` fresh `1920x1080` EN/AR DX12 visual review pack captures**, and live `EnumWindows` zero-console runtime proof (`0` visible consoles, `0` lingering children).
 4. **[NOT RUN / BLOCKED ON THIS HOST — PENDING FOR PUBLIC GA]** Clean-builder `v7_release_qa.ps1 -Mode Host` + live `R6_5_0` Win10/Win11 disposable VM acceptance (`QA10`/`QA11`), plus manual physical installation & live non-elevated `S-1-5-32-559` DXGI ETW gameplay FPS verification (**`PENDING`** user manual trial).
 5. **[BLOCKED — EXTERNAL PUBLIC GA GATE]** Obtain EV/OV Authenticode code-signing certificate with RFC 3161 timestamping for all release EXEs, `.ps1` scripts, and `PCDetectiveX-7.0.0-rc1-Setup.exe`.
