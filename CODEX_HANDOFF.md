@@ -1,5 +1,26 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### R6_5_0 Installer UX Update — `perflogusers` Checked by Default & User-Uncheckable (`8a50c46` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
+
+**Gaming Safety Gate:** **CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits; zero active games or anti-cheat processes/drivers; idle Steam tray client only; `IS_ADMIN=False`). Zero auto-installation, zero physical Windows modifications, zero remote `git push`.
+
+- **Change (`8a50c46`):** Removed `Flags: unchecked` from `perflogusers` in `installer/PCDetectiveX_V7.iss` so `Enable automatic game FPS recording permission (adds your user account to Windows Performance Log Users — no driver or background service)` is **checked by default** in `Select Additional Tasks` while remaining clearly visible, user-uncheckable, localized EN & AR, strictly non-fatal (`GrantOptionalPerfLogUsersPermission`), SID `S-1-5-32-559`-resolved, and zero-driver / zero-background-service.
+- **Updated Regression Coverage:** Tightened `hybrid_04_installer_opt_in_perf_log_users_task_and_zero_service_guard` (`tests/v7_r6_5_0_hybrid_instant_fps_test.rs`) and `S41` (`tests/v7_installer_acl_simulation.ps1`) to verify `perflogusers` is default-checked (no `unchecked`), user-uncheckable (no `fixed`), non-fatal, localized EN & AR, and zero-service.
+- **Verification Results (`8a50c46`):**
+  - `cargo +1.94.1 fmt --check` (all 3 crates): **PASS** (`0` diffs).
+  - `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (all 3 crates): **PASS** (`0` warnings).
+  - Affected + full root Release test suite (`cargo +1.94.1 test --release --locked --offline`): **PASS** (`v7_r6_5_0_hybrid_instant_fps_test` `4/4 PASS`; full root **`356 passed, 0 failed, 2 ignored`**; unchanged `recovery 36/0/1` & `optimizer 63/0/0` verified at `bb992d9`).
+  - `tests/v7_installer_acl_simulation.ps1`: **PASS (`39 passed, 0 failed`, `S01..S42`)**.
+  - `scripts/v7_release_qa.ps1 -Mode Safe`: **PASS** (`7ed2238f...`, `static` & `offline_probes` `PASS`).
+- **Recompiled `R6_5_0` Bilingual Installer (`Inno Setup 6.7.3`, stage `PCDetectiveX_V7_INSTALLER_STAGE_3264ca67d9cb416ba33e357de2d179e3`, `13/13` payload hashes verified):**
+  - **Installer (`9,052,531` bytes):** `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`  
+    **SHA-256:** `D417243A324A871BD618852DC665983456F516321A384645E0564C3B2B7269C5`
+  - Synced `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`, `RELEASE_MANIFEST.json`, and `SHA256SUMS.txt` in `dist\R6_5_0_PRODUCTION_UX_PACKAGE\`.
+  - Embedded 4 Release EXEs remain the identical `bb992d9` binaries (`pc-detective-x.exe` `B4312D05...`, `pcdx-optimizer-worker.exe` `58872D05...`, `pcdx-emergency-recovery.exe` `BE78DFFF...`, `pcdx-optimizer.exe` `791D6464...`).
+  - Preserved `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`), `%LOCALAPPDATA%\PCDetectiveX\data`, `C:\ProgramData\PCDetectiveX\Recovery`, and all Hyper-V VMs remain **100% UNTOUCHED**.
+
+---
+
 ### R6_5_0 Hybrid Instant Live FPS Capture (No-Restart Fallback) & Installer Opt-In Task — Post-Gaming Verified Build (`bb28e81` -> `bb992d9` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
 
 **Gaming Safety Gate:** **CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits, zero games/anti-cheat processes or drivers running, `gameoverlayui64` closed; `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off`). Zero auto-installation, zero physical Windows modifications, zero remote `git push`.
