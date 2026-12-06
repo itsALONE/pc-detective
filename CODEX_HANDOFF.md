@@ -1,5 +1,34 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### R6_5_1 Production UX Polish, Auto-Baselines, Native Icons & Alt+Tab Stutter Fix (`003f74b` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
+
+**Gaming Safety Gate:** **CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits; zero active games or anti-cheat processes/drivers; idle Steam tray client only; `IS_ADMIN=False`). Zero auto-installation, zero physical Windows modifications, zero remote `git push`.
+
+#### 1. Implemented Improvements (`003f74b`)
+1. **Clean `Games & FPS` (`Simple View` First):** Single-row uncluttered header (`[Game Icon + Game Name]` + 1 clear status badge `Recording FPS` / `Ready` / `Instant Mode Available` / `Safe Mode` + concise `Avg / 1% Low`), zero duplicate `Sign-Out Pending` / `Start Live FPS Now` banners (auto-hidden while actively capturing), 4 focused primary sub-tabs (`FPS`, `Stutters`, `Game History`, `Compare`) with all 8 accessible in `Advanced View`, and 5 minimalist core KPI cards directly above live charts with `Diagnostic Interpretation` collapsed below charts by default in `Simple View`.
+2. **Alt+Tab / Focus-Return 3.0s Grace Window (`src/diagnostics/game_perf.rs`, `src/settings/mod.rs`, `src/ui/screens_game.rs`):** Raised default `FocusTimeline` & `GameplaySegmentWindow` focus-return grace window to `3.0s`, hardened `filter_focused_gameplay_samples` to strictly exclude both `TransitionCooldown` and `Background` intervals even on pre-stamped frames, and tightened live PresentMon clock anchor calibration to `200ms` — producing **0 false stutter episodes** on Alt+Tab return bursts while transparently recording excluded transition time.
+3. **Continuous Automatic Best Idle State Tracking (`System Resources`):** Lightweight read-only background idle monitor (`<10%` CPU sustained `>= 30s`, post-boot settle, strictly paused while any game/anti-cheat is active) tracking `auto_idle_before` (plus quick pre-apply safety snapshot before first `Apply Changes`) and `auto_idle_after_reboot` (after tweaks + strictly later Windows boot), with automatic user-app detection, native icons, RAM usage, and honest `"Clean Desktop (no major user apps open)"` / `"Best observed state with running apps: ..."` context. Manual `Prepare capture` / `Save snapshot` / `Clear series` remain available in `Advanced View` and collapsed in `Simple View`.
+4. **Automatic Best Game Session Baseline per Game (`Before & After -> Gameplay FPS`):** Automatically selects and persists the longest / highest-quality valid PresentMon session per game (skipping `0 frames`, `No FPS data`, `Insufficient`, and synthetic fixtures) with subtle `Auto-Selected Best Baseline` badge while preserving full manual override.
+5. **Native Windows App & Game Icons (`src/ui/icons.rs`):** Safe, read-only, non-blocking background Win32 shell icon extractor (`SHGetFileInfoW` + exact dual-background `DrawIconEx` alpha recovery, rejecting UNC/device paths) with bounded `128`-entry bitmap & per-context GPU texture LRU cache and crisp vector fallbacks (`System`/`MsMpEng.exe` shield, game play icon, app monogram), rendered across `Running Apps`, `Games & FPS`, `Game History`, `Gameplay FPS`, and `System Resources`.
+6. **Tweaks Screen UX Polish (`src/ui/screens_optimizer.rs`):** Hides `Unavailable` ("not installed on this PC") cards by default in `Simple View` (`Show Unavailable` toggle in `Advanced View`), smarter EN/AR multi-token synonym search (`Background Game Recording` -> `Game DVR`, `Advertising` -> `Advertising ID`, `Telemetry` -> `DiagTrack`, etc.) with one-click `"X matching tweaks found in Advanced View — Switch to Advanced View"` prompt, and instant clearing of `Pending` badges & `0 pending changes` counter immediately upon `Apply Changes` success (preserving newer edits).
+
+#### 2. Verified Build, QA, Screenshots & Final Artifacts (`003f74b`)
+- **Full 12-Stage `v7_build_recovery_package.ps1`:** **12/12 PASS** (`cargo +1.94.1 fmt --check` `0` diffs, `clippy --all-targets --locked --offline -- -D warnings` `0` warnings, full Release tests **`462 passed, 0 failed, 3 ignored`**: `recovery 36/0/1`, `optimizer 63/0/0`, `root 363/0/2` incl. 6 new `v7_r6_5_1_ux_polish_test` tests & instant pending clear unit test; package `dist/V7_RECOVERY_20261206T153519802Z`).
+- **Safe Static QA (`v7_release_qa.ps1 -Mode Safe`):** **PASS** (`target/release-qa/53ed7db173ef4ec69d4f6be0390d03f3/report.json`).
+- **Offline Installer ACL / Hardening / Upgrade / `S-1-5-32-559` Simulation (`tests/v7_installer_acl_simulation.ps1`):** **PASS (`39 passed, 0 failed`, `S01..S42`)**.
+- **Updated EN & AR `1920x1080` DX12 Visual Review Pack (`C:\PCDX\visual_evidence\r6_5_1_review_pack\`):** **PASS (`8/8` PNGs visually verified spotless):** `01`/`02` `Games & FPS (Simple View)`, `03`/`04` `Running Apps` (with native icons), `05`/`06` `Before & After -> System Resources` (auto best idle), `07`/`08` `Tweaks (Simple View)`.
+- **Recompiled Bilingual Installer (`Inno Setup 6.7.3`, stage `PCDetectiveX_V7_INSTALLER_STAGE_d340e00dc4a74509b13c5e1aa72c5345`, `13/13` payload hashes verified):**
+  - **Installer (`9,099,952` bytes):** `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`  
+    **SHA-256:** `88A43C4DE3F285534BF314FD45FED8C867A8D672C47599B43CB02DD31D843B26`
+  - `pc-detective-x.exe` (`PE=2`, `asInvoker`, `18,265,088` B): `9C542E3AA8080C245BBF8BFFB734A321E8E5E330B15CA2D042700D49C4CEDEAC`
+  - `pcdx-optimizer-worker.exe` (`PE=2`, `asInvoker`, `1,682,944` B): `58872D05D7405249C41022FC4D417F9CA40DC5CF45A6EAFAAFB71D00ADBCD6D1`
+  - `pcdx-emergency-recovery.exe` (`PE=3`, `asInvoker`, `1,292,800` B): `BE78DFFFF42ADC19D9311F47B8D025B6037949CDA755744F2B850E1137BC74CF`
+  - `pcdx-optimizer.exe` (`PE=3`, `asInvoker`, `952,320` B): `791D64642BAA1C44B33810C0B37304C533577A936189BF929BDCDE9F035F30A8`
+  - Synced `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`, `RELEASE_MANIFEST.json`, and `SHA256SUMS.txt`.
+  - Preserved `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`), `%LOCALAPPDATA%\PCDetectiveX\data`, `C:\ProgramData\PCDetectiveX\Recovery`, and all Hyper-V VMs remain **100% UNTOUCHED**.
+
+---
+
 ### R6_5_0 Installer UX Update — `perflogusers` Checked by Default & User-Uncheckable (`8a50c46` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
 
 **Gaming Safety Gate:** **CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits; zero active games or anti-cheat processes/drivers; idle Steam tray client only; `IS_ADMIN=False`). Zero auto-installation, zero physical Windows modifications, zero remote `git push`.
