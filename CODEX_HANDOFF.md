@@ -1,5 +1,31 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### R6_5_3 First-Run Welcome Guide, Post-Apply Restart Prompt, Readiness Checklist & Approved `C:\PCDX` Cleanup (`3833cd8` -> `e9448dc` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
+
+**Gaming Safety Gate:** **VERIFIED CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits; `IS_ADMIN=False`). Zero auto-installation, zero physical Windows modifications, zero remote `git push`, zero host reboot.
+
+#### 1. Approved `C:\PCDX` Cleanup & Space Reclaimed
+- Safely removed ONLY approved old/superseded items (`PC_DETECTIVE_X_FULL_BACKUP_V617_RC3.zip*`, `previous_backups\`, `pc-detective-x-public\`, `target\`, `optimizer\target\`, `recovery\target\`, and superseded staging/media folders inside `dist\`):
+  - **Gross space reclaimed:** **`64.02 GB`** (`65,557.1 MB`)
+  - **`C:\PCDX` total size:** dropped from **`258.58 GB`** (`56,364` files) -> **`199.50 GB`** (`11,306` files; **net `59.08 GB` freed** including the freshly regenerated clean Release build cache, with `pc-detective-x` dropping from `55.66 GB` -> **`5.05 GB`**).
+  - All protected directories (`VMs`, `ISO`, `user_settings_and_data`, `antigravity_dev_artifacts`, `git_bundle`, `audit_logs`, `phase5c_evidence`, `visual_evidence`, `%LOCALAPPDATA%\PCDetectiveX\data`, `C:\ProgramData\PCDetectiveX\Recovery`, `R6_4_6_PRESERVED`, `R6_5_1_PRESERVED`, `R6_5_0_PRODUCTION_UX_PACKAGE`) verified 100% intact.
+
+#### 2. Verified `R6_5_3` Features, Quality Gates & Final Installer (`e9448dc`)
+- **Features:** First-Time Welcome & Quick Setup Guide modal (3 steps, EN LTR + AR RTL, shown once on first run, re-openable from Settings, clean first-run store guarantee), Post-Apply Restart Prompt (for reboot-requiring tweaks, guarded in Safe Mode / test mode, explicit save/download reminder), Settings Setup Readiness Checklist (`FPS Permission`, `Protected Recovery`, `Automatic Background Monitoring`), and `RELEASE_NOTES_R6_5_2.md` for GitHub Releases. Also hardened `v7_build_recovery_package.ps1` and `tests/v7_installer_acl_simulation.ps1` (`S38`) so clean checkouts pass without legacy `dist\` folders.
+- **Full 12-Stage `v7_build_recovery_package.ps1`:** **12/12 PASS** (`fmt` `0` diffs, `clippy -D warnings` `0` warnings, full 3-crate Release tests **`469 passed, 0 failed, 3 ignored`**: `recovery 36/0/1`, `optimizer 63/0/0`, `root 370/0/2` incl. 3 new `v7_r6_5_3_welcome_restart_readiness_test` tests; package `dist/V7_RECOVERY_20261206T211016011Z`).
+- **Safe Static QA (`v7_release_qa.ps1 -Mode Safe`):** **PASS** (`target/release-qa/d2d55fbd4dda49ea9221421c6610c56c/report.json`).
+- **Offline Installer ACL Simulation (`tests/v7_installer_acl_simulation.ps1`):** **PASS (`39 passed, 0 failed`, `S01..S42`)**.
+- **Recompiled `R6_5_3` Bilingual Installer (`Inno Setup 6.7.3`, `13/13` payload hashes verified):**
+  - **Installer (`9,129,861` bytes):** `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`  
+    **SHA-256:** `19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39`
+  - `pc-detective-x.exe`: `AAD6D0F4CE83390E494804F8E3F233047159CC555EAC02F923A23A127514CFF8`
+  - `pcdx-optimizer-worker.exe`: `5BA4F81F3A178EFD864095B8630BAD54327AF25907BDD83001B7CFF2C9EEAB34`
+  - `pcdx-emergency-recovery.exe`: `7D90B9F3A4FF46221AD93CEDA8AD97EFA589E695F8DC48CEB5319336390C92FF`
+  - `pcdx-optimizer.exe`: `AC26D23BC282244191FB46C4C251E65B24ADF08F9EC3727788F19EF0ECA22B3C`
+  - Synced `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`, `RELEASE_MANIFEST.json`, and `SHA256SUMS.txt`.
+
+---
+
 ### R6_5_2 End-User Polish, Friendly Names, Smart Restart Modal & GitHub Readiness (`48c8fa8` -> `ec17e61` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
 
 **Gaming Safety Gate:** **VERIFIED CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits; zero active games or anti-cheat processes/drivers; `IS_ADMIN=False`). (Briefly paused mid-run when `ROB RUN` + `EasyAntiCheat_EOS` were detected, saved clean local checkpoint `48c8fa8`, and resumed only after `GAMING_GATE_CLEAR=True HITS=0` was re-verified.) Zero auto-installation, zero physical Windows modifications, zero remote `git push`.

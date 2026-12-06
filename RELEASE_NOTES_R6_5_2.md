@@ -1,13 +1,18 @@
-# PC Detective X V7 — Release Notes (`R6.5.2` / `7.0.0-rc1`)
+# PC Detective X V7 — Release Notes (`R6.5.2` / `R6.5.3` · `7.0.0-rc1`)
 
-**Release Candidate:** `7.0.0-rc1` (`R6_5_2` End-User Polish, Friendly Names, Smart Restart Prompt & GitHub Readiness)  
+**Release Candidate:** `7.0.0-rc1` (`R6_5_3` First-Run Welcome Guide, Post-Apply Restart Prompt & Settings Readiness Checklist on top of `R6_5_2` End-User Polish & Friendly Names)  
 **Target Platform:** Windows 10 (1903+) & Windows 11 (64-bit / x64)  
 **Languages:** Full English (LTR) & Arabic (RTL)  
 **Architecture:** Native Rust + DirectX 12 GUI · **0 Kernel Drivers** · **0 Permanent Background Services** · **Fail-Closed Encrypted Recovery**
 
 ---
 
-## What's New in `R6.5.2`
+## What's New in `R6.5.2` & `R6.5.3`
+
+### 0. First-Time Welcome Guide, Post-Apply Restart Prompt & Setup Readiness Checklist (`R6.5.3`)
+- **First-Time Welcome & Quick Setup Guide (EN LTR + AR RTL):** Beginner-friendly 3-step welcome modal shown once on first launch (and re-openable anytime from `Settings`) guiding automatic FPS & idle monitoring, Protected Recovery (`Prepare Recovery`), and smart restart advice (with explicit reminder to finish active downloads and save open work before restarting, plus immediate **Continue Using App Now**).
+- **Post-Apply Restart Prompt:** When `Apply Changes` modifies Windows settings requiring a reboot, a clear restart callout offers a guarded 5-second confirmed restart alongside **Continue Without Restart** (strictly disabled in `Safe Mode` / test mode).
+- **Settings Setup Readiness Checklist:** At-a-glance status inside `Settings` for **FPS Permission** (`Active` / `Restart Required` / `Needs Setup`), **Protected Recovery** (`Ready` / `Needs Setup`), and **Automatic Background Monitoring** (`Enabled` / `Paused`).
 
 ### 1. Cleaner `Simple View` Experience & Beginner Safety
 - **Uncluttered Top Bar:** `Recovery` and `Safe Mode` are moved out of the primary `Simple View` top bar (`Recovery & Restore` remains one click away in the sidebar and Optimizer; `Safe Mode` remains accessible in `Advanced View` and `Settings`).
@@ -35,19 +40,19 @@
 
 | File | Size | SHA-256 |
 |---|---|---|
-| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** | `9,126,309` bytes (~8.70 MB) | `26FFDE4E9A8780E71FB39CE8901EFFC1ECE682AAA060EDA64317123E0E91F484` |
+| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3`) | `9,129,861` bytes (~8.71 MB) | `19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39` |
 
 Verify in PowerShell before running:
 ```powershell
 (Get-FileHash .\PCDetectiveX-7.0.0-rc1-Setup.exe -Algorithm SHA256).Hash
-# Expected: 26FFDE4E9A8780E71FB39CE8901EFFC1ECE682AAA060EDA64317123E0E91F484
+# Expected: 19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39
 ```
 
 Bundled cross-pinned release binaries inside the installer (also listed in `RELEASE_MANIFEST.json` & `SHA256SUMS.txt`):
-- `pc-detective-x.exe`: `2F893F72F0AAECE086B48D50A5814675DA8A5BA552D1268F82543343B7F1DFC4`
-- `pcdx-optimizer-worker.exe`: `58872D05D7405249C41022FC4D417F9CA40DC5CF45A6EAFAAFB71D00ADBCD6D1`
-- `pcdx-emergency-recovery.exe`: `BE78DFFFF42ADC19D9311F47B8D025B6037949CDA755744F2B850E1137BC74CF`
-- `pcdx-optimizer.exe`: `791D64642BAA1C44B33810C0B37304C533577A936189BF929BDCDE9F035F30A8`
+- `pc-detective-x.exe`: `AAD6D0F4CE83390E494804F8E3F233047159CC555EAC02F923A23A127514CFF8`
+- `pcdx-optimizer-worker.exe`: `5BA4F81F3A178EFD864095B8630BAD54327AF25907BDD83001B7CFF2C9EEAB34`
+- `pcdx-emergency-recovery.exe`: `7D90B9F3A4FF46221AD93CEDA8AD97EFA589E695F8DC48CEB5319336390C92FF`
+- `pcdx-optimizer.exe`: `AC26D23BC282244191FB46C4C251E65B24ADF08F9EC3727788F19EF0ECA22B3C`
 - `tools/PresentMon/PresentMon-2.6.0-x64.exe` (official Intel PresentMon): `B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF`
 
 ---
@@ -55,18 +60,18 @@ Bundled cross-pinned release binaries inside the installer (also listed in `RELE
 ## Important Transparency Notice — Unsigned Release Candidate (`RC`)
 
 > **Windows SmartScreen & Browser Download Warnings:**  
-> This `7.0.0-rc1` (`R6.5.2`) Release Candidate is **not yet signed with an EV/OV Authenticode code-signing certificate**. Because it is an unsigned executable, **Windows Defender SmartScreen ("Windows protected your PC") or your web browser may show an "Unrecognized app" warning** until EV/OV Authenticode signing and SmartScreen reputation are completed for General Availability (GA).
+> This `7.0.0-rc1` (`R6.5.3`) Release Candidate is **not yet signed with an EV/OV Authenticode code-signing certificate**. Because it is an unsigned executable, **Windows Defender SmartScreen ("Windows protected your PC") or your web browser may show an "Unrecognized app" warning** until EV/OV Authenticode signing and SmartScreen reputation are completed for General Availability (GA).
 >
 > - Always verify the exact `SHA-256` digest above before running the installer.
 > - PC Detective X installs **zero kernel drivers**, **zero permanent background services**, never disables Windows Defender Tamper Protection, and protects rollback snapshots under `C:\ProgramData\PCDetectiveX\Recovery` with locked `SYSTEM`/`Administrators` ACLs.
 
 ---
 
-## Verification Summary (`R6.5.2` Build `ec17e61`)
+## Verification Summary (`R6.5.3` Build `e9448dc`)
 
 - **Formatting & Lints:** `cargo fmt --check` (`0` diffs) & `cargo clippy --all-targets --locked --offline -- -D warnings` (`0` warnings across all 3 crates).
-- **Automated Tests:** **`466 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 367/0/2`).
+- **Automated Tests:** **`469 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 370/0/2`, including `v7_r6_5_3_welcome_restart_readiness_test` & `v7_r6_5_2_end_user_polish_test`).
 - **Installer Security & ACL Simulation (`tests/v7_installer_acl_simulation.ps1`):** **`39/39 PASS`** (`S01..S42`).
 - **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`**.
-- **Visual Review (`EN LTR` + `AR RTL` DX12):** **`10/10` screenshots visually verified**.
+- **Visual Review (`EN LTR` + `AR RTL` DX12):** **`10/10` `R6.5.2` screenshots visually verified**.
 - **Remaining Pre-GA Gates:** Live clean-builder Host QA & disposable Win10/Win11 VM acceptance, live real-GPU ETW gameplay verification, and EV/OV Authenticode code signing.

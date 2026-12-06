@@ -63,12 +63,12 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (verify its SHA-256 hash against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
+1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3` SHA-256: `19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
 2. During setup (`Select Additional Tasks`), the option **"Enable automatic game FPS recording permission"** is checked by default (and can be unchecked freely):
    - Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.
-3. On first launch after setup, PC Detective X offers a one-time **Restart Windows Now** prompt (with a reminder to save open work and finish downloads) or **Later (Run Temporarily Now)**:
+3. On first launch after setup, PC Detective X displays a one-time **Welcome & Quick Setup Guide** (always re-openable from `Settings -> Setup Readiness Checklist`) walking through automatic monitoring, `Prepare Recovery`, and smart restart guidance (with an explicit reminder to save open work and finish active downloads):
    - After a single normal Windows restart/sign-in, automatic FPS capture runs silently with zero UAC prompts.
-   - Until you restart, you can still measure live FPS immediately via **`Start Live FPS Now (No Restart)`** inside `Games & FPS`.
+   - Until you restart, you can continue using the app immediately and measure live FPS via **`Start Live FPS Now (No Restart)`** inside `Games & FPS`.
 
 ---
 
@@ -97,13 +97,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl
 - **No Magic FPS Claims:** Reducing idle background processes or RAM usage is measured and reported separately under `System Resources`; PC Detective X never claims that lowering background process counts guarantees higher in-game FPS.
 - **Hardware-Dependent Tweaks:** Network adapter settings, power plans, and GPU/display behaviors vary across drivers and silicon; always validate with Before & After measurements.
 - **No Defender / Anti-Cheat Bypass:** Protected OS components owned by `TrustedInstaller` or guarded by Tamper Protection are never bypassed or force-modified.
-- **Unsigned Release Candidate:** Pre-release RC builds (`7.0.0-rc1`) are not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (R6.5.2)](RELEASE_NOTES_R6_5_2.md).
+- **Unsigned Release Candidate:** Pre-release RC builds (`7.0.0-rc1`) are not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (R6.5.2 / R6.5.3)](RELEASE_NOTES_R6_5_2.md).
 
 ---
 
 ## Documentation & Release Verification
 
-- [Release Notes — R6.5.2 (7.0.0-rc1)](RELEASE_NOTES_R6_5_2.md)
+- [Release Notes — R6.5.2 / R6.5.3 (7.0.0-rc1)](RELEASE_NOTES_R6_5_2.md)
 - [Release Readiness & Test Matrix](docs/V7_RELEASE_READINESS_AND_TEST_MATRIX.md)
 - [R6.5 Implementation Checklist](docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md)
 - [Post-Gaming Validation Queue](docs/V7_POST_GAMING_VALIDATION_QUEUE.md)

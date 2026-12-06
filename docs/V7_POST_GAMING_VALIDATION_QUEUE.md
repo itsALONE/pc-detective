@@ -1,29 +1,28 @@
-# PC DETECTIVE X V7 (`R6_5_2`) — Post-Gaming Validation & Release Acceptance Results (`2026-12-06`)
+# PC DETECTIVE X V7 (`R6_5_3`) — Post-Gaming Validation & Release Acceptance Results (`2026-12-06`)
 
-> **GAMING SAFETY GATE STATUS (`ec17e61`):** **VERIFIED CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits, zero active games or anti-cheat processes/drivers, `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off`). All post-gaming validation stages (`PG-1` through `PG-5` + 10-shot `R6_5_2` EN/AR review pack + installer rebuild) **PASSED** on `feat/v7-comprehensive-optimizer` at **`48c8fa8` -> `ec17e61`**.
+> **GAMING SAFETY GATE STATUS (`e9448dc`):** **VERIFIED CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits, zero active games or anti-cheat processes/drivers, `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off`). Approved `C:\PCDX` cleanup reclaimed **`64.02 GB`** gross (`C:\PCDX` total reduced from `258.58 GB` to **`199.50 GB`**), and all `R6_5_3` build, test, Safe QA, `39/39` ACL, and Inno Setup packaging gates **PASSED** on `feat/v7-comprehensive-optimizer` at **`3833cd8` -> `e9448dc`**.
 
 ---
 
-## Verified Post-Gaming Execution Summary (`ec17e61` — `2026-12-06`)
+## Verified Post-Gaming Execution Summary (`e9448dc` — `2026-12-06`)
 
-| Step | Scope | Status (`ec17e61`) | Verified Evidence |
+| Step | Scope | Status (`e9448dc`) | Verified Evidence |
 |---|---|---|---|
-| **PG-1** | Gaming Safety Gate (`Find-ActiveGamesOrAntiCheat`), `rustc 1.94.1`, Git baseline (`d4ae153` -> `48c8fa8` -> `ec17e61`) | **PASS** | `0` active games or anti-cheat processes/drivers (`IS_ADMIN=False`, clean working tree) |
-| **PG-2** | 3-Crate `fmt --check`, `clippy --all-targets --locked --offline -- -D warnings`, full Release test suite (`v7_r6_5_2_end_user_polish_test` + `v7_r6_5_1_ux_polish_test` + `fps_stream` + `v7_r6_5_0_hybrid_instant_fps_test`), and 4-EXE build | **PASS** | `12/12` PASS in `v7_build_recovery_package.ps1` (`0` diffs, `0` warnings, **`466 passed, 0 failed, 3 ignored`**: `recovery 36/0/1`, `optimizer 63/0/0`, `root 367/0/2`, package `dist/V7_RECOVERY_20261206T184628153Z`) |
-| **PG-3** | Safe Static QA (`-Mode Safe`), `39/39` Installer ACL & `S-1-5-32-559` Simulation (`S01..S42`), and `optimizer/tests/read_only.ps1` | **PASS** | Safe QA `83165cf68ce64d51840ecb4e22919935/report.json` (`PASS`, incl. `read_only.ps1`), ACL sim **`39/39 PASS`** (default-checked `S41` + `S42`) |
-| **PG-4** | Bilingual `R6_5_2` Inno Setup `6.7.3` installer into `dist\R6_5_0_PRODUCTION_UX_PACKAGE\` (with `R6_5_1` preserved in `dist\R6_5_1_PRESERVED\`) + verified SHA-256 digests | **PASS** | `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,126,309` B), **SHA-256 `26FFDE4E9A8780E71FB39CE8901EFFC1ECE682AAA060EDA64317123E0E91F484`**; `RELEASE_MANIFEST.json`, `SHA256SUMS.txt` & `.sha256` synced (`13/13` stage hashes verified) |
-| **PG-5** | Updated live DX12 EN & AR verification pack (`Games & FPS Simple View`, `Running Apps` icons + friendly names, `System Resources` KPI strip + Copy/Export Summary, `Tweaks Simple View` High Risk hidden, `First-Run Restart Modal`) | **PASS** | **`10/10` PNGs** in `C:\PCDX\visual_evidence\r6_5_2_review_pack\` visually verified spotless (plus preserved `8/8` `r6_5_1_review_pack` and `18/18` `r6_5_0_review_pack`) |
+| **PG-1** | Gaming Safety Gate (`Find-ActiveGamesOrAntiCheat`), `rustc 1.94.1`, approved `C:\PCDX` cleanup (`64.02 GB` reclaimed; protected items intact) | **PASS** | `0` active games or anti-cheat processes/drivers (`IS_ADMIN=False`, `C:\PCDX` `199.50 GB`, `R6_4_6` & `R6_5_1` preserved) |
+| **PG-2** | 3-Crate `fmt --check`, `clippy --all-targets --locked --offline -- -D warnings`, full Release test suite (`v7_r6_5_3_welcome_restart_readiness_test` + `v7_r6_5_2_end_user_polish_test` + `v7_r6_5_1_ux_polish_test`), and 4-EXE build | **PASS** | `12/12` PASS in `v7_build_recovery_package.ps1` (`0` diffs, `0` warnings, **`469 passed, 0 failed, 3 ignored`**: `recovery 36/0/1`, `optimizer 63/0/0`, `root 370/0/2`, package `dist/V7_RECOVERY_20261206T211016011Z`) |
+| **PG-3** | Safe Static QA (`-Mode Safe`), `39/39` Installer ACL & `S-1-5-32-559` Simulation (`S01..S42`), and `optimizer/tests/read_only.ps1` | **PASS** | Safe QA `d2d55fbd4dda49ea9221421c6610c56c/report.json` (`PASS`), ACL sim **`39/39 PASS`** (including live fresh `pcdx-emergency-recovery.exe` in `S38`) |
+| **PG-4** | Bilingual `R6_5_3` Inno Setup `6.7.3` installer into `dist\R6_5_0_PRODUCTION_UX_PACKAGE\` + verified SHA-256 digests | **PASS** | `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,129,861` B), **SHA-256 `19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39`**; `RELEASE_MANIFEST.json`, `SHA256SUMS.txt` & `.sha256` synced (`13/13` stage hashes verified) |
 
 ---
 
-## Verified `R6_5_2` Binary & Installer Digests (`ec17e61`)
+## Verified `R6_5_3` Binary & Installer Digests (`e9448dc`)
 
-- `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,126,309` B): `26FFDE4E9A8780E71FB39CE8901EFFC1ECE682AAA060EDA64317123E0E91F484`
-- `pc-detective-x.exe` (`PE=2`): `2F893F72F0AAECE086B48D50A5814675DA8A5BA552D1268F82543343B7F1DFC4`
-- `pcdx-optimizer-worker.exe` (`PE=2`): `58872D05D7405249C41022FC4D417F9CA40DC5CF45A6EAFAAFB71D00ADBCD6D1`
-- `pcdx-emergency-recovery.exe` (`PE=3`): `BE78DFFFF42ADC19D9311F47B8D025B6037949CDA755744F2B850E1137BC74CF`
-- `pcdx-optimizer.exe` (`PE=3`): `791D64642BAA1C44B33810C0B37304C533577A936189BF929BDCDE9F035F30A8`
-- **Preserved `R6_5_1` Baseline:** `dist\R6_5_1_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`88A43C4DE3F285534BF314FD45FED8C867A8D672C47599B43CB02DD31D843B26`)
+- `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,129,861` B): `19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39`
+- `pc-detective-x.exe` (`PE=2`): `AAD6D0F4CE83390E494804F8E3F233047159CC555EAC02F923A23A127514CFF8`
+- `pcdx-optimizer-worker.exe` (`PE=2`): `5BA4F81F3A178EFD864095B8630BAD54327AF25907BDD83001B7CFF2C9EEAB34`
+- `pcdx-emergency-recovery.exe` (`PE=3`): `7D90B9F3A4FF46221AD93CEDA8AD97EFA589E695F8DC48CEB5319336390C92FF`
+- `pcdx-optimizer.exe` (`PE=3`): `AC26D23BC282244191FB46C4C251E65B24ADF08F9EC3727788F19EF0ECA22B3C`
+- **Preserved `R6_5_1` Baseline (100% Untouched):** `dist\R6_5_1_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`88A43C4DE3F285534BF314FD45FED8C867A8D672C47599B43CB02DD31D843B26`)
 - **Preserved `R6_4_6` Baseline (100% Untouched):** `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`)
 
 ---
