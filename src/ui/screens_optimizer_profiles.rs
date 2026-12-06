@@ -558,7 +558,11 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                                 .hint_text(shaped("Search tweaks...", "ابحث في التحسينات...")),
                         );
                         for grp in OptimizerCategoryGroup::ALL {
-                            if grp == OptimizerCategoryGroup::SecurityProtection {
+                            if matches!(
+                                grp,
+                                OptimizerCategoryGroup::WindowsDefender
+                                    | OptimizerCategoryGroup::SecurityProtection
+                            ) {
                                 continue;
                             }
                             if rtl::button_styled(

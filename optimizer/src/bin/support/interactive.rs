@@ -8,14 +8,16 @@ use pcdx_recovery::{
     },
     real_adapters::{
         dynamic_service_prefix_for_resource, dynamic_task_prefix_for_resource,
-        format_dynamic_task_snapshot, format_nic_property_snapshot, is_any_production_service,
-        is_production_real_tweak, is_user_scoped_resource, parse_nic_property_resource,
-        parse_tcp_interface_resource, service_name_for_resource, task_path_for_resource,
-        ServiceRuntimeState, ServiceSnapshot, ServiceStartMode, WindowsRealTweaksAdapter,
-        APPCAPTURE_ENABLED_RESOURCE, CPU_AC_MAXIMUM_RESOURCE, GAMEDVR_ENABLED_RESOURCE,
+        format_dynamic_task_snapshot, format_nic_property_snapshot, is_access_denied_error,
+        is_any_production_service, is_production_real_tweak, is_sensitive_security_tweak,
+        is_user_scoped_resource, parse_nic_property_resource, parse_tcp_interface_resource,
+        service_name_for_resource, task_path_for_resource, ServiceRuntimeState, ServiceSnapshot,
+        ServiceStartMode, WindowsRealTweaksAdapter, APPCAPTURE_ENABLED_RESOURCE,
+        BACKGROUND_POLICY_RESOURCE, CPU_AC_MAXIMUM_RESOURCE, GAMEDVR_ENABLED_RESOURCE,
         GAMING_MODE_RESOURCE, POWER_ACTIVE_SCHEME_RESOURCE, POWER_BALANCED_GUID, POWER_BALANCED_ID,
         POWER_PERFORMANCE_GUID, POWER_PERFORMANCE_ID, PRIVACY_ADVERTISING_RESOURCE,
-        REG_ENABLE_PREFETCHER_RESOURCE, REG_NETWORK_THROTTLING_RESOURCE,
+        REG_ALLOW_GAMEDVR_RESOURCE, REG_ALLOW_TELEMETRY_RESOURCE, REG_ENABLE_PREFETCHER_RESOURCE,
+        REG_EXCLUDE_WU_DRIVERS_RESOURCE, REG_NETWORK_THROTTLING_RESOURCE,
         REG_POWER_THROTTLING_OFF_RESOURCE, REG_WIN32_PRIORITY_RESOURCE, STARTUP_PCDX_RESOURCE,
         VISUAL_ANIMATION_RESOURCE,
     },
@@ -241,6 +243,39 @@ fn parse_hklm_or_cpu_target(id: &str, raw: &str) -> Result<ApplyTarget, String> 
                 ));
             }
         },
+        REG_ALLOW_GAMEDVR_RESOURCE | REG_EXCLUDE_WU_DRIVERS_RESOURCE => match lower.as_str() {
+            "0" | "false" | "disabled" => 0,
+            "1" | "true" | "enabled" => 1,
+            "absent" | "default" => return Ok(ApplyTarget::IntegerOrAbsent(None)),
+            _ => {
+                return Err(format!(
+                    "Invalid policy DWORD target '{raw}' for '{id}' (allowed: 0, 1, absent)"
+                ));
+            }
+        },
+        REG_ALLOW_TELEMETRY_RESOURCE => match lower.as_str() {
+            "0" | "security" => 0,
+            "1" | "basic" | "required" => 1,
+            "2" | "enhanced" => 2,
+            "3" | "full" | "optional" => 3,
+            "absent" | "default" => return Ok(ApplyTarget::IntegerOrAbsent(None)),
+            _ => {
+                return Err(format!(
+                    "Invalid AllowTelemetry target '{raw}' (allowed: 0, 1, 2, 3, absent)"
+                ));
+            }
+        },
+        BACKGROUND_POLICY_RESOURCE => match lower.as_str() {
+            "0" | "user" => 0,
+            "1" | "allow" => 1,
+            "2" | "deny" | "disabled" => 2,
+            "absent" | "default" => return Ok(ApplyTarget::IntegerOrAbsent(None)),
+            _ => {
+                return Err(format!(
+                    "Invalid LetAppsRunInBackground target '{raw}' (allowed: 0, 1, 2, absent)"
+                ));
+            }
+        },
         CPU_AC_MAXIMUM_RESOURCE => {
             let n = lower
                 .trim_end_matches('%')
@@ -338,6 +373,10 @@ fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, ApplyTarget>, String>
                 | REG_POWER_THROTTLING_OFF_RESOURCE
                 | REG_WIN32_PRIORITY_RESOURCE
                 | REG_ENABLE_PREFETCHER_RESOURCE
+                | REG_ALLOW_GAMEDVR_RESOURCE
+                | REG_ALLOW_TELEMETRY_RESOURCE
+                | REG_EXCLUDE_WU_DRIVERS_RESOURCE
+                | BACKGROUND_POLICY_RESOURCE
                 | CPU_AC_MAXIMUM_RESOURCE
         ) {
             parse_hklm_or_cpu_target(id, val)?
@@ -575,8 +614,8 @@ fn check_capability_absent_for_disable(kind: &str) -> Result<(), String> {
         "printers" => {
             "$p=@(Get-CimInstance Win32_Printer -ErrorAction Stop | Where-Object { $_.Name -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|OneNote|Fax' -and $_.DriverName -notmatch 'Microsoft Print to PDF|Microsoft XPS Document Writer|Microsoft Software Printer Driver|OneNote|Fax' }); Write-Output $p.Count"
         }
-        "xbox" => {
-            "$ErrorActionPreference='Stop'; $x=@('Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay' | ForEach-Object { Get-AppxPackage -AllUsers -Name $_ -ErrorAction Stop }); Write-Output $x.Count"
+        "bitlocker" => {
+            "$b=@(try { Get-CimInstance -Namespace 'root/CIMV2/Security/MicrosoftVolumeEncryption' -ClassName 'Win32_EncryptableVolume' -ErrorAction Stop | Where-Object { $_.ConversionStatus -in 2,3 } } catch { @() }); Write-Output $b.Count"
         }
         _ => return Err(format!("Unknown capability probe: {kind}")),
     };
@@ -599,8 +638,8 @@ fn check_capability_absent_for_disable(kind: &str) -> Result<(), String> {
                 "Physical printer detected — disabling Print Spooler is blocked / تم رصد طابعة فعلية — تم حجب تعطيل خدمة الطباعة"
                     .into(),
             ),
-            "xbox" => Err(
-                "Xbox app detected — disabling Xbox services is blocked / تطبيق Xbox مثبت — تم حجب تعطيل خدمات Xbox"
+            "bitlocker" => Err(
+                "BitLocker encryption/decryption is actively in progress — disabling BDESVC is blocked / تشفير BitLocker قيد التنفيذ حالياً — تم حجب تعطيل الخدمة"
                     .into(),
             ),
             _ => Err("Capability safety gate blocked change".into()),
@@ -761,26 +800,18 @@ fn execute(args: &[String]) -> Result<String, String> {
                 .map_err(|e| e.to_string())?;
             inspected.verify_journal().map_err(|e| e.to_string())?;
         }
-        // Check capability absence gates for spooler/xbox before disabling
+        // Check hardware/active-operation safety gates (Spooler printer check & BitLocker active conversion)
         if selections
             .get("svc.spooler")
             .is_some_and(ApplyTarget::disables_or_stops_service)
         {
             check_capability_absent_for_disable("printers")?;
         }
-        if [
-            "svc.xblauthmanager",
-            "svc.xblgamesave",
-            "svc.xboxgipsvc",
-            "svc.xboxnetapisvc",
-        ]
-        .iter()
-        .any(|id| {
-            selections
-                .get(*id)
-                .is_some_and(ApplyTarget::disables_or_stops_service)
-        }) {
-            check_capability_absent_for_disable("xbox")?;
+        if selections
+            .get("svc.bdesvc")
+            .is_some_and(ApplyTarget::disables_or_stops_service)
+        {
+            check_capability_absent_for_disable("bitlocker")?;
         }
 
         let gui_exe = self_exe.with_file_name("pc-detective-x.exe");
@@ -795,7 +826,22 @@ fn execute(args: &[String]) -> Result<String, String> {
 
         #[cfg(windows)]
         {
-            let changes = plan_apply_changes(&selections, &adapter, &startup_cmd)?;
+            let (changes, pre_denied) =
+                plan_apply_changes_with_denied(&selections, &adapter, &startup_cmd)?;
+
+            if changes.is_empty() && !pre_denied.is_empty() {
+                let out = serde_json::json!({
+                    "mode": "apply-tweaks",
+                    "tx_id": 0,
+                    "tx_ids": [],
+                    "applied_count": 0,
+                    "blocked_count": pre_denied.len(),
+                    "failed_count": 0,
+                    "resources": [],
+                    "access_denied_items": pre_denied,
+                });
+                return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
+            }
 
             require_clear()?;
             let mut tag = [0u8; 12];
@@ -814,30 +860,27 @@ fn execute(args: &[String]) -> Result<String, String> {
 
             let mut engine = RecoveryEngine::open_with_keystore(&dir, &dpapi, &acl)
                 .map_err(|e| e.to_string())?;
-            let applied_ids: Vec<String> =
-                changes.iter().map(|c| c.id.as_str().to_owned()).collect();
-            let plan_digest = pcdx_recovery::crypto::sha256_hex(
-                serde_json::to_string(&changes)
-                    .map_err(|e| e.to_string())?
-                    .as_bytes(),
-            );
             let rp_seq = rp.sequence_number;
             let rp_desc = rp.description.clone();
-            let tx_id = engine
-                .apply_transaction(
-                    plan_digest,
-                    sid.to_owned(),
-                    Some(os.worker_process_sid.clone()),
-                    rp,
-                    changes,
-                    &mut adapter,
-                )
-                .map_err(|e| e.to_string())?;
+            let outcome = execute_apply_batch_with_access_denied_isolation(
+                &mut engine,
+                changes,
+                pre_denied,
+                sid,
+                &os.worker_process_sid,
+                &rp,
+                &mut adapter,
+            )?;
+            let last_tx_id = outcome.tx_ids.last().copied().unwrap_or(0);
             let out = serde_json::json!({
                 "mode": "apply-tweaks",
-                "tx_id": tx_id,
-                "applied_count": applied_ids.len(),
-                "resources": applied_ids,
+                "tx_id": last_tx_id,
+                "tx_ids": outcome.tx_ids,
+                "applied_count": outcome.applied_resources.len(),
+                "blocked_count": outcome.access_denied_items.len(),
+                "failed_count": 0,
+                "resources": outcome.applied_resources,
+                "access_denied_items": outcome.access_denied_items,
                 "restore_point_sequence": rp_seq,
                 "restore_point_description": rp_desc,
             });
@@ -1045,11 +1088,139 @@ const SERVICE_DEPENDENCY_EDGES: &[(&str, &str)] = &[
     ("svc.remoteaccess", "svc.rasman"),
 ];
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+struct AccessDeniedItem {
+    id: String,
+    status: &'static str,
+    reason_en: &'static str,
+    reason_ar: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ApplyBatchOutcome {
+    tx_ids: Vec<u64>,
+    applied_resources: Vec<String>,
+    access_denied_items: Vec<AccessDeniedItem>,
+}
+
+fn access_denied_record(id: &str) -> AccessDeniedItem {
+    AccessDeniedItem {
+        id: id.to_owned(),
+        status: "access_denied",
+        reason_en: "Protected by Windows — Access Denied",
+        reason_ar: "محمي بواسطة ويندوز — تم رفض الوصول",
+    }
+}
+
+fn execute_apply_batch_with_access_denied_isolation(
+    engine: &mut RecoveryEngine,
+    changes: Vec<Change>,
+    mut access_denied_items: Vec<AccessDeniedItem>,
+    sid: &str,
+    admin_sid: &str,
+    rp: &pcdx_recovery::restore_point::RestorePointVerification,
+    adapter: &mut dyn ResourceAdapter,
+) -> Result<ApplyBatchOutcome, String> {
+    let mut standard_changes = Vec::new();
+    let mut sensitive_changes = Vec::new();
+    for c in changes {
+        if is_sensitive_security_tweak(c.id.as_str()) {
+            sensitive_changes.push(c);
+        } else {
+            standard_changes.push(c);
+        }
+    }
+
+    let mut outcome = ApplyBatchOutcome {
+        tx_ids: Vec::new(),
+        applied_resources: Vec::new(),
+        access_denied_items: Vec::new(),
+    };
+    outcome.access_denied_items.append(&mut access_denied_items);
+
+    if !standard_changes.is_empty() {
+        let ids: Vec<String> = standard_changes
+            .iter()
+            .map(|c| c.id.as_str().to_owned())
+            .collect();
+        let digest = pcdx_recovery::crypto::sha256_hex(
+            serde_json::to_string(&standard_changes)
+                .map_err(|e| e.to_string())?
+                .as_bytes(),
+        );
+        let tx_id = engine
+            .apply_transaction(
+                digest,
+                sid.to_owned(),
+                Some(admin_sid.to_owned()),
+                rp.clone(),
+                standard_changes,
+                adapter,
+            )
+            .map_err(|e| e.to_string())?;
+        outcome.tx_ids.push(tx_id);
+        outcome.applied_resources.extend(ids);
+    }
+
+    for change in sensitive_changes {
+        let res_id = change.id.as_str().to_owned();
+        let before_max_tx = engine
+            .transactions()
+            .into_iter()
+            .map(|(id, _)| id)
+            .max()
+            .unwrap_or(0);
+        let digest = pcdx_recovery::crypto::sha256_hex(
+            serde_json::to_string(&[&change])
+                .map_err(|e| e.to_string())?
+                .as_bytes(),
+        );
+        match engine.apply_transaction(
+            digest,
+            sid.to_owned(),
+            Some(admin_sid.to_owned()),
+            rp.clone(),
+            vec![change],
+            adapter,
+        ) {
+            Ok(tx_id) => {
+                outcome.tx_ids.push(tx_id);
+                outcome.applied_resources.push(res_id);
+            }
+            Err(e) if is_access_denied_error(&e.to_string()) => {
+                // If an Applying intent was opened before OS denied the write, verify unchanged
+                // and mark it cleanly RolledBack so unrelated transactions and future applies stay clean.
+                for (tx_id, state) in engine.transactions() {
+                    if tx_id > before_max_tx && state == pcdx_recovery::TransactionState::Applying {
+                        let _ = engine.rollback_transaction(tx_id, &[], adapter);
+                    }
+                }
+                outcome
+                    .access_denied_items
+                    .push(access_denied_record(&res_id));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+
+    Ok(outcome)
+}
+
+#[cfg(test)]
 fn plan_apply_changes(
     selections: &BTreeMap<String, ApplyTarget>,
     adapter: &dyn ResourceAdapter,
     startup_cmd: &str,
 ) -> Result<Vec<Change>, String> {
+    let (changes, _) = plan_apply_changes_with_denied(selections, adapter, startup_cmd)?;
+    Ok(changes)
+}
+
+fn plan_apply_changes_with_denied(
+    selections: &BTreeMap<String, ApplyTarget>,
+    adapter: &dyn ResourceAdapter,
+    startup_cmd: &str,
+) -> Result<(Vec<Change>, Vec<AccessDeniedItem>), String> {
     if let (Some(gdvr_on), Some(appcap_on)) = (
         selections
             .get(GAMEDVR_ENABLED_RESOURCE)
@@ -1067,6 +1238,7 @@ fn plan_apply_changes(
     }
 
     let mut changes: Vec<Change> = Vec::new();
+    let mut denied_items: Vec<AccessDeniedItem> = Vec::new();
     let mut seen_power = false;
     for (id, target) in selections {
         if id == POWER_PERFORMANCE_ID || id == POWER_BALANCED_ID {
@@ -1098,7 +1270,14 @@ fn plan_apply_changes(
         }
 
         let rid = ResourceId::new(id).map_err(|e| e.to_string())?;
-        let current_val = read_uncontrolled_resource(adapter, &rid, id)?;
+        let current_val = match read_uncontrolled_resource(adapter, &rid, id) {
+            Ok(v) => v,
+            Err(e) if is_sensitive_security_tweak(id) && is_access_denied_error(&e) => {
+                denied_items.push(access_denied_record(id));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
 
         let desired_val: Option<Value> = if id == VISUAL_ANIMATION_RESOURCE
             || task_path_for_resource(id).is_some()
@@ -1149,6 +1328,10 @@ fn plan_apply_changes(
                 | REG_POWER_THROTTLING_OFF_RESOURCE
                 | REG_WIN32_PRIORITY_RESOURCE
                 | REG_ENABLE_PREFETCHER_RESOURCE
+                | REG_ALLOW_GAMEDVR_RESOURCE
+                | REG_ALLOW_TELEMETRY_RESOURCE
+                | REG_EXCLUDE_WU_DRIVERS_RESOURCE
+                | BACKGROUND_POLICY_RESOURCE
                 | CPU_AC_MAXIMUM_RESOURCE
         ) || parse_tcp_interface_resource(id).is_some()
         {
@@ -1310,14 +1493,14 @@ fn plan_apply_changes(
         }
     }
 
-    if changes.is_empty() {
+    if changes.is_empty() && denied_items.is_empty() {
         return Err(
             "All selected tweaks are already in their requested state / جميع الخيارات المحددة في حالتها المطلوبة بالفعل"
                 .into(),
         );
     }
     order_apply_changes(&mut changes);
-    Ok(changes)
+    Ok((changes, denied_items))
 }
 
 fn read_uncontrolled_resource(
@@ -1731,10 +1914,127 @@ mod tests {
             })
         );
 
-        // Protected policy keys & security tasks remain strictly rejected
-        assert!(parse_apply_spec("reg.allowtelemetry=0").is_err());
-        assert!(parse_apply_spec("task.license-validation=0").is_err());
-        assert!(parse_apply_spec("svc.bdesvc=disabled:stop").is_err());
+        // Windows Defender services remain permanently refused
+        assert!(parse_apply_spec("svc.windefend=0").is_err());
+        assert!(parse_apply_spec("svc.wdnissvc=0").is_err());
+
+        // Unlocked non-AV sensitive policy keys, tasks, and services parse cleanly
+        let sens = parse_apply_spec(
+            "reg.allowtelemetry=1,task.license-validation=0,svc.bdesvc=disabled:keep,background.policy=2",
+        )
+        .expect("unlocked sensitive tweaks parse cleanly");
+        assert_eq!(
+            sens.get(REG_ALLOW_TELEMETRY_RESOURCE),
+            Some(&ApplyTarget::IntegerOrAbsent(Some(1)))
+        );
+        assert_eq!(
+            sens.get("task.license-validation")
+                .and_then(ApplyTarget::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            sens.get(BACKGROUND_POLICY_RESOURCE),
+            Some(&ApplyTarget::IntegerOrAbsent(Some(2)))
+        );
+    }
+
+    #[test]
+    fn apply_batch_isolates_access_denied_without_rolling_back_unrelated_changes() {
+        struct MixedAccessAdapter {
+            anim: bool,
+        }
+        impl ResourceAdapter for MixedAccessAdapter {
+            fn read(&self, id: &ResourceId) -> AdapterRead {
+                match id.as_str() {
+                    VISUAL_ANIMATION_RESOURCE => AdapterRead::Observed {
+                        value: Some(Value::Bool(self.anim)),
+                        policy_controlled: false,
+                    },
+                    "task.performremediation" => AdapterRead::Observed {
+                        value: Some(Value::Bool(true)),
+                        policy_controlled: false,
+                    },
+                    other => AdapterRead::Unsupported(other.into()),
+                }
+            }
+            fn apply(&mut self, id: &ResourceId, desired: &Option<Value>) -> Result<(), String> {
+                match id.as_str() {
+                    VISUAL_ANIMATION_RESOURCE => {
+                        self.anim = matches!(desired, Some(Value::Bool(true)));
+                        Ok(())
+                    }
+                    "task.performremediation" => Err(
+                        "ACCESS_DENIED: schtasks /Change failed: ERROR: Access is denied.".into(),
+                    ),
+                    other => Err(other.into()),
+                }
+            }
+            fn verify(&self, id: &ResourceId, desired: &Option<Value>) -> Result<bool, String> {
+                match self.read(id) {
+                    AdapterRead::Observed { value, .. } => Ok(&value == desired),
+                    _ => Ok(false),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-access-denied-iso-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut engine = RecoveryEngine::create(&dir, &SecretKey32::from_bytes([7u8; 32])).unwrap();
+        let rp = RestorePointVerification {
+            verified: true,
+            sequence_number: 42,
+            previous_max_sequence: 41,
+            unique_marker: "m".into(),
+            description: "pcdx-test m".into(),
+            created_at_utc: "2026-12-06T00:00:00Z".into(),
+        };
+        let changes = vec![
+            Change {
+                id: ResourceId::new(VISUAL_ANIMATION_RESOURCE).unwrap(),
+                desired: Some(Value::Bool(false)),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new("task.performremediation").unwrap(),
+                desired: Some(Value::Bool(false)),
+                requires: vec![],
+            },
+        ];
+        let mut adapter = MixedAccessAdapter { anim: true };
+        let outcome = execute_apply_batch_with_access_denied_isolation(
+            &mut engine,
+            changes,
+            Vec::new(),
+            "S-1-5-21-1-2-3-1001",
+            "S-1-5-21-1-2-3-1001",
+            &rp,
+            &mut adapter,
+        )
+        .expect("mixed batch must succeed for standard item and isolate AccessDenied item");
+
+        assert_eq!(outcome.applied_resources, vec![VISUAL_ANIMATION_RESOURCE]);
+        assert!(
+            !adapter.anim,
+            "unrelated standard tweak must remain applied"
+        );
+        assert_eq!(outcome.access_denied_items.len(), 1);
+        assert_eq!(outcome.access_denied_items[0].id, "task.performremediation");
+        assert_eq!(
+            outcome.access_denied_items[0].reason_en,
+            "Protected by Windows — Access Denied"
+        );
+        // Journal must have zero stuck Applying transactions and allow clean rollback of visual.animation!
+        let last_ok = outcome.tx_ids[0];
+        engine
+            .rollback_transaction(last_ok, &[], &mut adapter)
+            .expect("rollback of committed standard tx must succeed cleanly");
+        assert!(adapter.anim, "visual.animation restored cleanly");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

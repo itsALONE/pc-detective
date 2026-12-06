@@ -198,14 +198,19 @@ fn protected_targets_cannot_be_planned() {
         assert!(p.items.is_empty());
         assert!(p.issues.iter().any(|i| i.reason == "read-only target"));
     }
+    // Windows Defender core services remain strictly read-only / Protected (zero bypass/disabling code).
+    for id in ["svc.windefend", "svc.wdnissvc"] {
+        assert_eq!(c[id].class, Class::Protected);
+    }
+    // Non-AV sensitive items are unlocked behind explicit High-Risk warning confirmation + Recovery.
     for id in [
-        "svc.windefend",
-        "svc.wdNissvc",
         "svc.codexsandboxservice-openai-codex",
         "task.license-validation",
         "task.performremediation",
     ] {
-        assert_eq!(c[&id.to_lowercase()].class, Class::Protected)
+        let def = &c[id];
+        assert_eq!(def.class, Class::Conditional);
+        assert_eq!(def.risk, pcdx_optimizer::catalog::Risk::High);
     }
 }
 #[test]

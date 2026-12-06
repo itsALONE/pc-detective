@@ -5279,7 +5279,9 @@ fn test_v691_stutters_explorer_datasets_and_multiviewport_rtl() {
             let top_rendered = render_texts(&mut app, w, h, lang, 0.0).join("\n");
             let mid_rendered = render_texts(&mut app, w, h, lang, 450.0).join("\n");
             let bot_rendered = render_texts(&mut app, w, h, lang, 950.0).join("\n");
-            let rendered = format!("{top_rendered}\n{mid_rendered}\n{bot_rendered}");
+            let bot2_rendered = render_texts(&mut app, w, h, lang, 1400.0).join("\n");
+            let rendered =
+                format!("{top_rendered}\n{mid_rendered}\n{bot_rendered}\n{bot2_rendered}");
             let actual_count = app
                 .game_detective_mut_for_test()
                 .focused_summary_cache

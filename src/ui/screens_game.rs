@@ -8607,7 +8607,7 @@ fn render_episode_detail_inspector(
             }
 
             ui.add_space(4.0);
-            let cols = responsive_cols(ui, 260.0, 3);
+            let cols = responsive_cols(ui, 325.0, 3);
             let before_title =
                 tr_logical(lang, "Before (-5s..-0.5s)", "قبل النوبة (-5ث..-0.5ث)");
             let during_title = tr_logical(lang, "During Episode", "أثناء النوبة");

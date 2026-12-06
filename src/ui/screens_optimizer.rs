@@ -50,9 +50,12 @@ use pcdx_recovery::{
     engine::{AdapterRead, RecoveryEngine, ResourceAdapter},
     real_adapters::{
         format_guid_braced, is_any_production_service, is_hardware_validation_required,
-        make_nic_property_resource_id, make_tcp_interface_resource_id, nic_property_spec,
-        normalize_guid_compact, parse_nic_property_resource, parse_tcp_interface_resource,
-        CPU_AC_MAXIMUM_RESOURCE, REG_ENABLE_PREFETCHER_RESOURCE, REG_NETWORK_THROTTLING_RESOURCE,
+        is_high_risk_warning_tweak, is_sensitive_security_tweak, is_windows_defender_tweak,
+        is_xbox_service_tweak, make_nic_property_resource_id, make_tcp_interface_resource_id,
+        nic_property_spec, normalize_guid_compact, parse_nic_property_resource,
+        parse_tcp_interface_resource, BACKGROUND_POLICY_RESOURCE, CPU_AC_MAXIMUM_RESOURCE,
+        REG_ALLOW_GAMEDVR_RESOURCE, REG_ALLOW_TELEMETRY_RESOURCE, REG_ENABLE_PREFETCHER_RESOURCE,
+        REG_EXCLUDE_WU_DRIVERS_RESOURCE, REG_NETWORK_THROTTLING_RESOURCE,
         REG_POWER_THROTTLING_OFF_RESOURCE, REG_WIN32_PRIORITY_RESOURCE, TCP_ACK_FREQUENCY_RESOURCE,
         TCP_NODELAY_RESOURCE,
     },
@@ -229,9 +232,9 @@ pub fn category_label_logical(cat: Category, lang: Language) -> &'static str {
     }
 }
 
-/// Complete 15-category organization for the comprehensive V7 Optimizer UI.
-/// Every catalog item (96 live production tweaks, 44 Protected system/security entries,
-/// and 5 read-only diagnostic observations) is cleanly reachable without clutter.
+/// Complete 16-category organization for the comprehensive V7 Optimizer UI.
+/// Every catalog item (138 live reversible tweaks including 42 high-risk sensitive items,
+/// 2 read-only Windows Defender protection entries, and 5 diagnostic/optional items) is cleanly reachable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OptimizerCategoryGroup {
     #[default]
@@ -249,11 +252,12 @@ pub enum OptimizerCategoryGroup {
     BackgroundStartup,
     Privacy,
     WindowsFeatures,
+    WindowsDefender,
     SecurityProtection,
 }
 
 impl OptimizerCategoryGroup {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::All,
         Self::Gaming,
         Self::Services,
@@ -268,6 +272,7 @@ impl OptimizerCategoryGroup {
         Self::BackgroundStartup,
         Self::Privacy,
         Self::WindowsFeatures,
+        Self::WindowsDefender,
         Self::SecurityProtection,
     ];
 
@@ -301,6 +306,8 @@ impl OptimizerCategoryGroup {
             (Self::Privacy, Language::Arabic) => "الخصوصية",
             (Self::WindowsFeatures, Language::English) => "Windows Features",
             (Self::WindowsFeatures, Language::Arabic) => "ميزات ويندوز",
+            (Self::WindowsDefender, Language::English) => "Windows Defender",
+            (Self::WindowsDefender, Language::Arabic) => "حماية ويندوز (Defender)",
             (Self::SecurityProtection, Language::English) => "Security & Protection",
             (Self::SecurityProtection, Language::Arabic) => "الأمان وحماية النظام",
         }
@@ -322,6 +329,7 @@ impl OptimizerCategoryGroup {
             "background" | "startup" | "background-startup" => Some(Self::BackgroundStartup),
             "privacy" => Some(Self::Privacy),
             "features" | "windows-features" => Some(Self::WindowsFeatures),
+            "defender" | "windows-defender" | "windows_defender" => Some(Self::WindowsDefender),
             "security" | "protected" | "security-protection" => Some(Self::SecurityProtection),
             _ => None,
         }
@@ -329,18 +337,24 @@ impl OptimizerCategoryGroup {
 
     /// Returns true if a catalog definition belongs to this UI category group.
     pub fn matches_definition(self, def: &Definition) -> bool {
+        let id = def.id.as_str();
         if self == Self::All {
             return true;
         }
-        if self == Self::SecurityProtection {
-            return def.class == Class::Protected;
+        if self == Self::WindowsDefender {
+            return is_windows_defender_tweak(id) || def.class == Class::Protected;
         }
-        if def.class == Class::Protected {
+        if is_windows_defender_tweak(id) || def.class == Class::Protected {
             return false;
         }
-        let id = def.id.as_str();
+        if self == Self::SecurityProtection {
+            return is_sensitive_security_tweak(id);
+        }
+        if is_sensitive_security_tweak(id) {
+            return false;
+        }
         match self {
-            Self::All | Self::SecurityProtection => unreachable!(),
+            Self::All | Self::WindowsDefender | Self::SecurityProtection => unreachable!(),
             Self::Gaming => {
                 def.category == Category::Gaming
                     || matches!(
@@ -583,6 +597,140 @@ pub fn discovered_network_adapters(scan: &Scan) -> Vec<DiscoveredNetworkAdapter>
         }
     }
     out
+}
+
+/// Automatically selects the primary active (`Up`) physical Ethernet or Wi-Fi adapter GUID
+/// (preferring Physical Ethernet over Physical Wi-Fi, and NEVER selecting VPN, Hyper-V Virtual,
+/// Other Virtual, or Disconnected adapters).
+pub fn preferred_active_physical_adapter(scan: &Scan) -> Option<String> {
+    let adapters = discovered_network_adapters(scan);
+    let is_up = |a: &&DiscoveredNetworkAdapter| a.status.eq_ignore_ascii_case("Up");
+    adapters
+        .iter()
+        .find(|a| is_up(a) && a.kind.eq_ignore_ascii_case("Physical Ethernet"))
+        .or_else(|| {
+            adapters
+                .iter()
+                .find(|a| is_up(a) && a.kind.eq_ignore_ascii_case("Physical Wi-Fi"))
+        })
+        .map(|a| a.guid_compact.clone())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TamperProtectionStatus {
+    On,
+    Off,
+    Unknown,
+}
+
+impl TamperProtectionStatus {
+    pub const fn badge_logical(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::On, Language::English) => "Tamper Protection: ON",
+            (Self::On, Language::Arabic) => "حماية العبث: مفعّلة",
+            (Self::Off, Language::English) => "Tamper Protection: OFF",
+            (Self::Off, Language::Arabic) => "حماية العبث: متوقفة",
+            (Self::Unknown, Language::English) => "Tamper Protection: Unknown",
+            (Self::Unknown, Language::Arabic) => "حماية العبث: غير معروف",
+        }
+    }
+
+    pub const fn tone(self) -> SeverityTone {
+        match self {
+            Self::On => SeverityTone::Warn,
+            Self::Off => SeverityTone::Info,
+            Self::Unknown => SeverityTone::Neutral,
+        }
+    }
+}
+
+/// Strictly read-only Tamper Protection status reader from `defender-status` (WMI) or
+/// `defender-tamper` (HKLM registry). Never fabricates ON/OFF when unreadable.
+pub fn read_tamper_protection_status(scan: Option<&Scan>) -> TamperProtectionStatus {
+    let Some(scan) = scan else {
+        return TamperProtectionStatus::Unknown;
+    };
+    if let Some(obs) = scan
+        .get("defender-status")
+        .filter(|o| o.status == Status::Known)
+    {
+        if let Some(val) = obs.rows.first().and_then(|r| r.enabled) {
+            return if val {
+                TamperProtectionStatus::On
+            } else {
+                TamperProtectionStatus::Off
+            };
+        }
+    }
+    if let Some(obs) = scan
+        .get("defender-tamper")
+        .filter(|o| o.status == Status::Known)
+    {
+        if let Some(row) = obs.rows.first() {
+            match DwordReading::from_rows(std::iter::once(row.detail.as_str())) {
+                DwordReading::Value(5) | DwordReading::Value(1) => {
+                    return TamperProtectionStatus::On;
+                }
+                DwordReading::Value(4) | DwordReading::Value(0) => {
+                    return TamperProtectionStatus::Off;
+                }
+                _ => match row.detail.trim() {
+                    "5" | "1" => return TamperProtectionStatus::On,
+                    "4" | "0" => return TamperProtectionStatus::Off,
+                    _ => {}
+                },
+            }
+        }
+    }
+    TamperProtectionStatus::Unknown
+}
+
+fn bitlocker_actively_converting(scan: &Scan) -> bool {
+    scan.get("bitlocker-active")
+        .filter(|o| o.status == Status::Known)
+        .is_some_and(|o| o.rows.iter().any(|r| r.enabled == Some(true)))
+}
+
+fn open_windows_security_slot(err_slot: &mut Option<String>) {
+    use windows::{
+        core::w,
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:windowsdefender"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    *err_slot = (code <= 32).then(|| code.to_string());
+}
+
+fn open_windows_security_page(state: &mut OptimizerUiState) {
+    open_windows_security_slot(&mut state.security_page_error);
+}
+
+fn open_windows_update_slot(err_slot: &mut Option<String>) {
+    use windows::{
+        core::w,
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    };
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:windowsupdate"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    *err_slot = (code <= 32).then(|| code.to_string());
 }
 
 fn parse_bracket_csv(raw: &str, prefix: &str) -> Vec<String> {
@@ -964,6 +1112,12 @@ pub fn is_higher_impact_service(id: &str) -> bool {
             | "svc.wpnuserservice"
             | "svc.sysmain"
             | "svc.wsearch"
+            | "svc.bdesvc"
+            | "svc.codexsandboxservice-openai-codex"
+            | "svc.intel-r-platform-license-manager-service"
+            | "svc.mskeyboardfilter"
+            | "svc.netlogon"
+            | "svc.uhssvc"
     )
 }
 
@@ -976,6 +1130,10 @@ pub fn is_multi_state_tweak(id: &str) -> bool {
             | REG_POWER_THROTTLING_OFF_RESOURCE
             | REG_WIN32_PRIORITY_RESOURCE
             | REG_ENABLE_PREFETCHER_RESOURCE
+            | REG_ALLOW_GAMEDVR_RESOURCE
+            | REG_ALLOW_TELEMETRY_RESOURCE
+            | REG_EXCLUDE_WU_DRIVERS_RESOURCE
+            | BACKGROUND_POLICY_RESOURCE
             | CPU_AC_MAXIMUM_RESOURCE
             | TCP_NODELAY_RESOURCE
             | TCP_ACK_FREQUENCY_RESOURCE
@@ -1101,6 +1259,48 @@ fn format_typed_target_label(id: &str, val: &str, lang: Language) -> String {
             "1" => tr_logical(lang, "Apps Only (1)", "التطبيقات فقط (1)").to_owned(),
             "2" => tr_logical(lang, "Boot Only (2)", "الإقلاع فقط (2)").to_owned(),
             "3" => tr_logical(lang, "Apps & Boot (3)", "الإقلاع والتطبيقات (3)").to_owned(),
+            _ => val.to_owned(),
+        };
+    }
+    if id == REG_ALLOW_GAMEDVR_RESOURCE || id == REG_EXCLUDE_WU_DRIVERS_RESOURCE {
+        return match val {
+            "absent" => tr_logical(
+                lang,
+                "Windows Default (Unset)",
+                "افتراضي ويندوز (غير مضبوط)",
+            )
+            .to_owned(),
+            "0" => tr_logical(lang, "Disabled (0)", "معطّل (0)").to_owned(),
+            "1" => tr_logical(lang, "Enabled (1)", "مفعّل (1)").to_owned(),
+            _ => val.to_owned(),
+        };
+    }
+    if id == REG_ALLOW_TELEMETRY_RESOURCE {
+        return match val {
+            "absent" => tr_logical(
+                lang,
+                "Windows Default (Unset)",
+                "افتراضي ويندوز (غير مضبوط)",
+            )
+            .to_owned(),
+            "0" => tr_logical(lang, "Security (0)", "الأمان فقط (0)").to_owned(),
+            "1" => tr_logical(lang, "Basic (1)", "أساسي (1)").to_owned(),
+            "2" => tr_logical(lang, "Enhanced (2)", "محسّن (2)").to_owned(),
+            "3" => tr_logical(lang, "Full (3)", "كامل (3)").to_owned(),
+            _ => val.to_owned(),
+        };
+    }
+    if id == BACKGROUND_POLICY_RESOURCE {
+        return match val {
+            "absent" => tr_logical(
+                lang,
+                "Windows Default (Unset)",
+                "افتراضي ويندوز (غير مضبوط)",
+            )
+            .to_owned(),
+            "0" => tr_logical(lang, "User Controlled (0)", "تحكم المستخدم (0)").to_owned(),
+            "1" => tr_logical(lang, "Force Allow (1)", "سماح إجباري (1)").to_owned(),
+            "2" => tr_logical(lang, "Force Deny (2)", "منع إجباري (2)").to_owned(),
             _ => val.to_owned(),
         };
     }
@@ -2049,6 +2249,18 @@ impl SimulatedRecoverySandbox {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum PendingHighRiskKind {
+    Bool(bool),
+    Typed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingHighRiskPrompt {
+    pub id: String,
+    pub action: PendingHighRiskKind,
+}
+
 /// Complete state for the Optimizer & Recovery GUI areas inside `PcDetectiveApp`.
 pub struct OptimizerUiState {
     pub catalog: Catalog,
@@ -2061,13 +2273,15 @@ pub struct OptimizerUiState {
     pub search_query: String,
     pub only_real_tweaks: bool,
     confirm_apply_live: bool,
+    pub pending_high_risk: Option<PendingHighRiskPrompt>,
     pub selections: Selection,
     /// Typed non-boolean & explicit-mode selections (4-mode services with Startup-Only vs Stop,
     /// multi-state HKLM/CPU settings, and explicit per-adapter `tcp.*.<32hex>` / `nic.*.<32hex>`).
     pub typed_selections: BTreeMap<String, String>,
-    /// Explicitly chosen network adapter compact 32-hex GUID (ALWAYS starts as `None` — never
-    /// auto-selects the first adapter!).
+    /// Selected network adapter compact 32-hex GUID (auto-selects active physical Ethernet/Wi-Fi
+    /// when a scan completes, never VPN or Hyper-V virtual switches).
     pub selected_nic_guid: Option<String>,
+    nic_explicitly_cleared: bool,
     pub expanded_details: BTreeSet<String>,
 
     pub scan: Option<Scan>,
@@ -2128,9 +2342,11 @@ impl OptimizerUiState {
             search_query: String::new(),
             only_real_tweaks: true,
             confirm_apply_live: false,
+            pending_high_risk: None,
             selections: Selection::new(),
             typed_selections: BTreeMap::new(),
             selected_nic_guid: None,
+            nic_explicitly_cleared: false,
             expanded_details: BTreeSet::new(),
             scan: None,
             scan_timestamp_utc: None,
@@ -2512,10 +2728,28 @@ impl OptimizerUiState {
         false
     }
 
-    /// Explicitly selects or clears the single target network adapter GUID (never auto-selected).
+    /// Selects or clears the target network adapter GUID.
     pub fn select_network_adapter(&mut self, guid_opt: Option<&str>) {
         self.confirm_apply_live = false;
         self.selected_nic_guid = guid_opt.and_then(normalize_guid_compact);
+        self.nic_explicitly_cleared = self.selected_nic_guid.is_none();
+    }
+
+    pub fn open_high_risk_modal_for_preview(&mut self, id: &str) {
+        let trimmed = id.trim();
+        if self.catalog.contains_key(trimmed) {
+            let action = if is_any_production_service(trimmed) {
+                PendingHighRiskKind::Typed("disabled:keep".into())
+            } else if is_multi_state_tweak(trimmed) {
+                PendingHighRiskKind::Typed("0".into())
+            } else {
+                PendingHighRiskKind::Bool(false)
+            };
+            self.pending_high_risk = Some(PendingHighRiskPrompt {
+                id: trimmed.to_owned(),
+                action,
+            });
+        }
     }
 
     pub fn clear_all_selections(&mut self) {
@@ -2763,6 +2997,9 @@ impl OptimizerUiState {
             if !adapters.iter().any(|a| &a.guid_compact == selected_guid) {
                 self.selected_nic_guid = None;
             }
+        }
+        if self.selected_nic_guid.is_none() && !self.nic_explicitly_cleared {
+            self.selected_nic_guid = preferred_active_physical_adapter(&scan);
         }
         self.hardware = Some(detect(&scan));
         self.detective = Some(investigate(&self.catalog, &scan));
@@ -3746,29 +3983,18 @@ fn plain_state_for_tweak(
                 );
             }
         }
-        if matches!(
-            def.id.as_str(),
-            "svc.xblauthmanager" | "svc.xblgamesave" | "svc.xboxgipsvc" | "svc.xboxnetapisvc"
-        ) {
-            let blocked_reason = match scan.get("xbox").filter(|o| o.status == Status::Known) {
-                Some(o) if o.rows.is_empty() => None,
-                Some(_) => Some(tr_logical(
-                    lang,
-                    "Xbox app detected — disabling Xbox services is blocked.",
-                    "تم رصد تطبيق Xbox — تم حجب تعطيل خدمات Xbox.",
-                )),
-                None => Some(tr_logical(
-                    lang,
-                    "Xbox inventory unverified — disabling Xbox services is blocked.",
-                    "تعذّر التحقق من تطبيقات Xbox — تم حجب تعطيل خدمات Xbox.",
-                )),
-            };
-            if let Some(reason) = blocked_reason {
-                return (
-                    PlainToggleState::Unavailable(reason.to_owned()),
-                    tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
-                );
-            }
+        if def.id == "svc.bdesvc" && bitlocker_actively_converting(scan) {
+            return (
+                PlainToggleState::Unavailable(
+                    tr_logical(
+                        lang,
+                        "BitLocker drive encryption/decryption is actively running — changing BDESVC is blocked until conversion completes.",
+                        "تشفير أو فك تشفير BitLocker قيد التنفيذ حالياً — يُمنع تعديل الخدمة حتى انتهاء العملية.",
+                    )
+                    .to_owned(),
+                ),
+                tr_logical(lang, "Blocked (Encrypting)", "محجوب (قيد التشفير)").to_owned(),
+            );
         }
         if let Some(svc) = UiServiceSnapshot::from_obs(obs) {
             return (
@@ -4045,10 +4271,78 @@ fn render_tweaks_subview(
         ui.add_space(8.0);
     }
 
-    // Security & Protection read-only assurance banner
+    // Dedicated Windows Defender protection banner (live Tamper Protection + Windows Security link)
+    if state.group_filter == OptimizerCategoryGroup::WindowsDefender {
+        let tamper = read_tamper_protection_status(state.scan.as_ref());
+        let mut open_sec_clicked = false;
+        subcard_frame(false)
+            .stroke(egui::Stroke::new(1.2, Palette::ACCENT_AMBER))
+            .show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Windows Defender Protection Controls",
+                                "إعدادات حماية ويندوز (Windows Defender)",
+                            ),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::pill(ui, lang, tamper.tone(), tamper.badge_logical(lang));
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Critical,
+                            tr_logical(
+                                lang,
+                                "Requires Tamper Protection OFF",
+                                "يتطلب إيقاف حماية العبث",
+                            ),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "These services control Microsoft Defender Antivirus protection. Windows protects them with Tamper Protection — to change them, turn off Tamper Protection in Windows Security first. PC Detective X never bypasses Tamper Protection.",
+                            "تتحكم هذه الخدمات بحماية Microsoft Defender لمكافحة الفيروسات. يحميها ويندوز عبر «حماية العبث» — لتعديلها يلزم إيقاف حماية العبث أولاً من إعدادات أمن ويندوز. لا يقوم PC Detective X أبداً بتجاوز حماية العبث.",
+                        ),
+                        Palette::TEXT_SECONDARY,
+                    );
+                    ui.add_space(6.0);
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Primary,
+                            tr_logical(lang, "Open Windows Security", "فتح أمن ويندوز"),
+                            false,
+                            true,
+                            None,
+                            None,
+                            Some(164.0),
+                        )
+                        .clicked()
+                        {
+                            open_sec_clicked = true;
+                        }
+                    });
+                });
+            });
+        if open_sec_clicked {
+            open_windows_security_page(state);
+        }
+        ui.add_space(8.0);
+    }
+
+    // Security & Protection high-risk unlocked user-control banner
     if state.group_filter == OptimizerCategoryGroup::SecurityProtection {
         subcard_frame(false)
-            .stroke(egui::Stroke::new(1.0, Palette::ACCENT_EMERALD))
+            .stroke(egui::Stroke::new(1.0, Palette::ACCENT_AMBER))
             .show(ui, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
                     rtl::small(
@@ -4056,10 +4350,10 @@ fn render_tweaks_subview(
                         lang,
                         tr_logical(
                             lang,
-                            "Protected Windows security, Defender, BitLocker, Update, licensing, Group Policy, and sandbox isolation items are shown read-only for full transparency and are never modified.",
-                            "تُعرض عناصر أمان ويندوز وDefender وBitLocker والتحديثات والتراخيص وسياسات المجموعة وعزل الحماية للقراءة فقط للشفافية الكاملة ولا يتم تعديلها مطلقاً.",
+                            "Advanced security, BitLocker, Windows Update, licensing, and Group Policy controls. Every change requires explicit High-Risk confirmation and saves an encrypted Recovery rollback snapshot. OS-hardened items owned by TrustedInstaller report 'Protected by Windows — Access Denied' if blocked.",
+                            "عناصر أمان متقدمة تشمل BitLocker وتحديثات ويندوز والتراخيص وسياسات المجموعة. يتطلب كل تعديل تأكيداً صريحاً للتحذير عالي الخطورة مع حفظ نسخة استرداد مشفّرة. العناصر المحصّنة بواسطة TrustedInstaller ستظهر «محمي بواسطة ويندوز — تم رفض الوصول» إذا منعها النظام.",
                         ),
-                        Palette::ACCENT_EMERALD,
+                        Palette::ACCENT_AMBER,
                     );
                 });
             });
@@ -4077,11 +4371,12 @@ fn render_tweaks_subview(
     };
     let mut rows = cards(&state.catalog, scan_ref, &state.selections, &filter);
 
-    let viewing_protected_group = state.group_filter == OptimizerCategoryGroup::SecurityProtection;
+    let viewing_defender_group = state.group_filter == OptimizerCategoryGroup::WindowsDefender;
+    let viewing_security_group = state.group_filter == OptimizerCategoryGroup::SecurityProtection;
     if state.category_filter.is_none() {
         rows.retain(|c| state.group_filter.matches_definition(c.definition));
     }
-    if show_real_only && !viewing_protected_group {
+    if show_real_only && !viewing_defender_group {
         rows.retain(|c| has_production_adapter(&c.definition.id));
     }
 
@@ -4159,15 +4454,27 @@ fn render_tweaks_subview(
     } else {
         rows.len()
     };
-    let count_line = if viewing_protected_group {
+    let count_line = if viewing_defender_group {
         if lang == Language::Arabic {
             format!(
-                "عناصر الأمان والحماية المقفلة: {} عنصر (للقراءة فقط)",
+                "عناصر حماية Windows Defender: {} عنصر (تتطلب إيقاف حماية العبث من أمن ويندوز)",
                 display_cards.len()
             )
         } else {
             format!(
-                "Protected security & system entries: {} items (read-only)",
+                "Windows Defender protection entries: {} items (requires Tamper Protection OFF in Windows Security)",
+                display_cards.len()
+            )
+        }
+    } else if viewing_security_group {
+        if lang == Language::Arabic {
+            format!(
+                "عناصر الأمان المتقدمة القابلة للتخصيص: {} عنصر (تتطلب تأكيداً عالي الخطورة + نسخة استرداد)",
+                display_cards.len()
+            )
+        } else {
+            format!(
+                "Unlocked high-risk security & system entries: {} items (explicit warning confirmation + Recovery rollback)",
                 display_cards.len()
             )
         }
@@ -4203,7 +4510,9 @@ fn render_tweaks_subview(
         .show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::small(ui, lang, &count_line, Palette::TEXT_MUTED);
-                if viewing_protected_group {
+                if viewing_security_group {
+                    let mut open_sec = false;
+                    let mut open_wu = false;
                     rtl::row_wrapped(ui, lang, |ui| {
                         if rtl::button(
                             ui,
@@ -4216,24 +4525,7 @@ fn render_tweaks_subview(
                         )
                         .clicked()
                         {
-                            use windows::{
-                                core::w,
-                                Win32::UI::{
-                                    Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
-                                },
-                            };
-                            let result = unsafe {
-                                ShellExecuteW(
-                                    None,
-                                    w!("open"),
-                                    w!("ms-settings:windowsdefender"),
-                                    None,
-                                    None,
-                                    SW_SHOWNORMAL,
-                                )
-                            };
-                            let code = result.0 as isize;
-                            state.security_page_error = (code <= 32).then(|| code.to_string());
+                            open_sec = true;
                         }
                         if rtl::button(
                             ui,
@@ -4246,26 +4538,31 @@ fn render_tweaks_subview(
                         )
                         .clicked()
                         {
-                            use windows::{
-                                core::w,
-                                Win32::UI::{
-                                    Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
-                                },
-                            };
-                            let result = unsafe {
-                                ShellExecuteW(
-                                    None,
-                                    w!("open"),
-                                    w!("ms-settings:windowsupdate"),
-                                    None,
-                                    None,
-                                    SW_SHOWNORMAL,
-                                )
-                            };
-                            let code = result.0 as isize;
-                            state.security_page_error = (code <= 32).then(|| code.to_string());
+                            open_wu = true;
                         }
                     });
+                    if open_sec {
+                        open_windows_security_slot(&mut state.security_page_error);
+                    }
+                    if open_wu {
+                        open_windows_update_slot(&mut state.security_page_error);
+                    }
+                    if let Some(code) = &state.security_page_error {
+                        rtl::small(
+                            ui,
+                            lang,
+                            &format!(
+                                "{} ({code})",
+                                tr_logical(
+                                    lang,
+                                    "Windows could not open Settings",
+                                    "تعذّر فتح إعدادات ويندوز"
+                                )
+                            ),
+                            Palette::ACCENT_AMBER,
+                        );
+                    }
+                } else if viewing_defender_group {
                     if let Some(code) = &state.security_page_error {
                         rtl::small(
                             ui,
@@ -4421,43 +4718,66 @@ fn render_tweaks_subview(
             });
         }
 
+        let mut open_security_from_card = false;
         if let Some(plan_id) = power_plan_action {
             state.select_power_plan(plan_id);
         }
         if let Some((id, desired)) = toggle_action {
             state.confirm_apply_live = false;
-            state.typed_selections.remove(&id);
             match desired {
+                Some(v) if is_high_risk_warning_tweak(&id) => {
+                    state.pending_high_risk = Some(PendingHighRiskPrompt {
+                        id,
+                        action: PendingHighRiskKind::Bool(v),
+                    });
+                }
                 Some(v) => {
+                    state.typed_selections.remove(&id);
                     state.selections.insert(id, v);
                 }
                 None => {
+                    state.typed_selections.remove(&id);
                     state.selections.remove(&id);
                 }
             }
         }
         if let Some((id, spec_opt)) = typed_action {
             state.confirm_apply_live = false;
-            state.selections.remove(&id);
             match spec_opt {
+                Some(v) if is_high_risk_warning_tweak(&id) => {
+                    state.pending_high_risk = Some(PendingHighRiskPrompt {
+                        id,
+                        action: PendingHighRiskKind::Typed(v),
+                    });
+                }
                 Some(v) => {
+                    state.selections.remove(&id);
                     state.typed_selections.insert(id, v);
                 }
                 None => {
+                    state.selections.remove(&id);
                     state.typed_selections.remove(&id);
                 }
             }
         }
         if let Some(id) = expand_toggle {
-            if !state.expanded_details.remove(&id) {
+            if id == "__open_windows_security__" {
+                open_security_from_card = true;
+            } else if !state.expanded_details.remove(&id) {
                 state.expanded_details.insert(id);
             }
+        }
+        if open_security_from_card {
+            open_windows_security_page(state);
         }
         if jump_to_network {
             state.group_filter = OptimizerCategoryGroup::Network;
             state.category_filter = None;
         }
     }
+
+    // Centered High-Risk Warning Modal for Xbox services & unlocked Security & Protection tweaks
+    render_high_risk_warning_modal(ui.ctx(), state, lang);
 
     // 4. Inline Apply Changes bar fallback for headless tests that don't mount the pinned bottom panel
     if !host.apply_bar_pinned_externally {
@@ -4759,16 +5079,20 @@ fn render_network_adapter_selector_card(ui: &mut Ui, state: &mut OptimizerUiStat
                     }
                 });
                 ui.add_space(4.0);
-                rtl::small(
-                    ui,
-                    lang,
+                let net_desc = if state.selected_nic_guid.is_some() {
                     tr_logical(
                         lang,
-                        "PC Detective X never auto-modifies your first network adapter. Choose one specific adapter below before staging NIC advanced properties or per-adapter TCP settings (TCP settings apply to TCP traffic only; NIC changes briefly drop the link for 2–5 seconds).",
-                        "لا يعدّل PC Detective X محوّل الشبكة الأول تلقائياً أبداً. اختر محوّلاً محدداً أدناه قبل تجهيز خصائص محوّل الشبكة أو إعدادات TCP (إعدادات TCP تخص حركة TCP فقط، وتغيير خصائص المحوّل يقطع الاتصال 2–5 ثوانٍ).",
-                    ),
-                    Palette::TEXT_MUTED,
-                );
+                        "Primary active physical adapter auto-selected (never VPN or Hyper-V). You can switch adapters below anytime — NIC and TCP changes apply only when you click Apply Changes (NIC changes briefly drop the link for 2–5 seconds).",
+                        "تم تحديد محوّل الشبكة الفيزيائي النشط تلقائياً (دون VPN أو Hyper-V). يمكنك تغييره أدناه في أي وقت — لا تُطبّق أي تعديلات إلا عند الضغط على «تطبيق التغييرات» (تعديل خصائص المحوّل يقطع الاتصال 2–5 ثوانٍ).",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Select one specific physical adapter below before staging NIC advanced properties or per-adapter TCP settings (TCP settings apply to TCP traffic only; NIC changes briefly drop the link for 2–5 seconds).",
+                        "اختر محوّل شبكة فيزيائياً محدداً أدناه قبل تجهيز خصائص محوّل الشبكة أو إعدادات TCP (إعدادات TCP تخص حركة TCP فقط، وتغيير خصائص المحوّل يقطع الاتصال 2–5 ثوانٍ).",
+                    )
+                };
+                rtl::small(ui, lang, net_desc, Palette::TEXT_MUTED);
                 ui.add_space(6.0);
 
                 if state.scan.is_none() {
@@ -5105,6 +5429,13 @@ fn render_multi_state_tweak_card(
                     (REG_ENABLE_PREFETCHER_RESOURCE, Some(v)) => {
                         format_typed_target_label(id, &v.to_string(), lang)
                     }
+                    (
+                        REG_ALLOW_GAMEDVR_RESOURCE
+                        | REG_ALLOW_TELEMETRY_RESOURCE
+                        | REG_EXCLUDE_WU_DRIVERS_RESOURCE
+                        | BACKGROUND_POLICY_RESOURCE,
+                        Some(v),
+                    ) => format_typed_target_label(id, &v.to_string(), lang),
                     (_, Some(v)) => format!("{v}"),
                     (_, None) => {
                         tr_logical(lang, "Windows Default (Unset)", "افتراضي ويندوز").to_owned()
@@ -5177,6 +5508,60 @@ fn render_multi_state_tweak_card(
                         (
                             "3".into(),
                             tr_logical(lang, "Both (3)", "الاثنان (3)").to_owned(),
+                        ),
+                    ],
+                    REG_ALLOW_GAMEDVR_RESOURCE | REG_EXCLUDE_WU_DRIVERS_RESOURCE => vec![
+                        (
+                            "absent".into(),
+                            tr_logical(lang, "Default (Unset)", "افتراضي (غير مضبوط)").to_owned(),
+                        ),
+                        (
+                            "0".into(),
+                            tr_logical(lang, "Disabled (0)", "معطّل (0)").to_owned(),
+                        ),
+                        (
+                            "1".into(),
+                            tr_logical(lang, "Enabled (1)", "مفعّل (1)").to_owned(),
+                        ),
+                    ],
+                    REG_ALLOW_TELEMETRY_RESOURCE => vec![
+                        (
+                            "absent".into(),
+                            tr_logical(lang, "Default", "افتراضي").to_owned(),
+                        ),
+                        (
+                            "0".into(),
+                            tr_logical(lang, "Security (0)", "الأمان (0)").to_owned(),
+                        ),
+                        (
+                            "1".into(),
+                            tr_logical(lang, "Basic (1)", "أساسي (1)").to_owned(),
+                        ),
+                        (
+                            "2".into(),
+                            tr_logical(lang, "Enhanced (2)", "محسّن (2)").to_owned(),
+                        ),
+                        (
+                            "3".into(),
+                            tr_logical(lang, "Full (3)", "كامل (3)").to_owned(),
+                        ),
+                    ],
+                    BACKGROUND_POLICY_RESOURCE => vec![
+                        (
+                            "absent".into(),
+                            tr_logical(lang, "Default", "افتراضي").to_owned(),
+                        ),
+                        (
+                            "0".into(),
+                            tr_logical(lang, "User (0)", "المستخدم (0)").to_owned(),
+                        ),
+                        (
+                            "1".into(),
+                            tr_logical(lang, "Allow (1)", "سماح (1)").to_owned(),
+                        ),
+                        (
+                            "2".into(),
+                            tr_logical(lang, "Deny (2)", "منع (2)").to_owned(),
                         ),
                     ],
                     _ => Vec::new(),
@@ -5489,8 +5874,23 @@ fn render_single_tweak_card(
                         rtl::pill(
                             ui,
                             lang,
-                            SeverityTone::Warn,
-                            tr_logical(lang, "Higher Impact", "تأثير مرتفع"),
+                            if is_sensitive_security_tweak(&def.id) {
+                                SeverityTone::Critical
+                            } else {
+                                SeverityTone::Warn
+                            },
+                            if is_sensitive_security_tweak(&def.id) {
+                                tr_logical(lang, "High Risk", "خطورة عالية")
+                            } else {
+                                tr_logical(lang, "Higher Impact", "تأثير مرتفع")
+                            },
+                        );
+                    } else if is_sensitive_security_tweak(&def.id) && toggle_enabled {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Critical,
+                            tr_logical(lang, "High Risk", "خطورة عالية"),
                         );
                     } else if matches!(plain_state, PlainToggleState::Unavailable(_)) {
                         rtl::pill(
@@ -5501,7 +5901,13 @@ fn render_single_tweak_card(
                             } else {
                                 SeverityTone::Warn
                             },
-                            if def.class == Class::Protected {
+                            if is_windows_defender_tweak(&def.id) {
+                                tr_logical(
+                                    lang,
+                                    "Requires Tamper Protection OFF",
+                                    "يتطلب إيقاف حماية العبث",
+                                )
+                            } else if def.class == Class::Protected {
                                 tr_logical(lang, "Protected · Locked", "محمي · مقفل")
                             } else if def.class == Class::Informational {
                                 tr_logical(lang, "Read-only", "للقراءة فقط")
@@ -5556,6 +5962,22 @@ fn render_single_tweak_card(
                     } else if def.class == Class::Protected {
                         let obs_tone = protected_observation_tone(def, &card.observed);
                         rtl::pill(ui, lang, obs_tone, &current_state_label);
+                        if is_windows_defender_tweak(&def.id)
+                            && rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Primary,
+                                tr_logical(lang, "Open Windows Security", "فتح أمن ويندوز"),
+                                false,
+                                true,
+                                None,
+                                None,
+                                Some(148.0),
+                            )
+                            .clicked()
+                        {
+                            *expand_toggle = Some("__open_windows_security__".to_owned());
+                        }
                         false
                     } else {
                         rtl::small(ui, lang, &current_state_label, Palette::TEXT_SECONDARY);
@@ -6439,50 +6861,226 @@ fn observed_summary_label(obs: &Observation, lang: Language) -> String {
     }
 }
 
+fn high_risk_warning_impact(id: &str, lang: Language) -> &'static str {
+    if is_xbox_service_tweak(id) {
+        tr_logical(
+            lang,
+            "Disabling Xbox services can stop Xbox sign-in, PC Game Pass authentication, cloud game saves, Xbox multiplayer networking, and Xbox wireless/USB controller accessories until re-enabled.",
+            "تعطيل خدمات Xbox قد يوقف تسجيل الدخول إلى Xbox وPC Game Pass والمزامنة السحابية لحفظ الألعاب واللعب الجماعي وإدارة ملحقات وأذرع Xbox حتى تعيد تفعيلها.",
+        )
+    } else if id == "svc.bdesvc" {
+        tr_logical(
+            lang,
+            "BitLocker Drive Encryption Service manages encrypted volumes and recovery keys. Disabling it prevents managing BitLocker encryption or unlocking recovery settings until restored.",
+            "تُدير خدمة BitLocker الأقراص المشفّرة ومفاتيح الاسترداد. تعطيلها يمنع إدارة تشفير BitLocker أو إعدادات الاسترداد حتى تعيد تفعيلها.",
+        )
+    } else if id == "svc.uhssvc"
+        || id.contains("update")
+        || id.contains("reboot")
+        || id.contains("remediation")
+    {
+        tr_logical(
+            lang,
+            "This setting controls Windows Update scheduling, repair, or driver delivery. Changing it can pause automatic security updates or update health checks. Windows TrustedInstaller may block certain update remediation tasks with Access Denied.",
+            "يتحكم هذا الإعداد بجدولة تحديثات ويندوز أو إصلاحها أو توزيع التعريفات. تعديله قد يوقف التحديثات الأمنية التلقائية أو فحوصات سلامة التحديث. قد يمنع TrustedInstaller في ويندوز تعديل بعض مهام إصلاح التحديث برسالة رفض الوصول.",
+        )
+    } else if id == REG_ALLOW_GAMEDVR_RESOURCE
+        || id == REG_ALLOW_TELEMETRY_RESOURCE
+        || id == REG_EXCLUDE_WU_DRIVERS_RESOURCE
+        || id == BACKGROUND_POLICY_RESOURCE
+    {
+        tr_logical(
+            lang,
+            "This modifies a machine-wide Windows Group Policy registry key under HKLM\\SOFTWARE\\Policies. It overrides user-level Windows Settings until restored to Windows Default (Unset) or rolled back via Recovery.",
+            "يعدّل هذا الخيار مفتاح سياسة مجموعة على مستوى الجهاز بالكامل ضمن HKLM\\SOFTWARE\\Policies، مما يتجاوز إعدادات المستخدم في ويندوز حتى تعيده إلى الافتراضي أو تستعيده عبر الاسترداد.",
+        )
+    } else if id == "svc.netlogon"
+        || id.contains("workplace")
+        || id.contains("autopilot")
+        || id.contains("device-join")
+    {
+        tr_logical(
+            lang,
+            "This controls Windows Domain sign-in, Workplace Join, or enterprise device provisioning. Only change it on a personal non-domain PC.",
+            "يتحكم هذا الإعداد بتسجيل الدخول إلى النطاق (Domain) أو ربط أجهزة المؤسسة. عدّله فقط على جهاز شخصي غير مرتبط بشبكة عمل أو مؤسسة.",
+        )
+    } else if id.contains("license") || id.contains("svcrestart") {
+        tr_logical(
+            lang,
+            "This affects Windows Store / Microsoft licensing validation or Software Protection restarts. Disabling it can interrupt Microsoft Store app licenses or activation checks until restored.",
+            "يؤثر هذا الإعداد على التحقق من تراخيص تطبيقات متجر مايكروسوفت أو خدمة حماية التراخيص، وقد يعطّل تشغيل بعض التطبيقات المرخّصة حتى تستعيده.",
+        )
+    } else {
+        tr_logical(
+            lang,
+            "This is a high-risk Windows system/security component. Changing it may affect OS diagnostics, family safety, kiosk filtering, or sandbox isolation until restored.",
+            "هذا مكوّن نظام/أمان عالي الخطورة في ويندوز. تعديله قد يؤثر على تشخيصات النظام أو حماية العائلة أو عزل البيئات حتى تستعيده.",
+        )
+    }
+}
+
+fn render_high_risk_warning_modal(
+    ctx: &egui::Context,
+    state: &mut OptimizerUiState,
+    lang: Language,
+) {
+    let Some(prompt) = state.pending_high_risk.clone() else {
+        return;
+    };
+    let title = state
+        .catalog
+        .get(&prompt.id)
+        .map(|d| plain_tweak_title(d, lang).to_owned())
+        .unwrap_or_else(|| prompt.id.clone());
+    let impact_msg = high_risk_warning_impact(&prompt.id, lang);
+    let requested_label = match &prompt.action {
+        PendingHighRiskKind::Bool(true) => {
+            tr_logical(lang, "Enabled (ON)", "مفعّل (تشغيل)").to_owned()
+        }
+        PendingHighRiskKind::Bool(false) => {
+            tr_logical(lang, "Disabled (OFF)", "معطّل (إيقاف)").to_owned()
+        }
+        PendingHighRiskKind::Typed(spec) => format_typed_target_label(&prompt.id, spec, lang),
+    };
+
+    let mut confirm_stage = false;
+    let mut cancel_modal = false;
+
+    egui::Window::new(rtl::visual_str(
+        lang,
+        tr_logical(
+            lang,
+            "High-Risk Setting Warning",
+            "تحذير: إعداد عالي الخطورة",
+        ),
+    ))
+    .id(egui::Id::new("pcdx_high_risk_warning_modal"))
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+    .default_width(540.0)
+    .max_width(580.0)
+    .frame(
+        card_frame()
+            .fill(Color32::from_rgb(24, 18, 32))
+            .stroke(egui::Stroke::new(1.8, Palette::ACCENT_AMBER))
+            .inner_margin(egui::Margin::same(16.0)),
+    )
+    .show(ctx, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::pill(
+                    ui,
+                    lang,
+                    SeverityTone::Critical,
+                    tr_logical(lang, "High Risk — Confirmation Required", "خطورة عالية — يتطلب تأكيداً"),
+                );
+                rtl::strong(ui, lang, &title, Palette::TEXT_PRIMARY);
+            });
+            ui.add_space(6.0);
+            let req_line = if lang == Language::Arabic {
+                format!("التغيير المطلوب: {requested_label}")
+            } else {
+                format!("Requested change: {requested_label}")
+            };
+            rtl::small(ui, lang, &req_line, Palette::ACCENT_PURPLE_SOFT);
+            ui.add_space(8.0);
+            rtl::label_colored(ui, lang, impact_msg, Palette::ACCENT_AMBER);
+            ui.add_space(8.0);
+            rtl::small(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Safety guarantee: Staging does not modify Windows immediately. When you click Apply Changes, PC Detective X requires Administrator approval (UAC), creates a fresh Windows restore point, and saves an encrypted Recovery rollback snapshot. OS-hardened items may still be blocked by Windows (Access Denied).",
+                    "ضمان الأمان: التجهيز لا يعدّل ويندوز فوراً. عند الضغط على «تطبيق التغييرات» سيطلب البرنامج تفويض المسؤول (UAC) وينشئ نقطة استعادة جديدة ويحفظ لقطة استرداد مشفّرة. قد تبقى بعض العناصر المحصّنة في ويندوز محظورة من قِبل النظام (تم رفض الوصول).",
+                ),
+                Palette::ACCENT_EMERALD,
+            );
+            ui.add_space(12.0);
+            rtl::row_wrapped(ui, lang, |ui| {
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(lang, "I Understand — Stage Setting", "أفهم المخاطر — تجهيز الإعداد"),
+                    false,
+                    true,
+                    None,
+                    None,
+                    Some(210.0),
+                )
+                .clicked()
+                {
+                    confirm_stage = true;
+                }
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    tr_logical(lang, "Cancel", "إلغاء"),
+                    false,
+                    true,
+                    None,
+                    None,
+                    Some(96.0),
+                )
+                .clicked()
+                {
+                    cancel_modal = true;
+                }
+            });
+        });
+    });
+
+    if confirm_stage {
+        match prompt.action {
+            PendingHighRiskKind::Bool(v) => {
+                state.typed_selections.remove(&prompt.id);
+                state.selections.insert(prompt.id, v);
+            }
+            PendingHighRiskKind::Typed(spec) => {
+                state.selections.remove(&prompt.id);
+                state.typed_selections.insert(prompt.id, spec);
+            }
+        }
+        state.pending_high_risk = None;
+    } else if cancel_modal {
+        state.pending_high_risk = None;
+    }
+}
+
 fn render_hardware_subview(
     ui: &mut Ui,
     state: &mut OptimizerUiState,
     lang: Language,
     host: &OptimizerHostContext<'_>,
 ) {
-    if let Some(frame) = host.latest_frame.filter(|f| !f.storage_health.is_empty()) {
-        card_frame().show(ui, |ui| {
-            rtl::card_scope(ui, lang, |ui| {
-                rtl::heading(ui, lang, tr_logical(lang, "Storage", "التخزين"));
-                for disk in &frame.storage_health {
-                    rtl::strong(ui, lang, &disk.model, Palette::TEXT_PRIMARY);
-                    if disk.capacity_gb > 0
-                        && disk.available_gb <= disk.capacity_gb
-                        && disk.used_gb <= disk.capacity_gb
-                        && disk.available_gb.saturating_add(disk.used_gb) <= disk.capacity_gb
-                        && disk.capacity_gb - (disk.available_gb + disk.used_gb) <= 1
-                    {
-                        let free = disk.available_gb;
-                        let total = disk.capacity_gb;
-                        let label = match lang {
-                            Language::Arabic => format!("{free} غيغابايت متاحة من {total}"),
-                            Language::English => format!("{free} GiB free of {total}"),
-                        };
-                        ui.add(
-                            egui::ProgressBar::new((free as f32 / total as f32).clamp(0.0, 1.0))
-                                .text(rtl::visual_str(lang, &label)),
-                        );
+    let fallback_storage_summary = host
+        .latest_frame
+        .filter(|f| !f.storage_health.is_empty())
+        .map(|frame| {
+            let mut entries: Vec<String> = frame
+                .storage_health
+                .iter()
+                .map(|disk| {
+                    let clean_model = disk.model.split(" (").next().unwrap_or(&disk.model).trim();
+                    if disk.capacity_gb > 0 {
+                        format!(
+                            "{clean_model} • {}",
+                            pcdx_optimizer::hardware::format_capacity_bytes(
+                                disk.capacity_gb.saturating_mul(1024 * 1024 * 1024)
+                            )
+                        )
                     } else {
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(
-                                lang,
-                                "Free space unverified",
-                                "لم يتم التحقق من المساحة المتاحة",
-                            ),
-                            Palette::TEXT_MUTED,
-                        );
+                        clean_model.to_owned()
                     }
-                }
-            })
+                })
+                .collect();
+            entries.sort();
+            entries.dedup();
+            entries.join(" | ")
         });
-    }
     let Some(ref hw) = state.hardware else {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
@@ -6517,13 +7115,24 @@ fn render_hardware_subview(
                             live_facts.push((
                                 "Memory (RAM)",
                                 "الذاكرة (RAM)",
-                                format!(
-                                    "{:.1} GB ({:.1} GB in use)",
-                                    frame.memory.total_physical_mb as f64 / 1024.0,
-                                    frame.memory.in_use_physical_mb as f64 / 1024.0
-                                ),
+                                if lang == Language::Arabic {
+                                    format!(
+                                        "{:.1} GB ({:.1} GB قيد الاستخدام)",
+                                        frame.memory.total_physical_mb as f64 / 1024.0,
+                                        frame.memory.in_use_physical_mb as f64 / 1024.0
+                                    )
+                                } else {
+                                    format!(
+                                        "{:.1} GB ({:.1} GB in use)",
+                                        frame.memory.total_physical_mb as f64 / 1024.0,
+                                        frame.memory.in_use_physical_mb as f64 / 1024.0
+                                    )
+                                },
                             ));
                         }
+                    }
+                    if let Some(storage_line) = fallback_storage_summary {
+                        live_facts.push(("Storage", "التخزين", storage_line));
                     }
                     let cols = responsive_cols(ui, 360.0, 2);
                     for chunk in live_facts.chunks(cols) {
@@ -6677,10 +7286,10 @@ fn render_hardware_subview(
                 (
                     "Storage",
                     "التخزين",
-                    if hw.storage_media.is_empty() {
-                        "Unknown".to_string()
+                    if !hw.storage_media.is_empty() {
+                        hw.storage_media.join(" | ")
                     } else {
-                        hw.storage_media.join(", ")
+                        fallback_storage_summary.unwrap_or_else(|| "Unknown".to_string())
                     },
                 ),
                 (

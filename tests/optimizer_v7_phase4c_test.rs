@@ -367,6 +367,7 @@ fn health_check_distinguishes_pre_existing_vs_newly_observed_issues_and_network_
         recovery_journal_exists: false,
         recovery_seal_exists: false,
         recovery_key_exists: false,
+        recovery_verified_ready: false,
     };
     let baseline = evaluate_health_snapshot(&baseline_inputs, None, "2026-11-26T13:00:00Z".into());
     assert_eq!(baseline.items.len(), 8);
@@ -417,6 +418,7 @@ fn health_check_distinguishes_pre_existing_vs_newly_observed_issues_and_network_
         recovery_journal_exists: false,
         recovery_seal_exists: false,
         recovery_key_exists: false,
+        recovery_verified_ready: false,
     };
     let current = evaluate_health_snapshot(&current_inputs, None, "2026-11-26T13:15:00Z".into());
     assert!(current.pending_restart_detected);

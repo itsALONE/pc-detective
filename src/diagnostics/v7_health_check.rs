@@ -262,6 +262,7 @@ pub struct HealthProbeInputs {
     pub recovery_journal_exists: bool,
     pub recovery_seal_exists: bool,
     pub recovery_key_exists: bool,
+    pub recovery_verified_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,7 +640,8 @@ fn build_essential_services_item(services: &[ServiceProbeState]) -> HealthCheckI
             denied += 1;
             continue;
         }
-        if s.found && (s.disabled || (s.expected_running && !s.running)) {
+        let is_trigger_start_ok = s.service_name.eq_ignore_ascii_case("wuauserv");
+        if s.found && (s.disabled || (!is_trigger_start_ok && s.expected_running && !s.running)) {
             bad.push(s);
         }
     }
@@ -860,42 +862,58 @@ fn build_optimizer_targets_item(scan: Option<&Scan>, catalog: Option<&Catalog>) 
 
 fn build_recovery_item(inputs: &HealthProbeInputs) -> HealthCheckItem {
     use SystemRestoreAvailability::*;
-    let (severity, title_en, title_ar, detail_en, detail_ar) = match inputs.restore_availability {
-        Some(Available) => (
-            HealthSeverity::Healthy,
-            "Windows System Protection is available",
-            "حماية النظام في ويندوز متاحة",
-            "Open Recovery to verify the protected journal before applying changes.",
-            "افتح الاسترداد للتحقق من السجل المحمي قبل تطبيق التغييرات.",
-        ),
-        Some(SystemProtectionDisabled) => (
-            HealthSeverity::Warning,
-            "Windows System Protection is off",
-            "حماية النظام في ويندوز متوقفة",
-            "Windows cannot create the restore point required before applying changes.",
-            "يتعذّر على ويندوز إنشاء نقطة الاستعادة المطلوبة قبل تطبيق التغييرات.",
-        ),
-        Some(ServiceUnavailable | Unsupported) => (
-            HealthSeverity::Warning,
-            "System Restore is unavailable",
-            "استعادة النظام غير متاحة",
-            "Windows reported that System Restore is unavailable on this system.",
-            "أفاد ويندوز بأن استعادة النظام غير متاحة على هذا الجهاز.",
-        ),
-        Some(AccessDenied) => (
-            HealthSeverity::PermissionRequired,
-            "Permission needed to verify System Protection",
-            "يلزم إذن للتحقق من حماية النظام",
-            "Windows restricted the standard-user check. This does NOT mean System Protection is disabled — open Recovery to verify with administrator approval.",
-            "قيّد ويندوز الفحص بحساب المستخدم العادي. هذا لا يعني أن حماية النظام معطّلة — افتح الاسترداد للتحقق بصلاحية المسؤول.",
-        ),
-        Some(Unknown) | None => (
-            HealthSeverity::Unknown,
-            "System Protection has not been verified",
-            "لم يتم التحقق من حماية النظام",
-            "Refresh Health Check or open Recovery to read the current Windows status.",
-            "حدّث فحص السلامة أو افتح الاسترداد لقراءة الحالة الحالية في ويندوز.",
-        ),
+    let explicit_disabled_or_unavail = matches!(
+        inputs.restore_availability,
+        Some(SystemProtectionDisabled | ServiceUnavailable | Unsupported)
+    );
+    let (severity, title_en, title_ar, detail_en, detail_ar) = if inputs.recovery_verified_ready
+        && !explicit_disabled_or_unavail
+    {
+        (
+                HealthSeverity::Healthy,
+                "Recovery Ready — System Protection Verified",
+                "الاسترداد جاهز — تم التحقق من حماية النظام",
+                "Protected recovery storage and Windows System Protection were verified ready in this session.",
+                "تم التحقق في هذه الجلسة من جاهزية مخزن الاسترداد المحمي وحماية النظام في ويندوز.",
+            )
+    } else {
+        match inputs.restore_availability {
+                Some(Available) => (
+                    HealthSeverity::Healthy,
+                    "Windows System Protection is available",
+                    "حماية النظام في ويندوز متاحة",
+                    "Open Recovery to verify the protected journal before applying changes.",
+                    "افتح الاسترداد للتحقق من السجل المحمي قبل تطبيق التغييرات.",
+                ),
+                Some(SystemProtectionDisabled) => (
+                    HealthSeverity::Warning,
+                    "Windows System Protection is off",
+                    "حماية النظام في ويندوز متوقفة",
+                    "Windows cannot create the restore point required before applying changes.",
+                    "يتعذّر على ويندوز إنشاء نقطة الاستعادة المطلوبة قبل تطبيق التغييرات.",
+                ),
+                Some(ServiceUnavailable | Unsupported) => (
+                    HealthSeverity::Warning,
+                    "System Restore is unavailable",
+                    "استعادة النظام غير متاحة",
+                    "Windows reported that System Restore is unavailable on this system.",
+                    "أفاد ويندوز بأن استعادة النظام غير متاحة على هذا الجهاز.",
+                ),
+                Some(AccessDenied) => (
+                    HealthSeverity::PermissionRequired,
+                    "Permission needed to verify System Protection",
+                    "يلزم إذن للتحقق من حماية النظام",
+                    "Windows restricted the standard-user check. This does NOT mean System Protection is disabled — open Recovery to verify with administrator approval.",
+                    "قيّد ويندوز الفحص بحساب المستخدم العادي. هذا لا يعني أن حماية النظام معطّلة — افتح الاسترداد للتحقق بصلاحية المسؤول.",
+                ),
+                Some(Unknown) | None => (
+                    HealthSeverity::Unknown,
+                    "System Protection has not been verified",
+                    "لم يتم التحقق من حماية النظام",
+                    "Refresh Health Check or open Recovery to read the current Windows status.",
+                    "حدّث فحص السلامة أو افتح الاسترداد لقراءة الحالة الحالية في ويندوز.",
+                ),
+            }
     };
     HealthCheckItem {
         id: "health.recovery".into(),
@@ -919,6 +937,26 @@ pub fn probe_live_health_read_only(
     events: Vec<WindowsSystemEvent>,
     optimizer_scan: Option<Scan>,
     catalog: Option<&Catalog>,
+) -> HealthCheckSnapshot {
+    probe_live_health_read_only_with_recovery(
+        network_sample,
+        last_ping,
+        latest_frame,
+        events,
+        optimizer_scan,
+        catalog,
+        false,
+    )
+}
+
+pub fn probe_live_health_read_only_with_recovery(
+    network_sample: Option<NetworkTelemetrySample>,
+    last_ping: Option<PingTestResult>,
+    latest_frame: Option<TelemetryFrame>,
+    events: Vec<WindowsSystemEvent>,
+    optimizer_scan: Option<Scan>,
+    catalog: Option<&Catalog>,
+    recovery_verified_ready: bool,
 ) -> HealthCheckSnapshot {
     let services = probe_essential_services_readonly();
     let audio_render_endpoint_count = probe_active_audio_render_endpoints_readonly();
@@ -949,6 +987,7 @@ pub fn probe_live_health_read_only(
         recovery_journal_exists: rec_dir.join("recovery-journal.v2").exists(),
         recovery_seal_exists: rec_dir.join("recovery-head.v2.seal").exists(),
         recovery_key_exists: rec_dir.join("recovery-key.v1.dpapi").exists(),
+        recovery_verified_ready,
     };
 
     let now_utc = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1058,8 +1097,9 @@ fn probe_essential_services_readonly() -> Vec<ServiceProbeState> {
                 let mode = config.as_ref().ok().map(|_| unsafe {
                     (*(cfg_buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>())).dwStartType
                 });
-                let expected_running =
-                    expected_running && !(name == "NlaSvc" && mode == Some(SERVICE_DEMAND_START));
+                // Demand-start (Manual / Trigger Start) services stopping while idle is normal Windows behavior;
+                // only flag them if StartupType is explicitly Disabled.
+                let expected_running = expected_running && mode != Some(SERVICE_DEMAND_START);
                 let disabled = mode == Some(SERVICE_DISABLED);
                 let readable = config.is_ok() && status.is_ok();
                 let access_denied = [config.err(), status.err()]
@@ -1546,5 +1586,37 @@ mod recovery_status_tests {
         let recent_item = build_events_item(&[recent_ev], 50, checked_at);
         assert_eq!(recent_item.severity, HealthSeverity::Critical);
         assert!(recent_item.severity.is_issue());
+    }
+
+    #[test]
+    fn recovery_verified_ready_overrides_standard_user_access_denied_and_wuauserv_idle_is_healthy()
+    {
+        let ready_item = build_recovery_item(&HealthProbeInputs {
+            restore_availability: Some(SystemRestoreAvailability::AccessDenied),
+            recovery_verified_ready: true,
+            ..Default::default()
+        });
+        assert_eq!(ready_item.severity, HealthSeverity::Healthy);
+        assert!(!ready_item.detail_en.contains("VM acceptance"));
+
+        let wuauserv_stopped_manual = ServiceProbeState {
+            service_name: "wuauserv".into(),
+            display_en: "Windows Update".into(),
+            display_ar: "تحديثات ويندوز".into(),
+            expected_running: true,
+            found: true,
+            running: false,
+            disabled: false,
+            access_denied: false,
+        };
+        let item_idle =
+            build_essential_services_item(std::slice::from_ref(&wuauserv_stopped_manual));
+        assert_eq!(item_idle.severity, HealthSeverity::Healthy);
+
+        let mut wuauserv_disabled = wuauserv_stopped_manual;
+        wuauserv_disabled.disabled = true;
+        let item_dis = build_essential_services_item(&[wuauserv_disabled]);
+        assert_eq!(item_dis.severity, HealthSeverity::Warning);
+        assert!(item_dis.detail_en.contains("wuauserv (Disabled)"));
     }
 }

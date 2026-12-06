@@ -129,7 +129,14 @@ pub fn observe(d: &Definition, s: &Scan) -> Observation {
     if rows.is_empty() {
         return Observation::empty(Status::Unavailable);
     }
-    let policy = d.target.contains("\\Policies\\")
+    let is_direct_writable_policy_key = matches!(
+        d.id.as_str(),
+        "reg.allowgamedvr"
+            | "reg.allowtelemetry"
+            | "reg.excludewudriversinqualityupdate"
+            | "background.policy"
+    );
+    let policy = (!is_direct_writable_policy_key && d.target.contains("\\Policies\\"))
         || (matches!(
             d.id.as_str(),
             "reg.gamedvr-enabled" | "reg.appcaptureenabled"

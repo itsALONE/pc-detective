@@ -61,7 +61,16 @@ Probe 'edition' { Row (Get-ItemPropertyValue 'HKLM:\SOFTWARE\Microsoft\Windows N
 Probe 'cpu' { Get-CimInstance Win32_Processor | ForEach-Object { Row $_.Manufacturer "$($_.Name); cores=$($_.NumberOfCores); logical=$($_.NumberOfLogicalProcessors)" } }
 Probe 'gpu' { Get-CimInstance Win32_VideoController | ForEach-Object { Row $_.AdapterCompatibility $_.Name } }
 Probe 'ram' { Row 'bytes' (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory }
-Probe 'storage' { Get-PhysicalDisk | ForEach-Object { Row $_.MediaType $_.BusType } }
+Probe 'storage' { Get-PhysicalDisk | ForEach-Object { Row $_.MediaType "$($_.BusType)|$($_.FriendlyName)|$($_.Size)" } }
+Probe 'defender-tamper' { Read-Value 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Features|TamperProtection' $false $true }
+Probe 'defender-status' {
+    Get-CimInstance -Namespace 'root/Microsoft/Windows/Defender' -ClassName 'MSFT_MpComputerStatus' |
+        ForEach-Object { Row 'TamperProtection' ("IsTamperProtected=$($_.IsTamperProtected); RealTimeProtectionEnabled=$($_.RealTimeProtectionEnabled)") ([bool]$_.IsTamperProtected) }
+}
+Probe 'bitlocker-active' {
+    Get-CimInstance -Namespace 'root/CIMV2/Security/MicrosoftVolumeEncryption' -ClassName 'Win32_EncryptableVolume' |
+        ForEach-Object { Row $_.DriveLetter ("ProtectionStatus=$($_.ProtectionStatus); ConversionStatus=$($_.ConversionStatus)") ($_.ConversionStatus -in 2,3) }
+}
 Probe 'network' { Get-NetAdapter -Physical | ForEach-Object { Row $_.InterfaceGuid "$($_.PhysicalMediaType) / $($_.InterfaceDescription) / $($_.Status)" } }
 Probe 'network-all' {
     Get-NetAdapter -IncludeHidden:$false | ForEach-Object {
@@ -179,7 +188,7 @@ Probe 'adapters-detailed' {
 foreach ($q in $queries) {
     if ($q.source -eq 'Registry') {
         $binary = $q.id -in 'reg.gamedvr-enabled','reg.appcaptureenabled','reg.allowgamedvr','gaming.mode','privacy.advertising','reg.excludewudriversinqualityupdate'
-        $typedDword = $q.id -in 'reg.networkthrottlingindex','reg.powerthrottlingoff','reg.win32priorityseparation','reg.enableprefetcher'
+        $typedDword = $q.id -in 'reg.networkthrottlingindex','reg.powerthrottlingoff','reg.win32priorityseparation','reg.enableprefetcher','reg.allowgamedvr','reg.allowtelemetry','reg.excludewudriversinqualityupdate','background.policy'
         Probe $q.id { Read-Value $q.target $binary $typedDword }
     }
     if ($q.source -eq 'Tcp') {

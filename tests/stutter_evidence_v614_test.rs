@@ -1539,8 +1539,8 @@ fn v614_13_arabic_rtl_inspector_5_sections_compare_and_no_collapsed_badges() {
 
         // Render normal desktop viewport + tall inspection viewport so all 5 sections lay out
         let mut collected = Vec::new();
-        for vh in [h, 2800.0] {
-            let out = step_ui_at(&ctx, &mut app, w, vh, Some(Pos2::new(w * 0.5, 280.0)), None);
+        for vh in [h, 3600.0] {
+            let out = step_ui_at(&ctx, &mut app, w, vh, None, None);
             collected = collect_shape_texts(&out);
             for (txt, rect) in &collected {
                 assert!(rect.is_finite(), "Non-finite rect for {txt}");
@@ -2522,7 +2522,7 @@ fn v614_23_unrecorded_manual_segment_shows_na_never_zero_fps_and_safe_mode_block
 
     let ctx = egui::Context::default();
     configure_workstation_theme_and_fonts(&ctx);
-    let out = step_ui_at(&ctx, &mut app, 1366.0, 768.0, None, None);
+    let out = step_ui_at(&ctx, &mut app, 1366.0, 1080.0, None, None);
     let texts = collect_shape_texts(&out);
 
     assert!(

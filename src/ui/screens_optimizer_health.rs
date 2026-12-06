@@ -8,8 +8,8 @@
 //!   from newly observed regressions without claiming causation.
 
 use crate::diagnostics::v7_health_check::{
-    compare_health_snapshots, probe_live_health_read_only, HealthCheckSnapshot, HealthCheckStore,
-    HealthDomain, HealthHistoryState, HealthSeverity, HealthStoreWarning,
+    compare_health_snapshots, probe_live_health_read_only_with_recovery, HealthCheckSnapshot,
+    HealthCheckStore, HealthDomain, HealthHistoryState, HealthSeverity, HealthStoreWarning,
 };
 use crate::settings::Language;
 use crate::ui::i18n::tr_logical;
@@ -32,7 +32,13 @@ pub struct OptimizerHealthUiState {
 impl OptimizerHealthUiState {
     pub fn load_from_dir(data_dir: PathBuf) -> Self {
         let store = HealthCheckStore::new(data_dir);
-        let (history_state, store_warning) = store.load();
+        let (mut history_state, store_warning) = store.load();
+        if let Some(ref mut base) = history_state.baseline {
+            sanitize_legacy_health_snapshot(base);
+        }
+        for snap in &mut history_state.history {
+            sanitize_legacy_health_snapshot(snap);
+        }
         let latest_snapshot = history_state.history.last().cloned();
         Self {
             store,
@@ -71,6 +77,7 @@ impl OptimizerHealthUiState {
         state_scan: Option<pcdx_optimizer::scan::Scan>,
         catalog: pcdx_optimizer::catalog::Catalog,
         host: &OptimizerHostContext<'_>,
+        recovery_verified_ready: bool,
     ) {
         if self.pending_rx.is_some() {
             return;
@@ -83,13 +90,14 @@ impl OptimizerHealthUiState {
         let spawned = std::thread::Builder::new()
             .name("pcdx_health_chk".to_owned())
             .spawn(move || {
-                let snap = probe_live_health_read_only(
+                let snap = probe_live_health_read_only_with_recovery(
                     net,
                     ping,
                     frame,
                     events,
                     state_scan,
                     Some(&catalog),
+                    recovery_verified_ready,
                 );
                 let _ = tx.send(snap);
             });
@@ -230,9 +238,13 @@ pub fn render_health_check_subview(
                 {
                     let scan_clone = state.scan.clone();
                     let cat_clone = state.catalog.clone();
-                    state
-                        .health
-                        .trigger_single_shot_health_check(scan_clone, cat_clone, host);
+                    let recovery_ready = state.is_live_recovery_ready();
+                    state.health.trigger_single_shot_health_check(
+                        scan_clone,
+                        cat_clone,
+                        host,
+                        recovery_ready,
+                    );
                 }
 
                 if rtl::button_styled(
@@ -576,4 +588,167 @@ fn render_health_item_card(
             rtl::small(ui, lang, &rec_prefix, Palette::TEXT_MUTED);
         });
     });
+}
+
+/// Cleans legacy persisted health snapshots created by older builds (e.g., R6_4_6)
+/// so stale developer copy, standard-user `AccessDenied` false warnings on SPP,
+/// and normal idle `wuauserv (Stopped)` entries are normalized without deleting user history.
+pub fn sanitize_legacy_health_snapshot(snap: &mut HealthCheckSnapshot) {
+    let mut changed = false;
+    for item in &mut snap.items {
+        if item.id == "health.recovery" {
+            let stale_dev = item
+                .recommendation_en
+                .to_ascii_lowercase()
+                .contains("vm acceptance")
+                || item
+                    .recommendation_en
+                    .to_ascii_lowercase()
+                    .contains("plan to test live tweaks")
+                || item.recommendation_ar.contains("الآلة الافتراضية")
+                || item
+                    .detail_en
+                    .to_ascii_lowercase()
+                    .contains("vm acceptance");
+            if stale_dev {
+                item.recommendation_en =
+                    "Open Recovery to verify System Protection before applying changes.".into();
+                item.recommendation_ar =
+                    "افتح تبويب الاسترداد للتحقق من حماية النظام قبل تطبيق التغييرات.".into();
+                changed = true;
+            }
+            let lower_detail = item.detail_en.to_ascii_lowercase();
+            let access_denied_warning = item.severity == HealthSeverity::Warning
+                && (lower_detail.contains("accessdenied")
+                    || lower_detail.contains("access denied")
+                    || lower_detail.contains("standard user")
+                    || item.detail_ar.contains("AccessDenied")
+                    || item.detail_ar.contains("رفض الوصول"));
+            if access_denied_warning {
+                item.severity = HealthSeverity::PermissionRequired;
+                item.title_en =
+                    "System Protection status requires administrator verification".into();
+                item.title_ar = "التحقق من حماية النظام يتطلب صلاحية مسؤول".into();
+                item.detail_en = "Standard-user read-only checks cannot directly query Windows System Protection; open Recovery to verify with administrator approval.".into();
+                item.detail_ar = "لا يمكن للفحص القياسي للقراءة فقط الاستعلام مباشرة عن حماية النظام؛ افتح تبويب الاسترداد للتحقق بصلاحية مسؤول.".into();
+                item.recommendation_en =
+                    "Open Recovery and click Prepare / Verify Recovery when ready to apply changes."
+                        .into();
+                item.recommendation_ar =
+                    "افتح تبويب الاسترداد واضغط «تهيئة / التحقق من الاسترداد» عندما تكون جاهزاً لتطبيق التغييرات.".into();
+                changed = true;
+            }
+        } else if item.id == "health.essential_services" && item.severity == HealthSeverity::Warning
+        {
+            // Strip legacy false warning where `wuauserv (Stopped)` (normal Manual Trigger Start)
+            // was the only flagged service.
+            if let Some(flagged_en) = item.detail_en.strip_prefix("Flagged: ") {
+                let remaining_en: Vec<&str> = flagged_en
+                    .trim_end_matches('.')
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| {
+                        !entry.is_empty() && !entry.eq_ignore_ascii_case("wuauserv (Stopped)")
+                    })
+                    .collect();
+                if remaining_en.is_empty() {
+                    item.severity = HealthSeverity::Healthy;
+                    item.title_en = "Essential Windows Services Healthy".into();
+                    item.title_ar = "خدمات ويندوز الأساسية بحالة سليمة".into();
+                    item.detail_en = "Checked essential Windows services; all readable expected services are active/enabled (wuauserv is idle Manual Trigger Start).".into();
+                    item.detail_ar = "تم فحص خدمات ويندوز الأساسية؛ جميع الخدمات المقروءة المطلوبة نشطة ومفعّلة (خدمة تحديث ويندوز في وضع التشغيل عند الطلب الطبيعي).".into();
+                    item.recommendation_en = "No service issues detected.".into();
+                    item.recommendation_ar = "لم تُرصد مشاكل في الخدمات الأساسية.".into();
+                    changed = true;
+                } else if flagged_en
+                    .to_ascii_lowercase()
+                    .contains("wuauserv (stopped)")
+                {
+                    let count = remaining_en.len();
+                    item.title_en = format!("{count} Essential Service(s) Disabled or Stopped");
+                    item.title_ar = format!("{count} خدمة أساسية معطّلة أو متوقفة");
+                    item.detail_en = format!("Flagged: {}.", remaining_en.join(", "));
+                    if let Some(flagged_ar) = item.detail_ar.strip_prefix("الخدمات المرصودة: ")
+                    {
+                        let remaining_ar: Vec<&str> = flagged_ar
+                            .trim_end_matches('.')
+                            .split('،')
+                            .map(str::trim)
+                            .filter(|entry| {
+                                !entry.is_empty() && !entry.contains("تحديث ويندوز (متوقفة)")
+                            })
+                            .collect();
+                        if !remaining_ar.is_empty() {
+                            item.detail_ar =
+                                format!("الخدمات المرصودة: {}.", remaining_ar.join("، "));
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        snap.overall_severity = snap
+            .items
+            .iter()
+            .map(|i| i.severity)
+            .filter(|s| !s.is_unverified())
+            .max()
+            .unwrap_or(HealthSeverity::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::v7_health_check::HealthCheckItem;
+
+    #[test]
+    fn sanitize_legacy_health_snapshot_fixes_stale_dev_copy_and_wuauserv_false_warning() {
+        let mut snap = HealthCheckSnapshot {
+            snapshot_id: "legacy-1".into(),
+            checked_at_utc: "2026-12-01T10:00:00Z".into(),
+            overall_severity: HealthSeverity::Warning,
+            pending_restart_detected: false,
+            critical_events: Vec::new(),
+            items: vec![
+                HealthCheckItem {
+                    id: "health.essential_services".into(),
+                    domain: HealthDomain::EssentialServices,
+                    severity: HealthSeverity::Warning,
+                    title_en: "1 Essential Service(s) Disabled or Stopped".into(),
+                    title_ar: "1 خدمة أساسية معطّلة أو متوقفة".into(),
+                    detail_en: "Flagged: wuauserv (Stopped).".into(),
+                    detail_ar: "الخدمات المرصودة: تحديث ويندوز (متوقفة).".into(),
+                    recommendation_en: "Inspect services.".into(),
+                    recommendation_ar: "افحص الخدمات.".into(),
+                },
+                HealthCheckItem {
+                    id: "health.recovery".into(),
+                    domain: HealthDomain::RecoveryInfrastructure,
+                    severity: HealthSeverity::Warning,
+                    title_en: "Windows System Restore Unavailable or Disabled".into(),
+                    title_ar: "استعادة النظام غير متاحة".into(),
+                    detail_en: "System Restore status: AccessDenied.".into(),
+                    detail_ar: "حالة استعادة النظام: AccessDenied.".into(),
+                    recommendation_en: "Enable Windows System Protection if you plan to test live tweaks after VM acceptance.".into(),
+                    recommendation_ar: "فعّل حماية النظام بعد اختبار الآلة الافتراضية.".into(),
+                },
+            ],
+        };
+
+        sanitize_legacy_health_snapshot(&mut snap);
+
+        assert_eq!(snap.overall_severity, HealthSeverity::Healthy);
+        assert_eq!(snap.items[0].severity, HealthSeverity::Healthy);
+        assert_eq!(snap.items[1].severity, HealthSeverity::PermissionRequired);
+        assert!(
+            !snap.items[1]
+                .recommendation_en
+                .to_ascii_lowercase()
+                .contains("vm acceptance"),
+            "stale developer copy must be stripped"
+        );
+    }
 }

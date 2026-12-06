@@ -254,6 +254,11 @@ pub enum HistTimeRange {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFocusTarget {
+    CpuTempSensor,
+}
+
 pub struct PcDetectiveApp {
     settings: AppSettings,
     last_saved_settings: AppSettings,
@@ -359,6 +364,10 @@ pub struct PcDetectiveApp {
     )>,
     async_checkpoint_writer: AsyncCheckpointWriter,
     etw_permission_state: crate::windows::EtwMonitoringPermissionState,
+    settings_scroll_target: Option<SettingsFocusTarget>,
+    settings_highlight_target: Option<SettingsFocusTarget>,
+    settings_highlight_until: Option<std::time::Instant>,
+    auto_run_health_check_once: bool,
 }
 
 fn parse_cli_or_env_tab() -> Option<ScreenTab> {
@@ -585,6 +594,41 @@ impl PcDetectiveApp {
         {
             optimizer_ui.open_recovery_drawer();
         }
+        if let Ok(modal_id) = std::env::var("PCDX_OPTIMIZER_HIGH_RISK_MODAL") {
+            let trimmed = modal_id.trim();
+            if !trimmed.is_empty() {
+                optimizer_ui.open_high_risk_modal_for_preview(trimmed);
+            }
+        }
+        if std::env::var("PCDX_PREVIEW_RECOVERY_READY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        {
+            optimizer_ui.seed_verified_ready_from_settings(Some("2026-12-06T00:00:00Z"));
+        }
+        let auto_run_health_check_once = std::env::var("PCDX_OPTIMIZER_HEALTH_RUN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let settings_section_arg = {
+            let args: Vec<String> = std::env::args().collect();
+            args.windows(2)
+                .find(|w| w[0] == "--settings-section")
+                .map(|w| w[1].clone())
+                .or_else(|| std::env::var("PCDX_SETTINGS_SECTION").ok())
+        };
+        let (settings_scroll_target, settings_highlight_target, settings_highlight_until) =
+            match settings_section_arg
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("cpu-temp" | "cpu_temp" | "temp" | "thermal") => (
+                    Some(SettingsFocusTarget::CpuTempSensor),
+                    Some(SettingsFocusTarget::CpuTempSensor),
+                    Some(std::time::Instant::now() + Duration::from_secs(30)),
+                ),
+                _ => (None, None, None),
+            };
 
         let requested_area = parse_cli_or_env_area().unwrap_or(AppArea::Detective);
         let initial_area = if requested_area == AppArea::Recovery {
@@ -677,7 +721,18 @@ impl PcDetectiveApp {
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
             etw_permission_state,
+            settings_scroll_target,
+            settings_highlight_target,
+            settings_highlight_until,
+            auto_run_health_check_once,
         };
+        if std::env::var("PCDX_DEMO_CRASHES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            && app.findings.is_empty()
+        {
+            app.seed_demo_crash_findings_for_preview();
+        }
         app.apply_tab15_demo_mode_if_requested();
         app.apply_v610_demo_session_history_if_requested();
         if std::env::var("PCDX_DEMO_SMART_AUTO").ok().as_deref() == Some("1") {
@@ -1671,8 +1726,107 @@ impl PcDetectiveApp {
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
             etw_permission_state: crate::windows::EtwMonitoringPermissionState::NotConfigured,
+            settings_scroll_target: None,
+            settings_highlight_target: None,
+            settings_highlight_until: None,
+            auto_run_health_check_once: false,
         };
         (app, frame_tx, events_tx)
+    }
+
+    pub fn navigate_to_settings_section(&mut self, target: SettingsFocusTarget) {
+        self.active_area = AppArea::Detective;
+        self.active_tab = ScreenTab::SettingsAndPerformance;
+        self.settings_scroll_target = Some(target);
+        self.settings_highlight_target = Some(target);
+        self.settings_highlight_until = Some(std::time::Instant::now() + Duration::from_secs(6));
+    }
+
+    pub fn settings_scroll_target_for_test(&self) -> Option<SettingsFocusTarget> {
+        self.settings_scroll_target
+    }
+
+    pub fn settings_highlight_target_for_test(&self) -> Option<SettingsFocusTarget> {
+        self.settings_highlight_target
+    }
+
+    pub fn localized_status_banner(&self, lang: Language) -> String {
+        if self.status_banner == TextKey::ReadyBanner.en()
+            || self.status_banner == TextKey::ReadyBanner.ar()
+        {
+            TextKey::ReadyBanner.logical(lang).to_owned()
+        } else if self.status_banner == TextKey::SafeModeBanner.en()
+            || self.status_banner == TextKey::SafeModeBanner.ar()
+        {
+            TextKey::SafeModeBanner.logical(lang).to_owned()
+        } else {
+            self.status_banner.clone()
+        }
+    }
+
+    fn seed_demo_crash_findings_for_preview(&mut self) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.findings.push(DiagnosticFinding {
+            id: "demo-kp41".into(),
+            title_en: "Unexpected System Restart (Kernel-Power 41)".into(),
+            title_ar: "إعادة تشغيل مفاجئة للنظام (انقطاع طاقة غير متوقع)".into(),
+            status: crate::diagnostics::EvidenceStatus::InsufficientEvidence,
+            facts_observed_en: vec![
+                "Windows logged Event ID 41 (Microsoft-Windows-Kernel-Power) indicating the system rebooted without cleanly shutting down first.".into(),
+                "No matching BugCheck or WHEA-Logger record was captured in the same 5-minute window.".into(),
+            ],
+            facts_observed_ar: vec![
+                "سجّل ويندوز الحدث Event ID 41 من المصدر Microsoft-Windows-Kernel-Power مما يشير إلى إعادة تشغيل النظام دون إيقاف تشغيل سليم.".into(),
+                "لم يُرصد سجل BugCheck أو WHEA-Logger مطابق في نفس نافذة الخمس دقائق.".into(),
+            ],
+            root_cause_explanation_en: "Event ID 41 is a post-boot symptom recorded after power loss, a forced reset, or a hard system freeze. Checking C:\\Windows\\Minidump and WHEA-Logger helps determine whether power delivery (24-pin / 8-pin EPS) or a driver fault triggered the reset.".into(),
+            root_cause_explanation_ar: "الحدث Event ID 41 هو عرض يُسجَّل بعد عودة التشغيل نتيجة انقطاع الطاقة أو إعادة تشغيل قسرية أو تجمد مفاجئ. مراجعة C:\\Windows\\Minidump و WHEA-Logger تساعد على تحديد ما إذا كان السبب من مزود الطاقة (24-pin / 8-pin EPS) أو تعريف جهاز.".into(),
+            remediation_steps_en: vec![
+                "Inspect C:\\Windows\\Minidump for recent crash dump files.".into(),
+                "Check 24-pin ATX and 8-pin EPS PSU cables if restarts happen under load.".into(),
+                "Update graphics and chipset drivers and monitor CPU/GPU temperatures.".into(),
+            ],
+            remediation_steps_ar: vec![
+                "افحص مجلد C:\\Windows\\Minidump بحثاً عن ملفات تفريغ حديثة.".into(),
+                "تحقق من ثبات كابلات الطاقة 24-pin ATX و 8-pin EPS إذا تكرر الأمر تحت الضغط.".into(),
+                "حدّث تعريفات بطاقة الرسوميات واللوحة الأم وراقب درجات الحرارة.".into(),
+            ],
+            incident_timestamp_ms: Some(now_ms - 3_600_000),
+            source: "Microsoft-Windows-Kernel-Power".into(),
+            missing_evidence_en: vec![
+                "Pre-restart telemetry and minidump files were not present in the retrieved log subset.".into(),
+            ],
+            missing_evidence_ar: vec![
+                "لم تتوفر قياسات ما قبل الإغلاق أو ملفات Minidump ضمن مجموعة السجل المسترجعة.".into(),
+            ],
+        });
+        self.findings.push(DiagnosticFinding {
+            id: "demo-tdr".into(),
+            title_en: "Graphics Driver Reset Recovered (Display TDR)".into(),
+            title_ar: "توقف مؤقت لتعريف بطاقة الرسوميات وتمت استعادته".into(),
+            status: crate::diagnostics::EvidenceStatus::SupportedHypothesis,
+            facts_observed_en: vec![
+                "Windows Display Driver Model (TDR) detected a GPU timeout and reset the display adapter.".into(),
+            ],
+            facts_observed_ar: vec![
+                "رصد نظام عرض ويندوز (TDR) توقف استجابة بطاقة الرسوميات وأعاد تهيئة التعريف بنجاح.".into(),
+            ],
+            root_cause_explanation_en: "A graphics driver stall or unstable GPU clock/power state caused Windows to reset the display driver (nvlddmkm / amdkmdag) instead of crashing the entire system.".into(),
+            root_cause_explanation_ar: "تسبب تعثّر مؤقت في تعريف الرسوميات أو عدم استقرار تردد البطاقة في قيام ويندوز بإعادة تهيئة التعريف لتفادي انهيار النظام بالكامل.".into(),
+            remediation_steps_en: vec![
+                "Perform a clean update of your GPU driver from NVIDIA/AMD/Intel.".into(),
+                "Disable experimental GPU overclocks or undervolts and check GPU temperatures.".into(),
+            ],
+            remediation_steps_ar: vec![
+                "قم بتحديث نظيف لتعريف بطاقة الرسوميات من الموقع الرسمي.".into(),
+                "أوقف أي كسر سرعة أو خفض فولتية للبطاقة وراقب درجة حرارتها أثناء اللعب.".into(),
+            ],
+            incident_timestamp_ms: Some(now_ms - 18_000_000),
+            source: "Display".into(),
+            missing_evidence_en: Vec::new(),
+            missing_evidence_ar: Vec::new(),
+        });
+        self.selected_incident_id = Some("demo-kp41".into());
     }
 
     pub fn set_active_tab_for_test(&mut self, tab: ScreenTab) {
@@ -2410,7 +2564,11 @@ impl PcDetectiveApp {
                     SeverityTone::Neutral
                 },
                 if let Some(f) = latest {
-                    format!("Total CPU {:.1}%", f.cpu_total_pct)
+                    if lang == Language::Arabic {
+                        format!("إجمالي المعالج {:.1}%", f.cpu_total_pct)
+                    } else {
+                        format!("Total CPU {:.1}%", f.cpu_total_pct)
+                    }
                 } else {
                     tr_logical(lang, "Waiting for CPU sample", "بانتظار عينة المعالج").to_owned()
                 },
@@ -2543,7 +2701,11 @@ impl PcDetectiveApp {
                 ),
                 SeverityTone::Info,
                 if let Some(f) = latest {
-                    format!("{} processes sampled", f.top_processes.len())
+                    if lang == Language::Arabic {
+                        format!("{} عملية مرصودة", f.top_processes.len())
+                    } else {
+                        format!("{} processes sampled", f.top_processes.len())
+                    }
                 } else {
                     tr_logical(lang, "Sampling processes...", "جارٍ مسح العمليات...").to_owned()
                 },
@@ -3196,6 +3358,7 @@ impl PcDetectiveApp {
                     if lang_resp.clicked() {
                         self.ephemeral_lang_override = false;
                         self.settings.language = switch_lang;
+                        self.status_banner = self.localized_status_banner(switch_lang);
                     }
                 });
                 ui.add_space(4.0);
@@ -3370,6 +3533,22 @@ impl PcDetectiveApp {
                                 view_mode: self.settings.view_mode,
                                 apply_bar_pinned_externally: true,
                             };
+                            if self.auto_run_health_check_once
+                                && self.optimizer_ui.scan.is_some()
+                                && self.inventory.is_some()
+                                && !self.optimizer_ui.health.is_checking()
+                            {
+                                self.auto_run_health_check_once = false;
+                                let scan_clone = self.optimizer_ui.scan.clone();
+                                let cat_clone = self.optimizer_ui.catalog.clone();
+                                let recovery_ready = self.optimizer_ui.is_live_recovery_ready();
+                                self.optimizer_ui.health.trigger_single_shot_health_check(
+                                    scan_clone,
+                                    cat_clone,
+                                    &host_ctx,
+                                    recovery_ready,
+                                );
+                            }
                             render_optimizer_screen_with_context(
                                 ui,
                                 &mut self.optimizer_ui,
@@ -3745,15 +3924,26 @@ impl eframe::App for PcDetectiveApp {
         if let Ok(bmp_path) = std::env::var("PCDX_SCREENSHOT_BMP") {
             if !bmp_path.trim().is_empty() && !self.screenshot_requested {
                 let pass = ctx.cumulative_pass_nr();
+                let optimizer_waiting = self.active_area == AppArea::Optimizer
+                    && (self.optimizer_ui.scan.is_none()
+                        || self.auto_run_health_check_once
+                        || self.optimizer_ui.health.is_checking());
+                let events_waiting = self.active_area == AppArea::Detective
+                    && self.active_tab == ScreenTab::WindowsEventAnalyzer
+                    && self.events.is_empty()
+                    && pass < 120;
+                let max_wait_passes = if optimizer_waiting { 900 } else { 220 };
                 if (self.live_samples_received == 0
                     || self.inventory.is_none()
                     || (self.network_history.is_empty() && pass < 40)
-                    || self.game_detective.session_async_loader.is_loading_any())
-                    && pass < 150
+                    || self.game_detective.session_async_loader.is_loading_any()
+                    || optimizer_waiting
+                    || events_waiting)
+                    && pass < max_wait_passes
                 {
-                    std::thread::sleep(Duration::from_millis(30));
+                    std::thread::sleep(Duration::from_millis(35));
                     ctx.request_repaint();
-                } else if pass >= 4 {
+                } else if pass >= 8 {
                     self.screenshot_requested = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
                     ctx.request_repaint();
@@ -5275,71 +5465,240 @@ impl PcDetectiveApp {
                 );
             let can_stop_helper = self.native_cpu_status.helper_active
                 || self.native_cpu_status.state == NativeCpuSensorState::HelperStarting;
-            if latest.cpu_temp_c.value.is_none() || can_stop_helper {
-                ui.add_space(4.0);
-                rtl::row_wrapped(ui, lang, |ui| {
-                    if can_start_helper
-                        && rtl::btn_primary(
-                            ui,
-                            lang,
-                            tr_logical(
+            let mut jump_to_cpu_temp_settings = false;
+            if latest.cpu_temp_c.value.is_none() {
+                ui.add_space(10.0);
+                card_frame()
+                    .fill(Color32::from_rgb(16, 24, 38))
+                    .stroke(egui::Stroke::new(1.3, Palette::ACCENT_CYAN))
+                    .show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::subheading(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "How to Enable Live CPU Temperature",
+                                        "كيف تفعّل قراءة حرارة المعالج المباشرة؟",
+                                    ),
+                                    Palette::ACCENT_CYAN,
+                                );
+                                rtl::pill(
+                                    ui,
+                                    lang,
+                                    SeverityTone::Info,
+                                    tr_logical(lang, "Setup Guide", "دليل التفعيل"),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            rtl::label_colored(
+                                ui,
                                 lang,
-                                "Start Native Thermal Helper (UAC)",
-                                "تشغيل مساعد الحرارة الأصلي (UAC)",
-                            ),
-                            None,
-                        )
-                        .clicked()
-                    {
-                        let _ = self
-                            .channels
-                            .cmd_tx
-                            .try_send(CollectorCommand::StartNativeThermalHelper);
-                    }
-                    if can_stop_helper
-                        && rtl::btn_secondary(
-                            ui,
-                            lang,
-                            tr_logical(lang, "Stop Thermal Helper", "إيقاف مساعد الحرارة"),
-                            None,
-                        )
-                        .clicked()
+                                tr_logical(
+                                    lang,
+                                    "Windows does not expose direct CPU package temperature to standard apps without an authorized sensor source. Choose either safe option below (fake ACPI values are never shown):",
+                                    "لا يتيح ويندوز قراءة حرارة حزمة المعالج مباشرة للبرامج العادية دون مصدر استشعار موثوق. اختر إحدى الطريقتين الآمنتين أدناه (لا تُعرض قيم ACPI وهمية أبداً):",
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                            ui.add_space(8.0);
+
+                            let render_opt1 = |ui: &mut Ui| {
+                                subcard_frame(false).show(ui, |ui| {
+                                    rtl::card_scope(ui, lang, |ui| {
+                                        rtl::row_wrapped(ui, lang, |ui| {
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                tr_logical(
+                                                    lang,
+                                                    "Option 1: Native Signed PawnIO Driver",
+                                                    "الخيار 1: تعريف PawnIO الأصلي الموقّع",
+                                                ),
+                                                Palette::ACCENT_EMERALD,
+                                            );
+                                            rtl::pill(
+                                                ui,
+                                                lang,
+                                                SeverityTone::Ok,
+                                                tr_logical(lang, "Recommended", "موصى به"),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        rtl::label_colored(
+                                            ui,
+                                            lang,
+                                            tr_logical(
+                                                lang,
+                                                "1. Re-run the PC Detective X installer and check 'Enable automatic native CPU temperature monitoring' (one-time administrator approval).",
+                                                "1. أعد تشغيل مثبّت PC Detective X وحدد خيار «تفعيل المراقبة التلقائية لحرارة المعالج الأصلية» (موافقة مسؤول لمرة واحدة).",
+                                            ),
+                                            Palette::TEXT_PRIMARY,
+                                        );
+                                        rtl::label_colored(
+                                            ui,
+                                            lang,
+                                            tr_logical(
+                                                lang,
+                                                "2. Reads live Intel DTS temperature directly with zero third-party apps and pauses automatically when a game starts.",
+                                                "2. يقرأ حرارة Intel DTS الحقيقية مباشرة دون برامج إضافية، ويتوقف تلقائياً بمجرد تشغيل أي لعبة.",
+                                            ),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                    });
+                                });
+                            };
+                            let render_opt2 = |ui: &mut Ui| {
+                                subcard_frame(false).show(ui, |ui| {
+                                    rtl::card_scope(ui, lang, |ui| {
+                                        rtl::row_wrapped(ui, lang, |ui| {
+                                            rtl::strong(
+                                                ui,
+                                                lang,
+                                                tr_logical(
+                                                    lang,
+                                                    "Option 2: HWiNFO64 Shared Memory",
+                                                    "الخيار 2: ذاكرة HWiNFO64 المشتركة",
+                                                ),
+                                                Palette::ACCENT_CYAN,
+                                            );
+                                            rtl::pill(
+                                                ui,
+                                                lang,
+                                                SeverityTone::Neutral,
+                                                tr_logical(
+                                                    lang,
+                                                    "Zero-Driver Alternative",
+                                                    "بديل بدون تثبيت تعريف",
+                                                ),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        rtl::label_colored(
+                                            ui,
+                                            lang,
+                                            tr_logical(
+                                                lang,
+                                                "1. Open HWiNFO64 in 'Sensors-Only' mode and enable 'Shared Memory Support' in HWiNFO Settings.",
+                                                "1. افتح برنامج HWiNFO64 بوضع «الحساسات فقط» (Sensors-Only) وفعّل خيار «Shared Memory Support» في إعدادات HWiNFO.",
+                                            ),
+                                            Palette::TEXT_PRIMARY,
+                                        );
+                                        rtl::label_colored(
+                                            ui,
+                                            lang,
+                                            tr_logical(
+                                                lang,
+                                                "2. Leave HWiNFO64 minimized in the system tray — PC Detective X connects passively and reads CPU temperature automatically.",
+                                                "2. اترك HWiNFO64 مصغّراً في شريط النظام — وسيتصل PC Detective X تلقائياً ويقرأ حرارة المعالج مباشرة.",
+                                            ),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                    });
+                                });
+                            };
+
+                            if ui.available_width() >= 760.0 {
+                                ui.columns(2, |cols| {
+                                    if lang == Language::Arabic {
+                                        render_opt1(&mut cols[1]);
+                                        render_opt2(&mut cols[0]);
+                                    } else {
+                                        render_opt1(&mut cols[0]);
+                                        render_opt2(&mut cols[1]);
+                                    }
+                                });
+                            } else {
+                                render_opt1(ui);
+                                ui.add_space(6.0);
+                                render_opt2(ui);
+                            }
+
+                            ui.add_space(10.0);
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                if rtl::btn_primary(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Configure CPU Temperature Sensor",
+                                        "إعداد مستشعر حرارة المعالج في الإعدادات",
+                                    ),
+                                    Some(tr_logical(
+                                        lang,
+                                        "Jump directly to the CPU Temperature Sensor setup card in Settings",
+                                        "الانتقال مباشرة إلى بطاقة إعداد مستشعر حرارة المعالج في الإعدادات",
+                                    )),
+                                )
+                                .clicked()
+                                {
+                                    jump_to_cpu_temp_settings = true;
+                                }
+                                if can_start_helper
+                                    && rtl::btn_secondary(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "Start Native Thermal Helper (UAC)",
+                                            "تشغيل مساعد الحرارة الأصلي (UAC)",
+                                        ),
+                                        None,
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self
+                                        .channels
+                                        .cmd_tx
+                                        .try_send(CollectorCommand::StartNativeThermalHelper);
+                                }
+                                if can_stop_helper
+                                    && rtl::btn_secondary(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "Stop Thermal Helper",
+                                            "إيقاف مساعد الحرارة",
+                                        ),
+                                        None,
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self
+                                        .channels
+                                        .cmd_tx
+                                        .try_send(CollectorCommand::StopNativeThermalHelper);
+                                }
+                            });
+                        });
+                    });
+            } else if can_stop_helper {
+                ui.add_space(6.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Stop Thermal Helper", "إيقاف مساعد الحرارة"),
+                        None,
+                    )
+                    .clicked()
                     {
                         let _ = self
                             .channels
                             .cmd_tx
                             .try_send(CollectorCommand::StopNativeThermalHelper);
                     }
-                    if latest.cpu_temp_c.value.is_none()
-                        && rtl::btn_secondary(
-                            ui,
-                            lang,
-                            tr_logical(
-                                lang,
-                                "Configure CPU Temperature Sensor in Settings →",
-                                "← إعداد مستشعر حرارة المعالج في الإعدادات",
-                            ),
-                            None,
-                        )
-                        .clicked()
-                    {
-                        self.active_tab = ScreenTab::SettingsAndPerformance;
-                    }
                 });
             }
 
-            ui.add_space(8.0);
-            rtl::subheading(
-                ui,
-                lang,
-                TextKey::CpuPerCoreHeading.logical(lang),
-                Palette::ACCENT_CYAN,
-            );
+            ui.add_space(10.0);
 
             let num_threads = latest.cpu_per_core_pct.len();
             let cols_count = responsive_cols(ui, 225.0, 4);
-            let prefix_w = 40.0;
-            let pct_w = 54.0;
+            let prefix_w = 44.0;
+            let pct_w = 58.0;
             let bar_w =
                 ((ui.available_width() - 32.0) / cols_count as f32 - prefix_w - pct_w - 22.0)
                     .clamp(68.0, 148.0);
@@ -5416,21 +5775,33 @@ impl PcDetectiveApp {
                     });
                 });
             };
-            if self.settings.view_mode.is_advanced() {
-                render_core_grid(ui);
-            } else {
-                egui::CollapsingHeader::new(rtl::rich(
-                    lang,
-                    tr_logical(
-                        lang,
-                        "Per-Thread Utilization Grid (Advanced)",
-                        "شبكة استهلاك خيوط المعالجة المنفردة (متقدم)",
-                    ),
-                ))
-                .id_salt(("v65_cpu_cores", self.settings.view_mode.is_advanced()))
-                .default_open(false)
-                .show(ui, render_core_grid);
-            }
+            card_frame().show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    if self.settings.view_mode.is_advanced() {
+                        rtl::subheading(
+                            ui,
+                            lang,
+                            TextKey::CpuPerCoreHeading.logical(lang),
+                            Palette::ACCENT_CYAN,
+                        );
+                        ui.add_space(4.0);
+                        render_core_grid(ui);
+                    } else {
+                        let default_open = std::env::var("PCDX_CPU_EXPAND_GRID")
+                            .ok()
+                            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+                        rtl::collapsing_section_colored(
+                            ui,
+                            lang,
+                            ("v65_cpu_cores", self.settings.view_mode.is_advanced()),
+                            TextKey::CpuPerCoreHeading.logical(lang),
+                            Palette::ACCENT_CYAN,
+                            default_open,
+                            render_core_grid,
+                        );
+                    }
+                });
+            });
 
             let max_core = latest
                 .cpu_per_core_pct
@@ -5439,18 +5810,23 @@ impl PcDetectiveApp {
                 .fold(0.0f32, f32::max);
             if max_core > 90.0 && latest.cpu_total_pct < 40.0 {
                 ui.add_space(6.0);
-                let msg = if lang == Language::Arabic {
-                    format!(
-                        "ملاحظة: رُصد تشبع في خيط معالجة منفرد ({max_core:.1}%) بينما الحمل الكلي للمعالج {0:.1}% فقط.",
-                        latest.cpu_total_pct
-                    )
-                } else {
-                    format!(
-                        "Notice: Single-thread contention observed (Peak thread {max_core:.1}%, total CPU {:.1}%).",
-                        latest.cpu_total_pct
-                    )
-                };
-                rtl::label_colored(ui, lang, &msg, Palette::ACCENT_AMBER);
+                rtl::card_scope(ui, lang, |ui| {
+                    let msg = if lang == Language::Arabic {
+                        format!(
+                            "ملاحظة: رُصد تشبع في خيط معالجة منفرد ({max_core:.1}%) بينما الحمل الكلي للمعالج {0:.1}% فقط.",
+                            latest.cpu_total_pct
+                        )
+                    } else {
+                        format!(
+                            "Notice: Single-thread contention observed (Peak thread {max_core:.1}%, total CPU {:.1}%).",
+                            latest.cpu_total_pct
+                        )
+                    };
+                    rtl::label_colored(ui, lang, &msg, Palette::ACCENT_AMBER);
+                });
+            }
+            if jump_to_cpu_temp_settings {
+                self.navigate_to_settings_section(SettingsFocusTarget::CpuTempSensor);
             }
         } else {
             rtl::empty_state(
@@ -6066,17 +6442,18 @@ impl PcDetectiveApp {
                     if is_advanced {
                         render_ram_section(ui);
                     } else {
-                        egui::CollapsingHeader::new(rtl::rich(
+                        rtl::collapsing_section(
+                            ui,
                             lang,
+                            ("v65_ram_leak_grid", is_advanced),
                             tr_logical(
                                 lang,
                                 "Detailed Per-Process Memory Regression Table (Advanced)",
                                 "جدول الانحدار التفصيلي لذاكرة العمليات (متقدم)",
                             ),
-                        ))
-                        .id_salt(("v65_ram_leak_grid", is_advanced))
-                        .default_open(false)
-                        .show(ui, render_ram_section);
+                            false,
+                            render_ram_section,
+                        );
                     }
                 });
             });
@@ -6130,249 +6507,262 @@ impl PcDetectiveApp {
                     };
                     rtl::small(ui, lang, detail_text, Palette::TEXT_SECONDARY);
 
-                    ui.add_space(4.0);
-                    egui::CollapsingHeader::new(rtl::rich(
+                    ui.add_space(6.0);
+                    rtl::collapsing_section(
+                        ui,
                         lang,
+                        "ram_sec_1_residents",
                         tr_logical(
                             lang,
                             "1. Top Resident Consumers Breakdown (Working Set vs Private Commit)",
                             "1. تفصيل أعلى العمليات استهلاكاً (مساحة العمل الفيزيائية مقابل الالتزام الخاص)",
                         ),
-                    ))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        rtl::label(
-                            ui,
-                            lang,
-                            tr_logical(
-                                lang,
-                                "Working Set represents physical RAM currently occupied by the process. Private Commit is virtual memory guaranteed by the OS.",
-                                "مساحة العمل (Working Set) تمثل الرام الفيزيائي المشغول حالياً، بينما الالتزام الخاص يمثل الذاكرة الافتراضية المحجوزة للعملية.",
-                            ),
-                        );
-                        for p in latest.top_processes.iter().take(4) {
-                            let priv_str = self.format_sourced(&p.private_bytes_mb, "MB").0;
-                            let ws_lbl = tr_logical(lang, "Working Set", "مساحة العمل");
-                            let priv_lbl = tr_logical(lang, "Private Commit", "الالتزام الخاص");
-                            rtl::small(
+                        true,
+                        |ui| {
+                            rtl::label(
                                 ui,
                                 lang,
-                                &format!(
-                                    "• {} (PID {}): {} MB {ws_lbl} | {} {priv_lbl}",
-                                    p.name, p.pid, p.working_set_mb, priv_str
+                                tr_logical(
+                                    lang,
+                                    "Working Set represents physical RAM currently occupied by the process. Private Commit is virtual memory guaranteed by the OS.",
+                                    "مساحة العمل (Working Set) تمثل الرام الفيزيائي المشغول حالياً، بينما الالتزام الخاص يمثل الذاكرة الافتراضية المحجوزة للعملية.",
                                 ),
-                                Palette::TEXT_SECONDARY,
                             );
-                        }
-                    });
+                            for p in latest.top_processes.iter().take(4) {
+                                let priv_str = self.format_sourced(&p.private_bytes_mb, "MB").0;
+                                let ws_lbl = tr_logical(lang, "Working Set", "مساحة العمل");
+                                let priv_lbl = tr_logical(lang, "Private Commit", "الالتزام الخاص");
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    &format!(
+                                        "• {} (PID {}): {} MB {ws_lbl} | {} {priv_lbl}",
+                                        p.name, p.pid, p.working_set_mb, priv_str
+                                    ),
+                                    Palette::TEXT_SECONDARY,
+                                );
+                            }
+                        },
+                    );
 
-                    ui.add_space(4.0);
-                    egui::CollapsingHeader::new(rtl::rich(
+                    ui.add_space(6.0);
+                    rtl::collapsing_section(
+                        ui,
                         lang,
+                        "ram_sec_2_taxonomy",
                         tr_logical(
                             lang,
                             "2. Reclaimable vs Non-Reclaimable Memory Taxonomy",
                             "2. تصنيف الذاكرة القابلة للاسترداد وغير القابلة للاسترداد",
                         ),
-                    ))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        let tax_cols = responsive_cols(ui, 290.0, 2);
-                        let render_reclaim = |ui: &mut Ui| {
-                            subcard_frame(false).show(ui, |ui| {
-                                rtl::card_scope(ui, lang, |ui| {
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        tr_logical(
+                        true,
+                        |ui| {
+                            let tax_cols = responsive_cols(ui, 290.0, 2);
+                            let render_reclaim = |ui: &mut Ui| {
+                                subcard_frame(false).show(ui, |ui| {
+                                    rtl::card_scope(ui, lang, |ui| {
+                                        rtl::strong(
+                                            ui,
                                             lang,
-                                            "Reclaimable Memory:",
-                                            "ذاكرة قابلة للاسترداد تلقائياً:",
-                                        ),
-                                        Palette::ACCENT_EMERALD,
-                                    );
-                                    rtl::small(
-                                        ui,
-                                        lang,
-                                        tr_logical(
+                                            tr_logical(
+                                                lang,
+                                                "Reclaimable Memory:",
+                                                "ذاكرة قابلة للاسترداد تلقائياً:",
+                                            ),
+                                            Palette::ACCENT_EMERALD,
+                                        );
+                                        rtl::small(
+                                            ui,
                                             lang,
-                                            "• Windows Standby / File Cache: Clean cached files (read-only binaries, game assets, DLLs). Instantly released upon demand with ZERO disk writes.",
-                                            "• الذاكرة الاحتياطية (Standby Cache): ملفات مخبأة نظيفة يتم تحريرها فوراً عند الحاجة دون أي كتابة على القرص.",
-                                        ),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::small(
-                                        ui,
-                                        lang,
-                                        tr_logical(
+                                            tr_logical(
+                                                lang,
+                                                "• Windows Standby / File Cache: Clean cached files (read-only binaries, game assets, DLLs). Instantly released upon demand with ZERO disk writes.",
+                                                "• الذاكرة الاحتياطية (Standby Cache): ملفات مخبأة نظيفة يتم تحريرها فوراً عند الحاجة دون أي كتابة على القرص.",
+                                            ),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::small(
+                                            ui,
                                             lang,
-                                            "• Unmodified Working Set Pages: Clean executable code pages that can be discarded without paging to disk.",
-                                            "• صفحات مساحة العمل غير المعدلة: صفحات كود نظيفة يمكن التخلص منها دون ترحيل للقرص.",
-                                        ),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::small(
-                                        ui,
-                                        lang,
-                                        tr_logical(
+                                            tr_logical(
+                                                lang,
+                                                "• Unmodified Working Set Pages: Clean executable code pages that can be discarded without paging to disk.",
+                                                "• صفحات مساحة العمل غير المعدلة: صفحات كود نظيفة يمكن التخلص منها دون ترحيل للقرص.",
+                                            ),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::small(
+                                            ui,
                                             lang,
-                                            "• Pageable Idle Private Pages: Modified heap pages that can be paged out to disk pagefile if critical pressure occurs.",
-                                            "• صفحات الذاكرة الخاصة القابلة للترحيل: صفحات يمكن كتابتها في ملف الترحيل إذا اشتد الضغط.",
-                                        ),
-                                        Palette::TEXT_SECONDARY,
-                                    );
+                                            tr_logical(
+                                                lang,
+                                                "• Pageable Idle Private Pages: Modified heap pages that can be paged out to disk pagefile if critical pressure occurs.",
+                                                "• صفحات الذاكرة الخاصة القابلة للترحيل: صفحات يمكن كتابتها في ملف الترحيل إذا اشتد الضغط.",
+                                            ),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                    });
                                 });
-                            });
-                        };
-                        let render_nonreclaim = |ui: &mut Ui| {
-                            subcard_frame(false).show(ui, |ui| {
-                                rtl::card_scope(ui, lang, |ui| {
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        tr_logical(
+                            };
+                            let render_nonreclaim = |ui: &mut Ui| {
+                                subcard_frame(false).show(ui, |ui| {
+                                    rtl::card_scope(ui, lang, |ui| {
+                                        rtl::strong(
+                                            ui,
                                             lang,
-                                            "Non-Reclaimable Memory:",
-                                            "ذاكرة غير قابلة للاسترداد الفوري:",
-                                        ),
-                                        Palette::ACCENT_AMBER,
-                                    );
-                                    rtl::small(
-                                        ui,
-                                        lang,
-                                        tr_logical(
+                                            tr_logical(
+                                                lang,
+                                                "Non-Reclaimable Memory:",
+                                                "ذاكرة غير قابلة للاسترداد الفوري:",
+                                            ),
+                                            Palette::ACCENT_AMBER,
+                                        );
+                                        rtl::small(
+                                            ui,
                                             lang,
-                                            "• Non-Paged Pool: Kernel drivers, network socket buffers, and core Windows NT subsystem structures.",
-                                            "• التجمع غير القابل للترحيل (Non-Paged Pool): برامج التشغيل ومخازن الشبكة وبنية نواة النظام.",
-                                        ),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::small(
-                                        ui,
-                                        lang,
-                                        tr_logical(
+                                            tr_logical(
+                                                lang,
+                                                "• Non-Paged Pool: Kernel drivers, network socket buffers, and core Windows NT subsystem structures.",
+                                                "• التجمع غير القابل للترحيل (Non-Paged Pool): برامج التشغيل ومخازن الشبكة وبنية نواة النظام.",
+                                            ),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::small(
+                                            ui,
                                             lang,
-                                            "• Locked / Pinned Physical RAM: Direct Memory Access (DMA) buffers and DirectX/Vulkan staging memory.",
-                                            "• الذاكرة المثبتة (Pinned RAM): مخازن النفاذ المباشر للذاكرة وحجوزات DirectX/Vulkan.",
-                                        ),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::small(
-                                        ui,
-                                        lang,
-                                        tr_logical(
+                                            tr_logical(
+                                                lang,
+                                                "• Locked / Pinned Physical RAM: Direct Memory Access (DMA) buffers and DirectX/Vulkan staging memory.",
+                                                "• الذاكرة المثبتة (Pinned RAM): مخازن النفاذ المباشر للذاكرة وحجوزات DirectX/Vulkan.",
+                                            ),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                        rtl::small(
+                                            ui,
                                             lang,
-                                            "• Active Working Set: Pages actively accessed by running threads within the current working-set reference interval.",
-                                            "• مساحة العمل النشطة: صفحات برمجية تقرأها أو تكتبها العمليات في اللحظة الراهنة.",
-                                        ),
-                                        Palette::TEXT_SECONDARY,
-                                    );
+                                            tr_logical(
+                                                lang,
+                                                "• Active Working Set: Pages actively accessed by running threads within the current working-set reference interval.",
+                                                "• مساحة العمل النشطة: صفحات برمجية تقرأها أو تكتبها العمليات في اللحظة الراهنة.",
+                                            ),
+                                            Palette::TEXT_SECONDARY,
+                                        );
+                                    });
                                 });
-                            });
-                        };
-                        if tax_cols >= 2 {
-                            ui.columns(2, |cols| {
-                                render_reclaim(&mut cols[0]);
-                                render_nonreclaim(&mut cols[1]);
-                            });
-                        } else {
-                            render_reclaim(ui);
-                            ui.add_space(4.0);
-                            render_nonreclaim(ui);
-                        }
-                    });
+                            };
+                            if tax_cols >= 2 {
+                                ui.columns(2, |cols| {
+                                    if lang == Language::Arabic {
+                                        render_reclaim(&mut cols[1]);
+                                        render_nonreclaim(&mut cols[0]);
+                                    } else {
+                                        render_reclaim(&mut cols[0]);
+                                        render_nonreclaim(&mut cols[1]);
+                                    }
+                                });
+                            } else {
+                                render_reclaim(ui);
+                                ui.add_space(4.0);
+                                render_nonreclaim(ui);
+                            }
+                        },
+                    );
 
-                    ui.add_space(4.0);
-                    egui::CollapsingHeader::new(rtl::rich(
+                    ui.add_space(6.0);
+                    rtl::collapsing_section(
+                        ui,
                         lang,
+                        "ram_sec_3_workload_vs_leak",
                         tr_logical(
                             lang,
                             "3. Heavy Workload Pressure vs. True Memory Leak",
                             "3. التمييز العلمي بين ضغط أحمال العمل الكبيرة والتسريب الفعلي للذاكرة",
                         ),
-                    ))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        rtl::strong(
-                            ui,
-                            lang,
-                            tr_logical(
+                        true,
+                        |ui| {
+                            rtl::strong(
+                                ui,
                                 lang,
-                                "Normal Heavy Workload (Unreal Engine, 3D Editors, Compilers, Browsers):",
-                                "أحمال العمل الثقيلة الطبيعية (مثل محرك Unreal وتطبيقات التصميم ومحركات التصفح):",
-                            ),
-                            Palette::TEXT_PRIMARY,
-                        );
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(
+                                tr_logical(
+                                    lang,
+                                    "Normal Heavy Workload (Unreal Engine, 3D Editors, Compilers, Browsers):",
+                                    "أحمال العمل الثقيلة الطبيعية (مثل محرك Unreal وتطبيقات التصميم ومحركات التصفح):",
+                                ),
+                                Palette::TEXT_PRIMARY,
+                            );
+                            rtl::small(
+                                ui,
                                 lang,
-                                "Allocates large heaps on project or scene loading, then plateaus. Working sets expand to fill available RAM to accelerate execution. This does NOT indicate a leak.",
-                                "تحجز أكواماً ضخمة عند فتح المشاريع ثم تستقر. تتوسع مساحة العمل لتملأ الرام المتاح لتسريع الأداء. هذا ليس تسريباً.",
-                            ),
-                            Palette::TEXT_SECONDARY,
-                        );
-                        rtl::strong(
-                            ui,
-                            lang,
-                            tr_logical(lang, "True Software Memory Leak:", "تسريب الذاكرة البرمجي الحقيقي:"),
-                            Palette::TEXT_PRIMARY,
-                        );
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(
+                                tr_logical(
+                                    lang,
+                                    "Allocates large heaps on project or scene loading, then plateaus. Working sets expand to fill available RAM to accelerate execution. This does NOT indicate a leak.",
+                                    "تحجز أكواماً ضخمة عند فتح المشاريع ثم تستقر. تتوسع مساحة العمل لتملأ الرام المتاح لتسريع الأداء. هذا ليس تسريباً.",
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                            rtl::strong(
+                                ui,
                                 lang,
-                                "Monotonic, unbounded growth in Private Commit that never plateaus, even during prolonged idle periods (+MB/min and R² >= 0.85 over 15+ min).",
-                                "نمو مستمر وغير محدود في الالتزام الخاص لا يستقر حتى أثناء الخمول، بمعدل تزايد موجب ومعامل R² >= 0.85 على مدار 15 دقيقة فأكثر.",
-                            ),
-                            Palette::TEXT_SECONDARY,
-                        );
-                    });
+                                tr_logical(lang, "True Software Memory Leak:", "تسريب الذاكرة البرمجي الحقيقي:"),
+                                Palette::TEXT_PRIMARY,
+                            );
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Monotonic, unbounded growth in Private Commit that never plateaus, even during prolonged idle periods (+MB/min and R² >= 0.85 over 15+ min).",
+                                    "نمو مستمر وغير محدود في الالتزام الخاص لا يستقر حتى أثناء الخمول، بمعدل تزايد موجب ومعامل R² >= 0.85 على مدار 15 دقيقة فأكثر.",
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                        },
+                    );
 
-                    ui.add_space(4.0);
-                    egui::CollapsingHeader::new(rtl::rich(
+                    ui.add_space(6.0);
+                    rtl::collapsing_section(
+                        ui,
                         lang,
+                        "ram_sec_4_paging_proof",
                         tr_logical(
                             lang,
                             "4. Additional Measurements Required to Prove Paging or Thrashing",
                             "4. القياسات الإضافية اللازمة لإثبات الترحيل للقرص أو التقطيع",
                         ),
-                    ))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(
+                        false,
+                        |ui| {
+                            rtl::small(
+                                ui,
                                 lang,
-                                "• Hard Page Faults: Standard counters report total faults (including soft faults from RAM cache). Confirming true paging latency requires ETW MemoryPageAccess tracing.",
-                                "• أخطاء الصفحات الصلبة: عدادات الأداء تجمع بين الأخطاء الخفيفة والصلبة؛ إثبات الترحيل الفعلي يتطلب تتبع ETW لمسار MemoryPageAccess.",
-                            ),
-                            Palette::TEXT_MUTED,
-                        );
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(
+                                tr_logical(
+                                    lang,
+                                    "• Hard Page Faults: Standard counters report total faults (including soft faults from RAM cache). Confirming true paging latency requires ETW MemoryPageAccess tracing.",
+                                    "• أخطاء الصفحات الصلبة: عدادات الأداء تجمع بين الأخطاء الخفيفة والصلبة؛ إثبات الترحيل الفعلي يتطلب تتبع ETW لمسار MemoryPageAccess.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                            rtl::small(
+                                ui,
                                 lang,
-                                "• Pagefile Disk Queue Depth: Disk throughput alone does not distinguish asset file I/O from pagefile writes without per-file ETW DiskIO instrumentation.",
-                                "• عمق صف كتابة ملف الترحيل: سرعة القرص وحدها لا تميز بين قراءة ملفات اللعبة والترحيل دون تتبع تفصيلي لكل ملف.",
-                            ),
-                            Palette::TEXT_MUTED,
-                        );
-                        rtl::small(
-                            ui,
-                            lang,
-                            tr_logical(
+                                tr_logical(
+                                    lang,
+                                    "• Pagefile Disk Queue Depth: Disk throughput alone does not distinguish asset file I/O from pagefile writes without per-file ETW DiskIO instrumentation.",
+                                    "• عمق صف كتابة ملف الترحيل: سرعة القرص وحدها لا تميز بين قراءة ملفات اللعبة والترحيل دون تتبع تفصيلي لكل ملف.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                            rtl::small(
+                                ui,
                                 lang,
-                                "• Heap Allocation Call Stacks: Use Windows UMDH or Windows Performance Recorder (WPR) to pinpoint exact allocation call stacks.",
-                                "• تتبع نداءات حجز الذاكرة: لتحديد الدالة المتسببة في التسريب بدقة، يتم استخدام أدوات مثل UMDH أو مسجل أداء ويندوز WPR.",
-                            ),
-                            Palette::TEXT_MUTED,
-                        );
-                    });
+                                tr_logical(
+                                    lang,
+                                    "• Heap Allocation Call Stacks: Use Windows UMDH or Windows Performance Recorder (WPR) to pinpoint exact allocation call stacks.",
+                                    "• تتبع نداءات حجز الذاكرة: لتحديد الدالة المتسببة في التسريب بدقة، يتم استخدام أدوات مثل UMDH أو مسجل أداء ويندوز WPR.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                        },
+                    );
 
                     ui.add_space(6.0);
                     rtl::small(
@@ -6823,37 +7213,40 @@ impl PcDetectiveApp {
             ui.add_space(6.0);
             card_frame().show(ui, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
-                    egui::CollapsingHeader::new(rtl::rich(
+                    rtl::collapsing_section_colored(
+                        ui,
                         lang,
+                        "freeze_deep_scan_results",
                         TextKey::FreezeDeepScanTitle.logical(lang),
-                    ))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        for stage in &report.stages {
-                            subcard_frame(false).show(ui, |ui| {
-                                rtl::card_scope(ui, lang, |ui| {
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        stage.localized_name(lang),
-                                        Palette::ACCENT_CYAN,
-                                    );
-                                    for item in stage.localized_observations(lang) {
-                                        rtl::label(ui, lang, &format!("• {item}"));
-                                    }
-                                    for limitation in stage.localized_limitations(lang) {
-                                        rtl::small(
+                        Palette::ACCENT_CYAN,
+                        true,
+                        |ui| {
+                            for stage in &report.stages {
+                                subcard_frame(false).show(ui, |ui| {
+                                    rtl::card_scope(ui, lang, |ui| {
+                                        rtl::strong(
                                             ui,
                                             lang,
-                                            &format!("• {limitation}"),
-                                            Palette::ACCENT_AMBER,
+                                            stage.localized_name(lang),
+                                            Palette::ACCENT_CYAN,
                                         );
-                                    }
+                                        for item in stage.localized_observations(lang) {
+                                            rtl::label(ui, lang, &format!("• {item}"));
+                                        }
+                                        for limitation in stage.localized_limitations(lang) {
+                                            rtl::small(
+                                                ui,
+                                                lang,
+                                                &format!("• {limitation}"),
+                                                Palette::ACCENT_AMBER,
+                                            );
+                                        }
+                                    });
                                 });
-                            });
-                            ui.add_space(4.0);
-                        }
-                    });
+                                ui.add_space(4.0);
+                            }
+                        },
+                    );
                 });
             });
         }
@@ -6910,7 +7303,11 @@ impl PcDetectiveApp {
             return;
         }
 
-        if self.selected_incident_id.is_none() {
+        if self
+            .selected_incident_id
+            .as_deref()
+            .is_none_or(|id| !incidents.iter().any(|inc| inc.id == id))
+        {
             self.selected_incident_id = incidents.first().map(|f| f.id.clone());
         }
 
@@ -6965,6 +7362,7 @@ impl PcDetectiveApp {
             });
         };
 
+        let is_advanced_view = self.settings.view_mode.is_advanced();
         let render_incident_detail = |ui: &mut Ui| {
             card_frame().show(ui, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
@@ -6972,117 +7370,245 @@ impl PcDetectiveApp {
                         if let Some(inc) = incidents.iter().find(|i| &i.id == selected_id) {
                             ScrollArea::vertical()
                                 .id_salt("freeze_details_scroll")
-                                .max_height(460.0)
+                                .max_height(520.0)
                                 .show(ui, |ui| {
-                                    rtl::row_wrapped(ui, lang, |ui| {
-                                        rtl::pill(
-                                            ui,
-                                            lang,
-                                            SeverityTone::from_evidence(inc.status),
-                                            evidence_status_badge(inc.status, lang),
-                                        );
-                                        if let Some(ts) = inc.incident_timestamp_ms {
-                                            ui.label(
-                                                RichText::new(format_local_datetime(
-                                                    ts as f64 / 1000.0,
-                                                ))
-                                                .strong(),
-                                            );
-                                        }
-                                        rtl::small(ui, lang, &inc.source, Palette::TEXT_MUTED);
-                                    });
-                                    ui.add_space(4.0);
-                                    let title = match lang {
-                                        Language::English => &inc.title_en,
-                                        Language::Arabic => &inc.title_ar,
-                                    };
-                                    rtl::subheading(ui, lang, title, Palette::TEXT_PRIMARY);
-                                    ui.separator();
-
-                                    egui::CollapsingHeader::new(rtl::rich(
-                                        lang,
-                                        TextKey::FreezeSectionFacts.logical(lang),
-                                    ))
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        for fact in match lang {
-                                            Language::English => &inc.facts_observed_en,
-                                            Language::Arabic => &inc.facts_observed_ar,
-                                        } {
-                                            rtl::label_colored(
+                                    rtl::card_scope(ui, lang, |ui| {
+                                        rtl::row_wrapped(ui, lang, |ui| {
+                                            rtl::pill(
                                                 ui,
                                                 lang,
-                                                &format!("• {fact}"),
-                                                Palette::TEXT_SECONDARY,
+                                                SeverityTone::from_evidence(inc.status),
+                                                evidence_status_badge(inc.status, lang),
                                             );
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-
-                                    egui::CollapsingHeader::new(rtl::rich(
-                                        lang,
-                                        TextKey::FreezeSectionRootCause.logical(lang),
-                                    ))
-                                    .default_open(true)
-                                    .show(ui, |ui| {
-                                        let expl = match lang {
-                                            Language::English => &inc.root_cause_explanation_en,
-                                            Language::Arabic => &inc.root_cause_explanation_ar,
-                                        };
-                                        rtl::label(ui, lang, expl);
-                                    });
-                                    ui.add_space(4.0);
-
-                                    if !inc.missing_evidence_en.is_empty() {
-                                        egui::CollapsingHeader::new(
-                                            rtl::rich(
-                                                lang,
-                                                TextKey::FreezeSectionMissing.logical(lang),
-                                            )
-                                            .color(Palette::ACCENT_AMBER),
-                                        )
-                                        .default_open(true)
-                                        .show(ui, |ui| {
-                                            for miss in match lang {
-                                                Language::English => &inc.missing_evidence_en,
-                                                Language::Arabic => &inc.missing_evidence_ar,
-                                            } {
-                                                rtl::label_colored(
+                                            if let Some(ts) = inc.incident_timestamp_ms {
+                                                ui.label(
+                                                    RichText::new(format_local_datetime(
+                                                        ts as f64 / 1000.0,
+                                                    ))
+                                                    .strong(),
+                                                );
+                                            }
+                                            if is_advanced_view {
+                                                rtl::small(
                                                     ui,
                                                     lang,
-                                                    &format!("? {miss}"),
-                                                    Palette::ACCENT_AMBER,
+                                                    &inc.source,
+                                                    Palette::TEXT_MUTED,
                                                 );
                                             }
                                         });
                                         ui.add_space(4.0);
-                                    }
+                                        let title = match lang {
+                                            Language::English => &inc.title_en,
+                                            Language::Arabic => &inc.title_ar,
+                                        };
+                                        rtl::subheading(ui, lang, title, Palette::TEXT_PRIMARY);
+                                        ui.separator();
 
-                                    if !inc.remediation_steps_en.is_empty() {
-                                        egui::CollapsingHeader::new(
-                                            rtl::rich(
+                                        let render_forensic_blocks = |ui: &mut Ui| {
+                                            rtl::collapsing_section(
+                                                ui,
                                                 lang,
-                                                TextKey::FreezeSectionActions.logical(lang),
-                                            )
-                                            .color(Palette::ACCENT_EMERALD),
-                                        )
-                                        .default_open(true)
-                                        .show(ui, |ui| {
-                                            for (idx, step) in (match lang {
-                                                Language::English => &inc.remediation_steps_en,
-                                                Language::Arabic => &inc.remediation_steps_ar,
-                                            })
-                                            .iter()
-                                            .enumerate()
-                                            {
-                                                rtl::label(
+                                                ("freeze_facts", &inc.id),
+                                                TextKey::FreezeSectionFacts.logical(lang),
+                                                true,
+                                                |ui| {
+                                                    for fact in match lang {
+                                                        Language::English => &inc.facts_observed_en,
+                                                        Language::Arabic => &inc.facts_observed_ar,
+                                                    } {
+                                                        rtl::label_colored(
+                                                            ui,
+                                                            lang,
+                                                            &format!("• {fact}"),
+                                                            Palette::TEXT_SECONDARY,
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                            ui.add_space(4.0);
+                                            rtl::collapsing_section(
+                                                ui,
+                                                lang,
+                                                ("freeze_root", &inc.id),
+                                                TextKey::FreezeSectionRootCause.logical(lang),
+                                                true,
+                                                |ui| {
+                                                    let expl = match lang {
+                                                        Language::English => {
+                                                            &inc.root_cause_explanation_en
+                                                        }
+                                                        Language::Arabic => {
+                                                            &inc.root_cause_explanation_ar
+                                                        }
+                                                    };
+                                                    rtl::label(ui, lang, expl);
+                                                },
+                                            );
+                                            if !inc.missing_evidence_en.is_empty() {
+                                                ui.add_space(4.0);
+                                                rtl::collapsing_section_colored(
                                                     ui,
                                                     lang,
-                                                    &format!("{}. {step}", idx + 1),
+                                                    ("freeze_missing", &inc.id),
+                                                    TextKey::FreezeSectionMissing.logical(lang),
+                                                    Palette::ACCENT_AMBER,
+                                                    true,
+                                                    |ui| {
+                                                        for miss in match lang {
+                                                            Language::English => {
+                                                                &inc.missing_evidence_en
+                                                            }
+                                                            Language::Arabic => {
+                                                                &inc.missing_evidence_ar
+                                                            }
+                                                        } {
+                                                            rtl::label_colored(
+                                                                ui,
+                                                                lang,
+                                                                &format!("• {miss}"),
+                                                                Palette::ACCENT_AMBER,
+                                                            );
+                                                        }
+                                                    },
                                                 );
                                             }
-                                        });
-                                    }
+                                            if !inc.remediation_steps_en.is_empty() {
+                                                ui.add_space(4.0);
+                                                rtl::collapsing_section_colored(
+                                                    ui,
+                                                    lang,
+                                                    ("freeze_actions", &inc.id),
+                                                    TextKey::FreezeSectionActions.logical(lang),
+                                                    Palette::ACCENT_EMERALD,
+                                                    true,
+                                                    |ui| {
+                                                        for (idx, step) in (match lang {
+                                                            Language::English => {
+                                                                &inc.remediation_steps_en
+                                                            }
+                                                            Language::Arabic => {
+                                                                &inc.remediation_steps_ar
+                                                            }
+                                                        })
+                                                        .iter()
+                                                        .enumerate()
+                                                        {
+                                                            rtl::label(
+                                                                ui,
+                                                                lang,
+                                                                &format!("{}. {step}", idx + 1),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        };
+
+                                        if !is_advanced_view {
+                                            let plain = build_plain_incident_summary(inc, lang);
+                                            // Card 1: What Happened
+                                            subcard_frame(false).show(ui, |ui| {
+                                                rtl::card_scope(ui, lang, |ui| {
+                                                    rtl::strong(
+                                                        ui,
+                                                        lang,
+                                                        tr_logical(
+                                                            lang,
+                                                            "What Happened",
+                                                            "ماذا حدث؟",
+                                                        ),
+                                                        Palette::ACCENT_CYAN,
+                                                    );
+                                                    ui.add_space(3.0);
+                                                    rtl::label(ui, lang, &plain.what_happened);
+                                                });
+                                            });
+                                            ui.add_space(6.0);
+
+                                            // Card 2: Possible Causes
+                                            subcard_frame(false).show(ui, |ui| {
+                                                rtl::card_scope(ui, lang, |ui| {
+                                                    rtl::strong(
+                                                        ui,
+                                                        lang,
+                                                        tr_logical(
+                                                            lang,
+                                                            "Possible Causes",
+                                                            "الأسباب المحتملة",
+                                                        ),
+                                                        Palette::ACCENT_AMBER,
+                                                    );
+                                                    ui.add_space(3.0);
+                                                    for cause in &plain.possible_causes {
+                                                        rtl::label_colored(
+                                                            ui,
+                                                            lang,
+                                                            &format!("• {cause}"),
+                                                            Palette::TEXT_SECONDARY,
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(6.0);
+
+                                            // Card 3: Recommended Steps
+                                            subcard_frame(false).show(ui, |ui| {
+                                                rtl::card_scope(ui, lang, |ui| {
+                                                    rtl::strong(
+                                                        ui,
+                                                        lang,
+                                                        tr_logical(
+                                                            lang,
+                                                            "Recommended Steps",
+                                                            "ماذا تفعل الآن؟",
+                                                        ),
+                                                        Palette::ACCENT_EMERALD,
+                                                    );
+                                                    ui.add_space(3.0);
+                                                    for (idx, step) in
+                                                        plain.recommended_steps.iter().enumerate()
+                                                    {
+                                                        rtl::label(
+                                                            ui,
+                                                            lang,
+                                                            &format!("{}. {step}", idx + 1),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(8.0);
+
+                                            rtl::collapsing_section_colored(
+                                                ui,
+                                                lang,
+                                                ("freeze_forensic_details", &inc.id),
+                                                tr_logical(
+                                                    lang,
+                                                    "Technical Forensic Details",
+                                                    "التفاصيل التقنية الجنائية",
+                                                ),
+                                                Palette::TEXT_SECONDARY,
+                                                false,
+                                                |ui| {
+                                                    rtl::small(
+                                                        ui,
+                                                        lang,
+                                                        &format!(
+                                                            "{}: {}",
+                                                            tr_logical(lang, "Source", "المصدر"),
+                                                            inc.source
+                                                        ),
+                                                        Palette::TEXT_MUTED,
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    render_forensic_blocks(ui);
+                                                },
+                                            );
+                                        } else {
+                                            render_forensic_blocks(ui);
+                                        }
+                                    });
                                 });
                             return;
                         }
@@ -7099,20 +7625,35 @@ impl PcDetectiveApp {
 
         let available_width = ui.available_width();
         if available_width >= 820.0 {
-            let left_width = (available_width * 0.38).clamp(300.0, 440.0);
-            let right_width = (available_width - left_width - 12.0).max(320.0);
+            let list_width = (available_width * 0.36).clamp(300.0, 440.0);
+            let detail_width = (available_width - list_width - 12.0).max(360.0);
             ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_width, ui.available_height()),
-                    egui::Layout::top_down(rtl::text_align(lang)),
-                    |ui| render_incident_list(ui),
-                );
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(right_width, ui.available_height()),
-                    egui::Layout::top_down(rtl::text_align(lang)),
-                    |ui| render_incident_detail(ui),
-                );
+                if lang == Language::Arabic {
+                    // Arabic RTL: Selected incident details on the LEFT, Detected Incidents list on the RIGHT.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(detail_width, ui.available_height()),
+                        egui::Layout::top_down(rtl::text_align(lang)),
+                        |ui| render_incident_detail(ui),
+                    );
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(list_width, ui.available_height()),
+                        egui::Layout::top_down(rtl::text_align(lang)),
+                        |ui| render_incident_list(ui),
+                    );
+                } else {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(list_width, ui.available_height()),
+                        egui::Layout::top_down(rtl::text_align(lang)),
+                        |ui| render_incident_list(ui),
+                    );
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(detail_width, ui.available_height()),
+                        egui::Layout::top_down(rtl::text_align(lang)),
+                        |ui| render_incident_detail(ui),
+                    );
+                }
             });
         } else {
             render_incident_list(ui);
@@ -7464,77 +8005,81 @@ impl PcDetectiveApp {
                         ),
                         Palette::ACCENT_CYAN,
                     );
-                    rtl::ltr_grid_scope(ui, |ui| {
-                        ScrollArea::horizontal()
-                            .id_salt("win_event_bursts_hscroll")
-                            .show(ui, |ui| {
-                                egui::Grid::new("win_event_bursts_grid")
-                                    .striped(true)
-                                    .spacing([14.0, 4.0])
-                                    .show(ui, |ui| {
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::EventsColCount.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::EventsColId.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::EventsColProvider.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::EventsColKind.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::EventsColChannel.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::EventsColWindow.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        ui.end_row();
-
-                                        for b in &bursts {
+                    ui.add_space(4.0);
+                    let table_w = ui.available_width().max(760.0);
+                    let col_widths = [
+                        table_w * 0.09,
+                        table_w * 0.09,
+                        table_w * 0.25,
+                        table_w * 0.21,
+                        table_w * 0.12,
+                        table_w * 0.24,
+                    ];
+                    ScrollArea::horizontal()
+                        .id_salt("win_event_bursts_hscroll")
+                        .show(ui, |ui| {
+                            rtl::table_row_proportional(
+                                ui,
+                                lang,
+                                &col_widths,
+                                Palette::BG_ELEVATED,
+                                egui::Stroke::new(1.0, Palette::BORDER_SUBTLE),
+                                |ui, col_idx, _| {
+                                    let hdr = match col_idx {
+                                        0 => TextKey::EventsColCount.logical(lang),
+                                        1 => TextKey::EventsColId.logical(lang),
+                                        2 => TextKey::EventsColProvider.logical(lang),
+                                        3 => TextKey::EventsColKind.logical(lang),
+                                        4 => TextKey::EventsColChannel.logical(lang),
+                                        _ => TextKey::EventsColWindow.logical(lang),
+                                    };
+                                    rtl::strong(ui, lang, hdr, Palette::TEXT_SECONDARY);
+                                },
+                            );
+                            ui.add_space(3.0);
+                            for (row_idx, b) in bursts.iter().enumerate() {
+                                let fill = if row_idx % 2 == 0 {
+                                    Palette::BG_CARD
+                                } else {
+                                    Palette::BG_CARD_ALT
+                                };
+                                rtl::table_row_proportional(
+                                    ui,
+                                    lang,
+                                    &col_widths,
+                                    fill,
+                                    egui::Stroke::NONE,
+                                    |ui, col_idx, _| match col_idx {
+                                        0 => {
                                             ui.label(
                                                 RichText::new(format!("×{}", b.members.len()))
                                                     .strong()
                                                     .color(Palette::ACCENT_AMBER),
                                             );
+                                        }
+                                        1 => {
                                             ui.label(format!("{}", b.event_id));
-                                            ui.label(&b.provider);
-                                            rtl::inline(
-                                                ui,
-                                                lang,
-                                                event_kind_label(b.kind, lang),
-                                                Palette::TEXT_PRIMARY,
-                                            );
+                                        }
+                                        2 => {
+                                            rtl::label(ui, lang, &b.provider);
+                                        }
+                                        3 => {
+                                            rtl::label(ui, lang, event_kind_label(b.kind, lang));
+                                        }
+                                        4 => {
                                             ui.label(&b.channel);
+                                        }
+                                        _ => {
                                             let t_first =
                                                 format_local_timestamp(b.first_ms as f64 / 1000.0);
                                             let t_last =
                                                 format_local_timestamp(b.last_ms as f64 / 1000.0);
                                             ui.label(format!("{t_first} -> {t_last}"));
-                                            ui.end_row();
                                         }
-                                    });
-                            });
-                    });
+                                    },
+                                );
+                            }
+                        });
                 });
             });
         } else {
@@ -7579,104 +8124,133 @@ impl PcDetectiveApp {
                             self.event_page += 1;
                         }
                     });
-                    ui.add_space(4.0);
-                });
-                rtl::ltr_grid_scope(ui, |ui| {
+                    ui.add_space(6.0);
+
+                    let table_w = (ui.available_width() - 14.0).max(860.0);
+                    let col_widths = [
+                        table_w * 0.08, // Record
+                        table_w * 0.12, // Kind
+                        table_w * 0.07, // Event ID
+                        table_w * 0.16, // Provider
+                        table_w * 0.08, // Channel
+                        table_w * 0.14, // Timestamp
+                        table_w * 0.35, // Summary (wide, wrapped, right-aligned in AR)
+                    ];
+                    let mut clicked_record_id: Option<u64> = None;
+
                     ScrollArea::both()
                         .id_salt("win_events_hscroll")
-                        .max_height(380.0)
+                        .max_height(460.0)
                         .show(ui, |ui| {
-                            egui::Grid::new("win_events_grid")
-                                .striped(true)
-                                .spacing([12.0, 4.0])
-                                .show(ui, |ui| {
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        TextKey::EventsColRecord.logical(lang),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        TextKey::EventsColKind.logical(lang),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        TextKey::EventsColId.logical(lang),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        TextKey::EventsColProvider.logical(lang),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        TextKey::EventsColChannel.logical(lang),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        TextKey::EventsColTimestamp.logical(lang),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    rtl::strong(
-                                        ui,
-                                        lang,
-                                        TextKey::EventsColSummary.logical(lang),
-                                        Palette::TEXT_SECONDARY,
-                                    );
-                                    ui.end_row();
+                            rtl::table_row_proportional(
+                                ui,
+                                lang,
+                                &col_widths,
+                                Palette::BG_ELEVATED,
+                                egui::Stroke::new(1.0, Palette::BORDER_SUBTLE),
+                                |ui, col_idx, _| {
+                                    let hdr = match col_idx {
+                                        0 => TextKey::EventsColRecord.logical(lang),
+                                        1 => TextKey::EventsColKind.logical(lang),
+                                        2 => TextKey::EventsColId.logical(lang),
+                                        3 => TextKey::EventsColProvider.logical(lang),
+                                        4 => TextKey::EventsColChannel.logical(lang),
+                                        5 => TextKey::EventsColTimestamp.logical(lang),
+                                        _ => TextKey::EventsColSummary.logical(lang),
+                                    };
+                                    rtl::strong(ui, lang, hdr, Palette::TEXT_SECONDARY);
+                                },
+                            );
+                            ui.add_space(3.0);
 
-                                    for e in &filtered_events[start_idx..end_idx] {
-                                        let selected =
-                                            self.selected_event_record_id == Some(e.record_id);
-                                        if ui
-                                            .selectable_label(
-                                                selected,
-                                                RichText::new(format!("{}", e.record_id)).strong(),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.selected_event_record_id = Some(e.record_id);
+                            for (row_idx, e) in
+                                filtered_events[start_idx..end_idx].iter().enumerate()
+                            {
+                                let selected = self.selected_event_record_id == Some(e.record_id);
+                                let fill = if selected {
+                                    Palette::BG_ACTIVE
+                                } else if row_idx % 2 == 0 {
+                                    Palette::BG_CARD
+                                } else {
+                                    Palette::BG_CARD_ALT
+                                };
+                                let stroke = if selected {
+                                    egui::Stroke::new(1.0, Palette::ACCENT_PURPLE_SOFT)
+                                } else {
+                                    egui::Stroke::NONE
+                                };
+                                rtl::table_row_proportional(
+                                    ui,
+                                    lang,
+                                    &col_widths,
+                                    fill,
+                                    stroke,
+                                    |ui, col_idx, _| match col_idx {
+                                        0 => {
+                                            if ui
+                                                .selectable_label(
+                                                    selected,
+                                                    RichText::new(format!("{}", e.record_id))
+                                                        .strong(),
+                                                )
+                                                .clicked()
+                                            {
+                                                clicked_record_id = Some(e.record_id);
+                                            }
                                         }
-
-                                        let kind_col = match e.kind {
-                                            EventKind::WheaFatal
-                                            | EventKind::BugCheckReport
-                                            | EventKind::KernelPowerUnclean => Palette::ACCENT_ROSE,
-                                            EventKind::WheaCorrected
-                                            | EventKind::DisplayTimeout
-                                            | EventKind::ResourceExhaustion
-                                            | EventKind::ApplicationCrash
-                                            | EventKind::ApplicationHang => Palette::ACCENT_AMBER,
-                                            _ => Palette::ACCENT_SLATE,
-                                        };
-
-                                        rtl::inline(
-                                            ui,
-                                            lang,
-                                            event_kind_label(e.kind, lang),
-                                            kind_col,
-                                        );
-                                        ui.label(format!("{}", e.event_id));
-                                        ui.label(&e.provider_name);
-                                        ui.label(&e.channel);
-                                        ui.label(format_local_datetime(
-                                            e.timestamp_unix_ms as f64 / 1000.0,
-                                        ));
-                                        let sum = event_summary_localized(e, lang);
-                                        rtl::inline(ui, lang, &sum, Palette::TEXT_SECONDARY);
-                                        ui.end_row();
-                                    }
-                                });
+                                        1 => {
+                                            let kind_col = match e.kind {
+                                                EventKind::WheaFatal
+                                                | EventKind::BugCheckReport
+                                                | EventKind::KernelPowerUnclean => {
+                                                    Palette::ACCENT_ROSE
+                                                }
+                                                EventKind::WheaCorrected
+                                                | EventKind::DisplayTimeout
+                                                | EventKind::ResourceExhaustion
+                                                | EventKind::ApplicationCrash
+                                                | EventKind::ApplicationHang => {
+                                                    Palette::ACCENT_AMBER
+                                                }
+                                                _ => Palette::TEXT_SECONDARY,
+                                            };
+                                            rtl::label_colored(
+                                                ui,
+                                                lang,
+                                                event_kind_label(e.kind, lang),
+                                                kind_col,
+                                            );
+                                        }
+                                        2 => {
+                                            ui.label(format!("{}", e.event_id));
+                                        }
+                                        3 => {
+                                            rtl::small(
+                                                ui,
+                                                lang,
+                                                &e.provider_name,
+                                                Palette::TEXT_PRIMARY,
+                                            );
+                                        }
+                                        4 => {
+                                            ui.label(&e.channel);
+                                        }
+                                        5 => {
+                                            ui.label(format_local_datetime(
+                                                e.timestamp_unix_ms as f64 / 1000.0,
+                                            ));
+                                        }
+                                        _ => {
+                                            let sum = event_summary_localized(e, lang);
+                                            rtl::small(ui, lang, &sum, Palette::TEXT_SECONDARY);
+                                        }
+                                    },
+                                );
+                            }
                         });
+                    if let Some(rid) = clicked_record_id {
+                        self.selected_event_record_id = Some(rid);
+                    }
                 });
             });
         }
@@ -7760,17 +8334,18 @@ impl PcDetectiveApp {
                             if self.settings.view_mode.is_advanced() {
                                 render_raw_ev(ui);
                             } else {
-                                egui::CollapsingHeader::new(rtl::rich(
+                                rtl::collapsing_section(
+                                    ui,
                                     lang,
+                                    ("v65_ev_fields", ev.record_id),
                                     &format!(
                                         "{} ({})",
                                         TextKey::EventsInspectorFields.logical(lang),
                                         ev.event_data.len()
                                     ),
-                                ))
-                                .id_salt(("v65_ev_fields", ev.record_id))
-                                .default_open(false)
-                                .show(ui, render_raw_ev);
+                                    false,
+                                    render_raw_ev,
+                                );
                             }
                         }
                     });
@@ -7863,93 +8438,109 @@ impl PcDetectiveApp {
                 );
             } else {
                 card_frame().show(ui, |ui| {
-                    ScrollArea::horizontal()
-                        .id_salt("proc_explorer_hscroll")
-                        .show(ui, |ui| {
-                            rtl::ltr_grid_scope(ui, |ui| {
-                                egui::Grid::new("proc_explorer_grid")
-                                    .striped(true)
-                                    .spacing([14.0, 4.0])
-                                    .show(ui, |ui| {
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::RamColPid.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::RamColName.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::ProcColCpu.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::ProcColWorkingSet.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::ProcColPrivate.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::ProcColRead.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            TextKey::ProcColWrite.logical(lang),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        ui.end_row();
+                    rtl::card_scope(ui, lang, |ui| {
+                        let table_w = ui.available_width().max(760.0);
+                        // Logical columns: Name, PID, CPU %, Working Set, Private Commit, Read, Write
+                        // Automatically mirrored right-to-left in Arabic so `اسم العملية` starts on the right edge!
+                        let col_widths = [
+                            table_w * 0.28,
+                            table_w * 0.09,
+                            table_w * 0.10,
+                            table_w * 0.14,
+                            table_w * 0.15,
+                            table_w * 0.12,
+                            table_w * 0.12,
+                        ];
+                        ScrollArea::horizontal()
+                            .id_salt("proc_explorer_hscroll")
+                            .show(ui, |ui| {
+                                rtl::table_row_proportional(
+                                    ui,
+                                    lang,
+                                    &col_widths,
+                                    Palette::BG_ELEVATED,
+                                    egui::Stroke::new(1.0, Palette::BORDER_SUBTLE),
+                                    |ui, col_idx, _| {
+                                        let hdr = match col_idx {
+                                            0 => TextKey::RamColName.logical(lang),
+                                            1 => TextKey::RamColPid.logical(lang),
+                                            2 => TextKey::ProcColCpu.logical(lang),
+                                            3 => TextKey::ProcColWorkingSet.logical(lang),
+                                            4 => TextKey::ProcColPrivate.logical(lang),
+                                            5 => TextKey::ProcColRead.logical(lang),
+                                            _ => TextKey::ProcColWrite.logical(lang),
+                                        };
+                                        rtl::strong(ui, lang, hdr, Palette::TEXT_SECONDARY);
+                                    },
+                                );
+                                ui.add_space(3.0);
 
-                                        for p in &procs {
-                                            ui.label(format!("{}", p.pid));
-                                            ui.label(RichText::new(&p.name).strong());
-                                            let cpu_col = if p.cpu_pct > 15.0 {
-                                                Palette::ACCENT_ROSE
-                                            } else {
-                                                Palette::TEXT_PRIMARY
-                                            };
-                                            ui.label(
-                                                RichText::new(format!("{:.1}%", p.cpu_pct))
-                                                    .color(cpu_col),
-                                            );
-                                            ui.label(format!("{}", p.working_set_mb));
-                                            rtl::label(
-                                                ui,
-                                                lang,
-                                                &self.format_sourced(&p.private_bytes_mb, "MB").0,
-                                            );
-                                            ui.label(format!("{}", p.disk_read_kbps));
-                                            ui.label(format!("{}", p.disk_write_kbps));
-                                            ui.end_row();
-                                        }
-                                    });
+                                for (row_idx, p) in procs.iter().enumerate() {
+                                    let fill = if row_idx % 2 == 0 {
+                                        Palette::BG_CARD
+                                    } else {
+                                        Palette::BG_CARD_ALT
+                                    };
+                                    let priv_txt = self.format_sourced(&p.private_bytes_mb, "MB").0;
+                                    rtl::table_row_proportional(
+                                        ui,
+                                        lang,
+                                        &col_widths,
+                                        fill,
+                                        egui::Stroke::NONE,
+                                        |ui, col_idx, _| match col_idx {
+                                            0 => {
+                                                rtl::strong(
+                                                    ui,
+                                                    lang,
+                                                    &p.name,
+                                                    Palette::TEXT_PRIMARY,
+                                                );
+                                            }
+                                            1 => {
+                                                ui.label(format!("{}", p.pid));
+                                            }
+                                            2 => {
+                                                let cpu_col = if p.cpu_pct > 15.0 {
+                                                    Palette::ACCENT_ROSE
+                                                } else {
+                                                    Palette::TEXT_PRIMARY
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!("{:.1}%", p.cpu_pct))
+                                                        .color(cpu_col)
+                                                        .strong(),
+                                                );
+                                            }
+                                            3 => {
+                                                ui.label(format!("{} MB", p.working_set_mb));
+                                            }
+                                            4 => {
+                                                rtl::label(ui, lang, &priv_txt);
+                                            }
+                                            5 => {
+                                                ui.label(format!("{} KB/s", p.disk_read_kbps));
+                                            }
+                                            _ => {
+                                                ui.label(format!("{} KB/s", p.disk_write_kbps));
+                                            }
+                                        },
+                                    );
+                                }
                             });
-                        });
+                    });
                 });
             }
 
             ui.add_space(6.0);
-            rtl::small(
-                ui,
-                lang,
-                TextKey::ProcNormNote.logical(lang),
-                Palette::TEXT_MUTED,
-            );
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::small(
+                    ui,
+                    lang,
+                    TextKey::ProcNormNote.logical(lang),
+                    Palette::TEXT_MUTED,
+                );
+            });
         } else {
             rtl::empty_state(
                 ui,
@@ -8810,125 +9401,288 @@ impl PcDetectiveApp {
         let lang = self.settings.language;
         self.render_tab_v65_header_and_guide(ui, ScreenTab::ReportCenter);
 
+        // 1. Privacy Toggle + Localized Live Status Bar
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Export Privacy & Collector Status",
+                            "خصوصية التصدير وحالة جامع القياسات",
+                        ),
+                        Palette::ACCENT_CYAN,
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Ok,
+                        tr_logical(lang, "Read-Only Collector", "قراءة فقط"),
+                    );
+                });
+                ui.add_space(6.0);
                 rtl::checkbox(
                     ui,
                     lang,
                     &mut self.settings.redact_pii_on_export,
                     TextKey::ReportsRedactPii.logical(lang),
                 );
-
                 ui.add_space(6.0);
-                rtl::row_wrapped(ui, lang, |ui| {
-                    if rtl::button(ui, lang, TextKey::ReportsExportJson.logical(lang)).clicked() {
-                        if let Some(inv) = &self.inventory {
-                            let path = report_path("pc_detective_x_report.json");
-                            match export_json_report_with_game(
-                                &path,
-                                inv,
-                                &self.findings,
-                                &self.events,
-                                self.history.back(),
-                                self.game_detective.last_diagnosis.as_ref(),
-                                self.settings.redact_pii_on_export,
-                            ) {
-                                Ok(_) => {
-                                    self.status_banner = format!(
-                                        "{}: {}",
-                                        tr_logical(lang, "Saved JSON report", "تم حفظ تقرير JSON"),
-                                        path.display()
-                                    );
-                                }
-                                Err(e) => {
-                                    self.status_banner = format!(
-                                        "{}: {e}",
-                                        tr_logical(lang, "JSON export failed", "فشل تصدير JSON")
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    if rtl::button(ui, lang, TextKey::ReportsExportHtml.logical(lang)).clicked() {
-                        if let Some(inv) = &self.inventory {
-                            let path = report_path("pc_detective_x_report.html");
-                            match export_html_report_localized(
-                                &path,
-                                inv,
-                                &self.findings,
-                                &self.events,
-                                self.settings.redact_pii_on_export,
-                                self.settings.language,
-                                self.game_detective.last_diagnosis.as_ref(),
-                            ) {
-                                Ok(()) => {
-                                    self.status_banner = format!(
-                                        "{}: {}",
-                                        tr_logical(lang, "Saved HTML report", "تم حفظ تقرير HTML"),
-                                        path.display()
-                                    );
-                                }
-                                Err(e) => {
-                                    self.status_banner = format!(
-                                        "{}: {e}",
-                                        tr_logical(lang, "HTML export failed", "فشل تصدير HTML")
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    if rtl::button(ui, lang, TextKey::ReportsExportCsv.logical(lang)).clicked() {
-                        let path = report_path("pc_detective_x_telemetry.csv");
-                        let vec_hist: Vec<TelemetryFrame> = self.history.iter().cloned().collect();
-                        match export_csv_telemetry(&path, &vec_hist) {
-                            Ok(_) => {
-                                self.status_banner = format!(
-                                    "{}: {}",
-                                    tr_logical(lang, "Saved CSV telemetry", "تم حفظ قياسات CSV"),
-                                    path.display()
-                                );
-                            }
-                            Err(e) => {
-                                self.status_banner = format!(
-                                    "{}: {e}",
-                                    tr_logical(lang, "CSV export failed", "فشل تصدير CSV")
-                                );
-                            }
-                        }
-                    }
-
-                    if rtl::button(ui, lang, TextKey::ReportsOpenFolder.logical(lang)).clicked() {
-                        let dir = crate::settings::app_data_directory().join("reports");
-                        if self.settings.effective_safe_mode() {
-                            self.status_banner = format!(
-                                "{}: {}",
-                                tr_logical(
-                                    lang,
-                                    "Safe Mode active (external explorer.exe launch disabled). Reports path",
-                                    "الوضع الآمن مفعل (تم تعطيل فتح مجلد النظام خارجياً). مسار التقارير",
-                                ),
-                                dir.display()
+                let live_banner = self.localized_status_banner(lang);
+                subcard_frame(false).show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Ok,
+                                tr_logical(lang, "Status", "الحالة"),
                             );
-                        } else {
-                            let _ = std::fs::create_dir_all(&dir);
-                            let explorer_exe = std::env::var_os("SystemRoot")
-                                .map(|r| std::path::PathBuf::from(r).join("explorer.exe"))
-                                .unwrap_or_else(|| {
-                                    std::path::PathBuf::from(r"C:\Windows\explorer.exe")
-                                });
-                            let _ = std::process::Command::new(explorer_exe).arg(&dir).spawn();
-                        }
-                    }
+                            rtl::label_colored(ui, lang, &live_banner, Palette::ACCENT_EMERALD);
+                        });
+                    });
                 });
             });
         });
 
-        ui.add_space(6.0);
-        rtl::label_colored(ui, lang, &self.status_banner, Palette::ACCENT_EMERALD);
+        section_spacer(ui);
 
-        // Live Report Preview (logical UTF-8 preview)
+        // 2. Spacious 2x2 Export Action Cards
+        let mut trigger_json = false;
+        let mut trigger_html = false;
+        let mut trigger_csv = false;
+        let mut trigger_open_folder = false;
+
+        let render_export_card = |ui: &mut Ui,
+                                  title: &str,
+                                  badge: &str,
+                                  tone: SeverityTone,
+                                  desc: &str,
+                                  btn_lbl: &str,
+                                  variant: ButtonVariant|
+         -> bool {
+            let mut clicked = false;
+            card_frame().show(ui, |ui| {
+                ui.set_min_height(148.0);
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::subheading(ui, lang, title, Palette::TEXT_PRIMARY);
+                        rtl::pill(ui, lang, tone, badge);
+                    });
+                    ui.add_space(6.0);
+                    rtl::label_colored(ui, lang, desc, Palette::TEXT_SECONDARY);
+                    ui.add_space(12.0);
+                    let btn_w = (ui.available_width() - 8.0).clamp(180.0, 340.0);
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        variant,
+                        btn_lbl,
+                        false,
+                        true,
+                        None,
+                        None,
+                        Some(btn_w),
+                    )
+                    .clicked()
+                    {
+                        clicked = true;
+                    }
+                });
+            });
+            clicked
+        };
+
+        let render_json_card = |ui: &mut Ui| {
+            render_export_card(
+                ui,
+                tr_logical(lang, "Structured JSON Report", "تقرير JSON التشخيصي الكامل"),
+                "JSON",
+                SeverityTone::Info,
+                tr_logical(
+                    lang,
+                    "Exports full hardware inventory, diagnostic findings, Windows system events, live telemetry snapshot, and game forensics in machine-readable JSON.",
+                    "يصدّر مواصفات العتاد والنتائج التشخيصية وسجل أحداث ويندوز وآخر لقطة قياسات وتشخيص الألعاب بصيغة JSON منظّمة للتحليل أو الدعم الفني.",
+                ),
+                TextKey::ReportsExportJson.logical(lang),
+                ButtonVariant::Primary,
+            )
+        };
+        let render_html_card = |ui: &mut Ui| {
+            render_export_card(
+                ui,
+                tr_logical(lang, "Visual HTML Summary", "تقرير HTML المرئي القابل للطباعة"),
+                "HTML",
+                SeverityTone::Ok,
+                tr_logical(
+                    lang,
+                    "Generates a clean, self-contained HTML diagnostic report formatted in your selected language — ready to view in any browser or share.",
+                    "ينشئ تقريراً مرئياً أنيقاً ومنسّقاً بلغتك المختارة يمكنك فتحه مباشرة في أي متصفح أو مشاركته بسهولة.",
+                ),
+                TextKey::ReportsExportHtml.logical(lang),
+                ButtonVariant::Primary,
+            )
+        };
+        let render_csv_card = |ui: &mut Ui| {
+            render_export_card(
+                ui,
+                tr_logical(lang, "Telemetry Time-Series CSV", "جدول قياسات الأداء CSV"),
+                "CSV",
+                SeverityTone::Neutral,
+                tr_logical(
+                    lang,
+                    "Exports recorded per-second CPU, GPU, RAM, temperature, and disk samples as a spreadsheet-ready CSV file for Excel or charting tools.",
+                    "يصدّر السلسلة الزمنية المسجّلة لاستهلاك المعالج والبطاقة والذاكرة والحرارة والأقراص بملف CSV جاهز لبرنامج Excel أو الرسوم البيانية.",
+                ),
+                TextKey::ReportsExportCsv.logical(lang),
+                ButtonVariant::Secondary,
+            )
+        };
+        let render_folder_card = |ui: &mut Ui| {
+            render_export_card(
+                ui,
+                tr_logical(lang, "Local Reports Folder", "مجلد التقارير المحلي"),
+                tr_logical(lang, "Explorer", "المجلد"),
+                SeverityTone::Neutral,
+                tr_logical(
+                    lang,
+                    "Opens the dedicated local folder where PC Detective X saves your exported JSON, HTML, and CSV reports.",
+                    "يفتح المجلد المحلي المخصّص الذي يحفظ فيه PC Detective X جميع تقارير JSON و HTML و CSV المصدّرة.",
+                ),
+                TextKey::ReportsOpenFolder.logical(lang),
+                ButtonVariant::Secondary,
+            )
+        };
+
+        if ui.available_width() >= 760.0 {
+            ui.columns(2, |cols| {
+                if lang == Language::Arabic {
+                    trigger_json = render_json_card(&mut cols[1]);
+                    trigger_html = render_html_card(&mut cols[0]);
+                } else {
+                    trigger_json = render_json_card(&mut cols[0]);
+                    trigger_html = render_html_card(&mut cols[1]);
+                }
+            });
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                if lang == Language::Arabic {
+                    trigger_csv = render_csv_card(&mut cols[1]);
+                    trigger_open_folder = render_folder_card(&mut cols[0]);
+                } else {
+                    trigger_csv = render_csv_card(&mut cols[0]);
+                    trigger_open_folder = render_folder_card(&mut cols[1]);
+                }
+            });
+        } else {
+            trigger_json = render_json_card(ui);
+            ui.add_space(8.0);
+            trigger_html = render_html_card(ui);
+            ui.add_space(8.0);
+            trigger_csv = render_csv_card(ui);
+            ui.add_space(8.0);
+            trigger_open_folder = render_folder_card(ui);
+        }
+
+        if trigger_json {
+            if let Some(inv) = &self.inventory {
+                let path = report_path("pc_detective_x_report.json");
+                match export_json_report_with_game(
+                    &path,
+                    inv,
+                    &self.findings,
+                    &self.events,
+                    self.history.back(),
+                    self.game_detective.last_diagnosis.as_ref(),
+                    self.settings.redact_pii_on_export,
+                ) {
+                    Ok(_) => {
+                        self.status_banner = format!(
+                            "{}: {}",
+                            tr_logical(lang, "Saved JSON report", "تم حفظ تقرير JSON"),
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.status_banner = format!(
+                            "{}: {e}",
+                            tr_logical(lang, "JSON export failed", "فشل تصدير JSON")
+                        );
+                    }
+                }
+            }
+        }
+        if trigger_html {
+            if let Some(inv) = &self.inventory {
+                let path = report_path("pc_detective_x_report.html");
+                match export_html_report_localized(
+                    &path,
+                    inv,
+                    &self.findings,
+                    &self.events,
+                    self.settings.redact_pii_on_export,
+                    self.settings.language,
+                    self.game_detective.last_diagnosis.as_ref(),
+                ) {
+                    Ok(()) => {
+                        self.status_banner = format!(
+                            "{}: {}",
+                            tr_logical(lang, "Saved HTML report", "تم حفظ تقرير HTML"),
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.status_banner = format!(
+                            "{}: {e}",
+                            tr_logical(lang, "HTML export failed", "فشل تصدير HTML")
+                        );
+                    }
+                }
+            }
+        }
+        if trigger_csv {
+            let path = report_path("pc_detective_x_telemetry.csv");
+            let vec_hist: Vec<TelemetryFrame> = self.history.iter().cloned().collect();
+            match export_csv_telemetry(&path, &vec_hist) {
+                Ok(_) => {
+                    self.status_banner = format!(
+                        "{}: {}",
+                        tr_logical(lang, "Saved CSV telemetry", "تم حفظ قياسات CSV"),
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    self.status_banner = format!(
+                        "{}: {e}",
+                        tr_logical(lang, "CSV export failed", "فشل تصدير CSV")
+                    );
+                }
+            }
+        }
+        if trigger_open_folder {
+            let dir = crate::settings::app_data_directory().join("reports");
+            if self.settings.effective_safe_mode() {
+                self.status_banner = format!(
+                    "{}: {}",
+                    tr_logical(
+                        lang,
+                        "Safe Mode active (external explorer.exe launch disabled). Reports path",
+                        "الوضع الآمن مفعل (تم تعطيل فتح مجلد النظام خارجياً). مسار التقارير",
+                    ),
+                    dir.display()
+                );
+            } else {
+                let _ = std::fs::create_dir_all(&dir);
+                let explorer_exe = std::env::var_os("SystemRoot")
+                    .map(|r| std::path::PathBuf::from(r).join("explorer.exe"))
+                    .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\explorer.exe"));
+                let _ = std::process::Command::new(explorer_exe).arg(&dir).spawn();
+            }
+        }
+
+        // 3. Live Report Contents Summary (4 clean tiles)
         section_spacer(ui);
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
@@ -8938,55 +9692,71 @@ impl PcDetectiveApp {
                     TextKey::ReportsPreviewHeading.logical(lang),
                     Palette::ACCENT_CYAN,
                 );
-                if let Some(inv) = &self.inventory {
-                    let host_display = if self.settings.redact_pii_on_export {
-                        "[REDACTED-HOST]"
+                ui.add_space(6.0);
+                let host_str = if let Some(inv) = &self.inventory {
+                    if self.settings.redact_pii_on_export {
+                        format!("[REDACTED-HOST] • {}", inv.os_version)
                     } else {
-                        &inv.hostname
-                    };
-                    rtl::label(
-                        ui,
+                        format!("{} • {}", inv.hostname, inv.os_version)
+                    }
+                } else {
+                    tr_logical(
                         lang,
-                        &format!(
-                            "{}: {} | OS: {}",
-                            tr_logical(lang, "Target Host", "الجهاز المستهدف"),
-                            host_display,
-                            inv.os_version
-                        ),
-                    );
+                        "Loading system info...",
+                        "جارٍ تحميل معلومات النظام...",
+                    )
+                    .to_owned()
+                };
+                let tiles: [(&str, String, Color32); 4] = [
+                    (
+                        tr_logical(lang, "Target System", "الجهاز والنظام"),
+                        host_str,
+                        Palette::TEXT_PRIMARY,
+                    ),
+                    (
+                        tr_logical(lang, "Diagnostic Findings", "النتائج التشخيصية"),
+                        self.findings.len().to_string(),
+                        Palette::ACCENT_CYAN,
+                    ),
+                    (
+                        tr_logical(lang, "Windows Events", "أحداث ويندوز"),
+                        self.events.len().to_string(),
+                        Palette::ACCENT_PURPLE_SOFT,
+                    ),
+                    (
+                        tr_logical(lang, "Telemetry Samples", "عينات القياسات"),
+                        self.history.len().to_string(),
+                        Palette::ACCENT_EMERALD,
+                    ),
+                ];
+                let cols = responsive_cols(ui, 210.0, 4);
+                if cols >= 4 {
+                    ui.columns(4, |c| {
+                        for (i, (lbl, val, col)) in tiles.iter().enumerate() {
+                            let target = if lang == Language::Arabic { 3 - i } else { i };
+                            subcard_frame(false).show(&mut c[target], |ui| {
+                                rtl::card_scope(ui, lang, |ui| {
+                                    rtl::small(ui, lang, lbl, Palette::TEXT_MUTED);
+                                    ui.add_space(4.0);
+                                    rtl::strong(ui, lang, val, *col);
+                                });
+                            });
+                        }
+                    });
+                } else {
+                    for (lbl, val, col) in &tiles {
+                        subcard_frame(false).show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(ui, lang, lbl, Palette::TEXT_MUTED);
+                                rtl::strong(ui, lang, val, *col);
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
                 }
-                rtl::label(
-                    ui,
-                    lang,
-                    &format!(
-                        "{}: {}",
-                        tr_logical(lang, "Total Findings Generated", "إجمالي النتائج التشخيصية"),
-                        self.findings.len()
-                    ),
-                );
-                rtl::label(
-                    ui,
-                    lang,
-                    &format!(
-                        "{}: {}",
-                        tr_logical(lang, "Windows Events Sampled", "أحداث ويندوز المرصودة"),
-                        self.events.len()
-                    ),
-                );
-                rtl::label(
-                    ui,
-                    lang,
-                    &format!(
-                        "{}: {}",
-                        tr_logical(
-                            lang,
-                            "Telemetry Time-Series Frames",
-                            "عينات السلاسل الزمنية المسجلة"
-                        ),
-                        self.history.len()
-                    ),
-                );
+
                 if let Some(diag) = &self.game_detective.last_diagnosis {
+                    ui.add_space(8.0);
                     let cause = match lang {
                         Language::English => &diag.cause_en,
                         Language::Arabic => &diag.cause_ar,
@@ -9168,6 +9938,7 @@ impl PcDetectiveApp {
     // ------------------------------------------------------------------------
     fn render_settings(&mut self, ui: &mut Ui) {
         let lang = self.settings.language;
+        let safe_mode = self.settings.effective_safe_mode();
         self.render_tab_v65_header_and_guide(ui, ScreenTab::SettingsAndPerformance);
 
         if let Some((warn_en, warn_ar)) = &self.settings_recovery_warning {
@@ -9177,105 +9948,237 @@ impl PcDetectiveApp {
                     rtl::label_colored(ui, lang, warn_txt, Palette::ACCENT_AMBER);
                 });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
 
-        // Permissions & Live Monitoring Status Card (always accessible even if banner was skipped)
-        {
-            use crate::windows::EtwMonitoringPermissionState;
-            let (tone, badge, desc) = match self.etw_permission_state {
-                EtwMonitoringPermissionState::Ready => (
+        // =====================================================================
+        // TIER 1 — TOP: ESSENTIAL & RECOMMENDED EVERYDAY SETTINGS
+        // =====================================================================
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Essential & Recommended Settings",
+                        "الإعدادات الأساسية والموصى بها للاستخدام اليومي",
+                    ),
+                    Palette::ACCENT_PURPLE_SOFT,
+                );
+                rtl::pill(
+                    ui,
+                    lang,
                     SeverityTone::Ok,
-                    tr_logical(lang, "Ready", "جاهز"),
+                    tr_logical(lang, "Recommended", "موصى به"),
+                );
+            });
+        });
+        ui.add_space(6.0);
+
+        if ui.available_width() >= 1060.0 {
+            ui.columns(2, |cols| {
+                if lang == Language::Arabic {
+                    self.render_settings_auto_fps_card(&mut cols[1], lang, safe_mode);
+                    self.render_settings_windows_integration_card(&mut cols[0], lang, safe_mode);
+                } else {
+                    self.render_settings_auto_fps_card(&mut cols[0], lang, safe_mode);
+                    self.render_settings_windows_integration_card(&mut cols[1], lang, safe_mode);
+                }
+            });
+        } else {
+            self.render_settings_auto_fps_card(ui, lang, safe_mode);
+            ui.add_space(8.0);
+            self.render_settings_windows_integration_card(ui, lang, safe_mode);
+        }
+
+        ui.add_space(10.0);
+        self.render_settings_cpu_temp_setup_card(ui, lang, safe_mode);
+
+        // =====================================================================
+        // TIER 2 — MIDDLE: GAME SESSION HISTORY, DISPLAY & OPTIONAL PING
+        // =====================================================================
+        section_spacer(ui);
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::subheading(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Game Session History, Display & Optional Network Ping",
+                    "سجل جلسات الألعاب وتفضيلات العرض واختبار الشبكة الاختياري",
+                ),
+                Palette::ACCENT_CYAN,
+            );
+        });
+        ui.add_space(6.0);
+        self.render_settings_game_history_card(ui, lang);
+        section_spacer(ui);
+        self.render_settings_network_ping_card(ui, lang, safe_mode);
+        section_spacer(ui);
+        self.render_settings_display_and_profiles_card(ui, lang);
+
+        // =====================================================================
+        // TIER 3 — BOTTOM COLLAPSIBLE: ADVANCED TECHNICAL SETTINGS
+        // =====================================================================
+        section_spacer(ui);
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::collapsing_section_colored(
+                    ui,
+                    lang,
+                    "settings_advanced_technical",
                     tr_logical(
                         lang,
-                        "Standard-user live FPS monitoring permission is active. Games are monitored automatically without running as Administrator.",
-                        "صلاحية مراقبة معدل الإطارات نشطة. يتم تسجيل أداء الألعاب تلقائياً دون الحاجة لتشغيل البرنامج كمسؤول.",
+                        "Advanced Technical Settings (Safe Mode, Thresholds, API Key, Self-Check & Telemetry)",
+                        "الإعدادات التقنية المتقدمة (الوضع الآمن، عتبات التقطيع، مفتاح API، الفحص الذاتي والمراقبة)",
                     ),
+                    Palette::TEXT_SECONDARY,
+                    self.settings.view_mode.is_advanced(),
+                    |ui| {
+                        self.render_settings_advanced_safety_card(ui, lang, safe_mode);
+                        section_spacer(ui);
+                        self.render_startup_self_check_card(ui);
+                        section_spacer(ui);
+                        self.render_settings_advanced_tail_cards(ui, lang, safe_mode);
+                    },
+                );
+            });
+        });
+
+        section_spacer(ui);
+        rtl::card_scope(ui, lang, |ui| {
+            if rtl::btn_destructive(ui, lang, TextKey::SettingsExitApp.logical(lang), None)
+                .clicked()
+            {
+                self.force_exit = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        });
+    }
+
+    fn render_settings_auto_fps_card(&mut self, ui: &mut Ui, lang: Language, safe_mode: bool) {
+        use crate::windows::EtwMonitoringPermissionState;
+        let (tone, badge, desc) = match self.etw_permission_state {
+            EtwMonitoringPermissionState::Ready => (
+                SeverityTone::Ok,
+                tr_logical(lang, "Ready", "جاهز"),
+                tr_logical(
+                    lang,
+                    "Live FPS monitoring permission is active. Games are recorded automatically under your standard Windows account.",
+                    "صلاحية مراقبة معدل الإطارات نشطة. يتم تسجيل أداء الألعاب تلقائياً تحت حسابك العادي في ويندوز.",
                 ),
-                EtwMonitoringPermissionState::PendingSignOut => (
-                    SeverityTone::Warn,
-                    tr_logical(lang, "Sign-Out Required", "يتطلب تسجيل خروج"),
-                    tr_logical(
+            ),
+            EtwMonitoringPermissionState::PendingSignOut => (
+                SeverityTone::Warn,
+                tr_logical(lang, "Sign-Out Required", "يتطلب تسجيل خروج"),
+                tr_logical(
+                    lang,
+                    "Your account was added to Performance Log Users. Sign out and back into Windows once to activate automatic FPS recording.",
+                    "تمت إضافة حسابك إلى مجموعة Performance Log Users. سجّل الخروج من ويندوز وأعد الدخول مرة واحدة لتفعيل التسجيل التلقائي للإطارات.",
+                ),
+            ),
+            EtwMonitoringPermissionState::NotConfigured => (
+                SeverityTone::Info,
+                tr_logical(lang, "Setup Recommended", "يُنصح بالإعداد"),
+                tr_logical(
+                    lang,
+                    "Complete one-time setup so live PresentMon FPS monitoring works automatically whenever you launch a game.",
+                    "أكمل الإعداد لمرة واحدة حتى تعمل مراقبة PresentMon تلقائياً بمجرد تشغيل أي لعبة.",
+                ),
+            ),
+        };
+        let busy = self.optimizer_ui.is_recovery_busy();
+        let worker_ok = self.optimizer_ui.is_worker_verified();
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
                         lang,
-                        "Your account was added to Performance Log Users. Sign out and back into Windows (or restart) once to activate live FPS monitoring.",
-                        "تمت إضافة حسابك إلى مجموعة Performance Log Users. سجّل الخروج من ويندوز وأعد الدخول مرة واحدة لتفعيل مراقبة الإطارات.",
-                    ),
-                ),
-                EtwMonitoringPermissionState::NotConfigured => (
-                    SeverityTone::Info,
-                    tr_logical(lang, "Setup Recommended", "يُنصح بالإعداد"),
-                    tr_logical(
-                        lang,
-                        "Complete one-time setup so live PresentMon FPS monitoring works automatically under your normal Windows account.",
-                        "أكمل الإعداد لمرة واحدة حتى تعمل مراقبة PresentMon المباشرة تلقائياً تحت حسابك العادي في ويندوز.",
-                    ),
-                ),
-            };
-            let busy = self.optimizer_ui.is_recovery_busy();
-            let worker_ok = self.optimizer_ui.is_worker_verified();
-            card_frame().show(ui, |ui| {
-                rtl::card_scope(ui, lang, |ui| {
-                    rtl::row_wrapped(ui, lang, |ui| {
-                        rtl::subheading(
-                            ui,
+                        tr_logical(
                             lang,
-                            tr_logical(
-                                lang,
-                                "Monitoring & Recovery Permissions",
-                                "صلاحيات المراقبة والاسترداد",
-                            ),
-                            Palette::ACCENT_PURPLE_SOFT,
-                        );
-                        rtl::pill(ui, lang, tone, badge);
-                    });
-                    rtl::small(ui, lang, desc, Palette::TEXT_SECONDARY);
-                    if self.etw_permission_state != EtwMonitoringPermissionState::Ready {
-                        ui.add_space(6.0);
-                        rtl::row_wrapped(ui, lang, |ui| {
-                            if self.etw_permission_state
-                                == EtwMonitoringPermissionState::NotConfigured
-                                && rtl::button_styled_with_min_width(
-                                    ui,
-                                    lang,
-                                    ButtonVariant::Primary,
-                                    tr_logical(lang, "Complete Setup", "إكمال الإعداد"),
-                                    false,
-                                    !busy && worker_ok,
-                                    None,
-                                    None,
-                                    Some(140.0),
-                                )
-                                .clicked()
-                            {
-                                self.optimizer_ui.launch_setup_monitoring();
-                            }
-                            if rtl::button_styled_with_min_width(
+                            "Automatic Game FPS Recording",
+                            "التسجيل التلقائي لأداء الألعاب (FPS)",
+                        ),
+                        Palette::ACCENT_PURPLE_SOFT,
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Ok,
+                        tr_logical(lang, "Recommended", "موصى به"),
+                    );
+                    rtl::pill(ui, lang, tone, badge);
+                });
+                ui.add_space(4.0);
+                rtl::small(ui, lang, desc, Palette::TEXT_SECONDARY);
+                ui.add_space(6.0);
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.smart_auto_capture_enabled,
+                    tr_logical(
+                        lang,
+                        "Smart Auto Capture — automatically detect supported games and record FPS & stutters",
+                        "الالتقاط الذكي التلقائي — اكتشاف الألعاب تلقائياً وتسجيل الإطارات والتقطيع",
+                    ),
+                );
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode && self.settings.smart_auto_capture_enabled,
+                    &mut self.settings.smart_auto_save_lightweight_normal,
+                    tr_logical(
+                        lang,
+                        "Save lightweight summaries for normal sessions (full diagnostics on anomalies or crashes)",
+                        "حفظ ملخصات خفيفة للجلسات السليمة (وتشخيص كامل تلقائياً عند رصد خلل أو انهيار)",
+                    ),
+                );
+                if self.etw_permission_state != EtwMonitoringPermissionState::Ready {
+                    ui.add_space(6.0);
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        if self.etw_permission_state
+                            == EtwMonitoringPermissionState::NotConfigured
+                            && rtl::button_styled_with_min_width(
                                 ui,
                                 lang,
-                                ButtonVariant::Secondary,
-                                tr_logical(lang, "Re-check Status", "إعادة الفحص"),
+                                ButtonVariant::Primary,
+                                tr_logical(lang, "Complete Setup", "إكمال الإعداد"),
                                 false,
-                                !busy,
+                                !busy && worker_ok,
                                 None,
                                 None,
-                                Some(120.0),
+                                Some(140.0),
                             )
                             .clicked()
-                            {
-                                self.etw_permission_state =
-                                    crate::windows::inspect_etw_monitoring_permission();
-                            }
-                        });
-                    }
-                });
+                        {
+                            self.optimizer_ui.launch_setup_monitoring();
+                        }
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Re-check Status", "إعادة الفحص"),
+                            false,
+                            !busy,
+                            None,
+                            None,
+                            Some(120.0),
+                        )
+                        .clicked()
+                        {
+                            self.etw_permission_state =
+                                crate::windows::inspect_etw_monitoring_permission();
+                        }
+                    });
+                }
             });
-            section_spacer(ui);
-        }
+        });
+    }
 
-        self.render_startup_self_check_card(ui);
-        section_spacer(ui);
-
+    fn render_settings_display_and_profiles_card(&mut self, ui: &mut Ui, lang: Language) {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
@@ -9422,9 +10325,14 @@ impl PcDetectiveApp {
                 });
             });
         });
+    }
 
-        section_spacer(ui);
-        let safe_mode = self.settings.effective_safe_mode();
+    fn render_settings_advanced_safety_card(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        safe_mode: bool,
+    ) {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
@@ -9461,28 +10369,6 @@ impl PcDetectiveApp {
                     !safe_mode,
                     &mut self.settings.presentmon_live_capture_enabled,
                     TextKey::SettingsPresentMonLiveConsent.logical(lang),
-                );
-                rtl::checkbox_enabled(
-                    ui,
-                    lang,
-                    !safe_mode,
-                    &mut self.settings.smart_auto_capture_enabled,
-                    tr_logical(
-                        lang,
-                        "Smart Auto Capture — automatically detect supported games and start scoped PresentMon monitoring",
-                        "الالتقاط الذكي التلقائي — اكتشاف الألعاب المدعومة تلقائياً وبدء مراقبة PresentMon المحددة",
-                    ),
-                );
-                rtl::checkbox_enabled(
-                    ui,
-                    lang,
-                    !safe_mode && self.settings.smart_auto_capture_enabled,
-                    &mut self.settings.smart_auto_save_lightweight_normal,
-                    tr_logical(
-                        lang,
-                        "Save lightweight summaries for normal sessions (auto-upgrade to full 15s pre/10s post-event diagnostics on anomalies or crashes)",
-                        "حفظ ملخصات خفيفة للجلسات السليمة (والترقية تلقائياً إلى تشخيص كامل 15ث قبل / 10ث بعد عند رصد خلل أو انهيار)",
-                    ),
                 );
                 rtl::small(
                     ui,
@@ -9585,8 +10471,9 @@ impl PcDetectiveApp {
                 rtl::small(ui, lang, &dir_note, Palette::TEXT_MUTED);
             });
         });
+    }
 
-        section_spacer(ui);
+    fn render_settings_network_ping_card(&mut self, ui: &mut Ui, lang: Language, safe_mode: bool) {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
@@ -9676,8 +10563,9 @@ impl PcDetectiveApp {
                 );
             });
         });
+    }
 
-        section_spacer(ui);
+    fn render_settings_game_history_card(&mut self, ui: &mut Ui, lang: Language) {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
@@ -9950,9 +10838,121 @@ impl PcDetectiveApp {
                 }
             });
         });
+    }
 
-        section_spacer(ui);
-        card_frame().show(ui, |ui| {
+    fn render_settings_cpu_temp_setup_card(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        safe_mode: bool,
+    ) {
+        let now = std::time::Instant::now();
+        let is_highlighted = self.settings_highlight_target
+            == Some(SettingsFocusTarget::CpuTempSensor)
+            && self
+                .settings_highlight_until
+                .is_some_and(|until| now < until);
+        if let Some(until) = self.settings_highlight_until {
+            if now >= until {
+                self.settings_highlight_target = None;
+                self.settings_highlight_until = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(until.saturating_duration_since(now));
+            }
+        }
+
+        let frame = if is_highlighted {
+            card_frame()
+                .fill(Color32::from_rgb(16, 28, 46))
+                .stroke(egui::Stroke::new(2.5, Palette::ACCENT_CYAN))
+        } else {
+            card_frame()
+        };
+
+        let card_resp = frame.show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "CPU Temperature Sensor Setup",
+                            "إعداد مستشعر حرارة المعالج",
+                        ),
+                        Palette::ACCENT_CYAN,
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Ok,
+                        tr_logical(lang, "Recommended", "موصى به"),
+                    );
+                    if is_highlighted {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Info,
+                            tr_logical(
+                                lang,
+                                "Selected from CPU Screen",
+                                "مُحدّد من شاشة المعالج",
+                            ),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Enable live CPU Package temperature using either the native signed PawnIO sensor (Option 1 — Recommended) or HWiNFO64 Shared Memory (Option 2 — Zero-Driver Alternative).",
+                        "فعّل قراءة حرارة حزمة المعالج المباشرة عبر مستشعر PawnIO الأصلي الموقّع (الخيار 1 — موصى به) أو عبر ذاكرة HWiNFO64 المشتركة (الخيار 2 — بديل بدون تثبيت تعريف).",
+                    ),
+                    Palette::TEXT_SECONDARY,
+                );
+                ui.add_space(8.0);
+                if ui.available_width() >= 1040.0 {
+                    ui.columns(2, |cols| {
+                        if lang == Language::Arabic {
+                            self.render_settings_native_cpu_temp_subcard(
+                                &mut cols[1],
+                                lang,
+                                safe_mode,
+                            );
+                            self.render_settings_hwinfo_subcard(&mut cols[0], lang, safe_mode);
+                        } else {
+                            self.render_settings_native_cpu_temp_subcard(
+                                &mut cols[0],
+                                lang,
+                                safe_mode,
+                            );
+                            self.render_settings_hwinfo_subcard(&mut cols[1], lang, safe_mode);
+                        }
+                    });
+                } else {
+                    self.render_settings_native_cpu_temp_subcard(ui, lang, safe_mode);
+                    ui.add_space(8.0);
+                    self.render_settings_hwinfo_subcard(ui, lang, safe_mode);
+                }
+            });
+        });
+
+        if self.settings_scroll_target == Some(SettingsFocusTarget::CpuTempSensor) {
+            card_resp.response.scroll_to_me(Some(egui::Align::Center));
+            self.settings_scroll_target = None;
+        }
+    }
+
+    fn render_settings_native_cpu_temp_subcard(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        safe_mode: bool,
+    ) {
+        subcard_frame(false).show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
                     ui,
@@ -10401,9 +11401,10 @@ impl PcDetectiveApp {
                 }
             });
         });
+    }
 
-        section_spacer(ui);
-        card_frame().show(ui, |ui| {
+    fn render_settings_hwinfo_subcard(&mut self, ui: &mut Ui, lang: Language, safe_mode: bool) {
+        subcard_frame(false).show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
                     ui,
@@ -10660,16 +11661,42 @@ impl PcDetectiveApp {
                 );
             });
         });
+    }
 
-        section_spacer(ui);
+    fn render_settings_windows_integration_card(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        safe_mode: bool,
+    ) {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
-                rtl::subheading(
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        TextKey::SettingsIntegrationHeading.logical(lang),
+                        Palette::ACCENT_AMBER,
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Ok,
+                        tr_logical(lang, "Recommended", "موصى به"),
+                    );
+                });
+                ui.add_space(4.0);
+                rtl::small(
                     ui,
                     lang,
-                    TextKey::SettingsIntegrationHeading.logical(lang),
-                    Palette::ACCENT_AMBER,
+                    tr_logical(
+                        lang,
+                        "Keep PC Detective X running quietly in the tray so game sessions are recorded automatically with near-zero background overhead.",
+                        "أبقِ PC Detective X يعمل بهدوء في شريط النظام حتى يسجّل جلسات الألعاب تلقائياً بأقل استهلاك ممكن للموارد.",
+                    ),
+                    Palette::TEXT_SECONDARY,
                 );
+                ui.add_space(4.0);
                 rtl::checkbox_enabled(
                     ui,
                     lang,
@@ -10787,8 +11814,14 @@ impl PcDetectiveApp {
                 );
             });
         });
+    }
 
-        section_spacer(ui);
+    fn render_settings_advanced_tail_cards(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        safe_mode: bool,
+    ) {
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
@@ -10919,17 +11952,6 @@ impl PcDetectiveApp {
                 );
             });
         });
-
-        section_spacer(ui);
-        if ui
-            .button(
-                rtl::rich(lang, TextKey::SettingsExitApp.logical(lang)).color(Palette::ACCENT_ROSE),
-            )
-            .clicked()
-        {
-            self.force_exit = true;
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
     }
 
     fn get_or_refresh_self_check(&mut self) -> StartupSelfCheckReport {
@@ -11063,6 +12085,186 @@ fn self_check_tone(state: SelfCheckState) -> SeverityTone {
         SelfCheckState::Limited => SeverityTone::Info,
         SelfCheckState::PermissionRequired => SeverityTone::Warn,
         SelfCheckState::Unavailable => SeverityTone::Critical,
+    }
+}
+
+/// Plain-language consumer summary rendered in Simple View on the Crashes & Freezes screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainIncidentSummary {
+    pub what_happened: String,
+    pub possible_causes: Vec<String>,
+    pub recommended_steps: Vec<String>,
+}
+
+/// Converts a forensic [`DiagnosticFinding`] into plain, jargon-free EN/AR cards for ordinary users.
+pub fn build_plain_incident_summary(
+    inc: &DiagnosticFinding,
+    lang: Language,
+) -> PlainIncidentSummary {
+    let hay = format!(
+        "{} {} {}",
+        inc.id.to_ascii_lowercase(),
+        inc.source.to_ascii_lowercase(),
+        inc.title_en.to_ascii_lowercase()
+    );
+
+    if hay.contains("kernel-power") || hay.contains("kp41") || hay.contains("41") {
+        return match lang {
+            Language::English => PlainIncidentSummary {
+                what_happened: "Windows restarted unexpectedly without going through a normal shutdown.".into(),
+                possible_causes: vec![
+                    "A sudden power interruption, loose power cable, or holding the power/reset button.".into(),
+                    "A sudden system freeze that forced the PC to restart on its own.".into(),
+                    "An unstable graphics driver, overclock, or high CPU/GPU temperature under load.".into(),
+                ],
+                recommended_steps: vec![
+                    "If this only happened once after a power cut or forced reboot, no action is needed.".into(),
+                    "If restarts repeat during gaming, update your graphics driver and check CPU/GPU temperatures.".into(),
+                    "Check that your power strip and PC power cables are firmly plugged in.".into(),
+                ],
+            },
+            Language::Arabic => PlainIncidentSummary {
+                what_happened: "أعاد ويندوز التشغيل بشكل مفاجئ دون إيقاف تشغيل طبيعي.".into(),
+                possible_causes: vec![
+                    "انقطاع مفاجئ في الكهرباء أو ارتخاء كابل الطاقة أو الضغط المطوّل على زر التشغيل.".into(),
+                    "تجمد مفاجئ في النظام أدى إلى إعادة تشغيل الجهاز تلقائياً.".into(),
+                    "عدم استقرار في تعريف بطاقة الرسوميات أو كسر سرعة أو ارتفاع حرارة الجهاز تحت الضغط.".into(),
+                ],
+                recommended_steps: vec![
+                    "إذا حدث ذلك مرة واحدة فقط بعد انقطاع كهرباء أو إعادة تشغيل يدوية، فلا حاجة لأي إجراء.".into(),
+                    "إذا تكررت إعادة التشغيل أثناء اللعب، حدّث تعريف بطاقة الرسوميات وراقب درجات الحرارة.".into(),
+                    "تأكد من ثبات سلك الكهرباء وموصلات الطاقة بشكل جيد.".into(),
+                ],
+            },
+        };
+    }
+
+    if hay.contains("tdr")
+        || hay.contains("display")
+        || hay.contains("nvlddmkm")
+        || hay.contains("amdkmdag")
+        || hay.contains("gpu")
+    {
+        return match lang {
+            Language::English => PlainIncidentSummary {
+                what_happened: "The graphics driver stopped responding briefly and Windows recovered it automatically.".into(),
+                possible_causes: vec![
+                    "An outdated, corrupted, or newly updated graphics driver.".into(),
+                    "Unstable GPU overclocking or undervolting settings.".into(),
+                    "High graphics card temperature or a game rendering bug.".into(),
+                ],
+                recommended_steps: vec![
+                    "Install the latest stable graphics driver directly from NVIDIA, AMD, or Intel.".into(),
+                    "Reset any custom GPU overclock or undervolt back to default settings.".into(),
+                    "Watch GPU temperatures during gameplay in the GPU screen.".into(),
+                ],
+            },
+            Language::Arabic => PlainIncidentSummary {
+                what_happened: "توقف تعريف بطاقة الرسوميات عن الاستجابة للحظات ثم استعاده ويندوز تلقائياً.".into(),
+                possible_causes: vec![
+                    "تعريف بطاقة رسوميات قديم أو غير مستقر بعد تحديث حديث.".into(),
+                    "إعدادات كسر سرعة أو خفض فولتية غير مستقرة لبطاقة الرسوميات.".into(),
+                    "ارتفاع حرارة بطاقة الرسوميات أو خلل برمجي داخل لعبة معينة.".into(),
+                ],
+                recommended_steps: vec![
+                    "ثبّت أحدث تعريف مستقر لبطاقة الرسوميات من الموقع الرسمي للشركة المصنّعة.".into(),
+                    "أعد إعدادات كسر السرعة أو الفولتية لبطاقة الرسوميات إلى الوضع الافتراضي.".into(),
+                    "راقب درجة حرارة بطاقة الرسوميات أثناء اللعب من شاشة بطاقة الرسوميات.".into(),
+                ],
+            },
+        };
+    }
+
+    if hay.contains("bugcheck") || hay.contains("bsod") || hay.contains("blue") {
+        return match lang {
+            Language::English => PlainIncidentSummary {
+                what_happened: "Windows stopped suddenly with a blue screen to protect your computer from a serious error.".into(),
+                possible_causes: vec![
+                    "A faulty or outdated hardware driver (graphics, network, or chipset).".into(),
+                    "Unstable RAM profile (XMP/EXPO) or CPU overclock.".into(),
+                    "A corrupted Windows system file or recent update conflict.".into(),
+                ],
+                recommended_steps: vec![
+                    "Update Windows and install the latest stable graphics and motherboard drivers.".into(),
+                    "If blue screens repeat, temporarily test with default RAM/BIOS settings.".into(),
+                    "Open Technical Forensic Details below only if you want to share error codes with support.".into(),
+                ],
+            },
+            Language::Arabic => PlainIncidentSummary {
+                what_happened: "توقف ويندوز فجأة بشاشة زرقاء لحماية جهازك من خطأ حرج.".into(),
+                possible_causes: vec![
+                    "تعريف جهاز قديم أو غير متوافق (الرسوميات أو الشبكة أو اللوحة الأم).".into(),
+                    "عدم استقرار إعدادات الذاكرة (XMP/EXPO) أو كسر سرعة المعالج.".into(),
+                    "ملف نظام تالف أو تعارض بعد تحديث حديث لويندوز.".into(),
+                ],
+                recommended_steps: vec![
+                    "حدّث ويندوز وثبّت أحدث التعريفات المستقرة لبطاقة الرسوميات واللوحة الأم.".into(),
+                    "إذا تكررت الشاشة الزرقاء، جرّب العودة مؤقتاً إلى إعدادات الذاكرة والبيوس الافتراضية.".into(),
+                    "افتح «التفاصيل التقنية الجنائية» أدناه فقط إذا أردت مشاركة الرموز مع الدعم الفني.".into(),
+                ],
+            },
+        };
+    }
+
+    if hay.contains("whea") || hay.contains("hardware") {
+        return match lang {
+            Language::English => PlainIncidentSummary {
+                what_happened: "Windows recorded a hardware error reported by the processor, memory, or motherboard.".into(),
+                possible_causes: vec![
+                    "Unstable CPU undervolt/overclock or high-speed RAM profile.".into(),
+                    "Outdated motherboard BIOS or chipset drivers.".into(),
+                    "Excessive temperature or unstable power delivery under heavy load.".into(),
+                ],
+                recommended_steps: vec![
+                    "Reset CPU/RAM overclocks or undervolts to stock defaults and test stability.".into(),
+                    "Update your motherboard chipset drivers and check for a newer stable BIOS.".into(),
+                    "Keep an eye on CPU and GPU temperatures under heavy workloads.".into(),
+                ],
+            },
+            Language::Arabic => PlainIncidentSummary {
+                what_happened: "سجّل ويندوز خطأً في العتاد صادراً عن المعالج أو الذاكرة أو اللوحة الأم.".into(),
+                possible_causes: vec![
+                    "كسر سرعة أو خفض فولتية غير مستقر للمعالج أو تردد ذاكرة غير مستقر.".into(),
+                    "إصدار BIOS قديم للوحة الأم أو تعريفات شرائح قديمة.".into(),
+                    "ارتفاع كبير في الحرارة أو عدم استقرار الطاقة تحت الحمل العالي.".into(),
+                ],
+                recommended_steps: vec![
+                    "أعد إعدادات المعالج والذاكرة إلى الوضع الافتراضي واختبر استقرار الجهاز.".into(),
+                    "حدّث تعريفات شرائح اللوحة الأم وتحقق من توفر تحديث BIOS مستقر.".into(),
+                    "راقب درجات حرارة المعالج والبطاقة أثناء الضغط العالي.".into(),
+                ],
+            },
+        };
+    }
+
+    // Generic plain-language fallback for application crashes, hangs, or other incidents
+    let title = match lang {
+        Language::English => &inc.title_en,
+        Language::Arabic => &inc.title_ar,
+    };
+    match lang {
+        Language::English => PlainIncidentSummary {
+            what_happened: format!("Windows recorded a stability incident: {title}."),
+            possible_causes: vec![
+                "An application or background driver stopped responding unexpectedly.".into(),
+                "Temporary memory pressure or a recent software/driver update.".into(),
+            ],
+            recommended_steps: vec![
+                "Update the affected app and your main Windows/graphics drivers.".into(),
+                "Restart your PC if the problem continues, and expand Technical Forensic Details if you need error codes.".into(),
+            ],
+        },
+        Language::Arabic => PlainIncidentSummary {
+            what_happened: format!("سجّل ويندوز حادثة عدم استقرار في النظام: {title}."),
+            possible_causes: vec![
+                "توقف أحد التطبيقات أو التعريفات في الخلفية عن الاستجابة بشكل مفاجئ.".into(),
+                "ضغط مؤقت على الذاكرة أو تعارض بعد تحديث حديث لبرنامج أو تعريف.".into(),
+            ],
+            recommended_steps: vec![
+                "حدّث التطبيق المعني وتأكد من تحديث تعريفات ويندوز وبطاقة الرسوميات.".into(),
+                "أعد تشغيل الجهاز إذا استمرت المشكلة، وافتح «التفاصيل التقنية الجنائية» عند الحاجة للرموز التفصيلية.".into(),
+            ],
+        },
     }
 }
 

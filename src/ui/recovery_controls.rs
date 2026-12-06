@@ -376,12 +376,38 @@ fn parse_apply_outcome(raw: &str) -> Option<ApplyOutcomeSummary> {
     let ok = failed == 0
         && (applied > 0 || unchanged > 0)
         && val.get("recovery_required").and_then(|v| v.as_bool()) != Some(true);
+    let denied_ids: Vec<String> = val
+        .get("access_denied_items")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     let summary_en = {
-        let mut parts = vec![format!(
-            "Changes applied successfully — {applied} setting(s) updated."
-        )];
+        let mut parts = Vec::new();
+        if applied > 0 {
+            parts.push(format!("Changes applied — {applied} setting(s) updated."));
+        } else if blocked > 0 {
+            parts.push(format!(
+                "No settings were modified — {blocked} item(s) protected by Windows (Access Denied)."
+            ));
+        } else {
+            parts.push(format!(
+                "Changes applied successfully — {applied} setting(s) updated."
+            ));
+        }
         if unchanged > 0 {
             parts.push(format!("{unchanged} setting(s) were already configured."));
+        }
+        if applied > 0 && blocked > 0 {
+            parts.push(format!(
+                "{blocked} item(s) blocked: Protected by Windows — Access Denied."
+            ));
+        }
+        if !denied_ids.is_empty() {
+            parts.push(format!("Blocked: {}.", denied_ids.join(", ")));
         }
         if let Some(rp) = rp_seq {
             parts.push(format!("Restore point #{rp} verified."));
@@ -389,11 +415,28 @@ fn parse_apply_outcome(raw: &str) -> Option<ApplyOutcomeSummary> {
         parts.join(" ")
     };
     let summary_ar = {
-        let mut parts = vec![format!(
-            "تم تطبيق التغييرات بنجاح — تم تحديث {applied} إعداداً."
-        )];
+        let mut parts = Vec::new();
+        if applied > 0 {
+            parts.push(format!("تم تطبيق التغييرات — تم تحديث {applied} إعداداً."));
+        } else if blocked > 0 {
+            parts.push(format!(
+                "لم يُعدّل أي إعداد — {blocked} عنصر محمي بواسطة ويندوز (تم رفض الوصول)."
+            ));
+        } else {
+            parts.push(format!(
+                "تم تطبيق التغييرات بنجاح — تم تحديث {applied} إعداداً."
+            ));
+        }
         if unchanged > 0 {
             parts.push(format!("{unchanged} إعدادات كانت مهيّأة مسبقاً."));
+        }
+        if applied > 0 && blocked > 0 {
+            parts.push(format!(
+                "تم حظر {blocked} عنصر: محمي بواسطة ويندوز — تم رفض الوصول."
+            ));
+        }
+        if !denied_ids.is_empty() {
+            parts.push(format!("المحظور: {}.", denied_ids.join("، ")));
         }
         if let Some(rp) = rp_seq {
             parts.push(format!("تم التحقق من نقطة الاستعادة #{rp}."));
@@ -474,6 +517,9 @@ fn summarize_worker_json(
     if op == "apply" {
         return match parse_apply_outcome(raw) {
             Some(outcome) if outcome.ok => (true, outcome.summary_en, outcome.summary_ar, None),
+            Some(outcome) if outcome.blocked_count > 0 && outcome.failed_count == 0 => {
+                (false, outcome.summary_en, outcome.summary_ar, None)
+            }
             _ => (
                 false,
                 "Applied changes could not be verified. Inspect Recovery before retrying.".into(),

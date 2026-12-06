@@ -37,6 +37,10 @@ pub const REG_NETWORK_THROTTLING_RESOURCE: &str = "reg.networkthrottlingindex";
 pub const REG_POWER_THROTTLING_OFF_RESOURCE: &str = "reg.powerthrottlingoff";
 pub const REG_WIN32_PRIORITY_RESOURCE: &str = "reg.win32priorityseparation";
 pub const REG_ENABLE_PREFETCHER_RESOURCE: &str = "reg.enableprefetcher";
+pub const REG_ALLOW_GAMEDVR_RESOURCE: &str = "reg.allowgamedvr";
+pub const REG_ALLOW_TELEMETRY_RESOURCE: &str = "reg.allowtelemetry";
+pub const REG_EXCLUDE_WU_DRIVERS_RESOURCE: &str = "reg.excludewudriversinqualityupdate";
+pub const BACKGROUND_POLICY_RESOURCE: &str = "background.policy";
 pub const CPU_AC_MAXIMUM_RESOURCE: &str = "cpu.ac-maximum";
 pub const TCP_NODELAY_RESOURCE: &str = "tcp.tcpnodelay";
 pub const TCP_ACK_FREQUENCY_RESOURCE: &str = "tcp.tcpackfrequency";
@@ -165,7 +169,135 @@ pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
     "task.hybriddrivecacherebalance",
     "task.hiveuploadtask",
     "task.queuereporting",
+    // --- 42 Unlocked Non-AV Sensitive Security & Protection Tweaks (explicit High-Risk Warning Modal + full Recovery rollback) ---
+    "svc.bdesvc",
+    "svc.codexsandboxservice-openai-codex",
+    "svc.intel-r-platform-license-manager-service",
+    "svc.mskeyboardfilter",
+    "svc.netlogon",
+    "svc.uhssvc",
+    "task.ad-rms-rights-policy-template-management-automated",
+    "task.policyconverter",
+    "task.verifiedpublishercertstorecheck",
+    "task.proxy",
+    "task.license-validation",
+    "task.licenseimdsintegration",
+    "task.integritycheck",
+    "task.microsoft-windows-diskdiagnosticdatacollector",
+    "task.microsoft-windows-diskdiagnosticresolver",
+    "task.wakeupandcontinueupdates",
+    "task.wakeupandscanforupdates",
+    "task.detecthardwarechange",
+    "task.remediatehardwarechange",
+    "task.retry",
+    "task.runonreboot",
+    "task.runfullmemorydiagnostic",
+    "task.account-cleanup",
+    "task.familysafetymonitor",
+    "task.svcrestarttasklogon",
+    "task.svcrestarttasknetwork",
+    "task.storage-tiers-optimization",
+    "task.licenseacquisition",
+    "task.runupdatenotificationmgr",
+    "task.reboot-ac",
+    "task.reboot-battery",
+    "task.schedule-maintenance-work",
+    "task.schedule-wake-to-work",
+    "task.schedule-work",
+    "task.performremediation",
+    "task.automatic-device-join",
+    "task.device-sync",
+    "task.recovery-check",
+    REG_ALLOW_GAMEDVR_RESOURCE,
+    REG_ALLOW_TELEMETRY_RESOURCE,
+    REG_EXCLUDE_WU_DRIVERS_RESOURCE,
+    BACKGROUND_POLICY_RESOURCE,
 ];
+
+/// Windows Defender protection items — permanently read-only (ZERO Defender-disabling code shipped).
+pub const WINDOWS_DEFENDER_TWEAK_IDS: &[&str] = &["svc.windefend", "svc.wdnissvc"];
+
+/// Xbox services unlocked with explicit High-Risk Warning Modal before staging.
+pub const XBOX_SERVICE_TWEAK_IDS: &[&str] = &[
+    "svc.xblauthmanager",
+    "svc.xblgamesave",
+    "svc.xboxgipsvc",
+    "svc.xboxnetapisvc",
+];
+
+/// Non-AV sensitive Security & Protection items unlocked behind an explicit High-Risk Warning Modal
+/// with full pre-change snapshot and encrypted Recovery rollback (and clean per-item AccessDenied reporting).
+pub const SENSITIVE_SECURITY_TWEAK_IDS: &[&str] = &[
+    "svc.bdesvc",
+    "svc.codexsandboxservice-openai-codex",
+    "svc.intel-r-platform-license-manager-service",
+    "svc.mskeyboardfilter",
+    "svc.netlogon",
+    "svc.uhssvc",
+    "task.ad-rms-rights-policy-template-management-automated",
+    "task.policyconverter",
+    "task.verifiedpublishercertstorecheck",
+    "task.proxy",
+    "task.license-validation",
+    "task.licenseimdsintegration",
+    "task.integritycheck",
+    "task.microsoft-windows-diskdiagnosticdatacollector",
+    "task.microsoft-windows-diskdiagnosticresolver",
+    "task.wakeupandcontinueupdates",
+    "task.wakeupandscanforupdates",
+    "task.detecthardwarechange",
+    "task.remediatehardwarechange",
+    "task.retry",
+    "task.runonreboot",
+    "task.runfullmemorydiagnostic",
+    "task.account-cleanup",
+    "task.familysafetymonitor",
+    "task.svcrestarttasklogon",
+    "task.svcrestarttasknetwork",
+    "task.storage-tiers-optimization",
+    "task.licenseacquisition",
+    "task.runupdatenotificationmgr",
+    "task.reboot-ac",
+    "task.reboot-battery",
+    "task.schedule-maintenance-work",
+    "task.schedule-wake-to-work",
+    "task.schedule-work",
+    "task.performremediation",
+    "task.automatic-device-join",
+    "task.device-sync",
+    "task.recovery-check",
+    REG_ALLOW_GAMEDVR_RESOURCE,
+    REG_ALLOW_TELEMETRY_RESOURCE,
+    REG_EXCLUDE_WU_DRIVERS_RESOURCE,
+    BACKGROUND_POLICY_RESOURCE,
+];
+
+pub fn is_windows_defender_tweak(id: &str) -> bool {
+    WINDOWS_DEFENDER_TWEAK_IDS.contains(&id)
+}
+
+pub fn is_xbox_service_tweak(id: &str) -> bool {
+    XBOX_SERVICE_TWEAK_IDS.contains(&id)
+}
+
+pub fn is_sensitive_security_tweak(id: &str) -> bool {
+    SENSITIVE_SECURITY_TWEAK_IDS.contains(&id)
+}
+
+pub fn is_high_risk_warning_tweak(id: &str) -> bool {
+    is_sensitive_security_tweak(id) || is_xbox_service_tweak(id)
+}
+
+pub fn is_access_denied_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("access_denied")
+        || lower.contains("access is denied")
+        || lower.contains("access denied")
+        || lower.contains("os error 5")
+        || lower.contains("0x80070005")
+        || lower.contains("failed: 5")
+        || lower.contains("trustedinstaller")
+}
 
 pub fn is_production_real_tweak(id: &str) -> bool {
     PRODUCTION_REAL_TWEAK_IDS.contains(&id)
@@ -185,17 +317,17 @@ pub fn is_user_scoped_resource(id: &str) -> bool {
     )
 }
 
-/// Fixed Windows service names (48 non-security/non-isolation optional & higher-impact services).
-/// Permanently excludes protected security/isolation services (`WinDefend`, `WdNisSvc`, `BDESVC`,
-/// `uhssvc`, `Netlogon`, `MsKeyboardFilter`, `Intel(R) Platform License Manager Service`,
-/// `CodexSandboxService.OpenAI.Codex`).
+/// Fixed Windows service names (54 services: 48 standard + 6 high-risk sensitive services).
+/// Permanently excludes Windows Defender protection services (`WinDefend`, `WdNisSvc`).
 pub fn service_name_for_resource(id: &str) -> Option<&'static str> {
     match id {
         "svc.ajrouter" => Some("AJRouter"),
         "svc.appvclient" => Some("AppVClient"),
+        "svc.bdesvc" => Some("BDESVC"),
         "svc.btagservice" => Some("BTAGService"),
         "svc.bthavctpsvc" => Some("BthAvctpSvc"),
         "svc.bthserv" => Some("bthserv"),
+        "svc.codexsandboxservice-openai-codex" => Some("CodexSandboxService.OpenAI.Codex"),
         "svc.cscservice" => Some("CscService"),
         "svc.diagtrack" => Some("DiagTrack"),
         "svc.dialogblockingservice" => Some("DialogBlockingService"),
@@ -203,9 +335,14 @@ pub fn service_name_for_resource(id: &str) -> Option<&'static str> {
         "svc.dps" => Some("DPS"),
         "svc.dusmsvc" => Some("DusmSvc"),
         "svc.fax" => Some("Fax"),
+        "svc.intel-r-platform-license-manager-service" => {
+            Some("Intel(R) Platform License Manager Service")
+        }
         "svc.jhi-service" => Some("jhi_service"),
         "svc.lanmanserver" => Some("LanmanServer"),
         "svc.mapsbroker" => Some("MapsBroker"),
+        "svc.mskeyboardfilter" => Some("MsKeyboardFilter"),
+        "svc.netlogon" => Some("Netlogon"),
         "svc.nettcpportsharing" => Some("NetTcpPortSharing"),
         "svc.nvdisplay-containerlocalsystem" => Some("NVDisplay.ContainerLocalSystem"),
         "svc.pcasvc" => Some("PcaSvc"),
@@ -225,6 +362,7 @@ pub fn service_name_for_resource(id: &str) -> Option<&'static str> {
         "svc.trkwks" => Some("TrkWks"),
         "svc.tzautoupdate" => Some("tzautoupdate"),
         "svc.uevagentservice" => Some("UevAgentService"),
+        "svc.uhssvc" => Some("uhssvc"),
         "svc.umrdpservice" => Some("UmRdpService"),
         "svc.wdiservicehost" => Some("WdiServiceHost"),
         "svc.wdisystemhost" => Some("WdiSystemHost"),
@@ -340,6 +478,69 @@ pub fn task_path_for_resource(id: &str) -> Option<&'static str> {
         }
         "task.hiveuploadtask" => Some(r"\Microsoft\Windows\User Profile Service\HiveUploadTask"),
         "task.queuereporting" => Some(r"\Microsoft\Windows\Windows Error Reporting\QueueReporting"),
+        // --- 32 Unlocked Non-AV Sensitive Scheduled Tasks ---
+        "task.ad-rms-rights-policy-template-management-automated" => Some(
+            r"\Microsoft\Windows\Active Directory Rights Management Services Client\AD RMS Rights Policy Template Management (Automated)",
+        ),
+        "task.policyconverter" => Some(r"\Microsoft\Windows\AppID\PolicyConverter"),
+        "task.verifiedpublishercertstorecheck" => {
+            Some(r"\Microsoft\Windows\AppID\VerifiedPublisherCertStoreCheck")
+        }
+        "task.proxy" => Some(r"\Microsoft\Windows\Autochk\Proxy"),
+        "task.license-validation" => Some(r"\Microsoft\Windows\Clip\License Validation"),
+        "task.licenseimdsintegration" => Some(r"\Microsoft\Windows\Clip\LicenseImdsIntegration"),
+        "task.integritycheck" => Some(r"\Microsoft\Windows\DeviceDirectoryClient\IntegrityCheck"),
+        "task.microsoft-windows-diskdiagnosticdatacollector" => {
+            Some(r"\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticDataCollector")
+        }
+        "task.microsoft-windows-diskdiagnosticresolver" => {
+            Some(r"\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticResolver")
+        }
+        "task.wakeupandcontinueupdates" => {
+            Some(r"\Microsoft\Windows\InstallService\WakeUpAndContinueUpdates")
+        }
+        "task.wakeupandscanforupdates" => {
+            Some(r"\Microsoft\Windows\InstallService\WakeUpAndScanForUpdates")
+        }
+        "task.detecthardwarechange" => {
+            Some(r"\Microsoft\Windows\Management\Autopilot\DetectHardwareChange")
+        }
+        "task.remediatehardwarechange" => {
+            Some(r"\Microsoft\Windows\Management\Autopilot\RemediateHardwareChange")
+        }
+        "task.retry" => Some(r"\Microsoft\Windows\Management\Provisioning\Retry"),
+        "task.runonreboot" => Some(r"\Microsoft\Windows\Management\Provisioning\RunOnReboot"),
+        "task.runfullmemorydiagnostic" => {
+            Some(r"\Microsoft\Windows\MemoryDiagnostic\RunFullMemoryDiagnostic")
+        }
+        "task.account-cleanup" => Some(r"\Microsoft\Windows\SharedPC\Account Cleanup"),
+        "task.familysafetymonitor" => Some(r"\Microsoft\Windows\Shell\FamilySafetyMonitor"),
+        "task.svcrestarttasklogon" => {
+            Some(r"\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTaskLogon")
+        }
+        "task.svcrestarttasknetwork" => {
+            Some(r"\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTaskNetwork")
+        }
+        "task.storage-tiers-optimization" => {
+            Some(r"\Microsoft\Windows\Storage Tiers Management\Storage Tiers Optimization")
+        }
+        "task.licenseacquisition" => Some(r"\Microsoft\Windows\Subscription\LicenseAcquisition"),
+        "task.runupdatenotificationmgr" => Some(r"\Microsoft\Windows\UNP\RunUpdateNotificationMgr"),
+        "task.reboot-ac" => Some(r"\Microsoft\Windows\UpdateOrchestrator\Reboot_AC"),
+        "task.reboot-battery" => Some(r"\Microsoft\Windows\UpdateOrchestrator\Reboot_Battery"),
+        "task.schedule-maintenance-work" => {
+            Some(r"\Microsoft\Windows\UpdateOrchestrator\Schedule Maintenance Work")
+        }
+        "task.schedule-wake-to-work" => {
+            Some(r"\Microsoft\Windows\UpdateOrchestrator\Schedule Wake To Work")
+        }
+        "task.schedule-work" => Some(r"\Microsoft\Windows\UpdateOrchestrator\Schedule Work"),
+        "task.performremediation" => Some(r"\Microsoft\Windows\WaaSMedic\PerformRemediation"),
+        "task.automatic-device-join" => {
+            Some(r"\Microsoft\Windows\Workplace Join\Automatic-Device-Join")
+        }
+        "task.device-sync" => Some(r"\Microsoft\Windows\Workplace Join\Device-Sync"),
+        "task.recovery-check" => Some(r"\Microsoft\Windows\Workplace Join\Recovery-Check"),
         _ => None,
     }
 }
@@ -467,6 +668,22 @@ fn hklm_dword_spec(id: &str) -> Option<HklmDwordSpec> {
         REG_ENABLE_PREFETCHER_RESOURCE => Some(HklmDwordSpec {
             subkey: r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters",
             value_name: "EnablePrefetcher",
+        }),
+        REG_ALLOW_GAMEDVR_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\GameDVR",
+            value_name: "AllowGameDVR",
+        }),
+        REG_ALLOW_TELEMETRY_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            value_name: "AllowTelemetry",
+        }),
+        REG_EXCLUDE_WU_DRIVERS_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+            value_name: "ExcludeWUDriversInQualityUpdate",
+        }),
+        BACKGROUND_POLICY_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy",
+            value_name: "LetAppsRunInBackground",
         }),
         _ => None,
     }
@@ -1012,6 +1229,7 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                         policy_controlled: false,
                     }
                 }
+                Err(e) if is_access_denied_error(&e) => AdapterRead::AccessDenied(e),
                 Err(e) => AdapterRead::Error(e),
             };
         }
@@ -1070,6 +1288,7 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                     value: Some(Value::Text(snap.to_snapshot_string())),
                     policy_controlled: false,
                 },
+                Err(e) if is_access_denied_error(&e) => AdapterRead::AccessDenied(e),
                 Err(e) => AdapterRead::Error(e),
             };
         }
@@ -1097,6 +1316,7 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                     value: Some(Value::Bool(enabled)),
                     policy_controlled: false,
                 },
+                Err(e) if is_access_denied_error(&e) => AdapterRead::AccessDenied(e),
                 Err(e) => AdapterRead::Error(e),
             };
         }
@@ -2437,7 +2657,8 @@ pub mod win32 {
                         )
                     };
                     if rc != ERROR_SUCCESS || hkey == 0 {
-                        return Err(format!("RegCreateKeyExW(HKLM) failed: {rc}"));
+                        let prefix = if rc == 5 { "ACCESS_DENIED: " } else { "" };
+                        return Err(format!("{prefix}RegCreateKeyExW(HKLM) failed: {rc}"));
                     }
                     let _guard = RegKeyHandle(hkey);
                     let bytes = v.to_le_bytes();
@@ -2452,7 +2673,8 @@ pub mod win32 {
                         )
                     };
                     if src != ERROR_SUCCESS {
-                        return Err(format!("RegSetValueExW(HKLM DWORD) failed: {src}"));
+                        let prefix = if src == 5 { "ACCESS_DENIED: " } else { "" };
+                        return Err(format!("{prefix}RegSetValueExW(HKLM DWORD) failed: {src}"));
                     }
                     Ok(())
                 }
@@ -2586,9 +2808,14 @@ pub mod win32 {
             let cfg_name_w = wide_z(config_name);
             let cfg_svc = unsafe { OpenServiceW(scm, cfg_name_w.as_ptr(), SERVICE_QUERY_CONFIG) };
             if cfg_svc == 0 {
+                let err = std::io::Error::last_os_error();
+                let prefix = if err.raw_os_error() == Some(5) {
+                    "ACCESS_DENIED: "
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "Service '{config_name}' unavailable or access denied: {}",
-                    std::io::Error::last_os_error()
+                    "{prefix}Service '{config_name}' unavailable or access denied: {err}"
                 ));
             }
             let _cfg_guard = ScHandle(cfg_svc);
@@ -2737,9 +2964,14 @@ pub mod win32 {
                 )
             };
             if cfg_svc == 0 {
+                let err = std::io::Error::last_os_error();
+                let prefix = if err.raw_os_error() == Some(5) {
+                    "ACCESS_DENIED: "
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "OpenServiceW('{config_name}', change_config) failed: {}",
-                    std::io::Error::last_os_error()
+                    "{prefix}OpenServiceW('{config_name}', change_config) failed: {err}"
                 ));
             }
             let _cfg_guard = ScHandle(cfg_svc);
@@ -2765,9 +2997,14 @@ pub mod win32 {
                 )
             };
             if changed == 0 {
+                let err = std::io::Error::last_os_error();
+                let prefix = if err.raw_os_error() == Some(5) {
+                    "ACCESS_DENIED: "
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "ChangeServiceConfigW('{config_name}') failed: {}",
-                    std::io::Error::last_os_error()
+                    "{prefix}ChangeServiceConfigW('{config_name}') failed: {err}"
                 ));
             }
 
@@ -3060,9 +3297,14 @@ pub mod win32 {
                 .output()
                 .map_err(|e| format!("schtasks /Change failed for '{task_path}': {e}"))?;
             if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let prefix = if is_access_denied_error(&stderr) {
+                    "ACCESS_DENIED: "
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "schtasks /Change failed for '{task_path}': {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    "{prefix}schtasks /Change failed for '{task_path}': {stderr}"
                 ));
             }
             Ok(())
@@ -3970,10 +4212,17 @@ mod tests {
 
         let mut adapter = WindowsRealTweaksAdapter::writable(backend);
 
-        // 1. All 8 security/isolation/licensing services are strictly refused
-        for protected in [
-            "svc.windefend",
-            "svc.wdnissvc",
+        // 1. Windows Defender protection services remain strictly refused (zero Defender bypass code)
+        for protected in ["svc.windefend", "svc.wdnissvc"] {
+            assert!(!is_production_real_tweak(protected));
+            assert!(is_windows_defender_tweak(protected));
+            assert!(matches!(
+                adapter.read(&ResourceId::new(protected).unwrap()),
+                AdapterRead::Unsupported(_)
+            ));
+        }
+        // Non-AV sensitive services are unlocked as high-risk reversible tweaks with explicit warning gate
+        for sensitive in [
             "svc.bdesvc",
             "svc.uhssvc",
             "svc.netlogon",
@@ -3981,11 +4230,9 @@ mod tests {
             "svc.intel-r-platform-license-manager-service",
             "svc.codexsandboxservice-openai-codex",
         ] {
-            assert!(!is_production_real_tweak(protected));
-            assert!(matches!(
-                adapter.read(&ResourceId::new(protected).unwrap()),
-                AdapterRead::Unsupported(_)
-            ));
+            assert!(is_production_real_tweak(sensitive));
+            assert!(is_sensitive_security_tweak(sensitive));
+            assert!(is_high_risk_warning_tweak(sensitive));
         }
 
         // 2. Active RDP session refuses disabling or stopping TermService
@@ -4121,8 +4368,8 @@ mod tests {
         backend.tasks.insert(winsat.into(), false); // originally disabled -> verify exact false preserved!
         let mut adapter = WindowsRealTweaksAdapter::writable(backend);
 
-        // Protected security/licensing/update tasks are strictly rejected
-        for prot in [
+        // Non-AV sensitive tasks are allowlisted under high-risk warning gate (full rollback coverage)
+        for sensitive_task in [
             "task.license-validation",
             "task.performremediation",
             "task.policyconverter",
@@ -4130,11 +4377,9 @@ mod tests {
             "task.schedule-work",
             "task.runfullmemorydiagnostic",
         ] {
-            assert!(!is_production_real_tweak(prot));
-            assert!(matches!(
-                adapter.read(&ResourceId::new(prot).unwrap()),
-                AdapterRead::Unsupported(_)
-            ));
+            assert!(is_production_real_tweak(sensitive_task));
+            assert!(is_sensitive_security_tweak(sensitive_task));
+            assert!(is_high_risk_warning_tweak(sensitive_task));
         }
 
         // Strict GUID validation rejects wildcards and non-GUID suffixes
@@ -4239,18 +4484,16 @@ mod tests {
 
         let mut adapter = WindowsRealTweaksAdapter::writable(backend);
 
-        // Protected Group Policy registry keys remain strictly excluded
+        // Unlocked HKLM policy keys are allowlisted under high-risk warning gate (full rollback)
         for pol in [
             "reg.allowgamedvr",
             "reg.allowtelemetry",
             "reg.excludewudriversinqualityupdate",
             "background.policy",
         ] {
-            assert!(!is_production_real_tweak(pol));
-            assert!(matches!(
-                adapter.read(&ResourceId::new(pol).unwrap()),
-                AdapterRead::Unsupported(_)
-            ));
+            assert!(is_production_real_tweak(pol));
+            assert!(is_sensitive_security_tweak(pol));
+            assert!(is_high_risk_warning_tweak(pol));
         }
 
         // Non-existent interface GUID is rejected fail-closed (never creates bogus interface keys!)
@@ -4440,8 +4683,15 @@ mod tests {
         );
         let mut adapter = WindowsRealTweaksAdapter::writable(backend);
 
-        // Total verified production allowlist count is 96 (26 original + 70 new)!
-        assert_eq!(PRODUCTION_REAL_TWEAK_IDS.len(), 96);
+        // Total verified production allowlist count is 138 (96 standard + 42 unlocked sensitive)!
+        assert_eq!(PRODUCTION_REAL_TWEAK_IDS.len(), 138);
+        assert_eq!(SENSITIVE_SECURITY_TWEAK_IDS.len(), 42);
+        assert_eq!(WINDOWS_DEFENDER_TWEAK_IDS.len(), 2);
+        assert!(is_access_denied_error("ACCESS_DENIED: OpenServiceW failed"));
+        assert!(is_access_denied_error("ERROR: Access is denied."));
+        assert!(is_access_denied_error(
+            "RegSetValueExW(HKLM DWORD) failed: 5"
+        ));
 
         // Hyper-V synthetic NIC without Green Ethernet -> rejected cleanly
         let hv_green =

@@ -431,7 +431,7 @@ fn p1_p2_cpu_bars_arabic_rtl_and_command_center_accuracy_all_views() {
 
         // Verify Tab 3 CPU Detective renders separated percentages cleanly at high loads (94.5%, 82.4%)
         app.set_active_tab_for_test(ScreenTab::CpuDetective);
-        let cpu_txt = render_ui_text_with_size(&ctx, &mut app, 1440.0, 920.0);
+        let cpu_txt = render_ui_text_with_size(&ctx, &mut app, 1440.0, 1400.0);
         if view.is_advanced() {
             assert!(cpu_txt.contains("T#08"));
             assert!(cpu_txt.contains("94.5%"));

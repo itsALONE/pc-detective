@@ -2477,3 +2477,180 @@ pub fn adaptive_hardware_gauge(
 ) -> HardwareGaugeResponse {
     hardware_gauge_card(ui, lang, spec)
 }
+
+/// RTL-aware collapsible section whose clickable header and vector chevron anchor flush-left
+/// in English and flush-right in Arabic, spanning the full available width.
+pub fn collapsing_section<R>(
+    ui: &mut Ui,
+    lang: Language,
+    id_salt: impl std::hash::Hash,
+    title_logical: &str,
+    default_open: bool,
+    add_body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_section_colored(
+        ui,
+        lang,
+        id_salt,
+        title_logical,
+        Palette::TEXT_PRIMARY,
+        default_open,
+        add_body,
+    )
+}
+
+/// Colored variant of [`collapsing_section`] for semantic section headings (e.g. cyan/emerald/amber).
+pub fn collapsing_section_colored<R>(
+    ui: &mut Ui,
+    lang: Language,
+    id_salt: impl std::hash::Hash,
+    title_logical: &str,
+    title_color: Color32,
+    default_open: bool,
+    add_body: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let id = ui.make_persistent_id(id_salt);
+    let mut is_open = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, default_open));
+
+    let avail_w = ui.available_width().max(120.0);
+    let mut font_id = TextStyle::Body.resolve(ui.style());
+    font_id.size = (font_id.size * 1.04).max(15.0);
+    let text_max_w = (avail_w - 34.0).max(80.0);
+    let job = wrapped_job(ui, lang, title_logical, font_id, title_color, text_max_w);
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let header_h = (galley.size().y + 10.0).max(32.0);
+
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(avail_w, header_h), Sense::click());
+    if resp.hovered() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        is_open = !is_open;
+        ui.ctx().data_mut(|d| d.insert_temp(id, is_open));
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let bg = if resp.hovered() || resp.has_focus() {
+            Color32::from_rgba_unmultiplied(139, 92, 246, 26)
+        } else {
+            Color32::from_rgba_unmultiplied(28, 30, 44, 150)
+        };
+        let stroke = if resp.hovered() || resp.has_focus() {
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(167, 139, 250, 120))
+        } else {
+            Stroke::new(1.0, Palette::BORDER_SUBTLE)
+        };
+        painter.rect(rect, Rounding::same(7.0), bg, stroke);
+
+        let is_rtl = lang == Language::Arabic;
+        let tri_cx = if is_rtl {
+            rect.right() - 14.0
+        } else {
+            rect.left() + 14.0
+        };
+        let tri_cy = rect.center().y;
+        let tri_pts = if is_open {
+            vec![
+                egui::pos2(tri_cx - 4.5, tri_cy - 2.5),
+                egui::pos2(tri_cx + 4.5, tri_cy - 2.5),
+                egui::pos2(tri_cx, tri_cy + 3.5),
+            ]
+        } else if is_rtl {
+            vec![
+                egui::pos2(tri_cx + 3.0, tri_cy - 4.5),
+                egui::pos2(tri_cx + 3.0, tri_cy + 4.5),
+                egui::pos2(tri_cx - 3.5, tri_cy),
+            ]
+        } else {
+            vec![
+                egui::pos2(tri_cx - 3.0, tri_cy - 4.5),
+                egui::pos2(tri_cx - 3.0, tri_cy + 4.5),
+                egui::pos2(tri_cx + 3.5, tri_cy),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            tri_pts,
+            title_color,
+            Stroke::NONE,
+        ));
+
+        let text_x = if is_rtl {
+            (rect.right() - 28.0) - galley.rect.max.x
+        } else {
+            (rect.left() + 28.0) - galley.rect.min.x
+        };
+        let text_y = rect.center().y - galley.size().y * 0.5 - galley.rect.min.y;
+        painter.galley(egui::pos2(text_x, text_y), galley, title_color);
+    }
+
+    if is_open {
+        let indent = 12.0_f32;
+        let body_w = (avail_w - indent).max(100.0);
+        ui.add_space(5.0);
+        let out = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if lang == Language::English {
+                ui.add_space(indent);
+            }
+            let inner = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(body_w, 0.0),
+                    Layout::top_down(text_align(lang)),
+                    |ui| {
+                        ui.set_min_width(body_w);
+                        add_body(ui)
+                    },
+                )
+                .inner;
+            if lang == Language::Arabic {
+                ui.add_space(indent);
+            }
+            inner
+        });
+        Some(out.inner)
+    } else {
+        None
+    }
+}
+
+/// Renders one full-width proportional-column row that flows left-to-right in English
+/// and right-to-left in Arabic, eliminating empty half-screen whitespace in RTL tables.
+pub fn table_row_proportional(
+    ui: &mut Ui,
+    lang: Language,
+    col_widths: &[f32],
+    fill: Color32,
+    stroke: Stroke,
+    mut render_cell: impl FnMut(&mut Ui, usize, f32),
+) {
+    let total_w: f32 = col_widths.iter().sum();
+    let row_layout = match lang {
+        Language::English => Layout::left_to_right(Align::Min),
+        Language::Arabic => Layout::right_to_left(Align::Min),
+    };
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(5.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+        .show(ui, |ui| {
+            let inner_w = (total_w - 12.0).max(80.0);
+            ui.set_min_width(inner_w);
+            ui.with_layout(row_layout, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (idx, &w) in col_widths.iter().enumerate() {
+                    let cell_w = (w - 6.0).max(36.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cell_w, 0.0),
+                        Layout::top_down(text_align(lang)),
+                        |ui| {
+                            ui.set_min_width(cell_w);
+                            ui.set_max_width(cell_w);
+                            render_cell(ui, idx, cell_w);
+                        },
+                    );
+                }
+            });
+        });
+}

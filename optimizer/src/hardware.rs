@@ -104,22 +104,18 @@ pub fn detect(scan: &Scan) -> HardwareProfile {
         .and_then(|o| o.rows.first())
         .and_then(|r| r.detail.parse::<u64>().ok());
 
-    let mut storage_media: Vec<String> = known_obs(scan, "storage")
+    let storage_media: Vec<String> = known_obs(scan, "storage")
         .map(|o| {
-            o.rows
+            let mut entries: Vec<String> = o
+                .rows
                 .iter()
-                .map(|r| {
-                    if r.detail.is_empty() {
-                        r.key.clone()
-                    } else {
-                        format!("{} ({})", r.key, r.detail)
-                    }
-                })
-                .collect()
+                .map(|r| format_physical_storage_row(&r.key, &r.detail))
+                .collect();
+            entries.sort();
+            entries.dedup();
+            entries
         })
         .unwrap_or_default();
-    storage_media.sort();
-    storage_media.dedup();
 
     let mut chassis_types: Vec<u16> = known_obs(scan, "chassis")
         .map(|o| {
@@ -181,5 +177,94 @@ pub fn detect(scan: &Scan) -> HardwareProfile {
         active_power_plan,
         gaming_active,
         degraded_probes,
+    }
+}
+
+fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn format_capacity_bytes(bytes: u64) -> String {
+    let dec_tb = bytes as f64 / 1_000_000_000_000.0;
+    let gib = (bytes as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
+    if dec_tb >= 0.95 {
+        let tib = bytes as f64 / (1024.0 * 1024.0 * 1024.0 * 1024.0);
+        format!(
+            "{dec_tb:.1} TB ({tib:.2} TiB / {} GB)",
+            format_thousands(gib)
+        )
+    } else {
+        let dec_gb = (bytes as f64 / 1_000_000_000.0).round() as u64;
+        format!(
+            "{} GB ({} GiB)",
+            format_thousands(dec_gb),
+            format_thousands(gib)
+        )
+    }
+}
+
+pub fn format_physical_storage_row(media: &str, detail: &str) -> String {
+    let media_clean = media.trim();
+    let mut parts = detail.splitn(3, '|');
+    let bus = parts.next().unwrap_or("").trim();
+    let model = parts.next().unwrap_or("").trim();
+    let size_bytes = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+
+    let type_label = match (media_clean.is_empty(), bus.is_empty()) {
+        (false, false) => format!("{media_clean} ({bus})"),
+        (false, true) => media_clean.to_owned(),
+        (true, false) => bus.to_owned(),
+        (true, true) => String::new(),
+    };
+
+    let mut head = String::new();
+    if !model.is_empty() {
+        head.push_str(model);
+        if !type_label.is_empty() {
+            head.push_str(" — ");
+            head.push_str(&type_label);
+        }
+    } else if !type_label.is_empty() {
+        head.push_str(&type_label);
+    }
+
+    if let Some(bytes) = size_bytes.filter(|&b| b > 0) {
+        let cap = format_capacity_bytes(bytes);
+        if head.is_empty() {
+            cap
+        } else {
+            format!("{head} • {cap}")
+        }
+    } else if head.is_empty() {
+        "Unknown".to_owned()
+    } else {
+        head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_physical_storage_with_model_bus_and_capacity_and_keeps_legacy_compat() {
+        assert_eq!(
+            format_physical_storage_row("SSD", "NVMe|KINGSTON SNV2S2000G|2000398934016"),
+            "KINGSTON SNV2S2000G — SSD (NVMe) • 2.0 TB (1.82 TiB / 1,863 GB)"
+        );
+        assert_eq!(
+            format_physical_storage_row("SSD", "SATA|Samsung 870 EVO|500107862016"),
+            "Samsung 870 EVO — SSD (SATA) • 500 GB (466 GiB)"
+        );
+        // Legacy format without pipes remains cleanly supported
+        assert_eq!(format_physical_storage_row("SSD", "NVMe"), "SSD (NVMe)");
     }
 }

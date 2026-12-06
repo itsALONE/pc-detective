@@ -370,12 +370,12 @@ fn headless_multi_resolution_bilingual_redesign_render_smoke() {
 }
 
 #[test]
-fn all_15_optimizer_category_groups_cover_every_catalog_item_cleanly() {
-    let dir = std::env::temp_dir().join("pcdx_exp_15_groups");
+fn all_16_optimizer_category_groups_cover_every_catalog_item_cleanly() {
+    let dir = std::env::temp_dir().join("pcdx_exp_16_groups");
     let state = OptimizerUiState::new_with_data_dir(dir);
     assert_eq!(state.catalog.len(), 145);
-    assert_eq!(PRODUCTION_REAL_TWEAK_ALLOWLIST.len(), 96);
-    assert_eq!(OptimizerCategoryGroup::ALL.len(), 15);
+    assert_eq!(PRODUCTION_REAL_TWEAK_ALLOWLIST.len(), 138);
+    assert_eq!(OptimizerCategoryGroup::ALL.len(), 16);
 
     for group in OptimizerCategoryGroup::ALL {
         assert!(!group.label_logical(Language::English).is_empty());
@@ -383,6 +383,7 @@ fn all_15_optimizer_category_groups_cover_every_catalog_item_cleanly() {
     }
 
     let mut protected_count = 0usize;
+    let mut sensitive_unlocked_count = 0usize;
     for def in state.catalog.values() {
         let specific_groups: Vec<_> = OptimizerCategoryGroup::ALL
             .into_iter()
@@ -397,19 +398,29 @@ fn all_15_optimizer_category_groups_cover_every_catalog_item_cleanly() {
             protected_count += 1;
             assert_eq!(
                 specific_groups,
+                vec![OptimizerCategoryGroup::WindowsDefender],
+                "Protected Defender item '{}' must ONLY appear in WindowsDefender (plus All)",
+                def.id
+            );
+        } else if pcdx_recovery::real_adapters::is_sensitive_security_tweak(&def.id) {
+            sensitive_unlocked_count += 1;
+            assert_eq!(
+                specific_groups,
                 vec![OptimizerCategoryGroup::SecurityProtection],
-                "Protected item '{}' must ONLY appear in SecurityProtection (plus All)",
+                "Sensitive unlocked item '{}' must ONLY appear in SecurityProtection (plus All)",
                 def.id
             );
         } else {
             assert!(
-                !specific_groups.contains(&OptimizerCategoryGroup::SecurityProtection),
-                "Non-protected item '{}' must NOT appear in SecurityProtection",
+                !specific_groups.contains(&OptimizerCategoryGroup::WindowsDefender)
+                    && !specific_groups.contains(&OptimizerCategoryGroup::SecurityProtection),
+                "Standard item '{}' must NOT appear in WindowsDefender or SecurityProtection",
                 def.id
             );
         }
     }
-    assert_eq!(protected_count, 44);
+    assert_eq!(protected_count, 2);
+    assert_eq!(sensitive_unlocked_count, 42);
 }
 
 #[test]
@@ -459,8 +470,34 @@ fn explicit_network_adapter_selection_and_driver_validated_nic_tcp_staging() {
 
     state.apply_scan_result(scan.clone(), "2026-12-01T00:00:00Z".into());
 
-    // MUST NEVER auto-select the first network adapter!
-    assert!(state.selected_nic_guid.is_none());
+    // Auto-selects the primary active physical Ethernet/Wi-Fi adapter (NEVER Hyper-V or VPN!).
+    assert_eq!(state.selected_nic_guid.as_deref(), Some(eth_compact));
+
+    // Verify VPN/Hyper-V-only scan NEVER auto-selects a virtual adapter.
+    let mut virt_only_state =
+        OptimizerUiState::new_with_data_dir(std::env::temp_dir().join("pcdx_exp_nic_virt_only"));
+    virt_only_state.disable_auto_scan_for_test = true;
+    let mut virt_scan = sample_scan();
+    virt_scan.insert(
+        "network-all".into(),
+        known(vec![
+            r(
+                hv_braced,
+                "Hyper-V Virtual | vEthernet | Microsoft Hyper-V Network Adapter | Up | 10 Gbps",
+                Some(true),
+            ),
+            r(
+                "{99999999-8888-7777-6666-555555555555}",
+                "VPN Adapter | WireGuard | WireGuard Tunnel | Up | 1 Gbps",
+                Some(true),
+            ),
+        ]),
+    );
+    virt_only_state.apply_scan_result(virt_scan, "2026-12-01T00:00:00Z".into());
+    assert!(
+        virt_only_state.selected_nic_guid.is_none(),
+        "Virtual/VPN adapters must NEVER be auto-selected"
+    );
 
     let adapters = discovered_network_adapters(&scan);
     assert_eq!(adapters.len(), 3);
@@ -700,8 +737,8 @@ fn simple_recovery_hides_simulation_sandbox_and_protected_cards_show_locked_stat
         );
     }
 
-    // Verify Security & Protection renders Protected · Locked + verified WinDefend state in English
-    state.group_filter = OptimizerCategoryGroup::SecurityProtection;
+    // Verify dedicated Windows Defender tab renders Tamper Protection badge, live WinDefend state, and Open Windows Security button
+    state.group_filter = OptimizerCategoryGroup::WindowsDefender;
     let raw = RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
@@ -719,14 +756,15 @@ fn simple_recovery_hides_simulation_sandbox_and_protected_cards_show_locked_stat
             render_optimizer_screen_with_context(ui, &mut state, Language::English, &host);
         });
     });
-    let mut sec_texts = String::new();
+    let mut def_texts = String::new();
     for clipped in &out.shapes {
         if let egui::epaint::Shape::Text(ref t) = clipped.shape {
-            sec_texts.push_str(t.galley.text());
-            sec_texts.push('\n');
+            def_texts.push_str(t.galley.text());
+            def_texts.push('\n');
         }
     }
-    assert!(sec_texts.contains("Protected · Locked"));
-    assert!(sec_texts.contains("Running"));
+    assert!(def_texts.contains("Requires Tamper Protection OFF"));
+    assert!(def_texts.contains("Open Windows Security"));
+    assert!(def_texts.contains("Running"));
     let _ = std::fs::remove_dir_all(dir);
 }

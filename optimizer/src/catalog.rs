@@ -209,10 +209,16 @@ pub fn catalog() -> Result<Catalog, String> {
             name: Copy::new(*en, *ar),
             explanation,
             recommendation,
-            risk: match class {
-                Class::Protected => Risk::High,
-                Class::Eligible => Risk::Low,
-                _ => Risk::Moderate,
+            risk: if pcdx_recovery::real_adapters::is_sensitive_security_tweak(id)
+                || class == Class::Protected
+            {
+                Risk::High
+            } else {
+                match class {
+                    Class::Protected => Risk::High,
+                    Class::Eligible => Risk::Low,
+                    _ => Risk::Moderate,
+                }
             },
             impact,
             capability: (*cap != "-").then(|| cap.to_string()),
