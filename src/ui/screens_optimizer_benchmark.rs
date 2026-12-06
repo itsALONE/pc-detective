@@ -2172,7 +2172,7 @@ fn render_key_system_delta_kpis(
                                     SeverityTone::Neutral
                                 };
                                 let val_line = if lang == Language::Arabic {
-                                    format!("{} ← {}", fmt_v(Some(b)), fmt_v(Some(a)))
+                                    format!("قبل: {} • بعد: {}", fmt_v(Some(b)), fmt_v(Some(a)))
                                 } else {
                                     format!("{} -> {}", fmt_v(Some(b)), fmt_v(Some(a)))
                                 };

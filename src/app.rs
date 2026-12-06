@@ -706,8 +706,8 @@ impl PcDetectiveApp {
                             working_set_mb: 640,
                         },
                         crate::diagnostics::v7_benchmark::DetectedOpenApp {
-                            name: "Discord".into(),
-                            exe_path: r"C:\Windows\System32\notepad.exe".into(),
+                            name: "Discord.exe".into(),
+                            exe_path: r"C:\Users\Demo\AppData\Local\Discord\Discord.exe".into(),
                             working_set_mb: 380,
                         },
                     ],
@@ -3386,7 +3386,7 @@ impl PcDetectiveApp {
                         self.active_tab = ScreenTab::SettingsAndPerformance;
                     }
 
-                    if adv_view && self.active_tab != ScreenTab::GamePerformanceDetective {
+                    if self.active_tab != ScreenTab::GamePerformanceDetective {
                         let top_now_ms = self
                             .history
                             .back()
