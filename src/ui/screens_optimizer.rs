@@ -4318,6 +4318,31 @@ pub fn is_tweak_unavailable_on_host(
     )
 }
 
+/// Returns `true` for tweaks marked `High Risk` (BitLocker/disk encryption, sensitive security/update/policy
+/// controls, Xbox system services requiring high-risk confirmation, or `Risk::High` catalog entries) that
+/// should be hidden automatically in `Simple View` so everyday users only see safe, reversible tweaks.
+pub fn is_high_risk_tweak_hidden_in_simple_view(def: &pcdx_optimizer::catalog::Definition) -> bool {
+    def.risk == pcdx_optimizer::catalog::Risk::High
+        || is_sensitive_security_tweak(&def.id)
+        || is_high_risk_warning_tweak(&def.id)
+}
+
+/// Returns whether a tweak definition should be visible in the given `UiViewMode`.
+/// In `Simple View`, all `High Risk` tweaks are hidden (except read-only Windows Defender status
+/// entries when the user explicitly opens the dedicated `Windows Defender` tab); in `Advanced View`,
+/// all tweaks remain accessible with explicit `High Risk` badges.
+pub fn tweak_visible_in_view_mode(
+    def: &pcdx_optimizer::catalog::Definition,
+    view_mode: UiViewMode,
+    viewing_defender_group: bool,
+) -> bool {
+    if view_mode.is_advanced() || viewing_defender_group {
+        true
+    } else {
+        !is_high_risk_tweak_hidden_in_simple_view(def)
+    }
+}
+
 /// Counts total matches across the full Advanced View catalog (all categories + full catalog)
 /// when a Simple View search produces 0 visible cards.
 pub fn count_advanced_search_matches(catalog: &Catalog, raw_query: &str) -> usize {
@@ -4459,9 +4484,13 @@ fn render_tweaks_subview(
 
                 ui.add_space(6.0);
 
-                // Compact 15-Category Filter Chips covering every domain cleanly
+                // Compact Category Filter Chips covering every domain cleanly
+                // (Hide High-Risk Security & Protection chip in Simple View for beginner safety)
                 rtl::row_wrapped(ui, lang, |ui| {
                     for group in OptimizerCategoryGroup::ALL {
+                        if !adv_view && group == OptimizerCategoryGroup::SecurityProtection {
+                            continue;
+                        }
                         let active = state.category_filter.is_none() && state.group_filter == group;
                         if rtl::button_styled_with_min_width(
                             ui,
@@ -4600,6 +4629,9 @@ fn render_tweaks_subview(
     if show_real_only && !viewing_defender_group {
         rows.retain(|c| has_production_adapter(&c.definition.id));
     }
+    if !adv_view && !viewing_defender_group {
+        rows.retain(|c| tweak_visible_in_view_mode(c.definition, host.view_mode, false));
+    }
     if !state.search_query.trim().is_empty() {
         rows.retain(|c| matches_tweak_search(c.definition, &state.search_query));
     }
@@ -4723,7 +4755,21 @@ fn render_tweaks_subview(
             )
         }
     } else if show_real_only {
-        if lang == Language::Arabic {
+        if !adv_view {
+            if lang == Language::Arabic {
+                format!(
+                    "التحسينات الآمنة المتاحة: {} بطاقة ({} إعداد قابل للاسترداد • التعديلات عالية الخطورة مخفية في العرض المبسط)",
+                    display_cards.len(),
+                    implemented_count
+                )
+            } else {
+                format!(
+                    "Showing {} safe optimization cards ({} reversible settings • High-Risk tweaks hidden in Simple View)",
+                    display_cards.len(),
+                    implemented_count
+                )
+            }
+        } else if lang == Language::Arabic {
             format!(
                 "التحسينات المتاحة: {} بطاقة ({} إعداد ويندوز قابل للاسترداد)",
                 display_cards.len(),
@@ -4869,6 +4915,38 @@ fn render_tweaks_subview(
                             state.show_unavailable = true;
                             state.group_filter = OptimizerCategoryGroup::All;
                             state.category_filter = None;
+                        }
+                    });
+                } else if !adv_view && viewing_security_group {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::label_colored(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "High-Risk security and system tweaks are hidden in Simple View to keep everyday tuning safe.",
+                                "التعديلات الأمنية والنظامية عالية الخطورة مخفية في العرض المبسط للحفاظ على أمان الاستخدام اليومي.",
+                            ),
+                            Palette::ACCENT_CYAN,
+                        );
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Primary,
+                            tr_logical(
+                                lang,
+                                "Switch to Advanced View",
+                                "الانتقال إلى العرض المتقدم",
+                            ),
+                            false,
+                            true,
+                            None,
+                            None,
+                            Some(180.0),
+                        )
+                        .clicked()
+                        {
+                            state.request_switch_to_advanced_view = true;
                         }
                     });
                 } else {
@@ -6157,27 +6235,22 @@ fn render_single_tweak_card(
                             SeverityTone::Info,
                             tr_logical(lang, "Pending", "معلّق"),
                         );
-                    } else if higher_impact && toggle_enabled {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            if is_sensitive_security_tweak(&def.id) {
-                                SeverityTone::Critical
-                            } else {
-                                SeverityTone::Warn
-                            },
-                            if is_sensitive_security_tweak(&def.id) {
-                                tr_logical(lang, "High Risk", "خطورة عالية")
-                            } else {
-                                tr_logical(lang, "Higher Impact", "تأثير مرتفع")
-                            },
-                        );
-                    } else if is_sensitive_security_tweak(&def.id) && toggle_enabled {
+                    } else if (is_sensitive_security_tweak(&def.id)
+                        || def.risk == pcdx_optimizer::catalog::Risk::High)
+                        && toggle_enabled
+                    {
                         rtl::pill(
                             ui,
                             lang,
                             SeverityTone::Critical,
                             tr_logical(lang, "High Risk", "خطورة عالية"),
+                        );
+                    } else if higher_impact && toggle_enabled {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Higher Impact", "تأثير مرتفع"),
                         );
                     } else if matches!(plain_state, PlainToggleState::Unavailable(_)) {
                         rtl::pill(

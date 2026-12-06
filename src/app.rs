@@ -259,6 +259,72 @@ pub enum SettingsFocusTarget {
     CpuTempSensor,
 }
 
+/// Returns `true` when the one-time First-Run Smart Restart modal should be shown.
+///
+/// Behavior:
+/// - Shown ONLY while `Performance Log Users` membership is pending a Windows restart/sign-in
+///   (`EtwMonitoringPermissionState::PendingSignOut`).
+/// - Suppressed for the rest of the current session once the user clicks "Later (Run Temporarily Now)".
+/// - Automatically returns `false` forever after Windows has been restarted/signed in (`Ready`).
+pub fn should_show_first_run_restart_modal(
+    etw_state: crate::windows::EtwMonitoringPermissionState,
+    dismissed_for_session: bool,
+    suppressed_by_mode: bool,
+) -> bool {
+    etw_state == crate::windows::EtwMonitoringPermissionState::PendingSignOut
+        && !dismissed_for_session
+        && !suppressed_by_mode
+}
+
+/// Returns `true` ONLY on `Games & FPS` (`AppArea::Detective` + `ScreenTab::GamePerformanceDetective`),
+/// preventing the `First-Time Permission Setup` banner from repeating across unrelated screens
+/// (`Running Apps`, `System Resources`, `Tweaks`, `Settings`, etc.).
+pub fn should_show_first_launch_banner_on_screen(area: AppArea, tab: ScreenTab) -> bool {
+    area == AppArea::Detective && tab == ScreenTab::GamePerformanceDetective
+}
+
+#[cfg(windows)]
+fn trigger_windows_restart_safe(lang: Language) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let status = std::process::Command::new("shutdown.exe")
+        .args(["/r", "/t", "5"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|e| {
+            if lang == Language::Arabic {
+                format!("تعذّر بدء إعادة تشغيل ويندوز: {e}")
+            } else {
+                format!("Failed to start Windows restart: {e}")
+            }
+        })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(if lang == Language::Arabic {
+            format!(
+                "رفض ويندوز طلب إعادة التشغيل (رمز الخروج: {})",
+                status.code().unwrap_or(-1)
+            )
+        } else {
+            format!(
+                "Windows declined the restart request (exit code: {})",
+                status.code().unwrap_or(-1)
+            )
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn trigger_windows_restart_safe(lang: Language) -> Result<(), String> {
+    Err(tr_logical(
+        lang,
+        "Windows restart is only supported on Windows.",
+        "إعادة تشغيل ويندوز مدعومة على نظام ويندوز فقط.",
+    )
+    .to_owned())
+}
+
 pub struct PcDetectiveApp {
     settings: AppSettings,
     last_saved_settings: AppSettings,
@@ -364,6 +430,9 @@ pub struct PcDetectiveApp {
     )>,
     async_checkpoint_writer: AsyncCheckpointWriter,
     etw_permission_state: crate::windows::EtwMonitoringPermissionState,
+    first_run_restart_modal_dismissed: bool,
+    first_run_restart_confirm_armed: bool,
+    first_run_restart_feedback: Option<(String, bool)>,
     settings_scroll_target: Option<SettingsFocusTarget>,
     settings_highlight_target: Option<SettingsFocusTarget>,
     settings_highlight_until: Option<std::time::Instant>,
@@ -798,6 +867,9 @@ impl PcDetectiveApp {
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
             etw_permission_state,
+            first_run_restart_modal_dismissed: false,
+            first_run_restart_confirm_armed: false,
+            first_run_restart_feedback: None,
             settings_scroll_target,
             settings_highlight_target,
             settings_highlight_until,
@@ -1804,6 +1876,9 @@ impl PcDetectiveApp {
             cached_timeline_frames: None,
             async_checkpoint_writer: AsyncCheckpointWriter::new(),
             etw_permission_state: crate::windows::EtwMonitoringPermissionState::NotConfigured,
+            first_run_restart_modal_dismissed: false,
+            first_run_restart_confirm_armed: false,
+            first_run_restart_feedback: None,
             settings_scroll_target: None,
             settings_highlight_target: None,
             settings_highlight_until: None,
@@ -1822,6 +1897,32 @@ impl PcDetectiveApp {
 
     pub fn settings_scroll_target_for_test(&self) -> Option<SettingsFocusTarget> {
         self.settings_scroll_target
+    }
+
+    pub fn set_etw_permission_state_for_test(
+        &mut self,
+        state: crate::windows::EtwMonitoringPermissionState,
+    ) {
+        self.etw_permission_state = state;
+        self.game_detective.etw_permission_state = state;
+    }
+
+    pub fn is_first_run_restart_modal_visible_for_test(&self) -> bool {
+        should_show_first_run_restart_modal(
+            self.etw_permission_state,
+            self.first_run_restart_modal_dismissed,
+            false,
+        )
+    }
+
+    pub fn dismiss_first_run_restart_modal_for_test(&mut self) {
+        self.first_run_restart_modal_dismissed = true;
+        self.first_run_restart_confirm_armed = false;
+    }
+
+    pub fn set_active_area_and_tab_for_test(&mut self, area: AppArea, tab: ScreenTab) {
+        self.active_area = area;
+        self.active_tab = tab;
     }
 
     pub fn settings_highlight_target_for_test(&self) -> Option<SettingsFocusTarget> {
@@ -3285,31 +3386,7 @@ impl PcDetectiveApp {
                         self.active_tab = ScreenTab::SettingsAndPerformance;
                     }
 
-                    if self.active_area != AppArea::Optimizer
-                        && (!adv_view || ctx.screen_rect().width() >= 1520.0)
-                        && rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Secondary,
-                            tr_logical(lang, "Recovery", "الاسترداد"),
-                            false,
-                            true,
-                            Some(tr_logical(
-                                lang,
-                                "Open integrated Recovery & Windows System Restore tools immediately",
-                                "فتح أدوات الاسترداد المدمجة واستعادة نظام ويندوز فوراً",
-                            )),
-                            None,
-                            Some(64.0),
-                        )
-                        .clicked()
-                    {
-                        self.active_area = AppArea::Optimizer;
-                        self.optimizer_ui.sub_view = OptimizerSubView::Tweaks;
-                        self.optimizer_ui.open_recovery_drawer();
-                    }
-
-                    if self.active_tab != ScreenTab::GamePerformanceDetective {
+                    if adv_view && self.active_tab != ScreenTab::GamePerformanceDetective {
                         let top_now_ms = self
                             .history
                             .back()
@@ -3352,44 +3429,42 @@ impl PcDetectiveApp {
                             };
                             rtl::small(ui, lang, &summary, Palette::ACCENT_EMERALD);
                         }
-                    }
 
-                    ui.separator();
-                    let safe_active = self.settings.effective_safe_mode();
-                    let safe_label = if self.settings.runtime_safe_mode_override {
-                        TextKey::SafeModeLocked.logical(lang)
-                    } else if safe_active {
-                        TextKey::SafeModeOn.logical(lang)
-                    } else {
-                        TextKey::SafeModeOff.logical(lang)
-                    };
-                    let safe_tip = tr_logical(
-                        lang,
-                        "Read-only Safe Mode blocks optional diagnostic captures or changes",
-                        "الوضع الآمن للقراءة فقط يمنع أي خيارات التقاط أو تعديل اختيارية",
-                    );
-                    let safe_disabled_reason = tr_logical(
-                        lang,
-                        "Locked ON by --safe-mode startup option",
-                        "مقفول في وضع التشغيل عبر خيار --safe-mode",
-                    );
-                    if rtl::button_styled(
-                        ui,
-                        lang,
-                        ButtonVariant::Secondary,
-                        safe_label,
-                        safe_active,
-                        !self.settings.runtime_safe_mode_override,
-                        Some(safe_tip),
-                        Some(safe_disabled_reason),
-                    )
-                    .clicked()
-                    {
-                        self.settings.safe_mode = !self.settings.safe_mode;
-                        self.pending_autostart_confirm = None;
-                    }
+                        ui.separator();
+                        let safe_active = self.settings.effective_safe_mode();
+                        let safe_label = if self.settings.runtime_safe_mode_override {
+                            TextKey::SafeModeLocked.logical(lang)
+                        } else if safe_active {
+                            TextKey::SafeModeOn.logical(lang)
+                        } else {
+                            TextKey::SafeModeOff.logical(lang)
+                        };
+                        let safe_tip = tr_logical(
+                            lang,
+                            "Read-only Safe Mode blocks optional diagnostic captures or changes",
+                            "الوضع الآمن للقراءة فقط يمنع أي خيارات التقاط أو تعديل اختيارية",
+                        );
+                        let safe_disabled_reason = tr_logical(
+                            lang,
+                            "Locked ON by --safe-mode startup option",
+                            "مقفول في وضع التشغيل عبر خيار --safe-mode",
+                        );
+                        if rtl::button_styled(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            safe_label,
+                            safe_active,
+                            !self.settings.runtime_safe_mode_override,
+                            Some(safe_tip),
+                            Some(safe_disabled_reason),
+                        )
+                        .clicked()
+                        {
+                            self.settings.safe_mode = !self.settings.safe_mode;
+                            self.pending_autostart_confirm = None;
+                        }
 
-                    if adv_view {
                         ui.separator();
                         for (mode, key) in [
                             (PerformanceMode::Eco, TextKey::ModeEcoShort),
@@ -3554,6 +3629,36 @@ impl PcDetectiveApp {
                                         self.active_tab = tab;
                                     }
                                 }
+                            }
+                            // Quick Recovery link at bottom of Detective sidebar (keeps top bar uncluttered)
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            let rec_lbl = if compact {
+                                tr_logical(lang, "Rec", "استرداد")
+                            } else {
+                                tr_logical(lang, "Recovery & Restore", "الاسترداد والاستعادة")
+                            };
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Navigation,
+                                rec_lbl,
+                                false,
+                                true,
+                                Some(tr_logical(
+                                    lang,
+                                    "Open integrated Recovery & Windows System Restore tools",
+                                    "فتح أدوات الاسترداد المدمجة واستعادة نظام ويندوز",
+                                )),
+                                None,
+                                Some(btn_w),
+                            )
+                            .clicked()
+                            {
+                                self.active_area = AppArea::Optimizer;
+                                self.optimizer_ui.sub_view = OptimizerSubView::Tweaks;
+                                self.optimizer_ui.open_recovery_drawer();
                             }
                         }
                         AppArea::Optimizer | AppArea::Recovery => {
@@ -4001,6 +4106,8 @@ impl PcDetectiveApp {
                     }
                 });
             });
+
+        self.render_first_run_restart_modal(ctx, lang);
 
         if self.settings != self.last_saved_settings {
             let smart_auto_just_turned_on = !self.last_saved_settings.allows_smart_auto_capture()
@@ -8586,14 +8693,37 @@ impl PcDetectiveApp {
             let mut procs: Vec<_> = latest
                 .top_processes
                 .iter()
-                .filter(|p| filter.is_empty() || p.name.to_lowercase().contains(&filter))
+                .filter(|p| {
+                    if filter.is_empty() {
+                        return true;
+                    }
+                    let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                        Some(p.exe_path.as_str()),
+                        &p.name,
+                    );
+                    p.name.to_lowercase().contains(&filter)
+                        || friendly.display_name.to_lowercase().contains(&filter)
+                })
                 .cloned()
                 .collect();
 
             procs.sort_by(|a, b| {
                 let ord = match self.proc_sort_col {
                     ProcSortCol::Pid => a.pid.cmp(&b.pid),
-                    ProcSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    ProcSortCol::Name => {
+                        let fa = crate::ui::app_names::resolve_friendly_app_name(
+                            Some(a.exe_path.as_str()),
+                            &a.name,
+                        );
+                        let fb = crate::ui::app_names::resolve_friendly_app_name(
+                            Some(b.exe_path.as_str()),
+                            &b.name,
+                        );
+                        fa.display_name
+                            .to_lowercase()
+                            .cmp(&fb.display_name.to_lowercase())
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    }
                     ProcSortCol::Cpu => a
                         .cpu_pct
                         .partial_cmp(&b.cpu_pct)
@@ -8676,18 +8806,23 @@ impl PcDetectiveApp {
                                         egui::Stroke::NONE,
                                         |ui, col_idx, _| match col_idx {
                                             0 => {
+                                                let friendly =
+                                                    crate::ui::app_names::resolve_friendly_app_name(
+                                                        Some(p.exe_path.as_str()),
+                                                        &p.name,
+                                                    );
                                                 rtl::row_wrapped(ui, lang, |ui| {
                                                     crate::ui::icons::draw_process_icon(
                                                         ui,
                                                         Some(p.exe_path.as_str()),
                                                         &p.name,
                                                         false,
-                                                        18.0,
+                                                        20.0,
                                                     );
-                                                    rtl::strong(
+                                                    crate::ui::app_names::render_friendly_name_stacked(
                                                         ui,
                                                         lang,
-                                                        &p.name,
+                                                        &friendly,
                                                         Palette::TEXT_PRIMARY,
                                                     );
                                                 });
@@ -9976,13 +10111,19 @@ impl PcDetectiveApp {
         });
     }
 
-    /// Renders the one-time First-Launch Permission & Monitoring Setup banner when needed.
+    /// Renders the First-Launch Permission Setup banner ONLY inside `Games & FPS` when needed,
+    /// never globally across unrelated screens (`Running Apps`, `System Resources`, `Tweaks`, etc.)
+    /// and never duplicating the instant/setup card already rendered inside `Games & FPS`.
     fn render_first_launch_permission_setup_banner(&mut self, ui: &mut Ui, lang: Language) {
         use crate::windows::EtwMonitoringPermissionState;
-        if self.settings.first_launch_setup_dismissed
+        if !should_show_first_launch_banner_on_screen(self.active_area, self.active_tab)
+            || self.settings.first_launch_setup_dismissed
             || self.headless_test_mode
             || (self.etw_permission_state == EtwMonitoringPermissionState::Ready
                 && self.settings.smart_auto_capture_enabled)
+            || self
+                .game_detective
+                .should_offer_instant_fps_fallback(&self.settings)
             || std::env::var("PCDX_DEMO_MODE").is_ok()
             || std::env::var("PCDX_OPTIMIZER_PREVIEW_SELECT").is_ok()
         {
@@ -10141,6 +10282,253 @@ impl PcDetectiveApp {
                 });
             });
         ui.add_space(8.0);
+    }
+
+    /// Renders a clean, one-time First-Run Smart Restart modal when `PendingSignOut` is active
+    /// (i.e. Performance Log Users membership has been granted but Windows has not been restarted
+    /// or signed out yet). Dismisses cleanly for the current session on "Later (Run Temporarily Now)"
+    /// and disappears permanently once Windows is restarted/signed in (`EtwMonitoringPermissionState::Ready`).
+    fn render_first_run_restart_modal(&mut self, ctx: &egui::Context, lang: Language) {
+        let force_demo_modal = std::env::var("PCDX_DEMO_RESTART_MODAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let suppressed = if force_demo_modal {
+            false
+        } else {
+            self.headless_test_mode
+                || std::env::var("PCDX_DEMO_MODE").is_ok()
+                || std::env::var("PCDX_OPTIMIZER_PREVIEW_SELECT").is_ok()
+                || std::env::var("PCDX_SCREENSHOT_BMP").is_ok()
+        };
+        if !should_show_first_run_restart_modal(
+            self.etw_permission_state,
+            self.first_run_restart_modal_dismissed,
+            suppressed,
+        ) {
+            return;
+        }
+
+        let safe_mode = self.settings.effective_safe_mode();
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("first_run_restart_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_rect(screen_rect, egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(8, 10, 18, 180),
+                );
+            });
+
+        let modal_w = (screen_rect.width() - 48.0).clamp(360.0, 560.0);
+        egui::Window::new("first_run_restart_modal_window")
+            .id(egui::Id::new("first_run_restart_modal_window"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(modal_w)
+            .max_width(modal_w)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Palette::BG_CARD)
+                    .stroke(egui::Stroke::new(1.5, Palette::ACCENT_CYAN))
+                    .rounding(egui::Rounding::same(12.0))
+                    .inner_margin(egui::Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::subheading(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "One-Time Windows Restart Recommended",
+                                "يُوصى بإعادة تشغيل ويندوز لمرة واحدة",
+                            ),
+                            Palette::ACCENT_CYAN,
+                        );
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            self.etw_permission_state.label_logical(lang),
+                        );
+                    });
+
+                    ui.add_space(8.0);
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "FPS monitoring permission has been added to your Windows account. Restarting Windows once activates silent automatic FPS capture whenever you launch a game — with zero future UAC prompts.",
+                            "تمت إضافة صلاحية مراقبة الفريمات إلى حسابك في ويندوز بنجاح. إعادة تشغيل ويندوز لمرة واحدة تفعّل التسجيل التلقائي الصامت للفريمات عند تشغيل أي لعبة — بدون أي نوافذ موافقة (UAC) مستقبلاً.",
+                        ),
+                        Palette::TEXT_PRIMARY,
+                    );
+
+                    ui.add_space(8.0);
+                    subcard_frame(false)
+                        .stroke(egui::Stroke::new(1.0, Palette::ACCENT_AMBER))
+                        .show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Reminder before restarting: please save any open work/documents and wait for active downloads or file transfers to finish first.",
+                                        "تذكير قبل إعادة التشغيل: يرجى حفظ أي أعمال أو ملفات مفتوحة والتأكد من اكتمال التحميلات النشطة أولاً.",
+                                    ),
+                                    Palette::ACCENT_AMBER,
+                                );
+                            });
+                        });
+
+                    if let Some((ref msg, ok)) = self.first_run_restart_feedback {
+                        ui.add_space(6.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            msg,
+                            if ok {
+                                Palette::ACCENT_EMERALD
+                            } else {
+                                Palette::ACCENT_ROSE
+                            },
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        let restart_blocked =
+                            safe_mode || self.headless_test_mode || force_demo_modal;
+                        let restart_disabled_tip = if safe_mode {
+                            tr_logical(
+                                lang,
+                                "Blocked while Safe Mode is enabled",
+                                "محظور أثناء تفعيل الوضع الآمن",
+                            )
+                        } else {
+                            tr_logical(
+                                lang,
+                                "Disabled in preview / test mode",
+                                "معطّل في وضع المعاينة / الاختبار",
+                            )
+                        };
+
+                        if !self.first_run_restart_confirm_armed {
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Primary,
+                                tr_logical(
+                                    lang,
+                                    "Restart Windows Now",
+                                    "إعادة تشغيل ويندوز الآن",
+                                ),
+                                false,
+                                !restart_blocked,
+                                Some(tr_logical(
+                                    lang,
+                                    "Save your open work and finish downloads first. Opens a final 5-second restart confirmation.",
+                                    "احفظ أعمالك المفتوحة وأنهِ التحميلات أولاً. يفتح خطوة تأكيد نهائية قبل إعادة التشغيل خلال 5 ثوانٍ.",
+                                )),
+                                Some(restart_disabled_tip),
+                                Some(180.0),
+                            )
+                            .clicked()
+                            {
+                                self.first_run_restart_confirm_armed = true;
+                                self.first_run_restart_feedback = None;
+                            }
+                        } else {
+                            if rtl::btn_destructive(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Confirm Restart (5s)",
+                                    "تأكيد إعادة التشغيل (5 ثوانٍ)",
+                                ),
+                                Some(tr_logical(
+                                    lang,
+                                    "Make sure all open work is saved and downloads are complete before confirming.",
+                                    "تأكد من حفظ جميع الأعمال المفتوحة واكتمال التحميلات قبل التأكيد.",
+                                )),
+                            )
+                            .clicked()
+                                && !restart_blocked
+                            {
+                                match trigger_windows_restart_safe(lang) {
+                                    Ok(()) => {
+                                        self.first_run_restart_feedback = Some((
+                                            tr_logical(
+                                                lang,
+                                                "Windows restart scheduled in 5 seconds. Saving app state…",
+                                                "تمت جدولة إعادة تشغيل ويندوز خلال 5 ثوانٍ. جارٍ حفظ حالة التطبيق…",
+                                            )
+                                            .to_owned(),
+                                            true,
+                                        ));
+                                        self.first_run_restart_confirm_armed = false;
+                                    }
+                                    Err(err) => {
+                                        self.first_run_restart_feedback = Some((err, false));
+                                        self.first_run_restart_confirm_armed = false;
+                                    }
+                                }
+                            }
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, "Cancel", "إلغاء"),
+                                false,
+                                true,
+                                None,
+                                None,
+                                Some(90.0),
+                            )
+                            .clicked()
+                            {
+                                self.first_run_restart_confirm_armed = false;
+                            }
+                        }
+
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(
+                                lang,
+                                "Later (Run Temporarily Now)",
+                                "لاحقاً (التشغيل مؤقتاً الآن)",
+                            ),
+                            false,
+                            true,
+                            Some(tr_logical(
+                                lang,
+                                "Dismiss for this session. You can still start live FPS immediately from Games & FPS without restarting.",
+                                "إغلاق لهذه الجلسة فقط. يمكنك بدء قياس الفريمات فوراً من «أداء الألعاب وFPS» بدون إعادة تشغيل.",
+                            )),
+                            None,
+                            Some(210.0),
+                        )
+                        .clicked()
+                        {
+                            self.first_run_restart_modal_dismissed = true;
+                            self.first_run_restart_confirm_armed = false;
+                        }
+                    });
+                });
+            });
     }
 
     // ------------------------------------------------------------------------

@@ -1868,7 +1868,12 @@ impl GameDetectiveState {
             ) {
                 self.live_capture_state = LiveCaptureState::Disabled;
                 if settings.effective_safe_mode() {
-                    self.live_capture_detail = "Disabled by Safe Mode".to_owned();
+                    self.live_capture_detail = tr_logical(
+                        settings.language,
+                        "Disabled by Safe Mode",
+                        "معطّل بواسطة الوضع الآمن",
+                    )
+                    .to_owned();
                 } else if let Some(info) = &self.validated_provider {
                     self.live_capture_detail = info.localized_summary(settings.language);
                 } else {
@@ -1876,7 +1881,12 @@ impl GameDetectiveState {
                 }
             } else if settings.effective_safe_mode() {
                 self.live_capture_state = LiveCaptureState::Disabled;
-                self.live_capture_detail = "Disabled by Safe Mode".to_owned();
+                self.live_capture_detail = tr_logical(
+                    settings.language,
+                    "Disabled by Safe Mode",
+                    "معطّل بواسطة الوضع الآمن",
+                )
+                .to_owned();
             }
             return;
         }
@@ -1903,7 +1913,14 @@ impl GameDetectiveState {
             let trimmed = settings.presentmon_exe_path.trim();
             self.live_capture_state = LiveCaptureState::ProviderMissing;
             self.live_capture_detail = if trimmed.is_empty() {
-                "Configure PresentMon executable path".to_owned()
+                tr_logical(
+                    settings.language,
+                    "Configure PresentMon executable path",
+                    "حدّد مسار ملف PresentMon التنفيذي",
+                )
+                .to_owned()
+            } else if settings.language == Language::Arabic {
+                format!("غير موجود: {trimmed}")
             } else {
                 format!("Not found: {trimmed}")
             };
@@ -1931,9 +1948,13 @@ impl GameDetectiveState {
             Err(_) => {
                 self.validated_provider = None;
                 self.live_capture_state = LiveCaptureState::ProviderMissing;
-                self.live_capture_detail = format!(
-                    "No trusted PresentMon binary found. Official repo: {OFFICIAL_PRESENTMON_GITHUB_URL}"
-                );
+                self.live_capture_detail = if settings.language == Language::Arabic {
+                    String::new()
+                } else {
+                    format!(
+                        "No trusted PresentMon binary found. Official repo: {OFFICIAL_PRESENTMON_GITHUB_URL}"
+                    )
+                };
             }
         }
     }
@@ -2027,9 +2048,19 @@ impl GameDetectiveState {
             self.live_capture_is_elevated = false;
             self.live_capture_state = LiveCaptureState::Disabled;
             self.live_capture_detail = if settings.effective_safe_mode() {
-                "Blocked by Safe Mode".to_owned()
+                tr_logical(
+                    settings.language,
+                    "Blocked by Safe Mode",
+                    "محظور بواسطة الوضع الآمن",
+                )
+                .to_owned()
             } else {
-                "Enable live PresentMon capture opt-in first".to_owned()
+                tr_logical(
+                    settings.language,
+                    "Enable live PresentMon capture opt-in first",
+                    "فعّل خيار الالتقاط الحي عبر PresentMon أولاً",
+                )
+                .to_owned()
             };
             return;
         }
@@ -2041,8 +2072,12 @@ impl GameDetectiveState {
         else {
             self.live_capture_is_elevated = false;
             self.live_capture_state = LiveCaptureState::Error;
-            self.live_capture_detail =
-                "Select an active running game process before starting live capture".to_owned();
+            self.live_capture_detail = tr_logical(
+                settings.language,
+                "Select an active running game process before starting live capture",
+                "اختر عملية لعبة قيد التشغيل قبل بدء الالتقاط الحي",
+            )
+            .to_owned();
             return;
         };
 
@@ -2073,7 +2108,12 @@ impl GameDetectiveState {
         if settings.effective_safe_mode() {
             self.live_capture_is_elevated = false;
             self.live_capture_state = LiveCaptureState::Disabled;
-            self.live_capture_detail = "Blocked by Safe Mode".to_owned();
+            self.live_capture_detail = tr_logical(
+                settings.language,
+                "Blocked by Safe Mode",
+                "محظور بواسطة الوضع الآمن",
+            )
+            .to_owned();
             return;
         }
         let Some(target) = self
@@ -2084,8 +2124,12 @@ impl GameDetectiveState {
         else {
             self.live_capture_is_elevated = false;
             self.live_capture_state = LiveCaptureState::Error;
-            self.live_capture_detail =
-                "Select an active running game process before starting live capture".to_owned();
+            self.live_capture_detail = tr_logical(
+                settings.language,
+                "Select an active running game process before starting live capture",
+                "اختر عملية لعبة قيد التشغيل قبل بدء الالتقاط الحي",
+            )
+            .to_owned();
             return;
         };
 
@@ -4113,7 +4157,12 @@ fn trigger_instant_elevated_capture(
     if settings.effective_safe_mode() {
         state.live_capture_is_elevated = false;
         state.live_capture_state = LiveCaptureState::Disabled;
-        state.live_capture_detail = "Blocked by Safe Mode".to_owned();
+        state.live_capture_detail = tr_logical(
+            settings.language,
+            "Blocked by Safe Mode",
+            "محظور بواسطة الوضع الآمن",
+        )
+        .to_owned();
         return;
     }
     let has_active_game = state
@@ -4188,32 +4237,59 @@ fn render_tab15_status_strip(
                     simple_view_single_status_badge(state, settings, lang);
                 rtl::row_wrapped(ui, lang, |ui| {
                     if let Some(ref saved) = state.viewed_saved_session {
+                        let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                            saved.summary.exe_path.as_deref(),
+                            &saved.summary.game_name,
+                        );
                         crate::ui::icons::draw_process_icon(
                             ui,
                             saved.summary.exe_path.as_deref(),
                             &saved.summary.game_name,
                             true,
-                            20.0,
+                            22.0,
                         );
-                        rtl::strong(ui, lang, &saved.summary.game_name, Palette::TEXT_PRIMARY);
+                        crate::ui::app_names::render_friendly_name_stacked(
+                            ui,
+                            lang,
+                            &friendly,
+                            Palette::TEXT_PRIMARY,
+                        );
                     } else if let Some(ref session) = state.active_session {
+                        let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                            Some(session.identity.exe_path.as_str()),
+                            &session.identity.name,
+                        );
                         crate::ui::icons::draw_process_icon(
                             ui,
                             Some(session.identity.exe_path.as_str()),
                             &session.identity.name,
                             true,
-                            20.0,
+                            22.0,
                         );
-                        rtl::strong(ui, lang, &session.identity.name, Palette::TEXT_PRIMARY);
+                        crate::ui::app_names::render_friendly_name_stacked(
+                            ui,
+                            lang,
+                            &friendly,
+                            Palette::TEXT_PRIMARY,
+                        );
                     } else if let Some(ref det) = state.smart_auto.detected_game {
+                        let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                            Some(det.identity.exe_path.as_str()),
+                            &det.identity.name,
+                        );
                         crate::ui::icons::draw_process_icon(
                             ui,
                             Some(det.identity.exe_path.as_str()),
                             &det.identity.name,
                             true,
-                            20.0,
+                            22.0,
                         );
-                        rtl::strong(ui, lang, &det.identity.name, Palette::TEXT_PRIMARY);
+                        crate::ui::app_names::render_friendly_name_stacked(
+                            ui,
+                            lang,
+                            &friendly,
+                            Palette::TEXT_PRIMARY,
+                        );
                     } else {
                         rtl::strong(
                             ui,
@@ -4338,6 +4414,10 @@ fn render_tab15_status_strip(
                 }
 
                 if let Some(ref session) = state.active_session {
+                    let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                        Some(session.identity.exe_path.as_str()),
+                        &session.identity.name,
+                    );
                     crate::ui::icons::draw_process_icon(
                         ui,
                         Some(session.identity.exe_path.as_str()),
@@ -4345,8 +4425,16 @@ fn render_tab15_status_strip(
                         true,
                         18.0,
                     );
-                    let game_lbl =
-                        format!("{} (PID {})", session.identity.name, session.identity.pid);
+                    let game_lbl = if friendly.should_show_exe_subtitle() {
+                        format!(
+                            "{} ({} • PID {})",
+                            friendly.display_name,
+                            friendly.exe_filename.as_deref().unwrap_or(&session.identity.name),
+                            session.identity.pid
+                        )
+                    } else {
+                        format!("{} (PID {})", friendly.display_name, session.identity.pid)
+                    };
                     rtl::pill(ui, lang, SeverityTone::Info, &game_lbl);
                 }
 

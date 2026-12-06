@@ -2421,6 +2421,451 @@ fn quarantine_corrupt(dir: &Path, path: &Path, base_name: &str) -> Option<PathBu
     None
 }
 
+/// Hardware metadata included in a shareable Before & After benchmark summary.
+/// Every field is optional so missing hardware values are reported honestly without fabrication.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShareableBenchmarkHardware {
+    pub cpu: Option<String>,
+    pub gpu: Option<String>,
+    pub ram_total_gb: Option<f64>,
+    pub os_version: Option<String>,
+    pub power_plan: Option<String>,
+}
+
+/// Complete input for generating a shareable Markdown/text benchmark summary card
+/// suitable for GitHub, Reddit, or Discord.
+#[derive(Debug, Clone, Default)]
+pub struct ShareableBenchmarkInput<'a> {
+    pub hardware: ShareableBenchmarkHardware,
+    pub system_before: Option<&'a SystemResourceSnapshot>,
+    pub system_after: Option<&'a SystemResourceSnapshot>,
+    pub system_after_label_en: &'a str,
+    pub system_after_label_ar: &'a str,
+    pub game_display_name: Option<&'a str>,
+    pub game_exe_name: Option<&'a str>,
+    pub fps_report: Option<&'a BenchmarkComparisonReport>,
+    pub generated_at_utc: &'a str,
+}
+
+fn fmt_opt_str<'a>(val: Option<&'a str>, na: &'a str) -> &'a str {
+    val.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(na)
+}
+
+fn fmt_sys_val(val: Option<f64>, unit: &str, decimal: bool, na: &str) -> String {
+    match val {
+        Some(v) if v.is_finite() && decimal => format!("{v:.2}{unit}"),
+        Some(v) if v.is_finite() => format!("{v:.0}{unit}"),
+        _ => na.to_owned(),
+    }
+}
+
+fn fmt_sys_delta(before: Option<f64>, after: Option<f64>, unit: &str, decimal: bool) -> String {
+    match (before, after) {
+        (Some(b), Some(a)) if b.is_finite() && a.is_finite() => {
+            let d = a - b;
+            let pct = if b.abs() > 0.001 {
+                format!(" ({:+.1}%)", (d / b) * 100.0)
+            } else {
+                String::new()
+            };
+            if decimal {
+                format!("{d:+.2}{unit}{pct}")
+            } else {
+                format!("{d:+.0}{unit}{pct}")
+            }
+        }
+        _ => "—".to_owned(),
+    }
+}
+
+fn format_verdict_text(verdict: BenchmarkVerdict, lang: Language) -> &'static str {
+    match (verdict, lang) {
+        (BenchmarkVerdict::MeasurableImprovement, Language::English) => "Measurable Improvement",
+        (BenchmarkVerdict::MeasurableImprovement, Language::Arabic) => "تحسّن قابل للقياس",
+        (BenchmarkVerdict::MeasurableRegression, Language::English) => "Measurable Regression",
+        (BenchmarkVerdict::MeasurableRegression, Language::Arabic) => "تراجع قابل للقياس",
+        (BenchmarkVerdict::NoMeaningfulDifference, Language::English) => "No Meaningful Difference",
+        (BenchmarkVerdict::NoMeaningfulDifference, Language::Arabic) => "لا يوجد فرق ذو دلالة",
+        (BenchmarkVerdict::InsufficientEvidence, Language::English) => "Insufficient Evidence",
+        (BenchmarkVerdict::InsufficientEvidence, Language::Arabic) => "أدلة غير كافية",
+        (BenchmarkVerdict::InvalidComparison, Language::English) => "Invalid Comparison",
+        (BenchmarkVerdict::InvalidComparison, Language::Arabic) => "مقارنة غير صالحة",
+    }
+}
+
+/// Formats a clean, honest, shareable Markdown summary covering hardware, Before vs. After
+/// system resources, and Before vs. After gameplay FPS / 1% Low / stutter metrics.
+/// Missing or partial baselines are disclosed explicitly and never fabricated.
+pub fn format_shareable_benchmark_summary(
+    input: &ShareableBenchmarkInput<'_>,
+    lang: Language,
+) -> String {
+    let ar = lang == Language::Arabic;
+    let na = if ar {
+        "غير متاح"
+    } else {
+        "Not captured"
+    };
+    let mut out = String::with_capacity(2048);
+
+    if ar {
+        out.push_str("## PC Detective X V7 — ملخص مقارنة الأداء قبل وبعد\n");
+        if !input.generated_at_utc.trim().is_empty() {
+            out.push_str(&format!(
+                "_تاريخ الإنشاء (UTC): {}_\n",
+                input.generated_at_utc.trim()
+            ));
+        }
+        out.push_str("\n### مواصفات الجهاز\n");
+        out.push_str(&format!(
+            "- **المعالج (CPU):** {}\n",
+            fmt_opt_str(input.hardware.cpu.as_deref(), na)
+        ));
+        out.push_str(&format!(
+            "- **البطاقة الرسومية (GPU):** {}\n",
+            fmt_opt_str(input.hardware.gpu.as_deref(), na)
+        ));
+        let ram_str = input
+            .hardware
+            .ram_total_gb
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|gb| format!("{gb:.1} GB"))
+            .unwrap_or_else(|| na.to_owned());
+        out.push_str(&format!("- **الذاكرة (RAM):** {ram_str}\n"));
+        out.push_str(&format!(
+            "- **نظام التشغيل:** {}\n",
+            fmt_opt_str(input.hardware.os_version.as_deref(), na)
+        ));
+        out.push_str(&format!(
+            "- **خطة الطاقة:** {}\n",
+            fmt_opt_str(input.hardware.power_plan.as_deref(), na)
+        ));
+    } else {
+        out.push_str("## PC Detective X V7 — Before & After Benchmark Summary\n");
+        if !input.generated_at_utc.trim().is_empty() {
+            out.push_str(&format!(
+                "_Generated (UTC): {}_\n",
+                input.generated_at_utc.trim()
+            ));
+        }
+        out.push_str("\n### Hardware\n");
+        out.push_str(&format!(
+            "- **CPU:** {}\n",
+            fmt_opt_str(input.hardware.cpu.as_deref(), na)
+        ));
+        out.push_str(&format!(
+            "- **GPU:** {}\n",
+            fmt_opt_str(input.hardware.gpu.as_deref(), na)
+        ));
+        let ram_str = input
+            .hardware
+            .ram_total_gb
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|gb| format!("{gb:.1} GB"))
+            .unwrap_or_else(|| na.to_owned());
+        out.push_str(&format!("- **RAM:** {ram_str}\n"));
+        out.push_str(&format!(
+            "- **OS:** {}\n",
+            fmt_opt_str(input.hardware.os_version.as_deref(), na)
+        ));
+        out.push_str(&format!(
+            "- **Power Plan:** {}\n",
+            fmt_opt_str(input.hardware.power_plan.as_deref(), na)
+        ));
+    }
+
+    // Section 2: System Resources (Idle Overhead)
+    if ar {
+        out.push_str("\n### موارد النظام (السكون — قبل وبعد)\n");
+    } else {
+        out.push_str("\n### System Resources (Idle Overhead — Before vs. After)\n");
+    }
+    match (input.system_before, input.system_after) {
+        (Some(before), Some(after)) => {
+            let after_hdr = if ar {
+                if input.system_after_label_ar.trim().is_empty() {
+                    "بعد"
+                } else {
+                    input.system_after_label_ar.trim()
+                }
+            } else if input.system_after_label_en.trim().is_empty() {
+                "After"
+            } else {
+                input.system_after_label_en.trim()
+            };
+            if ar {
+                out.push_str(&format!("| المقياس | قبل | {after_hdr} | الفرق |\n"));
+            } else {
+                out.push_str(&format!("| Metric | Before | {after_hdr} | Delta |\n"));
+            }
+            out.push_str("|---|---:|---:|---:|\n");
+            struct SummarySysRow<'r> {
+                en: &'r str,
+                ar: &'r str,
+                before: Option<f64>,
+                after: Option<f64>,
+                unit: &'r str,
+                decimal: bool,
+            }
+            let rows = [
+                SummarySysRow {
+                    en: "Processes",
+                    ar: "العمليات",
+                    before: Some(before.process_count as f64),
+                    after: Some(after.process_count as f64),
+                    unit: "",
+                    decimal: false,
+                },
+                SummarySysRow {
+                    en: "RAM In Use",
+                    ar: "الذاكرة المستخدمة",
+                    before: before.ram_used_mb.map(|v| v as f64),
+                    after: after.ram_used_mb.map(|v| v as f64),
+                    unit: " MB",
+                    decimal: false,
+                },
+                SummarySysRow {
+                    en: "Running Services",
+                    ar: "الخدمات النشطة",
+                    before: before.running_services.map(|v| v as f64),
+                    after: after.running_services.map(|v| v as f64),
+                    unit: "",
+                    decimal: false,
+                },
+                SummarySysRow {
+                    en: "Threads",
+                    ar: "الخيوط",
+                    before: Some(before.thread_count as f64),
+                    after: Some(after.thread_count as f64),
+                    unit: "",
+                    decimal: false,
+                },
+                SummarySysRow {
+                    en: "Handles",
+                    ar: "المقابض",
+                    before: Some(before.handle_count as f64),
+                    after: Some(after.handle_count as f64),
+                    unit: "",
+                    decimal: false,
+                },
+                SummarySysRow {
+                    en: "CPU Usage",
+                    ar: "استخدام المعالج",
+                    before: before.cpu_pct.map(f64::from),
+                    after: after.cpu_pct.map(f64::from),
+                    unit: "%",
+                    decimal: true,
+                },
+                SummarySysRow {
+                    en: "Disk Activity",
+                    ar: "نشاط القرص",
+                    before: before.disk_io_mbps,
+                    after: after.disk_io_mbps,
+                    unit: " MB/s",
+                    decimal: true,
+                },
+            ];
+            for row in rows {
+                let lbl = if ar { row.ar } else { row.en };
+                out.push_str(&format!(
+                    "| {lbl} | {} | {} | {} |\n",
+                    fmt_sys_val(row.before, row.unit, row.decimal, na),
+                    fmt_sys_val(row.after, row.unit, row.decimal, na),
+                    fmt_sys_delta(row.before, row.after, row.unit, row.decimal)
+                ));
+            }
+            let ctx_b = format_open_apps_summary(&before.open_user_apps, lang);
+            let ctx_a = format_open_apps_summary(&after.open_user_apps, lang);
+            if ar {
+                out.push_str(&format!("- **سياق قبل:** {ctx_b}\n"));
+                out.push_str(&format!("- **سياق {after_hdr}:** {ctx_a}\n"));
+            } else {
+                out.push_str(&format!("- **Before Context:** {ctx_b}\n"));
+                out.push_str(&format!("- **{after_hdr} Context:** {ctx_a}\n"));
+            }
+        }
+        (Some(before), None) => {
+            if ar {
+                out.push_str(
+                    "_ملاحظة: تم تسجيل لقطة الأساس (قبل التحسين) فقط؛ لقطة بعد التحسين / إعادة التشغيل غير متوفرة بعد._\n\n",
+                );
+                out.push_str("| المقياس | قبل | بعد |\n|---|---:|---:|\n");
+            } else {
+                out.push_str(
+                    "_Partial baseline: Before snapshot captured; After / post-reboot snapshot has not been recorded yet._\n\n",
+                );
+                out.push_str("| Metric | Before | After |\n|---|---:|---:|\n");
+            }
+            let pending = if ar {
+                "غير مسجّل بعد"
+            } else {
+                "Pending"
+            };
+            let rows: [(&str, &str, Option<f64>, &str, bool); 5] = [
+                (
+                    "Processes",
+                    "العمليات",
+                    Some(before.process_count as f64),
+                    "",
+                    false,
+                ),
+                (
+                    "RAM In Use",
+                    "الذاكرة المستخدمة",
+                    before.ram_used_mb.map(|v| v as f64),
+                    " MB",
+                    false,
+                ),
+                (
+                    "Running Services",
+                    "الخدمات النشطة",
+                    before.running_services.map(|v| v as f64),
+                    "",
+                    false,
+                ),
+                (
+                    "CPU Usage",
+                    "استخدام المعالج",
+                    before.cpu_pct.map(f64::from),
+                    "%",
+                    true,
+                ),
+                (
+                    "Disk Activity",
+                    "نشاط القرص",
+                    before.disk_io_mbps,
+                    " MB/s",
+                    true,
+                ),
+            ];
+            for (en, ar_lbl, b, unit, dec) in rows {
+                let lbl = if ar { ar_lbl } else { en };
+                out.push_str(&format!(
+                    "| {lbl} | {} | {pending} |\n",
+                    fmt_sys_val(b, unit, dec, na)
+                ));
+            }
+        }
+        (None, Some(after)) => {
+            if ar {
+                out.push_str(&format!(
+                    "_أساس قبل التحسين غير مسجّل؛ تتوفر فقط لقطة لاحقة ({} عملية)._\n",
+                    after.process_count
+                ));
+            } else {
+                out.push_str(&format!(
+                    "_Before baseline not captured yet; only post-change snapshot recorded ({} processes)._\n",
+                    after.process_count
+                ));
+            }
+        }
+        (None, None) => {
+            if ar {
+                out.push_str("_لم يتم تسجيل أي لقطات لموارد النظام قبل أو بعد التحسين بعد._\n");
+            } else {
+                out.push_str("_No Before or After system resource baselines captured yet._\n");
+            }
+        }
+    }
+
+    // Section 3: Gameplay FPS (PresentMon)
+    if ar {
+        out.push_str("\n### أداء الألعاب (PresentMon FPS — قبل وبعد)\n");
+    } else {
+        out.push_str("\n### Gameplay FPS (PresentMon — Before vs. After)\n");
+    }
+    if let Some(report) = input.fps_report {
+        if let Some(game) = input
+            .game_display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let game_line = match input
+                .game_exe_name
+                .map(str::trim)
+                .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case(game))
+            {
+                Some(exe) => format!("{game} (`{exe}`)"),
+                None => game.to_owned(),
+            };
+            if ar {
+                out.push_str(&format!("- **اللعبة:** {game_line}\n"));
+            } else {
+                out.push_str(&format!("- **Game:** {game_line}\n"));
+            }
+        }
+        let verdict_txt = format_verdict_text(report.verdict, lang);
+        if ar {
+            out.push_str(&format!(
+                "- **النتيجة:** {verdict_txt} (جلسات قبل: {} • جلسات بعد: {})\n\n",
+                report.baseline_run_count, report.candidate_run_count
+            ));
+            out.push_str("| المقياس | قبل | بعد | الفرق |\n|---|---:|---:|---:|\n");
+        } else {
+            out.push_str(&format!(
+                "- **Verdict:** {verdict_txt} (Before runs: {} • After runs: {})\n\n",
+                report.baseline_run_count, report.candidate_run_count
+            ));
+            out.push_str("| Metric | Before | After | Delta |\n|---|---:|---:|---:|\n");
+        }
+        let wanted_keys = [
+            "avg_fps",
+            "low_1_pct_fps",
+            "low_0_1_pct_fps",
+            "p95_frame_time_ms",
+            "p99_frame_time_ms",
+            "stutters_per_min",
+        ];
+        for key in wanted_keys {
+            if let Some(m) = report.metrics.iter().find(|m| m.key == key) {
+                let lbl = if ar { &m.label_ar } else { &m.label_en };
+                let unit_sep = if m.unit.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", m.unit)
+                };
+                let b_txt = m
+                    .baseline_mean
+                    .filter(|v| v.is_finite())
+                    .map(|v| format!("{v:.1}{unit_sep}"))
+                    .unwrap_or_else(|| na.to_owned());
+                let a_txt = m
+                    .candidate_mean
+                    .filter(|v| v.is_finite())
+                    .map(|v| format!("{v:.1}{unit_sep}"))
+                    .unwrap_or_else(|| na.to_owned());
+                let d_txt = match (m.delta_abs, m.delta_pct) {
+                    (Some(da), Some(dp)) if da.is_finite() && dp.is_finite() => {
+                        format!("{da:+.1}{unit_sep} ({dp:+.1}%)")
+                    }
+                    (Some(da), None) if da.is_finite() => format!("{da:+.1}{unit_sep}"),
+                    _ => "—".to_owned(),
+                };
+                out.push_str(&format!("| {lbl} | {b_txt} | {a_txt} | {d_txt} |\n"));
+            }
+        }
+    } else if ar {
+        out.push_str(
+            "_لم يتم اختيار مقارنة FPS قبل وبعد للألعاب بعد (سجّل جلسة قبل التحسين وجلسة بعده عبر PresentMon)._\n",
+        );
+    } else {
+        out.push_str(
+            "_No Before vs. After gameplay FPS comparison selected yet (record Before and After PresentMon sessions to populate)._\n",
+        );
+    }
+
+    if ar {
+        out.push_str(
+            "\n> _ملاحظة: أُنشئ هذا الملخص بواسطة PC Detective X V7. تغييرات موارد النظام منفصلة عن أداء الإطارات FPS ولا يتم اختلاق أي أرقام ناقصة._\n",
+        );
+    } else {
+        out.push_str(
+            "\n> _Generated by PC Detective X V7. Idle system resource changes are strictly separate from measured gameplay FPS; missing metrics are never fabricated._\n",
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod system_snapshot_store_tests {
     use super::*;

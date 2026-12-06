@@ -8,11 +8,12 @@
 use crate::collectors::TelemetryFrame;
 use crate::diagnostics::v7_benchmark::{
     compare_benchmark_groups, detect_open_user_apps, evaluate_settled_idle_window,
-    format_open_apps_summary, is_boot_strictly_later, is_lighter_idle_state,
-    normalize_game_baseline_key, select_best_game_baselines, BenchmarkComparisonReport,
-    BenchmarkLibraryState, BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning,
-    BenchmarkVerdict, CaptureQualityTier, ConditionVerificationStatus, DetectedOpenApp,
-    MetricOutcome, SavedBenchmarkComparison, SessionConditionAnnotations, StatisticalConfidence,
+    format_open_apps_summary, format_shareable_benchmark_summary, is_boot_strictly_later,
+    is_lighter_idle_state, normalize_game_baseline_key, select_best_game_baselines,
+    BenchmarkComparisonReport, BenchmarkLibraryState, BenchmarkRunSnapshot, BenchmarkStore,
+    BenchmarkStoreWarning, BenchmarkVerdict, CaptureQualityTier, ConditionVerificationStatus,
+    DetectedOpenApp, MetricOutcome, SavedBenchmarkComparison, SessionConditionAnnotations,
+    ShareableBenchmarkHardware, ShareableBenchmarkInput, StatisticalConfidence,
     AUTO_IDLE_BOOT_SETTLE_SECS,
 };
 use crate::settings::Language;
@@ -581,6 +582,80 @@ pub fn render_benchmark_subview(
                 {
                     state.benchmark.active_tab = BenchmarkViewTab::SystemResources;
                 }
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    tr_logical(
+                        lang,
+                        "Copy Benchmark Summary",
+                        "نسخ ملخص الأداء",
+                    ),
+                    false,
+                    true,
+                    Some(tr_logical(
+                        lang,
+                        "Copy a clean Markdown summary of hardware, Before vs. After system resources, and FPS metrics for GitHub, Reddit, or Discord.",
+                        "نسخ ملخص منسق بصيغة Markdown لمواصفات الجهاز وموارد النظام وأداء الإطارات قبل وبعد للمشاركة على GitHub أو Reddit أو Discord.",
+                    )),
+                    None,
+                    Some(176.0),
+                )
+                .clicked()
+                {
+                    let summary_md = build_current_shareable_summary(state, host, &run_map, lang);
+                    ui.ctx().copy_text(summary_md);
+                    state.benchmark.last_feedback = Some((
+                        SeverityTone::Ok,
+                        "Copied shareable Markdown benchmark summary to clipboard.".to_owned(),
+                        "تم نسخ ملخص الأداء بصيغة Markdown إلى الحافظة بنجاح.".to_owned(),
+                    ));
+                }
+                if rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    tr_logical(
+                        lang,
+                        "Export Summary (.md)",
+                        "تصدير الملخص (.md)",
+                    ),
+                    false,
+                    true,
+                    Some(tr_logical(
+                        lang,
+                        "Save the shareable Before & After Markdown summary to your local reports folder.",
+                        "حفظ ملخص المقارنة بصيغة Markdown في مجلد التقارير المحلي.",
+                    )),
+                    None,
+                    Some(152.0),
+                )
+                .clicked()
+                {
+                    let summary_md = build_current_shareable_summary(state, host, &run_map, lang);
+                    let reports_dir = crate::settings::app_data_directory().join("reports");
+                    let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+                    let file_path = reports_dir.join(format!("pcdx_benchmark_summary_{ts}.md"));
+                    match std::fs::create_dir_all(&reports_dir)
+                        .and_then(|_| std::fs::write(&file_path, summary_md))
+                    {
+                        Ok(()) => {
+                            let disp = file_path.display().to_string();
+                            state.benchmark.last_feedback = Some((
+                                SeverityTone::Ok,
+                                format!("Exported benchmark summary to {disp}"),
+                                format!("تم تصدير ملخص الأداء إلى {disp}"),
+                            ));
+                        }
+                        Err(e) => {
+                            state.benchmark.last_feedback = Some((
+                                SeverityTone::Critical,
+                                format!("Failed to export summary: {e}"),
+                                format!("تعذّر تصدير الملخص: {e}"),
+                            ));
+                        }
+                    }
+                }
             });
             ui.add_space(5.0);
             let note = match state.benchmark.active_tab {
@@ -757,8 +832,13 @@ pub fn render_benchmark_subview(
             } else {
                 let filter_q = state.benchmark.game_filter_query.trim().to_ascii_lowercase();
                 for run in &runs {
+                    let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                        run.conditions.executable.as_deref(),
+                        &run.conditions.game_name,
+                    );
                     if !filter_q.is_empty()
                         && !run.conditions.game_name.to_ascii_lowercase().contains(&filter_q)
+                        && !friendly.display_name.to_ascii_lowercase().contains(&filter_q)
                     {
                         continue;
                     }
@@ -776,9 +856,14 @@ pub fn render_benchmark_subview(
                                     run.conditions.executable.as_deref(),
                                     &run.conditions.game_name,
                                     true,
-                                    20.0,
+                                    22.0,
                                 );
-                                rtl::strong(ui, lang, &run.conditions.game_name, Palette::TEXT_PRIMARY);
+                                crate::ui::app_names::render_friendly_name_stacked(
+                                    ui,
+                                    lang,
+                                    &friendly,
+                                    Palette::TEXT_PRIMARY,
+                                );
                                 if is_auto_best {
                                     rtl::pill(
                                         ui,
@@ -1824,53 +1909,297 @@ fn capture_live_system_snapshot(
     })
 }
 
+fn build_current_shareable_summary(
+    state: &OptimizerUiState,
+    host: &OptimizerHostContext<'_>,
+    run_map: &BTreeMap<String, BenchmarkRunSnapshot>,
+    lang: Language,
+) -> String {
+    let hw_profile = state.hardware.as_ref();
+    let cpu = host
+        .inventory
+        .map(|inv| inv.cpu_brand.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| hw_profile.and_then(|h| h.cpu_summary.clone()));
+    let gpu = host
+        .latest_frame
+        .map(|f| f.gpu.model_name.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| hw_profile.and_then(|h| h.gpus.first().cloned()));
+    let ram_total_gb = host
+        .latest_frame
+        .filter(|f| f.memory.total_physical_mb > 0)
+        .map(|f| (f.memory.total_physical_mb as f64) / 1024.0)
+        .or_else(|| {
+            hw_profile
+                .and_then(|h| h.ram_bytes)
+                .filter(|&b| b > 0)
+                .map(|b| (b as f64) / (1024.0 * 1024.0 * 1024.0))
+        });
+    let os_version = host
+        .inventory
+        .map(|inv| inv.os_version.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| hw_profile.and_then(|h| h.os_caption.clone()));
+    let power_plan = hw_profile
+        .and_then(|h| h.active_power_plan.as_deref())
+        .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
+        .map(str::to_owned);
+
+    // Prefer Auto Best Idle pair; fall back to manual System Resources pair if present
+    let (sys_before, sys_after, after_en, after_ar) =
+        if state.benchmark.library.auto_idle_before.is_some() {
+            (
+                state.benchmark.library.auto_idle_before.as_ref(),
+                state.benchmark.library.auto_idle_after_reboot.as_ref(),
+                "After Reboot",
+                "بعد إعادة التشغيل",
+            )
+        } else {
+            let after_snap = state.benchmark.library.system_rebooted.as_ref().or(state
+                .benchmark
+                .library
+                .system_after
+                .as_ref());
+            let (lbl_en, lbl_ar) = if state.benchmark.library.system_rebooted.is_some() {
+                ("After Reboot", "بعد إعادة التشغيل")
+            } else {
+                ("After", "بعد التحسين")
+            };
+            (
+                state.benchmark.library.system_before.as_ref(),
+                after_snap,
+                lbl_en,
+                lbl_ar,
+            )
+        };
+
+    let base_runs: Vec<BenchmarkRunSnapshot> = state
+        .benchmark
+        .selected_baseline_ids
+        .iter()
+        .filter_map(|id| run_map.get(id).cloned())
+        .collect();
+    let cand_runs: Vec<BenchmarkRunSnapshot> = state
+        .benchmark
+        .selected_candidate_ids
+        .iter()
+        .filter_map(|id| run_map.get(id).cloned())
+        .collect();
+    let fps_report = if !base_runs.is_empty() && !cand_runs.is_empty() {
+        Some(compare_benchmark_groups(&base_runs, &cand_runs))
+    } else {
+        None
+    };
+    let game_friendly = base_runs.first().or(cand_runs.first()).map(|r| {
+        crate::ui::app_names::resolve_friendly_app_name(
+            r.conditions.executable.as_deref(),
+            &r.conditions.game_name,
+        )
+    });
+
+    let now_utc = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+    let input = ShareableBenchmarkInput {
+        hardware: ShareableBenchmarkHardware {
+            cpu,
+            gpu,
+            ram_total_gb,
+            os_version,
+            power_plan,
+        },
+        system_before: sys_before,
+        system_after: sys_after,
+        system_after_label_en: after_en,
+        system_after_label_ar: after_ar,
+        game_display_name: game_friendly.as_ref().map(|f| f.display_name.as_str()),
+        game_exe_name: game_friendly
+            .as_ref()
+            .and_then(|f| f.exe_filename.as_deref()),
+        fps_report: fps_report.as_ref(),
+        generated_at_utc: &now_utc,
+    };
+    format_shareable_benchmark_summary(&input, lang)
+}
+
 fn render_open_apps_context_strip(
     ui: &mut Ui,
     lang: Language,
     label_prefix: &str,
     apps: &[DetectedOpenApp],
 ) {
-    rtl::row_wrapped(ui, lang, |ui| {
-        rtl::small(ui, lang, label_prefix, Palette::TEXT_MUTED);
-        if apps.is_empty() {
-            rtl::pill(
-                ui,
-                lang,
-                SeverityTone::Ok,
-                tr_logical(
-                    lang,
-                    "Clean Desktop (no major user apps open)",
-                    "سطح مكتب نظيف (لا توجد تطبيقات مستخدم كبرى مفتوحة)",
-                ),
-            );
-        } else {
-            rtl::small(
-                ui,
-                lang,
-                tr_logical(
-                    lang,
-                    "Best observed state with running apps:",
-                    "أفضل حالة مرصودة مع البرامج المفتوحة:",
-                ),
-                Palette::TEXT_SECONDARY,
-            );
-            for app in apps.iter().take(6) {
-                crate::ui::icons::draw_process_icon(
-                    ui,
-                    Some(app.exe_path.as_str()),
-                    &app.name,
-                    false,
-                    16.0,
-                );
-                let txt = if app.working_set_mb > 0 {
-                    format!("{} ({} MB)", app.name, app.working_set_mb)
-                } else {
-                    app.name.clone()
-                };
-                rtl::pill(ui, lang, SeverityTone::Neutral, &txt);
-            }
+    egui::Frame::none()
+        .fill(Palette::BG_ELEVATED)
+        .stroke(egui::Stroke::new(0.8, Palette::BORDER_SUBTLE))
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::strong(ui, lang, label_prefix, Palette::TEXT_SECONDARY);
+                    if apps.is_empty() {
+                        rtl::label_colored(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Clean Desktop — no major user apps open",
+                                "سطح مكتب نظيف — لا توجد تطبيقات مستخدم كبرى مفتوحة",
+                            ),
+                            Palette::ACCENT_EMERALD,
+                        );
+                    } else {
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Observed with open user apps:",
+                                "مرصود مع التطبيقات المفتوحة:",
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
+                });
+                if !apps.is_empty() {
+                    ui.add_space(5.0);
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        for app in apps.iter().take(6) {
+                            let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                                Some(app.exe_path.as_str()),
+                                &app.name,
+                            );
+                            egui::Frame::none()
+                                .fill(Palette::BG_CARD)
+                                .stroke(egui::Stroke::new(0.8, Palette::BORDER_SUBTLE))
+                                .rounding(egui::Rounding::same(5.0))
+                                .inner_margin(egui::Margin::symmetric(7.0, 3.0))
+                                .show(ui, |ui| {
+                                    rtl::row_wrapped(ui, lang, |ui| {
+                                        crate::ui::icons::draw_process_icon(
+                                            ui,
+                                            Some(app.exe_path.as_str()),
+                                            &app.name,
+                                            false,
+                                            16.0,
+                                        );
+                                        let label = if app.working_set_mb > 0 {
+                                            format!(
+                                                "{} ({} MB)",
+                                                friendly.display_name, app.working_set_mb
+                                            )
+                                        } else {
+                                            friendly.display_name.clone()
+                                        };
+                                        rtl::small(ui, lang, &label, Palette::TEXT_PRIMARY);
+                                        if friendly.should_show_exe_subtitle() {
+                                            if let Some(ref exe) = friendly.exe_filename {
+                                                ui.label(
+                                                    egui::RichText::new(exe)
+                                                        .size(10.0)
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                }
+            });
+        });
+    ui.add_space(4.0);
+}
+
+fn render_key_system_delta_kpis(
+    ui: &mut Ui,
+    lang: Language,
+    before: &SystemResourceSnapshot,
+    after: Option<&SystemResourceSnapshot>,
+) {
+    let items: [(&str, Option<f64>, Option<f64>, &str); 3] = [
+        (
+            tr_logical(lang, "Processes", "العمليات"),
+            Some(before.process_count as f64),
+            after.map(|a| a.process_count as f64),
+            "",
+        ),
+        (
+            tr_logical(lang, "RAM In Use", "الذاكرة المستخدمة"),
+            before.ram_used_mb.map(|v| v as f64),
+            after.and_then(|a| a.ram_used_mb.map(|v| v as f64)),
+            " MB",
+        ),
+        (
+            tr_logical(lang, "Running Services", "الخدمات النشطة"),
+            before.running_services.map(|v| v as f64),
+            after.and_then(|a| a.running_services.map(|v| v as f64)),
+            "",
+        ),
+    ];
+
+    let order: [usize; 3] = if lang == Language::Arabic {
+        [2, 1, 0]
+    } else {
+        [0, 1, 2]
+    };
+
+    ui.columns(3, |cols| {
+        for (col_idx, &item_idx) in order.iter().enumerate() {
+            let (title, b_opt, a_opt, unit) = items[item_idx];
+            let fmt_v = |v: Option<f64>| match v {
+                Some(x) => format!("{x:.0}{unit}"),
+                None => tr_logical(lang, "Unavailable", "غير متاح").to_owned(),
+            };
+            subcard_frame(false)
+                .stroke(egui::Stroke::new(1.0, Palette::BORDER_SUBTLE))
+                .show(&mut cols[col_idx], |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::small(ui, lang, title, Palette::TEXT_MUTED);
+                        ui.add_space(3.0);
+                        match (b_opt, a_opt) {
+                            (Some(b), Some(a)) => {
+                                let d = a - b;
+                                let pct = if b.abs() > 0.001 {
+                                    format!(" ({:+.1}%)", (d / b) * 100.0)
+                                } else {
+                                    String::new()
+                                };
+                                let tone = if a < b - 0.01 {
+                                    SeverityTone::Ok
+                                } else if a > b + 0.01 {
+                                    SeverityTone::Warn
+                                } else {
+                                    SeverityTone::Neutral
+                                };
+                                let val_line = if lang == Language::Arabic {
+                                    format!("{} ← {}", fmt_v(Some(b)), fmt_v(Some(a)))
+                                } else {
+                                    format!("{} -> {}", fmt_v(Some(b)), fmt_v(Some(a)))
+                                };
+                                rtl::strong(ui, lang, &val_line, Palette::TEXT_PRIMARY);
+                                ui.add_space(3.0);
+                                rtl::pill(ui, lang, tone, &format!("{d:+.0}{unit}{pct}"));
+                            }
+                            _ => {
+                                rtl::strong(ui, lang, &fmt_v(b_opt), Palette::TEXT_PRIMARY);
+                                ui.add_space(3.0);
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Before baseline recorded",
+                                        "تم تسجيل أساس قبل التحسين",
+                                    ),
+                                    Palette::TEXT_MUTED,
+                                );
+                            }
+                        }
+                    });
+                });
         }
     });
+    ui.add_space(8.0);
 }
 
 fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Language) {
@@ -1963,7 +2292,8 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
                                 tr_logical(lang, "Before context:", "سياق قبل التحسين:"),
                                 &before.open_user_apps,
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
+                            render_key_system_delta_kpis(ui, lang, before, None);
                             render_system_metric_row(ui, lang, tr_logical(lang, "Processes", "العمليات"), Some(before.process_count as f64), None, "", false);
                             render_system_metric_row(ui, lang, tr_logical(lang, "Threads", "الخيوط"), Some(before.thread_count as f64), None, "", false);
                             render_system_metric_row(ui, lang, tr_logical(lang, "Handles", "المقابض"), Some(before.handle_count as f64), None, "", false);
@@ -2013,7 +2343,8 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
                                 tr_logical(lang, "After Reboot:", "بعد إعادة التشغيل:"),
                                 &after.open_user_apps,
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
+                            render_key_system_delta_kpis(ui, lang, before, Some(after));
                             render_system_metric_row(ui, lang, tr_logical(lang, "Processes", "العمليات"), Some(before.process_count as f64), Some(after.process_count as f64), "", false);
                             render_system_metric_row(ui, lang, tr_logical(lang, "Threads", "الخيوط"), Some(before.thread_count as f64), Some(after.thread_count as f64), "", false);
                             render_system_metric_row(ui, lang, tr_logical(lang, "Handles", "المقابض"), Some(before.handle_count as f64), Some(after.handle_count as f64), "", false);

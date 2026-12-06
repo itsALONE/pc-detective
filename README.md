@@ -1,17 +1,109 @@
-# PC DETECTIVE X — Native Rust source
+# PC Detective X V7
 
-A best-effort native Rust / egui prototype for investigating Windows hardware telemetry, event logs, memory pressure and unclean exits. It is source code, not a prebuilt app.
+**Safe, Transparent Windows Diagnostics, Live Game FPS Forensics & Reversible System Optimization**
 
-- **Start:** `docs/IMPLEMENTATION_STATUS.md` — source changes, limitations, exact unavailable Cargo outputs.
-- **Build:** `build_windows.ps1` — run on Windows with Rust stable MSVC, Visual Studio C++ Build Tools and Windows SDK installed.
-- **Benchmark:** `docs/MEASURE_ON_WINDOWS.md` — how to record measured CPU/RAM/storage in ECO/BALANCED/DEEP.
-- **Safety Audit:** `docs/SAFETY_AUDIT_V5.md` — read-only code-path inventory and safety controls.
-- **Privacy:** AI is optional and off by default. Export redaction is on by default, but inspect any report before sharing. Settings, telemetry, blackbox, and exports belong in `%LOCALAPPDATA%\PCDetectiveX` when run on Windows.
+PC Detective X V7 is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining two integrated toolsets in a single lightweight DX12 application — with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
 
-## Key limitations
+---
 
-A crashed process may leave an unclean session journal; this does not prove a whole-system freeze. No kernel drivers are installed. Many sensors are unavailable if no supported API exists. Full SSD SMART, live PresentMon ETW, and complete Arabic localization are **not yet delivered**.
+## Why PC Detective X?
 
-## Latest static hardening
+Many Windows "optimizer" utilities apply opaque registry edits with no rollback path, disable critical security features silently, or invent misleading "FPS boost" claims. PC Detective X is engineered around three principles:
 
-See `docs/PRE_ANTIGRAVITY_REVIEW.md` and `docs/ANTIGRAVITY_HANDOFF.md` for the 2026-11-12 improvements and the exact verification requirements. Compilation remains unverified.
+1. **Measure Honestly First (Detective):** Diagnose live CPU, GPU, RAM, storage SMART health, crashes/BSODs, Windows Event Logs, running applications, and real PresentMon frame times / `1% Low` / stutter episodes before touching any setting.
+2. **Optimize Safely & Reversibly (Optimizer):** Offer beginner-safe tweaks in `Simple View` (automatically hiding `High Risk` system toggles) and full granular control in `Advanced View` — every change saves a pre-change encrypted rollback snapshot and integrates with Windows System Restore.
+3. **Zero Drivers, Zero Bypasses:** Runs strictly as a standard desktop app with an on-demand elevated companion worker (`pcdx-optimizer-worker.exe`) only when you explicitly apply system tweaks or complete optional one-time FPS permission setup.
+
+---
+
+## Key Features
+
+### Detective — Live Hardware, Crash & Game FPS Forensics
+- **Games & FPS Monitor (PresentMon 2.6.0):** Live Avg FPS, `1% Low`, `0.1% Low`, frame-time percentiles, stutter episode clustering, and **focus-aware Alt+Tab filtering** so desktop/alt-tab frame pauses never corrupt gameplay stutter scores.
+- **Hybrid Instant Live FPS Capture:**
+  - **Silent Zero-UAC Automatic Recording:** Optional installer task (checked by default, easily uncheckable) adds your user account to Windows `Performance Log Users` (`S-1-5-32-559`) so games record automatically after one Windows restart.
+  - **No-Restart Instant Fallback:** Don't want to restart right away? Start live FPS immediately for the current session directly inside `Games & FPS`.
+- **Running Apps & Friendly Display Names:** Extracts native Windows application icons and PE `FileDescription` / `ProductName` display titles (e.g., `Brave Browser`, `Discord`, `Steam`, friendly game names) alongside subtle `.exe` filenames in `Running Apps`, `Games & FPS`, `Game History`, and `Before & After`.
+- **Hardware, Storage & Crash Analysis:** Live telemetry, SSD/NVMe SMART diagnostics, kernel/driver crash & Event Log analyzer, and persistent local game session history.
+
+### Optimizer — Safe, Reversible Windows Tuning & Before/After Benchmarking
+- **Simple View vs. Advanced View:**
+  - `Simple View` hides `High Risk` toggles (such as disk encryption or critical security/policy services) so everyday users only see safe, reversible optimizations.
+  - `Advanced View` unlocks full catalog inspection, technical IDs, sampling controls, `Safe Mode`, and explicit confirmation modals for high-risk settings.
+- **Before & After Benchmarking (Separate & Honest):**
+  - **Automatic Best Idle State Comparison (`System Resources`):** Passively records your lightest settled desktop idle state (`<10% CPU` for 30s, strictly paused while gaming) before tweaks and after reboot, highlighting key deltas (`Processes`, `RAM In Use`, `Running Services`) alongside open-app context.
+  - **Gameplay FPS Comparison (`Gameplay FPS`):** Auto-selects the cleanest PresentMon baseline per game and compares `Avg FPS`, `1% Low`, `0.1% Low`, frame times, and stutters with A/A noise floor honesty.
+  - **One-Click Shareable Summary:** Copy or export a clean Markdown Before & After summary (`Copy Benchmark Summary` / `Export Summary (.md)`) ready for GitHub, Reddit, or Discord.
+- **Full Bilingual UI:** Native English (LTR) and Arabic (RTL) layouts, shaped Arabic typography, mirrored tables/cards, and live language switching.
+
+---
+
+## Safety & Fail-Closed Recovery Architecture
+
+| Protection Layer | How PC Detective X Protects Your PC |
+|---|---|
+| **Zero Kernel Drivers** | Uses documented Windows user-mode APIs and official Intel PresentMon console binary (`SHA-256` pinned). Never installs unsigned drivers or persistent background services. |
+| **Privilege Separation** | Main GUI runs unprivileged. System changes execute through a hash-verified elevated worker (`pcdx-optimizer-worker.exe`) only on explicit user confirmation. |
+| **Encrypted Rollback Journal** | Every applied batch writes an authenticated pre-change snapshot under `C:\ProgramData\PCDetectiveX\Recovery` protected by strict Windows ACLs (`SYSTEM` + `Administrators` write, standard users read-only) before modifying a single setting. |
+| **Fail-Closed Pre-Apply Check** | If protected Recovery storage cannot be verified or written, system mutations are blocked automatically. |
+| **Windows Defender Integrity** | Never bypasses Windows Defender Tamper Protection. Defender services remain strictly read-only with a direct shortcut to Windows Security. |
+| **Gaming & Anti-Cheat Safety Gate** | Automatically pauses optimizer mutations and idle-benchmark tracking whenever active games or kernel anti-cheats (e.g., Easy Anti-Cheat, Vanguard, BattlEye) are detected. |
+| **Read-Only Safe Mode** | Optional `--safe-mode` / `Safe Mode` toggle blocks all diagnostic capture launches and system mutations. |
+
+---
+
+## System Requirements
+
+- **OS:** Windows 10 (1903+) or Windows 11 (64-bit / x64)
+- **Graphics:** DirectX 12, Vulkan, or OpenGL capable GPU (DX12 default)
+- **Permissions:** Standard Windows user account for daily monitoring; Administrator UAC approval only when installing, applying system tweaks, or running optional one-time FPS setup
+- **Disk Space:** ~80 MB installed + local session/report storage under `%LOCALAPPDATA%\PCDetectiveX\`
+
+---
+
+## Installation & First-Run Guide
+
+1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (verify its SHA-256 hash against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
+2. During setup (`Select Additional Tasks`), the option **"Enable automatic game FPS recording permission"** is checked by default (and can be unchecked freely):
+   - Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.
+3. On first launch after setup, PC Detective X offers a one-time **Restart Windows Now** prompt (with a reminder to save open work and finish downloads) or **Later (Run Temporarily Now)**:
+   - After a single normal Windows restart/sign-in, automatic FPS capture runs silently with zero UAC prompts.
+   - Until you restart, you can still measure live FPS immediately via **`Start Live FPS Now (No Restart)`** inside `Games & FPS`.
+
+---
+
+## Building from Source
+
+PC Detective X V7 is organized as three Rust crates:
+- Root crate (`Cargo.toml`): Main DX12 GUI (`pc-detective-x.exe`)
+- `optimizer/` (`pcdx-optimizer`): Read-only system scanner, hardware profile, tweak catalog & planner
+- `recovery/` (`pcdx-recovery`): Encrypted rollback journal, ACL hardening, `pcdx-optimizer-worker.exe`, `pcdx-recovery.exe`, and `pcdx-recovery-gui.exe`
+
+```powershell
+# Verify formatting, lints (zero warnings), release tests, and build all 4 cross-pinned Release binaries:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_build_recovery_package.ps1
+
+# Run read-only Safe QA verification:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\v7_release_qa.ps1 -Mode Safe
+
+# Run installer ACL & recovery security regression suite (39 assertions):
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl_simulation.ps1
+```
+
+---
+
+## Honest Scope & Limitations
+
+- **No Magic FPS Claims:** Reducing idle background processes or RAM usage is measured and reported separately under `System Resources`; PC Detective X never claims that lowering background process counts guarantees higher in-game FPS.
+- **Hardware-Dependent Tweaks:** Network adapter settings, power plans, and GPU/display behaviors vary across drivers and silicon; always validate with Before & After measurements.
+- **No Defender / Anti-Cheat Bypass:** Protected OS components owned by `TrustedInstaller` or guarded by Tamper Protection are never bypassed or force-modified.
+- **Unsigned Release Candidate:** Pre-release RC builds are not Authenticode code-signed yet; verify binary integrity using the published `SHA256SUMS.txt` and `RELEASE_MANIFEST.json`.
+
+---
+
+## Documentation & Release Verification
+
+- [Release Readiness & Test Matrix](docs/V7_RELEASE_READINESS_AND_TEST_MATRIX.md)
+- [R6.5 Implementation Checklist](docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md)
+- [Post-Gaming Validation Queue](docs/V7_POST_GAMING_VALIDATION_QUEUE.md)
+- [Handoff & Verification Log](CODEX_HANDOFF.md)

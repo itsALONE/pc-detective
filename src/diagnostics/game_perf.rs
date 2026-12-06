@@ -6272,15 +6272,16 @@ impl LiveCaptureState {
     }
 
     pub fn localized_description(self, detail: &str, lang: Language) -> String {
-        let suffix_en = if detail.trim().is_empty() {
+        let localized_detail = localize_live_capture_detail(detail, lang);
+        let suffix_en = if localized_detail.is_empty() {
             String::new()
         } else {
-            format!(" — {detail}")
+            format!(" — {localized_detail}")
         };
-        let suffix_ar = if detail.trim().is_empty() {
+        let suffix_ar = if localized_detail.is_empty() {
             String::new()
         } else {
-            format!(" — {detail}")
+            format!(" — {localized_detail}")
         };
         match (self, lang) {
             (LiveCaptureState::Disabled, Language::English) => format!(
@@ -6342,6 +6343,36 @@ impl LiveCaptureState {
             }
             (LiveCaptureState::Error, Language::Arabic) => {
                 format!("حدث خطأ أثناء الالتقاط الحي{suffix_ar}")
+            }
+        }
+    }
+}
+
+fn localize_live_capture_detail(detail: &str, lang: Language) -> String {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() || lang == Language::English {
+        return trimmed.to_owned();
+    }
+    match trimmed {
+        "Configure PresentMon executable path" => "حدّد مسار ملف PresentMon التنفيذي".to_owned(),
+        "Disabled by Safe Mode" => "معطّل بواسطة الوضع الآمن".to_owned(),
+        "Blocked by Safe Mode" => "محظور بواسطة الوضع الآمن".to_owned(),
+        "Enable live PresentMon capture opt-in first" => {
+            "فعّل خيار الالتقاط الحي عبر PresentMon أولاً".to_owned()
+        }
+        "Select an active running game process before starting live capture" => {
+            "اختر عملية لعبة قيد التشغيل قبل بدء الالتقاط الحي".to_owned()
+        }
+        "Stopped cleanly by user" => "تم الإيقاف بشكل نظيف بواسطة المستخدم".to_owned(),
+        _ => {
+            if let Some(rest) = trimmed.strip_prefix("Not found: ") {
+                format!("غير موجود: {rest}")
+            } else if trimmed.starts_with("No trusted PresentMon binary found")
+                || trimmed.starts_with("No trusted PresentMon executable found")
+            {
+                String::new()
+            } else {
+                trimmed.to_owned()
             }
         }
     }

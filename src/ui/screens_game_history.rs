@@ -356,14 +356,23 @@ pub(crate) fn render_session_mode_banner(
                         "جلسة محفوظة (أرشيف للقراءة فقط)",
                     ),
                 );
+                let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                    s.exe_path.as_deref(),
+                    &s.game_name,
+                );
                 crate::ui::icons::draw_process_icon(
                     ui,
                     s.exe_path.as_deref(),
                     &s.game_name,
                     true,
-                    18.0,
+                    20.0,
                 );
-                rtl::strong(ui, lang, &s.game_name, Palette::ACCENT_CYAN);
+                crate::ui::app_names::render_friendly_name_inline(
+                    ui,
+                    lang,
+                    &friendly,
+                    Palette::ACCENT_CYAN,
+                );
                 rtl::pill(ui, lang, status_tone(s.status), s.status.label(lang));
                 rtl::pill(
                     ui,
@@ -919,14 +928,23 @@ pub(crate) fn render_subpage_session_history(
                         rtl::card_scope(ui, lang, |ui| {
                             // Row 1: Game Identity & Badges
                             rtl::row_wrapped(ui, lang, |ui| {
+                                let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                                    s.exe_path.as_deref(),
+                                    &s.game_name,
+                                );
                                 crate::ui::icons::draw_process_icon(
                                     ui,
                                     s.exe_path.as_deref(),
                                     &s.game_name,
                                     true,
-                                    20.0,
+                                    22.0,
                                 );
-                                rtl::strong(ui, lang, &s.game_name, Palette::TEXT_PRIMARY);
+                                crate::ui::app_names::render_friendly_name_inline(
+                                    ui,
+                                    lang,
+                                    &friendly,
+                                    Palette::TEXT_PRIMARY,
+                                );
                                 rtl::pill(ui, lang, status_tone(s.status), s.status.label(lang));
                                 if s.pinned {
                                     rtl::pill(

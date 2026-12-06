@@ -1,3 +1,4 @@
+pub mod app_names;
 pub mod charts;
 pub mod dashboard;
 pub mod i18n;
