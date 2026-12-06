@@ -259,6 +259,51 @@ pub enum SettingsFocusTarget {
     CpuTempSensor,
 }
 
+/// Returns `true` when the one-time First-Time Welcome & Quick Setup Guide modal should be shown.
+///
+/// Behavior:
+/// - Automatically shown ONCE on first launch (`!welcome_guide_completed`, unless suppressed by
+///   headless tests or demo/screenshot preview flags).
+/// - Always shown immediately whenever the user explicitly re-opens it from `Settings`
+///   (`reopened_manually == true`).
+pub fn should_show_first_run_welcome_guide(
+    welcome_guide_completed: bool,
+    reopened_manually: bool,
+    suppressed_by_mode: bool,
+) -> bool {
+    reopened_manually || (!welcome_guide_completed && !suppressed_by_mode)
+}
+
+/// Snapshot of the user's current Setup Readiness Checklist rendered inside `Settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupReadinessSummary {
+    pub fps_permission_active: bool,
+    pub fps_restart_required: bool,
+    pub recovery_ready: bool,
+    pub auto_monitoring_enabled: bool,
+    pub paused_by_safe_mode: bool,
+}
+
+/// Evaluates the 3 core readiness statuses displayed in the Settings Setup Readiness Checklist:
+/// 1. FPS permission status (`Active` / `Restart Required` / `Needs Setup`)
+/// 2. Protected Recovery status (`Ready` / `Needs Setup`)
+/// 3. Automatic background monitoring status (`Enabled` / `Paused`)
+pub fn evaluate_setup_readiness(
+    etw_state: crate::windows::EtwMonitoringPermissionState,
+    recovery_ready: bool,
+    settings: &AppSettings,
+) -> SetupReadinessSummary {
+    let safe_mode = settings.effective_safe_mode();
+    SetupReadinessSummary {
+        fps_permission_active: etw_state == crate::windows::EtwMonitoringPermissionState::Ready,
+        fps_restart_required: etw_state
+            == crate::windows::EtwMonitoringPermissionState::PendingSignOut,
+        recovery_ready,
+        auto_monitoring_enabled: settings.allows_smart_auto_capture(),
+        paused_by_safe_mode: safe_mode,
+    }
+}
+
 /// Returns `true` when the one-time First-Run Smart Restart modal should be shown.
 ///
 /// Behavior:
@@ -433,6 +478,9 @@ pub struct PcDetectiveApp {
     first_run_restart_modal_dismissed: bool,
     first_run_restart_confirm_armed: bool,
     first_run_restart_feedback: Option<(String, bool)>,
+    welcome_guide_reopen_requested: bool,
+    welcome_guide_restart_confirm_armed: bool,
+    welcome_guide_restart_feedback: Option<(String, bool)>,
     settings_scroll_target: Option<SettingsFocusTarget>,
     settings_highlight_target: Option<SettingsFocusTarget>,
     settings_highlight_until: Option<std::time::Instant>,
@@ -870,6 +918,9 @@ impl PcDetectiveApp {
             first_run_restart_modal_dismissed: false,
             first_run_restart_confirm_armed: false,
             first_run_restart_feedback: None,
+            welcome_guide_reopen_requested: false,
+            welcome_guide_restart_confirm_armed: false,
+            welcome_guide_restart_feedback: None,
             settings_scroll_target,
             settings_highlight_target,
             settings_highlight_until,
@@ -1879,6 +1930,9 @@ impl PcDetectiveApp {
             first_run_restart_modal_dismissed: false,
             first_run_restart_confirm_armed: false,
             first_run_restart_feedback: None,
+            welcome_guide_reopen_requested: false,
+            welcome_guide_restart_confirm_armed: false,
+            welcome_guide_restart_feedback: None,
             settings_scroll_target: None,
             settings_highlight_target: None,
             settings_highlight_until: None,
@@ -1923,6 +1977,32 @@ impl PcDetectiveApp {
     pub fn set_active_area_and_tab_for_test(&mut self, area: AppArea, tab: ScreenTab) {
         self.active_area = area;
         self.active_tab = tab;
+    }
+
+    pub fn open_welcome_guide_for_test(&mut self) {
+        self.welcome_guide_reopen_requested = true;
+    }
+
+    pub fn complete_welcome_guide_for_test(&mut self) {
+        self.settings.welcome_guide_completed = true;
+        self.welcome_guide_reopen_requested = false;
+        self.welcome_guide_restart_confirm_armed = false;
+    }
+
+    pub fn is_welcome_guide_visible_for_test(&self) -> bool {
+        should_show_first_run_welcome_guide(
+            self.settings.welcome_guide_completed,
+            self.welcome_guide_reopen_requested,
+            false,
+        )
+    }
+
+    pub fn setup_readiness_for_test(&self) -> SetupReadinessSummary {
+        evaluate_setup_readiness(
+            self.etw_permission_state,
+            self.optimizer_ui.is_live_recovery_ready(),
+            &self.settings,
+        )
     }
 
     pub fn settings_highlight_target_for_test(&self) -> Option<SettingsFocusTarget> {
@@ -3721,6 +3801,38 @@ impl PcDetectiveApp {
         self.game_detective.etw_permission_state = self.etw_permission_state;
         self.game_detective.worker_verified_for_instant = self.optimizer_ui.is_worker_verified();
         self.game_detective.setup_monitoring_busy = self.optimizer_ui.is_recovery_busy();
+        self.optimizer_ui.host_safe_mode = self.settings.effective_safe_mode();
+        self.optimizer_ui.host_headless_test_mode = self.headless_test_mode;
+        if std::mem::take(&mut self.optimizer_ui.request_windows_restart_from_optimizer) {
+            if self.settings.effective_safe_mode() || self.headless_test_mode {
+                self.optimizer_ui.post_apply_restart_feedback = Some((
+                    tr_logical(
+                        lang,
+                        "Windows restart is blocked in Safe Mode or test mode.",
+                        "إعادة تشغيل ويندوز محظورة في الوضع الآمن أو وضع الاختبار.",
+                    )
+                    .to_owned(),
+                    false,
+                ));
+            } else {
+                match trigger_windows_restart_safe(lang) {
+                    Ok(()) => {
+                        self.optimizer_ui.post_apply_restart_feedback = Some((
+                            tr_logical(
+                                lang,
+                                "Windows restart scheduled in 5 seconds. Saving app state…",
+                                "تمت جدولة إعادة تشغيل ويندوز خلال 5 ثوانٍ. جارٍ حفظ حالة التطبيق…",
+                            )
+                            .to_owned(),
+                            true,
+                        ));
+                    }
+                    Err(err) => {
+                        self.optimizer_ui.post_apply_restart_feedback = Some((err, false));
+                    }
+                }
+            }
+        }
 
         // Persistent Sticky Bottom Apply Changes Bar for Optimizer -> Tweaks
         if self.active_area == AppArea::Optimizer
@@ -4107,7 +4219,10 @@ impl PcDetectiveApp {
                 });
             });
 
-        self.render_first_run_restart_modal(ctx, lang);
+        let welcome_open = self.render_first_run_welcome_guide_modal(ctx, lang);
+        if !welcome_open {
+            self.render_first_run_restart_modal(ctx, lang);
+        }
 
         if self.settings != self.last_saved_settings {
             let smart_auto_just_turned_on = !self.last_saved_settings.allows_smart_auto_capture()
@@ -10284,6 +10399,437 @@ impl PcDetectiveApp {
         ui.add_space(8.0);
     }
 
+    /// Renders the beginner-friendly First-Time Welcome & Quick Setup Guide modal (shown once
+    /// on first launch, and re-openable anytime from Settings). Returns `true` if visible this frame
+    /// so the separate Smart Restart modal never overlaps it.
+    fn render_first_run_welcome_guide_modal(&mut self, ctx: &egui::Context, lang: Language) -> bool {
+        use crate::windows::EtwMonitoringPermissionState;
+        let force_demo_welcome = std::env::var("PCDX_DEMO_WELCOME_GUIDE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+        let suppressed = if force_demo_welcome {
+            false
+        } else {
+            self.headless_test_mode
+                || std::env::var("PCDX_DEMO_MODE").is_ok()
+                || std::env::var("PCDX_DEMO_TAB15").is_ok()
+                || std::env::var("PCDX_DEMO_AUTO_IDLE").is_ok()
+                || std::env::var("PCDX_DEMO_RESTART_MODAL").is_ok()
+                || std::env::var("PCDX_OPTIMIZER_PREVIEW_SELECT").is_ok()
+                || std::env::var("PCDX_SCREENSHOT_BMP").is_ok()
+        };
+        if !should_show_first_run_welcome_guide(
+            self.settings.welcome_guide_completed,
+            self.welcome_guide_reopen_requested,
+            suppressed,
+        ) {
+            return false;
+        }
+
+        let safe_mode = self.settings.effective_safe_mode();
+        let readiness = evaluate_setup_readiness(
+            self.etw_permission_state,
+            self.optimizer_ui.is_live_recovery_ready(),
+            &self.settings,
+        );
+        let worker_ok = self.optimizer_ui.is_worker_verified();
+        let busy = self.optimizer_ui.is_recovery_busy();
+        let screen_rect = ctx.screen_rect();
+
+        egui::Area::new(egui::Id::new("first_run_welcome_modal_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_rect(screen_rect, egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen_rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(8, 10, 18, 185),
+                );
+            });
+
+        let modal_w = (screen_rect.width() - 48.0).clamp(400.0, 640.0);
+        egui::Window::new("first_run_welcome_guide_window")
+            .id(egui::Id::new("first_run_welcome_guide_window"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_width(modal_w)
+            .max_width(modal_w)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(Palette::BG_CARD)
+                    .stroke(egui::Stroke::new(1.5, Palette::ACCENT_PURPLE))
+                    .rounding(egui::Rounding::same(12.0))
+                    .inner_margin(egui::Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::subheading(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Welcome to PC Detective X V7",
+                                "مرحباً بك في PC Detective X V7",
+                            ),
+                            Palette::ACCENT_CYAN,
+                        );
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Info,
+                            tr_logical(lang, "Quick Setup Guide", "دليل الإعداد السريع"),
+                        );
+                    });
+                    ui.add_space(5.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Clean first-run setup — zero kernel drivers, zero leftover sample data, and encrypted rollback before every system change.",
+                            "بداية نظيفة لأول مرة — بدون تعريفات نواة، وبدون بيانات تجريبية متبقية، مع نسخة استرداد مشفّرة قبل كل تعديل على النظام.",
+                        ),
+                        Palette::TEXT_SECONDARY,
+                    );
+                    ui.add_space(10.0);
+
+                    // Step 1: Automatic Background FPS & Idle Monitoring
+                    subcard_frame(false).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            let (step1_tone, step1_lbl) = if readiness.auto_monitoring_enabled {
+                                (SeverityTone::Ok, tr_logical(lang, "Enabled", "مفعّلة"))
+                            } else if readiness.paused_by_safe_mode {
+                                (
+                                    SeverityTone::Warn,
+                                    tr_logical(lang, "Paused (Safe Mode)", "متوقفة (الوضع الآمن)"),
+                                )
+                            } else {
+                                (SeverityTone::Neutral, tr_logical(lang, "Paused", "متوقفة مؤقتاً"))
+                            };
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::strong(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "1. Automatic Background FPS & Idle Monitoring",
+                                        "1. المراقبة التلقائية للفريمات وحالة السكون",
+                                    ),
+                                    Palette::TEXT_PRIMARY,
+                                );
+                                rtl::pill(ui, lang, step1_tone, step1_lbl);
+                            });
+                            ui.add_space(3.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Records real PresentMon FPS automatically when a game launches and tracks your lightest idle Windows baseline (strictly paused while gaming).",
+                                    "يسجّل فريمات PresentMon الحقيقية تلقائياً عند تشغيل الألعاب ويتتبع أخف حالة سكون لويندوز (ويتوقف تلقائياً أثناء اللعب).",
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                            if !readiness.auto_monitoring_enabled && !safe_mode {
+                                ui.add_space(5.0);
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(
+                                        lang,
+                                        "Enable Auto Monitoring",
+                                        "تفعيل المراقبة التلقائية",
+                                    ),
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                    Some(168.0),
+                                )
+                                .clicked()
+                                {
+                                    self.settings.enable_automatic_session_recording();
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    // Step 2: Protected Recovery Setup (Prepare Recovery)
+                    subcard_frame(false).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            let (step2_tone, step2_lbl) = if readiness.recovery_ready {
+                                (SeverityTone::Ok, tr_logical(lang, "Ready", "جاهز"))
+                            } else {
+                                (SeverityTone::Warn, tr_logical(lang, "Needs Setup", "يحتاج تهيئة"))
+                            };
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::strong(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "2. Protected Recovery Setup (Prepare Recovery)",
+                                        "2. تهيئة الاسترداد المحمي (Prepare Recovery)",
+                                    ),
+                                    Palette::TEXT_PRIMARY,
+                                );
+                                rtl::pill(ui, lang, step2_tone, step2_lbl);
+                            });
+                            ui.add_space(3.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Run Prepare Recovery once before applying Windows tweaks so every change saves an encrypted rollback snapshot and Windows System Restore point.",
+                                    "شغّل «تهيئة الاسترداد» مرة واحدة قبل تطبيق أي تعديلات على ويندوز لحفظ نسخة تراجع مشفّرة ونقطة استعادة نظام قبل كل تغيير.",
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                            if !readiness.recovery_ready {
+                                ui.add_space(5.0);
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    if worker_ok && !safe_mode {
+                                        if rtl::button_styled_with_min_width(
+                                            ui,
+                                            lang,
+                                            ButtonVariant::Secondary,
+                                            tr_logical(
+                                                lang,
+                                                "Prepare Recovery (UAC)",
+                                                "تهيئة الاسترداد (UAC)",
+                                            ),
+                                            false,
+                                            !busy,
+                                            None,
+                                            None,
+                                            Some(168.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.optimizer_ui.launch_prepare_recovery();
+                                        }
+                                    } else if rtl::button_styled_with_min_width(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Secondary,
+                                        tr_logical(lang, "Open Optimizer Recovery", "فتح استرداد المحسّن"),
+                                        false,
+                                        true,
+                                        None,
+                                        None,
+                                        Some(168.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings.welcome_guide_completed = true;
+                                        self.welcome_guide_reopen_requested = false;
+                                        self.active_area = AppArea::Optimizer;
+                                        self.optimizer_ui.sub_view = OptimizerSubView::Tweaks;
+                                        self.optimizer_ui.open_recovery_drawer();
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    // Step 3: Smart Restart Guidance
+                    subcard_frame(false)
+                        .stroke(egui::Stroke::new(1.0, Palette::ACCENT_AMBER))
+                        .show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                let (step3_tone, step3_lbl) = match self.etw_permission_state {
+                                    EtwMonitoringPermissionState::Ready => {
+                                        (SeverityTone::Ok, tr_logical(lang, "Active", "نشطة"))
+                                    }
+                                    EtwMonitoringPermissionState::PendingSignOut => (
+                                        SeverityTone::Warn,
+                                        tr_logical(lang, "Restart Required", "يتطلب إعادة التشغيل"),
+                                    ),
+                                    EtwMonitoringPermissionState::NotConfigured => (
+                                        SeverityTone::Info,
+                                        tr_logical(lang, "Optional Setup", "إعداد اختياري"),
+                                    ),
+                                };
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    rtl::strong(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "3. Smart Restart Guidance",
+                                            "3. إرشادات إعادة التشغيل الذكية",
+                                        ),
+                                        Palette::TEXT_PRIMARY,
+                                    );
+                                    rtl::pill(ui, lang, step3_tone, step3_lbl);
+                                });
+                                ui.add_space(3.0);
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "A single Windows restart is needed after installation (to enable silent zero-UAC FPS recording) or after applying tweaks that require a reboot. Always finish active downloads and save open work before restarting — or continue using the app immediately now.",
+                                        "تحتاج إعادة تشغيل ويندوز لمرة واحدة بعد التثبيت (لتفعيل تسجيل الفريمات الصامت بدون UAC) أو بعد تطبيق تعديلات تتطلب إعادة التشغيل. تأكد دائماً من اكتمال التحميلات النشطة وحفظ الأعمال المفتوحة قبل إعادة التشغيل — أو واصل استخدام التطبيق فوراً الآن.",
+                                    ),
+                                    Palette::ACCENT_AMBER,
+                                );
+                                if let Some((ref fb, ok)) = self.welcome_guide_restart_feedback {
+                                    ui.add_space(4.0);
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        fb,
+                                        if ok {
+                                            Palette::ACCENT_EMERALD
+                                        } else {
+                                            Palette::ACCENT_ROSE
+                                        },
+                                    );
+                                }
+                                if self.etw_permission_state
+                                    == EtwMonitoringPermissionState::PendingSignOut
+                                {
+                                    let restart_blocked = safe_mode
+                                        || self.headless_test_mode
+                                        || force_demo_welcome;
+                                    ui.add_space(6.0);
+                                    rtl::row_wrapped(ui, lang, |ui| {
+                                        if !self.welcome_guide_restart_confirm_armed {
+                                            if rtl::button_styled_with_min_width(
+                                                ui,
+                                                lang,
+                                                ButtonVariant::Secondary,
+                                                tr_logical(
+                                                    lang,
+                                                    "Restart Windows Now",
+                                                    "إعادة تشغيل ويندوز الآن",
+                                                ),
+                                                false,
+                                                !restart_blocked,
+                                                Some(tr_logical(
+                                                    lang,
+                                                    "Finish active downloads and save open work first. Opens a final 5-second confirmation.",
+                                                    "أنهِ التحميلات النشطة واحفظ الأعمال المفتوحة أولاً. يفتح تأكيداً نهائياً خلال 5 ثوانٍ.",
+                                                )),
+                                                Some(tr_logical(
+                                                    lang,
+                                                    "Disabled in Safe Mode or preview/test mode.",
+                                                    "معطّل في الوضع الآمن أو وضع المعاينة/الاختبار.",
+                                                )),
+                                                Some(176.0),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.welcome_guide_restart_confirm_armed = true;
+                                                self.welcome_guide_restart_feedback = None;
+                                            }
+                                        } else {
+                                            if rtl::btn_destructive(
+                                                ui,
+                                                lang,
+                                                tr_logical(
+                                                    lang,
+                                                    "Confirm Restart (5s)",
+                                                    "تأكيد إعادة التشغيل (5 ثوانٍ)",
+                                                ),
+                                                None,
+                                            )
+                                            .clicked()
+                                                && !restart_blocked
+                                            {
+                                                match trigger_windows_restart_safe(lang) {
+                                                    Ok(()) => {
+                                                        self.settings.welcome_guide_completed =
+                                                            true;
+                                                        self.welcome_guide_restart_feedback =
+                                                            Some((
+                                                                tr_logical(
+                                                                    lang,
+                                                                    "Windows restart scheduled in 5 seconds.",
+                                                                    "تمت جدولة إعادة تشغيل ويندوز خلال 5 ثوانٍ.",
+                                                                )
+                                                                .to_owned(),
+                                                                true,
+                                                            ));
+                                                    }
+                                                    Err(err) => {
+                                                        self.welcome_guide_restart_feedback =
+                                                            Some((err, false));
+                                                    }
+                                                }
+                                                self.welcome_guide_restart_confirm_armed = false;
+                                            }
+                                            if rtl::button_styled_with_min_width(
+                                                ui,
+                                                lang,
+                                                ButtonVariant::Secondary,
+                                                tr_logical(lang, "Cancel", "إلغاء"),
+                                                false,
+                                                true,
+                                                None,
+                                                None,
+                                                Some(84.0),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.welcome_guide_restart_confirm_armed = false;
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        });
+
+                    ui.add_space(12.0);
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Primary,
+                            tr_logical(
+                                lang,
+                                "Continue Using App Now",
+                                "المتابعة لاستخدام التطبيق الآن",
+                            ),
+                            false,
+                            true,
+                            None,
+                            None,
+                            Some(210.0),
+                        )
+                        .clicked()
+                        {
+                            self.settings.welcome_guide_completed = true;
+                            self.welcome_guide_reopen_requested = false;
+                            self.welcome_guide_restart_confirm_armed = false;
+                        }
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "You can re-open this Welcome Guide anytime from Settings.",
+                                "يمكنك إعادة فتح دليل الترحيب هذا في أي وقت من الإعدادات.",
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                    });
+                });
+            });
+        true
+    }
+
     /// Renders a clean, one-time First-Run Smart Restart modal when `PendingSignOut` is active
     /// (i.e. Performance Log Users membership has been granted but Windows has not been restarted
     /// or signed out yet). Dismisses cleanly for the current session on "Later (Run Temporarily Now)"
@@ -10549,6 +11095,9 @@ impl PcDetectiveApp {
             ui.add_space(6.0);
         }
 
+        self.render_settings_readiness_checklist_card(ui, lang, safe_mode);
+        ui.add_space(8.0);
+
         // =====================================================================
         // TIER 1 — TOP: ESSENTIAL & RECOMMENDED EVERYDAY SETTINGS
         // =====================================================================
@@ -10653,6 +11202,173 @@ impl PcDetectiveApp {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
+    }
+
+    /// Renders the Setup Readiness Checklist inside `Settings` alongside a button to re-open
+    /// the First-Time Welcome & Quick Setup Guide anytime.
+    fn render_settings_readiness_checklist_card(
+        &mut self,
+        ui: &mut Ui,
+        lang: Language,
+        safe_mode: bool,
+    ) {
+        let readiness = evaluate_setup_readiness(
+            self.etw_permission_state,
+            self.optimizer_ui.is_live_recovery_ready(),
+            &self.settings,
+        );
+        card_frame()
+            .stroke(egui::Stroke::new(1.1, Palette::ACCENT_CYAN))
+            .show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::subheading(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Setup Readiness Checklist",
+                                "قائمة جاهزية الإعداد",
+                            ),
+                            Palette::ACCENT_CYAN,
+                        );
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(
+                                lang,
+                                "Open Welcome & Quick Setup Guide",
+                                "فتح دليل الترحيب والإعداد السريع",
+                            ),
+                            false,
+                            true,
+                            Some(tr_logical(
+                                lang,
+                                "Re-open the beginner-friendly first-run guide anytime.",
+                                "إعادة فتح دليل البداية السريعة في أي وقت.",
+                            )),
+                            None,
+                            Some(224.0),
+                        )
+                        .clicked()
+                        {
+                            self.welcome_guide_reopen_requested = true;
+                            self.welcome_guide_restart_confirm_armed = false;
+                            self.welcome_guide_restart_feedback = None;
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    // Item 1: FPS Permission Status
+                    let (fps_tone, fps_badge) = if readiness.fps_permission_active {
+                        (SeverityTone::Ok, tr_logical(lang, "Active", "نشطة"))
+                    } else if readiness.fps_restart_required {
+                        (
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Restart Required", "يتطلب إعادة التشغيل"),
+                        )
+                    } else {
+                        (
+                            SeverityTone::Info,
+                            tr_logical(lang, "Needs Setup", "يحتاج إعداد"),
+                        )
+                    };
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(lang, "FPS Permission:", "صلاحية قياس الإطارات (FPS):"),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::pill(ui, lang, fps_tone, fps_badge);
+                    });
+                    ui.add_space(4.0);
+
+                    // Item 2: Protected Recovery Status
+                    let (rec_tone, rec_badge) = if readiness.recovery_ready {
+                        (SeverityTone::Ok, tr_logical(lang, "Ready", "جاهز"))
+                    } else {
+                        (
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Needs Setup", "يحتاج تهيئة"),
+                        )
+                    };
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Protected Recovery:", "الاسترداد المحمي:"),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::pill(ui, lang, rec_tone, rec_badge);
+                        if !readiness.recovery_ready
+                            && rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, "Open Recovery", "فتح الاسترداد"),
+                                false,
+                                true,
+                                None,
+                                None,
+                                Some(112.0),
+                            )
+                            .clicked()
+                        {
+                            self.active_area = AppArea::Optimizer;
+                            self.optimizer_ui.sub_view = OptimizerSubView::Tweaks;
+                            self.optimizer_ui.open_recovery_drawer();
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    // Item 3: Automatic Background Monitoring Status
+                    let (mon_tone, mon_badge) = if readiness.auto_monitoring_enabled {
+                        (SeverityTone::Ok, tr_logical(lang, "Enabled", "مفعّلة"))
+                    } else if readiness.paused_by_safe_mode {
+                        (
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Paused (Safe Mode)", "متوقفة (الوضع الآمن)"),
+                        )
+                    } else {
+                        (
+                            SeverityTone::Neutral,
+                            tr_logical(lang, "Paused", "متوقفة مؤقتاً"),
+                        )
+                    };
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Automatic Background Monitoring:",
+                                "المراقبة التلقائية في الخلفية:",
+                            ),
+                            Palette::TEXT_PRIMARY,
+                        );
+                        rtl::pill(ui, lang, mon_tone, mon_badge);
+                        if !readiness.auto_monitoring_enabled
+                            && !safe_mode
+                            && rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, "Enable Now", "تفعيل الآن"),
+                                false,
+                                true,
+                                None,
+                                None,
+                                Some(96.0),
+                            )
+                            .clicked()
+                        {
+                            self.settings.enable_automatic_session_recording();
+                        }
+                    });
+                });
+            });
     }
 
     fn render_settings_auto_fps_card(&mut self, ui: &mut Ui, lang: Language, safe_mode: bool) {

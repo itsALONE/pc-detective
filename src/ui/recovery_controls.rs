@@ -895,6 +895,12 @@ impl Controls {
         }
     }
 
+    pub(super) fn launch_prepare_recovery(&mut self) {
+        if !self.is_busy() {
+            self.start_with_arg("prepare", "recovery", "0".into());
+        }
+    }
+
     pub(super) fn take_setup_monitoring_succeeded(&mut self) -> bool {
         std::mem::take(&mut self.setup_monitoring_just_succeeded)
     }

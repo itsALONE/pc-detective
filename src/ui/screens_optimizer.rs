@@ -2312,6 +2312,22 @@ pub struct OptimizerUiState {
     /// One-shot intent set right when the user confirms `Apply Changes` so `app.rs` saves a quick
     /// automatic Before idle safety baseline if none exists yet.
     pub request_pre_apply_safety_baseline: bool,
+    /// Tracks whether the currently running live Apply batch included any tweak requiring a reboot.
+    submitted_requires_restart: bool,
+    /// True after a successful Apply Changes batch that included one or more reboot-requiring tweaks.
+    pub post_apply_restart_required: bool,
+    /// True once the user clicks "Continue Without Restart" on the post-apply restart prompt.
+    pub post_apply_restart_dismissed: bool,
+    /// Two-step confirmation guard before invoking Windows restart after Apply Changes.
+    post_apply_restart_confirm_armed: bool,
+    /// One-shot intent handled safely in `app.rs` (blocked in Safe Mode / headless tests).
+    pub request_windows_restart_from_optimizer: bool,
+    /// Localized status feedback for post-apply restart attempts.
+    pub post_apply_restart_feedback: Option<(String, bool)>,
+    /// Synced from host `AppSettings::effective_safe_mode()` so post-apply restart is strictly blocked in Safe Mode.
+    pub host_safe_mode: bool,
+    /// Synced from host `headless_test_mode` so tests never trigger a host Windows restart.
+    pub host_headless_test_mode: bool,
     confirm_apply_live: bool,
     pub pending_high_risk: Option<PendingHighRiskPrompt>,
     pub selections: Selection,
@@ -2384,6 +2400,14 @@ impl OptimizerUiState {
             show_unavailable: false,
             request_switch_to_advanced_view: false,
             request_pre_apply_safety_baseline: false,
+            submitted_requires_restart: false,
+            post_apply_restart_required: false,
+            post_apply_restart_dismissed: false,
+            post_apply_restart_confirm_armed: false,
+            request_windows_restart_from_optimizer: false,
+            post_apply_restart_feedback: None,
+            host_safe_mode: false,
+            host_headless_test_mode: false,
             confirm_apply_live: false,
             pending_high_risk: None,
             selections: Selection::new(),
@@ -2436,6 +2460,10 @@ impl OptimizerUiState {
 
     pub fn launch_setup_monitoring(&mut self) {
         self.live_recovery.launch_setup_monitoring();
+    }
+
+    pub fn launch_prepare_recovery(&mut self) {
+        self.live_recovery.launch_prepare_recovery();
     }
 
     pub fn is_recovery_busy(&self) -> bool {
@@ -2495,6 +2523,11 @@ impl OptimizerUiState {
 
     fn refresh_after_worker(&mut self) {
         let apply_ok = self.live_recovery.last_apply_succeeded();
+        let applied_count = self
+            .live_recovery
+            .last_apply_outcome()
+            .map(|o| o.applied_count)
+            .unwrap_or(0);
         let applied = self
             .live_recovery
             .last_apply_outcome()
@@ -2502,6 +2535,14 @@ impl OptimizerUiState {
             .and_then(|o| o.tx_id);
         self.benchmark
             .record_transactions(applied, &self.live_recovery.restored_production_ids);
+        let submitted_needed_restart = std::mem::take(&mut self.submitted_requires_restart);
+        if should_prompt_post_apply_restart(apply_ok, applied_count, submitted_needed_restart, false)
+        {
+            self.post_apply_restart_required = true;
+            self.post_apply_restart_dismissed = false;
+            self.post_apply_restart_confirm_armed = false;
+            self.post_apply_restart_feedback = None;
+        }
         if apply_ok && !self.submitted_specs.is_empty() {
             self.clear_submitted_selections_immediately();
         }
@@ -4316,6 +4357,24 @@ pub fn is_tweak_unavailable_on_host(
         plain_state_for_tweak(def, obs, Some(s), false, lang).0,
         PlainToggleState::Unavailable(_)
     )
+}
+
+/// Returns `true` when the Optimizer Apply Bar should prompt the user to restart Windows
+/// after a successful Apply Changes batch that modified one or more reboot-requiring tweaks.
+pub fn should_prompt_post_apply_restart(
+    apply_ok: bool,
+    applied_count: usize,
+    any_applied_requires_restart: bool,
+    dismissed: bool,
+) -> bool {
+    apply_ok && applied_count > 0 && any_applied_requires_restart && !dismissed
+}
+
+/// Returns `true` if any staged catalog ID requires a Windows restart (`def.impact.restart`).
+pub fn any_staged_spec_requires_restart(catalog: &Catalog, staged_ids: &[String]) -> bool {
+    staged_ids
+        .iter()
+        .any(|id| catalog.get(id).is_some_and(|def| def.impact.restart))
 }
 
 /// Returns `true` for tweaks marked `High Risk` (BitLocker/disk encryption, sensitive security/update/policy
@@ -6888,6 +6947,167 @@ pub fn render_optimizer_apply_bar(
             state.live_recovery.clear_apply_outcome();
         }
 
+        // Post-Apply Restart Prompt when applied tweaks require a Windows restart
+        if should_prompt_post_apply_restart(
+            true,
+            1,
+            state.post_apply_restart_required,
+            state.post_apply_restart_dismissed,
+        ) {
+            let restart_blocked = state.host_safe_mode || state.host_headless_test_mode;
+            let blocked_tip = if state.host_safe_mode {
+                tr_logical(
+                    lang,
+                    "Restart action is blocked while Safe Mode is enabled.",
+                    "إجراء إعادة التشغيل محظور أثناء تفعيل الوضع الآمن.",
+                )
+            } else {
+                tr_logical(
+                    lang,
+                    "Restart action is disabled in test mode.",
+                    "إجراء إعادة التشغيل معطّل في وضع الاختبار.",
+                )
+            };
+            subcard_frame(false)
+                .stroke(egui::Stroke::new(1.2, Palette::ACCENT_AMBER))
+                .show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Warn,
+                                tr_logical(lang, "Restart Required", "يتطلب إعادة التشغيل"),
+                            );
+                            rtl::strong(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Restart Recommended to Complete Applied Tweaks",
+                                    "يُوصى بإعادة التشغيل لإكمال تطبيق التعديلات",
+                                ),
+                                Palette::TEXT_PRIMARY,
+                            );
+                        });
+                        ui.add_space(4.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "One or more applied Windows settings take full effect after restarting Windows. Save open work and wait for active downloads to finish before restarting.",
+                                "بعض إعدادات ويندوز المطبّقة يتطلب إعادة تشغيل الجهاز ليسري مفعولها بالكامل. احفظ أعمالك المفتوحة وانتظر اكتمال التحميلات النشطة قبل إعادة التشغيل.",
+                            ),
+                            Palette::ACCENT_AMBER,
+                        );
+                        if let Some((ref fb, ok)) = state.post_apply_restart_feedback {
+                            ui.add_space(4.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                fb,
+                                if ok {
+                                    Palette::ACCENT_EMERALD
+                                } else {
+                                    Palette::ACCENT_ROSE
+                                },
+                            );
+                        }
+                        ui.add_space(6.0);
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            if !state.post_apply_restart_confirm_armed {
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Primary,
+                                    tr_logical(
+                                        lang,
+                                        "Restart Windows Now",
+                                        "إعادة تشغيل ويندوز الآن",
+                                    ),
+                                    false,
+                                    !restart_blocked,
+                                    Some(tr_logical(
+                                        lang,
+                                        "Save open work and wait for active downloads to finish first. Opens a final 5-second confirmation.",
+                                        "احفظ أعمالك المفتوحة وانتظر اكتمال التحميلات النشطة أولاً. يفتح تأكيداً نهائياً خلال 5 ثوانٍ.",
+                                    )),
+                                    Some(blocked_tip),
+                                    Some(176.0),
+                                )
+                                .clicked()
+                                {
+                                    state.post_apply_restart_confirm_armed = true;
+                                    state.post_apply_restart_feedback = None;
+                                }
+                            } else {
+                                if rtl::btn_destructive(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Confirm Restart (5s)",
+                                        "تأكيد إعادة التشغيل (5 ثوانٍ)",
+                                    ),
+                                    Some(tr_logical(
+                                        lang,
+                                        "Confirm only after saving open work and finishing active downloads.",
+                                        "أكّد فقط بعد حفظ الأعمال المفتوحة واكتمال التحميلات النشطة.",
+                                    )),
+                                )
+                                .clicked()
+                                    && !restart_blocked
+                                {
+                                    state.request_windows_restart_from_optimizer = true;
+                                    state.post_apply_restart_confirm_armed = false;
+                                }
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(lang, "Cancel", "إلغاء"),
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                    Some(84.0),
+                                )
+                                .clicked()
+                                {
+                                    state.post_apply_restart_confirm_armed = false;
+                                }
+                            }
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(
+                                    lang,
+                                    "Continue Without Restart",
+                                    "المتابعة بدون إعادة تشغيل",
+                                ),
+                                false,
+                                true,
+                                Some(tr_logical(
+                                    lang,
+                                    "Keep working now; you can restart Windows later whenever your downloads and tasks finish.",
+                                    "واصل العمل الآن؛ يمكنك إعادة تشغيل ويندوز لاحقاً بعد انتهاء التحميلات والمهام.",
+                                )),
+                                None,
+                                Some(186.0),
+                            )
+                            .clicked()
+                            {
+                                state.post_apply_restart_dismissed = true;
+                                state.post_apply_restart_confirm_armed = false;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
         // Pre-Apply Confirmation Card (plain-language list + auto-included linked changes + recovery guarantees)
         if state.confirm_apply_live && !live_staged_specs.is_empty() {
             egui::Window::new(tr_logical(lang, "Confirm changes", "تأكيد التغييرات"))
@@ -7089,6 +7309,9 @@ pub fn render_optimizer_apply_bar(
                                     .join(",");
                                 state.confirm_apply_live = false;
                                 state.request_pre_apply_safety_baseline = true;
+                                state.submitted_requires_restart = needs_restart;
+                                state.post_apply_restart_dismissed = false;
+                                state.post_apply_restart_confirm_armed = false;
                                 state.submitted_specs = live_staged_specs.iter().cloned().collect();
                                 state.live_recovery.start_apply(spec);
                             }

@@ -198,6 +198,10 @@ pub struct AppSettings {
     /// V7 First-Launch permission setup banner dismissed/deferred by the user (non-nagging).
     #[serde(default)]
     pub first_launch_setup_dismissed: bool,
+    /// V7 Whether the one-time First-Time Welcome & Quick Setup Guide has been completed/dismissed.
+    /// Can always be re-opened manually from Settings.
+    #[serde(default)]
+    pub welcome_guide_completed: bool,
     /// V7 Whether first-launch monitoring permission setup (`Performance Log Users`) was completed.
     #[serde(default)]
     pub monitoring_setup_completed: bool,
@@ -300,6 +304,7 @@ impl Default for AppSettings {
             emi_cpu_power_enabled: false,
             hwinfo_cpu_temp_enabled: default_hwinfo_cpu_temp_enabled(),
             first_launch_setup_dismissed: false,
+            welcome_guide_completed: false,
             monitoring_setup_completed: false,
             last_verified_recovery_ready_utc: None,
             runtime_safe_mode_override: false,
