@@ -1,5 +1,44 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### R6_5_0 Post-Gaming Validation, Final Fixes & Verified Candidate Installer (`19d558c`, `fbf7c85` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
+
+**Gaming Safety Gate:** **CLEAR** (`GAMING_GATE_CLEAR=True`, `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off` / `0 GB`). Zero modifications to physical Windows settings, zero physical installation, zero remote `git push`.
+
+#### 1. Final Pre-Build Fixes & Visual Polish Verified Before Packaging
+1. **Commit `19d558c` — Three Pre-Build Checks + Regression Tests:**
+   - **Neutral Loading State (`src/ui/screens_optimizer.rs`):** Single tweak cards, multi-state tweak cards, and the Unified Power Plan card now show a single neutral `Checking…` / `جارٍ الفحص…` pill while scanning (`is_scanning() && scan.is_none()`) — never `OFF` / `إيقاف`, never amber `Not checked yet`, and never duplicate text. Added headless test `loading_state_renders_neutral_checking_never_off_or_not_checked_yet`.
+   - **Elevated-Launch De-Elevated Inspection (`optimizer/src/scan.rs`, `optimizer/src/inspect.ps1`):** Fixed a critical Win32 bug where `CreateProcessWithTokenW` rejected our 17,053-character `lpCommandLine` (Win32 hard cap is 1,024 chars -> `ERROR_INVALID_PARAMETER` `win32=87`). `deelevated_command_line` is now 237 characters and feeds `$queries` + compiled read-only `game_safety.ps1` + `inspect.ps1` over the private anonymous stdin pipe with UTF-8 encoding and `-WindowStyle Hidden`, keeping `inspect.ps1`'s `Standard-user inspection required` guard 100% intact and failing closed cleanly on separate-admin launches without leaking raw PowerShell exceptions into the UI. Added unit tests `deelevated_command_line_stays_well_under_create_process_with_token_limit` and `deelevated_stdin_payload_embeds_escaped_queries_and_script`.
+   - **Arabic Rendering in Recovery Diagnostics (`src/ui/i18n.rs`, `src/ui/rtl.rs`, `src/ui/recovery_controls.rs`):** Added `shape_embedded_arabic_in_ltr` in `i18n.rs`, wired embedded Arabic shaping into `rtl::visual_str` / `rtl::wrapped_job` in English mode, and added `render_diagnostic_detail` in `recovery_controls.rs` to pretty-print JSON and render `"message_ar"` (e.g., from `Inspect protected journal`) with full contextual Arabic shaping and top-to-bottom RTL wrapping in both EN and AR modes. Added headless test `inspect_protected_journal_message_ar_renders_shaped_arabic_without_raw_base_letters`.
+2. **Commit `fbf7c85` — Live DX12 Visual Review Polish:**
+   - Replaced unsupported missing-glyph characters (`⋮` on Gaming Profiles card menu -> `More` / `المزيد`; `▾`/`▴` on Recovery `Advanced` button -> `Advanced +` / `Advanced -` and `متقدم +` / `متقدم -`).
+   - Added apostrophe bridging in `i18n::auto_isolate_technical_tokens` so English possessive power-plan names (e.g., `Khorvie's PowerPlan`) stay intact inside Arabic RTL pills.
+
+#### 2. Consolidated Post-Gaming Verification Results (`fbf7c85`)
+- **Formatting (`cargo +1.94.1 fmt -- --check`, 3 crates):** **PASS** (`0` diffs).
+- **Clippy (`cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings`, 3 crates):** **PASS** (`0` warnings).
+- **Full 3-Crate Release Test Suite (`--release --locked --offline`):** **PASS — `441 passed, 0 failed, 3 ignored`** (`recovery` `36/0/1`, `optimizer` `58/0/0`, `root` `347/0/2`, log `target/r650-full-release-tests.log`; re-verified inside `v7_build_recovery_package.ps1` at `fbf7c85`).
+- **Safe Static QA (`v7_release_qa.ps1 -Mode Safe` at `fbf7c85`):** **PASS** (`target/release-qa/fd4c6904387e4a80a8129487028ca306/report.json`).
+- **Offline Installer ACL / Hardening / Upgrade / VM-10 Simulation (`tests/v7_installer_acl_simulation.ps1` at `fbf7c85`):** **PASS (`37/37`)**.
+- **Optimizer Read-Only & Guard PowerShell Suites (`optimizer/tests/*.ps1`):** **PASS** (`capture_preference_probe` `9/9`, `feedback_task_probe` `4/4`, `read_only` PASS, `user_preferences_probe` `9/9`, `vm_guest_setup_regression` `10/10`, `vm_scripts_guard` PASS).
+- **Verified 4-EXE Dependency-Ordered Build (`dist/V7_RECOVERY_20261205T223600421Z`) & `R6_5_0` Bilingual Installer (`Inno Setup 6.7.3`):**
+  - **Installer (`8,967,794` bytes):** `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`  
+    **SHA-256:** `8946DA9F44EE2E06F1D1EB0E143412605517048C664C975AF2CD13F91A9B0333`
+  - `pc-detective-x.exe` (`PE=2`, `asInvoker`, `17,881,600` B): `4041B7614974B7C4BB2DBD41997A52CE2CDD8F4E891CFE53823CDE5D71D11A26`
+  - `pcdx-optimizer-worker.exe` (`PE=2`, `asInvoker`, `1,579,520` B): `56ECEE5CFACEF63CEFD108C83C756619019BD0123CAF04D054F7F6117984C0B5`
+  - `pcdx-emergency-recovery.exe` (`PE=3`, `asInvoker`, `1,284,608` B): `CD2EE957BA036CFF1CB116CFFC641E993174165E46F6812EE9F17A588040CE12`
+  - `pcdx-optimizer.exe` (`PE=3`, `asInvoker`, `943,104` B): `2ABB8E3ADBA7EC7B14117401DAE1B483E9D861B29683644179675803941401D8`
+- **Fresh DX12 Visual Evidence (`C:\PCDX\visual_evidence\v7_r6_5_0_ui\`):** **PASS (`24/24` captures — 20 standard + 4 Profiles/Health EN & AR; refreshed `07`/`21`/`22` visually inspected on `fbf7c85` with zero missing glyphs and clean RTL)**.
+- **Live Zero-Console Runtime Proof (`EnumWindows` polling during startup + live scan):** **PASS (`0` visible console windows, `0` lingering children)**.
+- **Steady-State Idle Overhead (`measure_exe.ps1 -RecoveryQa`, 20 × 3s samples after 15s warmup, `C:\PCDX\visual_evidence\v7_r6_5_0_overhead\r6_5_0_idle.summary.json`):** **PASS** — `WorkingSet 155.7 -> 156.9 MB` (vs `R6_4_6` `157.2 MB`), `Handles 968 -> 960` (vs `R6_4_6` `986`, zero leak), `Private 188.6 -> 189.4 MB`, `CpuAvg 0.141%` (`0.000%–0.016%` idle floor between 12s telemetry ticks), clean `WM_CLOSE` exit `0`.
+- **Preservation Confirmed:** `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`), `%LOCALAPPDATA%\PCDetectiveX\data` (`4` files + `4` `game_sessions`), hardened `C:\ProgramData\PCDetectiveX\Recovery`, and all 3 Hyper-V VMs (`Off`, `0 GB`, `PCDX-WIN11-TEST` & `QA10`/`QA11` R6_4_4 checkpoints) are **100% UNTOUCHED**.
+- **Honest Remaining Non-Passed Gates:**
+  - **Clean Host QA (`v7_release_qa.ps1 -Mode Host`) & Live Disposable VM Guest Acceptance (`QA10`/`QA11`):** **BLOCKED on this physical PC** because preserved `%LOCALAPPDATA%\PCDetectiveX` and `C:\ProgramData\PCDetectiveX\Recovery` intentionally trigger clean-host preflight (must NEVER be removed/bypassed) and guest credentials are not stored on the host; requires a clean builder/guest session.
+  - **Live Non-Elevated DXGI ETW Gameplay Capture (`S-1-5-32-559` -> fresh logon -> PresentMon 2.6.0 frames -> same-game Before & After):** **PENDING** (Hyper-V Basic Display Adapter emits `0` DXGI swapchain rows; ready for controlled manual physical testing on real GPU).
+  - **EV/OV Authenticode Code Signing & SmartScreen:** **BLOCKED** (external Public GA prerequisite).
+- **Verdict:** **GO for controlled manual physical testing by the user**; **NO-GO for Public GA** until clean-builder VM acceptance, live ETW verification, and Authenticode code signing complete.
+
+---
+
 ### R6_5_0 Autonomous Development Resumption While Gaming (`16c1d50`, `19445ff`, `3f46d07` on `feat/v7-comprehensive-optimizer`)
 
 **Gaming Safety Gate:** **ACTIVE** (`EasyAntiCheat_EOS`, `start_protected_game`, `gameoverlayui64`, `steam` running on physical host during this entire session). Strictly ZERO Rust compilation (`cargo build`/`test`/`clippy`/`fmt`), ZERO installer compilation, ZERO Hyper-V operations, ZERO PresentMon/ETW runs, ZERO DX12 captures, ZERO physical host modifications, and ZERO remote `git push`.
