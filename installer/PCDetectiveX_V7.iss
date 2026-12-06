@@ -143,7 +143,7 @@ arabic.UninstallPreserveFailed=إيقاف أمان: تعذّر توثيق وحف
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"
 Name: "recoveryshortcut"; Description: "{cm:RecoveryShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"; Flags: unchecked
-Name: "perflogusers"; Description: "{cm:PerfLogUsersTask}"; GroupDescription: "{cm:PermissionsGroup}"; Flags: unchecked
+Name: "perflogusers"; Description: "{cm:PerfLogUsersTask}"; GroupDescription: "{cm:PermissionsGroup}"
 
 [Files]
 Source: "{#StageDir}\pc-detective-x.exe"; DestDir: "{app}"; Flags: ignoreversion

@@ -965,12 +965,12 @@ Write-Output 'S40_BEHAVIORAL_ALL_4_CASES_PASS'
         }
     }
 
-    Invoke-Scenario 'S41' 'PCDetectiveX_V7.iss defines optional non-fatal S-1-5-32-559 FPS permission task with ZERO permanent service or driver' {
+    Invoke-Scenario 'S41' 'PCDetectiveX_V7.iss defines default-checked, user-uncheckable, non-fatal S-1-5-32-559 FPS permission task with ZERO permanent service or driver' {
         $txt = Get-Content -LiteralPath $IssV7 -Raw
         $mustHave = @(
             'english\.PerfLogUsersTask=Enable automatic game FPS recording permission \(adds your user account to Windows Performance Log Users',
             'arabic\.PerfLogUsersTask=',
-            'Name:\s*"perflogusers".*Flags:\s*unchecked',
+            '(?m)^\s*Name:\s*"perflogusers";\s*Description:\s*"\{cm:PerfLogUsersTask\}";\s*GroupDescription:\s*"\{cm:PermissionsGroup\}"\s*$',
             'procedure GrantOptionalPerfLogUsersPermission',
             'WizardIsTaskSelected\(''perflogusers''\)',
             '-Mode GrantPerfLogUsers',
@@ -978,8 +978,18 @@ Write-Output 'S40_BEHAVIORAL_ALL_4_CASES_PASS'
         )
         foreach ($pat in $mustHave) {
             if ($txt -notmatch $pat) {
-                throw "Missing required optional perflogusers pattern in PCDetectiveX_V7.iss: $pat"
+                throw "Missing required default-checked perflogusers pattern in PCDetectiveX_V7.iss: $pat"
             }
+        }
+        $taskLineMatch = [regex]::Match($txt, '(?m)^\s*Name:\s*"perflogusers".*$')
+        if (-not $taskLineMatch.Success) {
+            throw 'Could not locate perflogusers task line in PCDetectiveX_V7.iss'
+        }
+        if ($taskLineMatch.Value -match '(?i)\bunchecked\b') {
+            throw "perflogusers task must be checked by default (no Flags: unchecked): $($taskLineMatch.Value)"
+        }
+        if ($taskLineMatch.Value -match '(?i)\bfixed\b') {
+            throw "perflogusers task must remain user-uncheckable (no Flags: fixed): $($taskLineMatch.Value)"
         }
         if ($txt -match '(?i)(sc\.exe\s+create|New-Service|CreateServiceW|PcdxThermalBroker)') {
             throw 'V7 installer must NEVER create any permanent Windows service or kernel driver'

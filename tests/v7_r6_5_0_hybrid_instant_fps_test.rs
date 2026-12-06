@@ -9,8 +9,9 @@
 //! 3. Headless EN LTR & AR RTL UI verification for `Games & FPS` top banner and `FPS` tab
 //!    (`Start Live FPS Now (No Restart)` / `بدء قياس الفريمات الآن (بدون إعادة تشغيل)`),
 //!    `One-Time Permission Setup`, UAC Cancelled notice, and `Safe Mode: On` hiding.
-//! 4. Installer script static regression checks for the optional non-fatal `perflogusers` task,
-//!    SID `S-1-5-32-559` resolution, and zero permanent Windows service / kernel driver guarantee.
+//! 4. Installer script static regression checks for the default-checked, user-uncheckable,
+//!    non-fatal `perflogusers` task, SID `S-1-5-32-559` resolution, and zero permanent Windows
+//!    service / kernel driver guarantee.
 
 use crossbeam_channel::bounded;
 use egui::RawInput;
@@ -442,10 +443,40 @@ fn hybrid_04_installer_opt_in_perf_log_users_task_and_zero_service_guard() {
         "english.PerfLogUsersTask=Enable automatic game FPS recording permission (adds your user account to Windows Performance Log Users — no driver or background service)"
     ));
     assert!(iss.contains("arabic.PerfLogUsersTask="));
-    assert!(iss.contains(r#"Name: "perflogusers""#));
-    assert!(iss.contains("Flags: unchecked"));
+    let perf_task_line = iss
+        .lines()
+        .find(|line| line.trim_start().starts_with(r#"Name: "perflogusers""#))
+        .expect("installer/PCDetectiveX_V7.iss must declare the perflogusers [Tasks] entry");
+    assert!(
+        perf_task_line.contains(r#"Description: "{cm:PerfLogUsersTask}""#)
+            && perf_task_line.contains(r#"GroupDescription: "{cm:PermissionsGroup}""#),
+        "perflogusers task must keep localized description and PermissionsGroup: {perf_task_line}"
+    );
+    let perf_task_lower = perf_task_line.to_ascii_lowercase();
+    assert!(
+        !perf_task_lower.contains("unchecked"),
+        "perflogusers task must be checked by default in Select Additional Tasks: {perf_task_line}"
+    );
+    assert!(
+        !perf_task_lower.contains("fixed"),
+        "perflogusers task must remain user-uncheckable: {perf_task_line}"
+    );
     assert!(iss.contains("procedure GrantOptionalPerfLogUsersPermission"));
+    assert!(iss.contains("WizardIsTaskSelected('perflogusers')"));
     assert!(iss.contains("-Mode GrantPerfLogUsers"));
+    let helper_start = iss
+        .find("procedure GrantOptionalPerfLogUsersPermission")
+        .expect("GrantOptionalPerfLogUsersPermission definition");
+    let helper_end = iss[helper_start..]
+        .find("procedure CurStepChanged")
+        .map(|offset| helper_start + offset)
+        .expect("CurStepChanged after GrantOptionalPerfLogUsersPermission");
+    let helper_body = &iss[helper_start..helper_end];
+    assert!(
+        !helper_body.contains("PostInstallFailed := True")
+            && !helper_body.contains("PostInstallVerified := False"),
+        "GrantOptionalPerfLogUsersPermission must remain strictly non-fatal"
+    );
     assert!(!iss.contains("sc.exe create") && !iss.contains("New-Service"));
 
     assert!(harden.contains("'GrantPerfLogUsers'"));
