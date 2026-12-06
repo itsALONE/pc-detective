@@ -267,25 +267,68 @@ pub enum EtwMonitoringPermissionState {
     /// Current token already has Administrator elevation or active `Performance Log Users` membership.
     Ready,
     /// User is in the local `Performance Log Users` group in Windows SAM, but must sign out/in once
-    /// for Windows to include the group SID in their active logon token.
+    /// for Windows to include the group SID in their active logon token. Instant elevated capture
+    /// is available immediately for the current session without restarting.
     PendingSignOut,
     /// User is neither elevated nor a member of `Performance Log Users`.
     NotConfigured,
 }
 
+impl EtwMonitoringPermissionState {
+    pub fn is_zero_uac_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    pub fn is_instant_fallback_available(self) -> bool {
+        matches!(self, Self::PendingSignOut)
+    }
+
+    pub fn needs_setup(self) -> bool {
+        matches!(self, Self::NotConfigured)
+    }
+
+    pub fn label_logical(self, lang: crate::settings::Language) -> &'static str {
+        match (self, lang) {
+            (Self::Ready, crate::settings::Language::English) => "Ready (Zero-UAC)",
+            (Self::Ready, crate::settings::Language::Arabic) => "جاهز (بدون UAC)",
+            (Self::PendingSignOut, crate::settings::Language::English) => {
+                "Sign-Out Pending — Instant Mode Available"
+            }
+            (Self::PendingSignOut, crate::settings::Language::Arabic) => {
+                "بانتظار إعادة الدخول — الوضع الفوري متاح"
+            }
+            (Self::NotConfigured, crate::settings::Language::English) => "Setup Needed",
+            (Self::NotConfigured, crate::settings::Language::Arabic) => "يلزم الإعداد",
+        }
+    }
+}
+
+/// Pure 3-state classifier for Windows `Performance Log Users` (`S-1-5-32-559`) permission status.
+pub fn classify_etw_monitoring_permission(
+    token_has_etw_right: bool,
+    account_in_perf_log_users_sam: bool,
+) -> EtwMonitoringPermissionState {
+    if token_has_etw_right {
+        EtwMonitoringPermissionState::Ready
+    } else if account_in_perf_log_users_sam {
+        EtwMonitoringPermissionState::PendingSignOut
+    } else {
+        EtwMonitoringPermissionState::NotConfigured
+    }
+}
+
 /// Read-only inspection of whether automatic PresentMon/ETW FPS monitoring is ready right now,
 /// configured in Windows SAM pending a sign-out/restart, or not yet configured.
 pub fn inspect_etw_monitoring_permission() -> EtwMonitoringPermissionState {
-    if has_etw_trace_permission() {
-        return EtwMonitoringPermissionState::Ready;
+    let token_ready = has_etw_trace_permission();
+    if token_ready {
+        return classify_etw_monitoring_permission(true, true);
     }
     #[cfg(target_os = "windows")]
-    {
-        if is_current_user_in_perf_log_users_sam() {
-            return EtwMonitoringPermissionState::PendingSignOut;
-        }
-    }
-    EtwMonitoringPermissionState::NotConfigured
+    let in_sam = is_current_user_in_perf_log_users_sam();
+    #[cfg(not(target_os = "windows"))]
+    let in_sam = false;
+    classify_etw_monitoring_permission(false, in_sam)
 }
 
 #[cfg(target_os = "windows")]

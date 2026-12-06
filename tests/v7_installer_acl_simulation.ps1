@@ -964,6 +964,66 @@ Write-Output 'S40_BEHAVIORAL_ALL_4_CASES_PASS'
             }
         }
     }
+
+    Invoke-Scenario 'S41' 'PCDetectiveX_V7.iss defines optional non-fatal S-1-5-32-559 FPS permission task with ZERO permanent service or driver' {
+        $txt = Get-Content -LiteralPath $IssV7 -Raw
+        $mustHave = @(
+            'english\.PerfLogUsersTask=Enable automatic game FPS recording permission \(adds your user account to Windows Performance Log Users',
+            'arabic\.PerfLogUsersTask=',
+            'Name:\s*"perflogusers".*Flags:\s*unchecked',
+            'procedure GrantOptionalPerfLogUsersPermission',
+            'WizardIsTaskSelected\(''perflogusers''\)',
+            '-Mode GrantPerfLogUsers',
+            'GrantOptionalPerfLogUsersPermission\(AppDir,\s*HelperScript,\s*PsExe\)'
+        )
+        foreach ($pat in $mustHave) {
+            if ($txt -notmatch $pat) {
+                throw "Missing required optional perflogusers pattern in PCDetectiveX_V7.iss: $pat"
+            }
+        }
+        if ($txt -match '(?i)(sc\.exe\s+create|New-Service|CreateServiceW|PcdxThermalBroker)') {
+            throw 'V7 installer must NEVER create any permanent Windows service or kernel driver'
+        }
+        # Confirm GrantOptionalPerfLogUsersPermission never marks PostInstallFailed := True (must be non-fatal)
+        $m = [regex]::Match($txt, '(?s)procedure GrantOptionalPerfLogUsersPermission.*?procedure CurStepChanged')
+        if (-not $m.Success) { throw 'Could not extract GrantOptionalPerfLogUsersPermission body' }
+        if ($m.Value -match 'PostInstallFailed\s*:=\s*True' -or $m.Value -match 'PostInstallVerified\s*:=\s*False') {
+            throw 'GrantOptionalPerfLogUsersPermission must remain strictly non-fatal'
+        }
+    }
+
+    Invoke-Scenario 'S42' 'v7_harden_install_acl.ps1 -Mode GrantPerfLogUsers resolves localized S-1-5-32-559 group, validates interactive SIDs, and creates zero services' {
+        $hardenTxt = Get-Content -LiteralPath $HardenPs1 -Raw
+        if ($hardenTxt -notmatch 'S-1-5-32-559' -or $hardenTxt -notmatch 'NetLocalGroupAddMembers' -or $hardenTxt -notmatch 'GetShellWindow') {
+            throw 'GrantPerfLogUsers must resolve localized group via S-1-5-32-559, shell user SID, and NetLocalGroupAddMembers'
+        }
+        if ($hardenTxt -match '(?i)Add-LocalGroupMember\s+-Group\s+[''"]Performance Log Users[''"]') {
+            throw 'Must NEVER hardcode English group name Performance Log Users'
+        }
+        $goodSid = 'S-1-5-21-111111111-222222222-333333333-1001'
+        $rOk = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'GrantPerfLogUsers', '-TargetUserSid', $goodSid, '-DryRunForTest')
+        if ($rOk.ExitCode -ne 0) {
+            throw "GrantPerfLogUsers -DryRunForTest failed ($($rOk.ExitCode)): $($rOk.Output)"
+        }
+        $jOk = $rOk.Output | ConvertFrom-Json
+        if ($jOk.group_sid -ne 'S-1-5-32-559' -or [string]::IsNullOrWhiteSpace($jOk.group_name) -or $jOk.target_user_sid -ne $goodSid -or (-not $jOk.granted) -or $jOk.permanent_services_created -ne 0 -or $jOk.kernel_drivers_installed -ne 0) {
+            throw "Unexpected GrantPerfLogUsers output: $($rOk.Output)"
+        }
+        foreach ($badSid in @('S-1-5-18', 'S-1-5-19', 'S-1-5-20', 'S-1-5-21-111-222-333-501', 'not-a-sid')) {
+            $rBad = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'GrantPerfLogUsers', '-TargetUserSid', $badSid, '-DryRunForTest')
+            if ($rBad.ExitCode -eq 0) {
+                throw "GrantPerfLogUsers accepted invalid/non-interactive SID: $badSid"
+            }
+        }
+        $idNow = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $prNow = New-Object Security.Principal.WindowsPrincipal($idNow)
+        if (-not $prNow.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $rNoAdmin = Invoke-ChildPs @('-File', $HardenPs1, '-Mode', 'GrantPerfLogUsers', '-TargetUserSid', $goodSid)
+            if ($rNoAdmin.ExitCode -eq 0) {
+                throw 'Non-elevated GrantPerfLogUsers (without -DryRunForTest) must fail closed'
+            }
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $tmpRoot) {
         # Remove junction safely before recursive cleanup

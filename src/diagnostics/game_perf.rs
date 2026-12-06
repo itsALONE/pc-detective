@@ -6323,10 +6323,10 @@ impl LiveCaptureState {
                 format!("توقف الالتقاط الحي بشكل نظيف{suffix_ar}")
             }
             (LiveCaptureState::AccessDenied, Language::English) => format!(
-                "Live FPS permission required: open Settings -> Monitoring & Recovery Permissions and run one-time setup (adds your account to Performance Log Users, SID S-1-5-32-559, then sign out and back in once).{suffix_en}"
+                "Standard-user live FPS permission is not active in this Windows session yet. Click \"Start Live FPS Now (No Restart)\" to capture immediately, or complete One-Time Permission Setup for silent zero-UAC recording after your next sign-in.{suffix_en}"
             ),
             (LiveCaptureState::AccessDenied, Language::Arabic) => format!(
-                "يلزم إعداد صلاحية المراقبة الحية: افتح «الإعدادات ← صلاحيات المراقبة والاسترداد» واضغط «إكمال الإعداد» لمرة واحدة (يضيف حسابك لمجموعة Performance Log Users بمعرّف S-1-5-32-559 ثم سجّل الخروج وأعد الدخول مرة واحدة).{suffix_ar}"
+                "صلاحية قياس الإطارات للمستخدم العادي غير نشطة في هذه الجلسة بعد. اضغط «بدء قياس الفريمات الآن (بدون إعادة تشغيل)» للقياس فوراً، أو أكمل إعداد الصلاحية لمرة واحدة للتسجيل الصامت بدون UAC بعد إعادة الدخول القادمة.{suffix_ar}"
             ),
             (LiveCaptureState::Unsupported, Language::English) => format!(
                 "Unsupported binary: executable does not expose required PresentMon console capture options (--process_id / --output_stdout){suffix_en}"
@@ -6580,8 +6580,7 @@ pub fn discover_presentmon_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-const BUNDLED_PRESENTMON_SHA256: &str =
-    "B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF";
+const BUNDLED_PRESENTMON_SHA256: &str = pcdx_optimizer::fps_stream::BUNDLED_PRESENTMON_SHA256;
 
 /// Validates a configured PresentMon console binary statically (including PE `PE\0\0` and x86_64
 /// machine architecture `0x8664` verification) without executing or elevating it.
@@ -6984,6 +6983,42 @@ pub fn push_bounded_live_frame(buf: &mut VecDeque<FrameSample>, sample: FrameSam
     buf.push_back(sample);
 }
 
+/// Outcome classification for UAC elevation errors when launching instant elevated capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UacLaunchErrorKind {
+    Cancelled,
+    AccessDenied,
+    Failed,
+}
+
+/// Classifies a Win32 or HRESULT error returned by `ShellExecuteExW("runas")`.
+pub fn classify_uac_launch_error_kind(code: i32) -> UacLaunchErrorKind {
+    const HRESULT_ERROR_CANCELLED: i32 = -2_147_023_673; // 0x800704C7
+    const WIN32_ERROR_CANCELLED: i32 = 1223;
+    const HRESULT_ACCESS_DENIED: i32 = -2_147_024_891; // 0x80070005
+    const WIN32_ACCESS_DENIED: i32 = 5;
+    if code == HRESULT_ERROR_CANCELLED || code == WIN32_ERROR_CANCELLED {
+        UacLaunchErrorKind::Cancelled
+    } else if code == HRESULT_ACCESS_DENIED || code == WIN32_ACCESS_DENIED {
+        UacLaunchErrorKind::AccessDenied
+    } else {
+        UacLaunchErrorKind::Failed
+    }
+}
+
+/// Clean, non-error bilingual status notice shown when the user cancels the UAC prompt for
+/// instant elevated FPS capture.
+pub fn uac_cancelled_notice(lang: Language) -> &'static str {
+    match lang {
+        Language::English => {
+            "Administrator approval (UAC) was cancelled — live FPS capture was not started. You can click \"Start Live FPS Now (No Restart)\" anytime."
+        }
+        Language::Arabic => {
+            "تم إلغاء موافقة المسؤول (UAC) — لم يبدأ قياس الفريمات. يمكنك الضغط على «بدء قياس الفريمات الآن (بدون إعادة تشغيل)» في أي وقت."
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum LiveCaptureEvent {
     CapturingStarted,
@@ -6994,6 +7029,7 @@ pub enum LiveCaptureEvent {
         secondary_swapchain_filtered: usize,
         batch_received_unix_ms: i64,
     },
+    UacCancelled,
     ProcessExited {
         final_state: LiveCaptureState,
         detail: String,
@@ -7055,9 +7091,12 @@ pub struct LivePresentMonCaptureHandle {
     pub session_name: String,
     pub target_identity: TrackedGameIdentity,
     pub capture_start_unix_ms: i64,
+    pub is_elevated_fallback: bool,
     supports_session_name: bool,
     supports_terminate_existing_session: bool,
     stop_requested: Arc<AtomicBool>,
+    #[cfg(windows)]
+    stop_signal: Option<Arc<pcdx_optimizer::fps_stream::FpsStopSignal>>,
     dropped_batches: Arc<AtomicU64>,
     dropped_frames: Arc<AtomicU64>,
     focus_samples: FocusSampleQueue,
@@ -7363,9 +7402,12 @@ impl LivePresentMonCaptureHandle {
             session_name,
             target_identity: target,
             capture_start_unix_ms,
+            is_elevated_fallback: false,
             supports_session_name: provider.supports_session_name,
             supports_terminate_existing_session: provider.supports_terminate_existing_session,
             stop_requested,
+            #[cfg(windows)]
+            stop_signal: None,
             dropped_batches,
             dropped_frames,
             focus_samples,
@@ -7374,6 +7416,450 @@ impl LivePresentMonCaptureHandle {
             focus_worker,
             rx,
         })
+    }
+
+    /// Launches instant elevated PresentMon FPS capture for the current Windows session ONLY upon
+    /// explicit user click (`Start Live FPS Now (No Restart)`), using the verified installed
+    /// `pcdx-optimizer-worker.exe fps-capture` companion process and a same-user hardened named pipe.
+    /// Zero console windows, zero permanent services, zero kernel drivers, and automatic teardown
+    /// on stop, game exit, or application close.
+    pub fn spawn_elevated_via_worker(
+        provider: &PresentMonProviderInfo,
+        target: TrackedGameIdentity,
+        capture_start_unix_ms: i64,
+    ) -> Result<Self, (LiveCaptureState, String)> {
+        if !pcdx_optimizer::fps_stream::is_valid_target_pid(target.pid) {
+            return Err((
+                LiveCaptureState::Error,
+                "Cannot start live FPS capture without an active game PID".to_owned(),
+            ));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (provider, target, capture_start_unix_ms);
+            Err((
+                LiveCaptureState::Unsupported,
+                "Instant elevated live FPS capture is Windows-only".to_owned(),
+            ))
+        }
+
+        #[cfg(windows)]
+        {
+            use pcdx_optimizer::fps_stream::{
+                AcceptWaitResult, FpsStreamServer, ManualResetEvent, ReadChunkResult,
+            };
+            use pcdx_optimizer::recovery_report::{
+                ReportBuffer, PROFILE_MISMATCH, PROFILE_MISMATCH_EXIT,
+            };
+            use windows::core::{w, PCWSTR};
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::{
+                GetExitCodeProcess, GetProcessId, WaitForSingleObject,
+            };
+            use windows::Win32::UI::Shell::{
+                ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+            let worker_exe = std::env::current_exe()
+                .map_err(|_| {
+                    (
+                        LiveCaptureState::Error,
+                        "Unable to locate installed PC Detective X folder".to_owned(),
+                    )
+                })?
+                .with_file_name("pcdx-optimizer-worker.exe");
+            let Some(worker_pin) = option_env!("PCDX_WORKER_SHA256") else {
+                return Err((
+                    LiveCaptureState::Error,
+                    "Instant elevated capture requires the verified Program Files installation of PC DETECTIVE X. / يتطلب وضع القياس الفوري تثبيت PC DETECTIVE X الموثّق داخل Program Files."
+                        .to_owned(),
+                ));
+            };
+            if pcdx_optimizer::worker::verify_recovery_binary(&worker_exe, worker_pin).is_err() {
+                return Err((
+                    LiveCaptureState::Error,
+                    "Instant elevated capture requires PC DETECTIVE X installed cleanly in Program Files. Reinstall or launch the installed app. / يتطلب وضع القياس الفوري تثبيت PC DETECTIVE X بشكل سليم داخل Program Files."
+                        .to_owned(),
+                ));
+            }
+
+            let parent_pid = std::process::id();
+            let sid = crate::windows::native_helper_ipc::query_process_user_sid_string(parent_pid)
+                .map_err(|_| {
+                    (
+                        LiveCaptureState::Error,
+                        "Unable to verify current Windows account identity".to_owned(),
+                    )
+                })?;
+
+            let seq = NEXT_CAPTURE_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let session_name = format!("PCDX_Live_{parent_pid}_{seq}");
+
+            let server = FpsStreamServer::create().map_err(|_| {
+                (
+                    LiveCaptureState::Error,
+                    "Unable to initialize secure live FPS stream channel".to_owned(),
+                )
+            })?;
+            let stop_signal = server.stop_signal();
+
+            let (tx, rx) = bounded::<LiveCaptureEvent>(256);
+            let stop_requested = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop_requested);
+            let dropped_batches = Arc::new(AtomicU64::new(0));
+            let dropped_frames = Arc::new(AtomicU64::new(0));
+            let db_clone = Arc::clone(&dropped_batches);
+            let df_clone = Arc::clone(&dropped_frames);
+            let focus_samples = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+            let fs_clone = Arc::clone(&focus_samples);
+            let focus_stop = Arc::clone(&stop_requested);
+            let target_clone = target.clone();
+            let session_clone = session_name.clone();
+            let target_pid = target.pid;
+
+            let worker_spawn = std::thread::Builder::new()
+                .name(format!("pcdx_pmon_elev_{target_pid}"))
+                .spawn(move || {
+                    let pending_accept = match server.begin_accept() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                                final_state: LiveCaptureState::Error,
+                                detail: "Unable to prepare live FPS stream listener".to_owned(),
+                                stderr_tail: String::new(),
+                            });
+                            return;
+                        }
+                    };
+                    let report = match ReportBuffer::create() {
+                        Ok(r) => r,
+                        Err(_) => {
+                            let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                                final_state: LiveCaptureState::Error,
+                                detail: "Unable to initialize capture status channel".to_owned(),
+                                stderr_tail: String::new(),
+                            });
+                            return;
+                        }
+                    };
+
+                    let worker_path_wide: Vec<u16> = worker_exe
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let args_str = format!(
+                        "fps-capture {sid} {target_pid} {parent_pid} {session_clone} {} {}",
+                        server.token(),
+                        report.token()
+                    );
+                    let args_wide: Vec<u16> = args_str
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+
+                    let mut exec_info = SHELLEXECUTEINFOW {
+                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+                        lpVerb: w!("runas"),
+                        lpFile: PCWSTR(worker_path_wide.as_ptr()),
+                        lpParameters: PCWSTR(args_wide.as_ptr()),
+                        nShow: SW_HIDE.0,
+                        ..Default::default()
+                    };
+
+                    if let Err(e) = unsafe { ShellExecuteExW(&mut exec_info) } {
+                        match classify_uac_launch_error_kind(e.code().0) {
+                            UacLaunchErrorKind::Cancelled => {
+                                let _ = tx.try_send(LiveCaptureEvent::UacCancelled);
+                            }
+                            UacLaunchErrorKind::AccessDenied => {
+                                let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                                    final_state: LiveCaptureState::AccessDenied,
+                                    detail: "Administrator approval (UAC) was denied. / تم رفض تفويض المسؤول (UAC)."
+                                        .to_owned(),
+                                    stderr_tail: String::new(),
+                                });
+                            }
+                            UacLaunchErrorKind::Failed => {
+                                let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                                    final_state: LiveCaptureState::Error,
+                                    detail: "Administrator approval (UAC) could not be started. / تعذّر بدء طلب تفويض المسؤول (UAC)."
+                                        .to_owned(),
+                                    stderr_tail: String::new(),
+                                });
+                            }
+                        }
+                        return;
+                    }
+
+                    if exec_info.hProcess.is_invalid() {
+                        let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                            final_state: LiveCaptureState::Error,
+                            detail: "Elevated capture helper handle unavailable".to_owned(),
+                            stderr_tail: String::new(),
+                        });
+                        return;
+                    }
+
+                    let worker_pid = unsafe { GetProcessId(exec_info.hProcess) };
+                    let accept = server.wait_for_accept(
+                        pending_accept,
+                        Some(exec_info.hProcess.0 as isize),
+                        (worker_pid > 0).then_some(worker_pid),
+                        15_000,
+                    );
+
+                    let mut parser = LivePresentMonStreamParser::new(target_clone);
+                    let mut header_sent = false;
+                    let mut pending_batch: Vec<FrameSample> = Vec::with_capacity(64);
+                    let mut last_flush = std::time::Instant::now();
+
+                    match accept {
+                        AcceptWaitResult::Connected => {
+                            if let Ok(read_event) = ManualResetEvent::new() {
+                                let mut chunk = [0u8; 4096];
+                                let mut pending_bytes: Vec<u8> = Vec::with_capacity(4096);
+                                loop {
+                                    if stop_flag.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    match server.read_chunk_interruptible(&mut chunk, &read_event) {
+                                        ReadChunkResult::Data(n) => {
+                                            pending_bytes.extend_from_slice(&chunk[..n]);
+                                            while let Some(nl_pos) =
+                                                pending_bytes.iter().position(|&b| b == b'\n')
+                                            {
+                                                let line_bytes: Vec<u8> =
+                                                    pending_bytes.drain(..=nl_pos).collect();
+                                                let line = String::from_utf8_lossy(&line_bytes);
+                                                let had_header = parser.header_detected();
+                                                if let Some(sample) = parser.push_line(&line) {
+                                                    pending_batch.push(sample);
+                                                }
+                                                if !had_header
+                                                    && parser.header_detected()
+                                                    && !header_sent
+                                                {
+                                                    header_sent = true;
+                                                    let _ = tx.try_send(
+                                                        LiveCaptureEvent::CapturingStarted,
+                                                    );
+                                                }
+                                                if !pending_batch.is_empty()
+                                                    && (pending_batch.len() >= 32
+                                                        || last_flush.elapsed()
+                                                            >= std::time::Duration::from_millis(50))
+                                                {
+                                                    let samples = std::mem::take(&mut pending_batch);
+                                                    let _ = send_live_capture_event_bounded(
+                                                        &tx,
+                                                        LiveCaptureEvent::FramesBatch {
+                                                            samples,
+                                                            has_dropped_column: parser
+                                                                .has_dropped_column,
+                                                            distinct_swap_chains: parser
+                                                                .swap_filter
+                                                                .distinct_count(),
+                                                            secondary_swapchain_filtered: parser
+                                                                .swap_filter
+                                                                .secondary_frames_filtered,
+                                                            batch_received_unix_ms: chrono::Utc::now()
+                                                                .timestamp_millis(),
+                                                        },
+                                                        &stop_flag,
+                                                        &db_clone,
+                                                        &df_clone,
+                                                    );
+                                                    last_flush = std::time::Instant::now();
+                                                }
+                                            }
+                                            if pending_bytes.len() > 16_384 {
+                                                pending_bytes.clear();
+                                            }
+                                        }
+                                        ReadChunkResult::Eof => {
+                                            if !pending_bytes.is_empty()
+                                                && !stop_flag.load(Ordering::Acquire)
+                                            {
+                                                let tail = String::from_utf8_lossy(&pending_bytes);
+                                                if let Some(sample) = parser.push_line(&tail) {
+                                                    pending_batch.push(sample);
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        ReadChunkResult::Stopped | ReadChunkResult::Error(_) => {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        AcceptWaitResult::Stopped => {
+                            stop_flag.store(true, Ordering::SeqCst);
+                        }
+                        AcceptWaitResult::PeerMismatch => {
+                            let _ = unsafe { CloseHandle(exec_info.hProcess) };
+                            let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                                final_state: LiveCaptureState::Error,
+                                detail: "Rejected untrusted capture stream peer".to_owned(),
+                                stderr_tail: String::new(),
+                            });
+                            return;
+                        }
+                        AcceptWaitResult::TimedOut => {
+                            server.stop_signal().signal();
+                            unsafe {
+                                let _ = WaitForSingleObject(exec_info.hProcess, 1_500);
+                                let _ = CloseHandle(exec_info.hProcess);
+                            }
+                            let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                                final_state: LiveCaptureState::Error,
+                                detail: "Elevated capture helper timed out before streaming frames / انتهت مهلة بدء أداة قياس الفريمات"
+                                    .to_owned(),
+                                stderr_tail: String::new(),
+                            });
+                            return;
+                        }
+                        AcceptWaitResult::WorkerExited | AcceptWaitResult::Error(_) => {}
+                    }
+
+                    if !pending_batch.is_empty() && !stop_flag.load(Ordering::Acquire) {
+                        let _ = send_live_capture_event_bounded(
+                            &tx,
+                            LiveCaptureEvent::FramesBatch {
+                                samples: pending_batch,
+                                has_dropped_column: parser.has_dropped_column,
+                                distinct_swap_chains: parser.swap_filter.distinct_count(),
+                                secondary_swapchain_filtered: parser
+                                    .swap_filter
+                                    .secondary_frames_filtered,
+                                batch_received_unix_ms: chrono::Utc::now().timestamp_millis(),
+                            },
+                            &stop_flag,
+                            &db_clone,
+                            &df_clone,
+                        );
+                    }
+
+                    // Close pipe server handle before waiting on worker so any blocked write unblocks.
+                    drop(server);
+
+                    let mut exit_code_raw = 0u32;
+                    let exit_code = unsafe {
+                        let _ = WaitForSingleObject(exec_info.hProcess, 1_500);
+                        let got = GetExitCodeProcess(exec_info.hProcess, &mut exit_code_raw).is_ok();
+                        let _ = CloseHandle(exec_info.hProcess);
+                        const STILL_ACTIVE: u32 = 259;
+                        if got && exit_code_raw != STILL_ACTIVE {
+                            Some(exit_code_raw as i32)
+                        } else {
+                            None
+                        }
+                    };
+
+                    if stop_flag.load(Ordering::Acquire) {
+                        let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                            final_state: LiveCaptureState::Stopped,
+                            detail: "Stopped cleanly by user / session guard".to_owned(),
+                            stderr_tail: String::new(),
+                        });
+                        return;
+                    }
+
+                    if exit_code == Some(i32::from(PROFILE_MISMATCH_EXIT)) {
+                        let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                            final_state: LiveCaptureState::AccessDenied,
+                            detail: PROFILE_MISMATCH.to_owned(),
+                            stderr_tail: String::new(),
+                        });
+                        return;
+                    }
+
+                    let report_msg = report
+                        .read()
+                        .ok()
+                        .filter(|s| !s.trim().is_empty() && s.trim() != "OK")
+                        .unwrap_or_default();
+                    let (final_state, detail) = classify_presentmon_exit(
+                        exit_code,
+                        &report_msg,
+                        parser.rows_accepted,
+                        parser.header_detected(),
+                        false,
+                        true,
+                    );
+                    let _ = tx.try_send(LiveCaptureEvent::ProcessExited {
+                        final_state,
+                        detail,
+                        stderr_tail: report_msg,
+                    });
+                });
+
+            let worker = match worker_spawn {
+                Ok(w) => w,
+                Err(e) => {
+                    stop_requested.store(true, Ordering::SeqCst);
+                    stop_signal.signal();
+                    return Err((LiveCaptureState::Error, e.to_string()));
+                }
+            };
+
+            let focus_worker = std::thread::Builder::new()
+                .name(format!("pcdx_focus_{}", target.pid))
+                .spawn(move || {
+                    let mut last_pid: Option<Option<u32>> = None;
+                    let mut last_push_at = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .unwrap_or_else(std::time::Instant::now);
+                    while !focus_stop.load(Ordering::Acquire) {
+                        let cur_pid = crate::windows::query_foreground_process_id();
+                        if last_pid != Some(cur_pid)
+                            || last_push_at.elapsed() >= std::time::Duration::from_millis(500)
+                        {
+                            last_pid = Some(cur_pid);
+                            last_push_at = std::time::Instant::now();
+                            let ts_ms = chrono::Utc::now().timestamp_millis();
+                            if let Ok(mut guard) = fs_clone.lock() {
+                                if guard.len() >= 256 {
+                                    guard.pop_front();
+                                }
+                                guard.push_back((ts_ms, cur_pid));
+                            }
+                        }
+                        for _ in 0..4 {
+                            if focus_stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                })
+                .ok();
+
+            Ok(Self {
+                _provider_lock: None,
+                provider_path: provider.path.clone(),
+                session_name,
+                target_identity: target,
+                capture_start_unix_ms,
+                is_elevated_fallback: true,
+                supports_session_name: provider.supports_session_name,
+                supports_terminate_existing_session: provider.supports_terminate_existing_session,
+                stop_requested,
+                stop_signal: Some(stop_signal),
+                dropped_batches,
+                dropped_frames,
+                focus_samples,
+                child: None,
+                worker: Some(worker),
+                focus_worker,
+                rx,
+            })
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7393,9 +7879,12 @@ impl LivePresentMonCaptureHandle {
             session_name: "PCDX_Test".to_owned(),
             target_identity: target,
             capture_start_unix_ms,
+            is_elevated_fallback: false,
             supports_session_name: false,
             supports_terminate_existing_session: false,
             stop_requested,
+            #[cfg(windows)]
+            stop_signal: None,
             dropped_batches,
             dropped_frames,
             focus_samples: Arc::new(Mutex::new(VecDeque::new())),
@@ -7437,6 +7926,10 @@ impl LivePresentMonCaptureHandle {
     /// never deadlock on exit, terminates owned PresentMon cleanly, and returns drained events.
     pub fn stop_and_drain(&mut self) -> Vec<LiveCaptureEvent> {
         self.stop_requested.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(ref sig) = self.stop_signal {
+            sig.signal();
+        }
         let mut drained = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             drained.push(ev);

@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod catalog;
 pub mod detective;
 pub mod diagnostics;
+pub mod fps_stream;
 pub mod hardware;
 pub mod host_acceptance;
 pub mod profiles;

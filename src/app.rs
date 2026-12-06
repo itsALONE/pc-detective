@@ -555,7 +555,18 @@ impl PcDetectiveApp {
         optimizer_ui.seed_verified_ready_from_settings(
             settings.last_verified_recovery_ready_utc.as_deref(),
         );
-        let etw_permission_state = crate::windows::inspect_etw_monitoring_permission();
+        let etw_permission_state = match std::env::var("PCDX_DEMO_ETW_STATE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("pending_signout") => {
+                crate::windows::EtwMonitoringPermissionState::PendingSignOut
+            }
+            Some("not_configured") => crate::windows::EtwMonitoringPermissionState::NotConfigured,
+            Some("ready") => crate::windows::EtwMonitoringPermissionState::Ready,
+            _ => crate::windows::inspect_etw_monitoring_permission(),
+        };
         if let Some(ov) = parse_cli_or_env_optimizer_view() {
             optimizer_ui.sub_view = ov;
         }
@@ -726,6 +737,7 @@ impl PcDetectiveApp {
             settings_highlight_until,
             auto_run_health_check_once,
         };
+        app.game_detective.etw_permission_state = etw_permission_state;
         if std::env::var("PCDX_DEMO_CRASHES")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
@@ -3477,12 +3489,27 @@ impl PcDetectiveApp {
         }
         if self.optimizer_ui.take_setup_monitoring_succeeded() {
             self.etw_permission_state = crate::windows::inspect_etw_monitoring_permission();
+            self.game_detective.etw_permission_state = self.etw_permission_state;
+            self.game_detective.live_capture_notice = None;
             self.settings.monitoring_setup_completed = true;
             self.settings.enable_automatic_session_recording();
             if self.etw_permission_state == crate::windows::EtwMonitoringPermissionState::Ready {
                 self.settings.first_launch_setup_dismissed = true;
+            } else if self.etw_permission_state
+                == crate::windows::EtwMonitoringPermissionState::PendingSignOut
+                && self.game_detective.live_capture_state == LiveCaptureState::AccessDenied
+            {
+                self.game_detective.smart_auto.status_reason = Some((
+                    "Monitoring permission is configured! Click \"Start Live FPS Now (No Restart)\" to record FPS immediately without restarting."
+                        .to_owned(),
+                    "تم إعداد صلاحية المراقبة بنجاح! اضغط «بدء قياس الفريمات الآن (بدون إعادة تشغيل)» لبدء قياس الفريمات فوراً بدون إعادة تشغيل."
+                        .to_owned(),
+                ));
             }
         }
+        self.game_detective.etw_permission_state = self.etw_permission_state;
+        self.game_detective.worker_verified_for_instant = self.optimizer_ui.is_worker_verified();
+        self.game_detective.setup_monitoring_busy = self.optimizer_ui.is_recovery_busy();
 
         // Persistent Sticky Bottom Apply Changes Bar for Optimizer -> Tweaks
         if self.active_area == AppArea::Optimizer
@@ -3587,6 +3614,11 @@ impl PcDetectiveApp {
                             ScreenTab::ReportCenter => self.render_report_center(ui),
                             ScreenTab::SettingsAndPerformance => self.render_settings(ui),
                             ScreenTab::GamePerformanceDetective => {
+                                if !self.optimizer_ui.recovery_probe_requested_once
+                                    && !self.optimizer_ui.disable_auto_scan_for_test
+                                {
+                                    self.optimizer_ui.trigger_async_recovery_probe();
+                                }
                                 let slice = self.history.make_contiguous();
                                 let mut nav = None;
                                 render_game_detective_screen_with_store(
@@ -3600,6 +3632,10 @@ impl PcDetectiveApp {
                                     &mut nav,
                                     Some(&mut self.session_store),
                                 );
+                                if std::mem::take(&mut self.game_detective.request_setup_monitoring)
+                                {
+                                    self.optimizer_ui.launch_setup_monitoring();
+                                }
                                 if self.game_detective.export_report_requested {
                                     self.game_detective.export_report_requested = false;
                                     let json_path = report_path("pc_detective_x_game_report.json");
@@ -9823,11 +9859,7 @@ impl PcDetectiveApp {
                                     ui,
                                     lang,
                                     SeverityTone::Warn,
-                                    tr_logical(
-                                        lang,
-                                        "Sign-Out Required Once",
-                                        "يتطلب تسجيل خروج مرة واحدة",
-                                    ),
+                                    self.etw_permission_state.label_logical(lang),
                                 );
                             }
                             EtwMonitoringPermissionState::NotConfigured => {
@@ -9835,11 +9867,7 @@ impl PcDetectiveApp {
                                     ui,
                                     lang,
                                     SeverityTone::Info,
-                                    tr_logical(
-                                        lang,
-                                        "One-Time Setup",
-                                        "إعداد لمرة واحدة",
-                                    ),
+                                    self.etw_permission_state.label_logical(lang),
                                 );
                             }
                             EtwMonitoringPermissionState::Ready => {}
@@ -9849,8 +9877,8 @@ impl PcDetectiveApp {
                     let body_txt = match self.etw_permission_state {
                         EtwMonitoringPermissionState::PendingSignOut => tr_logical(
                             lang,
-                            "Monitoring permission is configured! Sign out and back into Windows (or restart) once so automatic live FPS recording activates under your standard Windows account.",
-                            "تم تفعيل صلاحية مراقبة الأداء بنجاح! سجّل الخروج من ويندوز ثم أعد الدخول (أو أعد تشغيل الجهاز) مرة واحدة لتعمل المراقبة التلقائية لمعدل الإطارات بحسابك العادي دون تشغيل كمسؤول.",
+                            "Monitoring permission is configured! You do not need to restart right now — open Games & FPS and click \"Start Live FPS Now (No Restart)\" for instant recording this session. After your next normal Windows sign-in or restart, recording switches automatically to silent zero-UAC mode.",
+                            "تم تفعيل صلاحية المراقبة بنجاح! لا تحتاج لإعادة التشغيل الآن — افتح «أداء الألعاب وFPS» واضغط «بدء قياس الفريمات الآن (بدون إعادة تشغيل)» للقياس فوراً في هذه الجلسة. وبعد تسجيل الدخول أو إعادة التشغيل القادمة ينتقل التسجيل تلقائياً للوضع الصامت بدون UAC.",
                         ),
                         EtwMonitoringPermissionState::NotConfigured => tr_logical(
                             lang,
@@ -9866,6 +9894,29 @@ impl PcDetectiveApp {
                             rtl::button(ui, lang, tr_logical(lang, "Enable automatic recording", "تفعيل التسجيل التلقائي")).clicked() {
                             self.settings.enable_automatic_session_recording();
                             self.settings.first_launch_setup_dismissed = true;
+                        }
+                        if self.etw_permission_state == EtwMonitoringPermissionState::PendingSignOut
+                            && rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Primary,
+                                tr_logical(
+                                    lang,
+                                    "Open Games & FPS (Start Now)",
+                                    "فتح أداء الألعاب وFPS (ابدأ الآن)",
+                                ),
+                                false,
+                                true,
+                                None,
+                                None,
+                                Some(196.0),
+                            )
+                            .clicked()
+                        {
+                            self.active_area = AppArea::Detective;
+                            self.active_tab = ScreenTab::GamePerformanceDetective;
+                            self.game_detective.active_subpage =
+                                crate::ui::screens_game::GameSubPage::LiveFpsMonitor;
                         }
                         if self.etw_permission_state == EtwMonitoringPermissionState::NotConfigured {
                             let setup_lbl = if busy
@@ -10062,29 +10113,29 @@ impl PcDetectiveApp {
         let (tone, badge, desc) = match self.etw_permission_state {
             EtwMonitoringPermissionState::Ready => (
                 SeverityTone::Ok,
-                tr_logical(lang, "Ready", "جاهز"),
+                self.etw_permission_state.label_logical(lang),
                 tr_logical(
                     lang,
-                    "Live FPS monitoring permission is active. Games are recorded automatically under your standard Windows account.",
-                    "صلاحية مراقبة معدل الإطارات نشطة. يتم تسجيل أداء الألعاب تلقائياً تحت حسابك العادي في ويندوز.",
+                    "Live FPS monitoring permission is active. Games are recorded automatically under your standard Windows account with zero UAC.",
+                    "صلاحية مراقبة معدل الإطارات نشطة. يتم تسجيل أداء الألعاب تلقائياً تحت حسابك العادي في ويندوز بدون أي نافذة UAC.",
                 ),
             ),
             EtwMonitoringPermissionState::PendingSignOut => (
                 SeverityTone::Warn,
-                tr_logical(lang, "Sign-Out Required", "يتطلب تسجيل خروج"),
+                self.etw_permission_state.label_logical(lang),
                 tr_logical(
                     lang,
-                    "Your account was added to Performance Log Users. Sign out and back into Windows once to activate automatic FPS recording.",
-                    "تمت إضافة حسابك إلى مجموعة Performance Log Users. سجّل الخروج من ويندوز وأعد الدخول مرة واحدة لتفعيل التسجيل التلقائي للإطارات.",
+                    "Your account is configured in Performance Log Users. No restart is required right now: use \"Start Live FPS Now (No Restart)\" in Games & FPS for this session, and after your next normal sign-in it switches automatically to silent zero-UAC mode.",
+                    "حسابك مضاف بالفعل إلى مجموعة Performance Log Users. لا تحتاج لإعادة التشغيل الآن: استخدم «بدء قياس الفريمات الآن (بدون إعادة تشغيل)» في شاشة الألعاب لهذه الجلسة، وبعد تسجيل الدخول القادم ينتقل تلقائياً للوضع الصامت بدون UAC.",
                 ),
             ),
             EtwMonitoringPermissionState::NotConfigured => (
                 SeverityTone::Info,
-                tr_logical(lang, "Setup Recommended", "يُنصح بالإعداد"),
+                self.etw_permission_state.label_logical(lang),
                 tr_logical(
                     lang,
-                    "Complete one-time setup so live PresentMon FPS monitoring works automatically whenever you launch a game.",
-                    "أكمل الإعداد لمرة واحدة حتى تعمل مراقبة PresentMon تلقائياً بمجرد تشغيل أي لعبة.",
+                    "Complete one-time setup so live PresentMon FPS monitoring works automatically with zero UAC after your next sign-in, or start instant recording right now in Games & FPS.",
+                    "أكمل الإعداد لمرة واحدة لتعمل مراقبة PresentMon تلقائياً بدون UAC بعد تسجيل الدخول القادم، أو ابدأ القياس الفوري الآن من شاشة أداء الألعاب.",
                 ),
             ),
         };
@@ -10155,6 +10206,30 @@ impl PcDetectiveApp {
                             .clicked()
                         {
                             self.optimizer_ui.launch_setup_monitoring();
+                        }
+                        if self.etw_permission_state
+                            == EtwMonitoringPermissionState::PendingSignOut
+                            && rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Primary,
+                                tr_logical(
+                                    lang,
+                                    "Open Games & FPS",
+                                    "فتح أداء الألعاب وFPS",
+                                ),
+                                false,
+                                true,
+                                None,
+                                None,
+                                Some(148.0),
+                            )
+                            .clicked()
+                        {
+                            self.active_area = AppArea::Detective;
+                            self.active_tab = ScreenTab::GamePerformanceDetective;
+                            self.game_detective.active_subpage =
+                                crate::ui::screens_game::GameSubPage::LiveFpsMonitor;
                         }
                         if rtl::button_styled_with_min_width(
                             ui,

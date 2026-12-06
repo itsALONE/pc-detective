@@ -44,6 +44,223 @@ pub(super) fn dispatch(args: Vec<String>) -> Result<(), String> {
     result.map(|_| ())
 }
 
+/// Elevated same-user instant PresentMon FPS capture bridge invoked ONLY on explicit user click
+/// (`Start Live FPS Now (No Restart)`). Runs strictly read-only bundled `PresentMon-2.6.0-x64.exe`
+/// scoped to a single game PID, streams stdout CSV lines over a user-exclusive named pipe, and
+/// tears down automatically on stop event, game exit, or parent `pc-detective-x.exe` exit.
+#[cfg(windows)]
+pub(super) fn dispatch_fps_capture(args: Vec<String>) -> Result<(), String> {
+    let [sid, target_pid_str, parent_pid_str, session_name, channel_token, report_token] =
+        args.as_slice()
+    else {
+        return Err("Invalid instant FPS capture worker arguments".into());
+    };
+    if *sid != pcdx_optimizer::worker::current_token_sid()? {
+        return Err(pcdx_optimizer::recovery_report::PROFILE_MISMATCH.into());
+    }
+    let mut report = pcdx_optimizer::recovery_report::ReportBuffer::open(report_token)?;
+    match execute_fps_capture(
+        sid,
+        target_pid_str,
+        parent_pid_str,
+        session_name,
+        channel_token,
+    ) {
+        Ok(()) => {
+            let _ = report.write_truncated("OK");
+            Ok(())
+        }
+        Err(e) => {
+            let _ = report.write_truncated(&e);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn dispatch_fps_capture(_args: Vec<String>) -> Result<(), String> {
+    Err("Instant elevated FPS capture is Windows-only".into())
+}
+
+#[cfg(windows)]
+fn execute_fps_capture(
+    sid: &str,
+    target_pid_str: &str,
+    parent_pid_str: &str,
+    session_name: &str,
+    channel_token: &str,
+) -> Result<(), String> {
+    use pcdx_optimizer::fps_stream::{
+        build_bundled_presentmon_args, build_terminate_session_args, is_valid_channel_token,
+        is_valid_session_name, is_valid_target_pid, open_process_for_terminate,
+        open_verified_parent_process, resolve_and_verify_bundled_presentmon, terminate_job_raw,
+        terminate_process_raw, wait_any_infinite, FpsStreamClient, KillOnCloseJob,
+        ManualResetEvent,
+    };
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let self_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    pcdx_optimizer::worker::verify_self_install_boundary(&self_exe)
+        .map_err(|e| format!("{} / {}", e.bilingual().en, e.bilingual().ar))?;
+
+    let os = WindowsOsIdentityProvider.inspect_current_caller()?;
+    if !os.is_elevated
+        || !os.is_admin_member
+        || os.worker_session_id == 0
+        || sid != os.worker_process_sid.as_str()
+        || !pcdx_optimizer::worker::is_valid_interactive_user_sid(sid)
+    {
+        return Err(pcdx_optimizer::recovery_report::PROFILE_MISMATCH.into());
+    }
+
+    let target_pid: u32 = target_pid_str
+        .parse()
+        .map_err(|_| "Invalid target game PID".to_owned())?;
+    let parent_pid: u32 = parent_pid_str
+        .parse()
+        .map_err(|_| "Invalid parent process PID".to_owned())?;
+    if !is_valid_target_pid(target_pid) || !is_valid_target_pid(parent_pid) {
+        return Err("Target or parent PID outside valid user process range".into());
+    }
+    if !is_valid_session_name(session_name) || !is_valid_channel_token(channel_token) {
+        return Err("Invalid PresentMon session name or channel token".into());
+    }
+
+    let expected_gui = self_exe.with_file_name("pc-detective-x.exe");
+    let parent_handle = open_verified_parent_process(parent_pid, &expected_gui, sid)?;
+    let (pm_exe, _pm_lock) = resolve_and_verify_bundled_presentmon(&self_exe)?;
+    let pm_args = build_bundled_presentmon_args(target_pid, session_name)?;
+    let client = FpsStreamClient::connect(channel_token)?;
+
+    let job = KillOnCloseJob::new()?;
+    let local_done = ManualResetEvent::new()?;
+
+    let mut cmd = Command::new(&pm_exe);
+    cmd.args(&pm_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start PresentMon: {e}"))?;
+    let job_assigned = job.assign_pid(child.id()).is_ok();
+    let fallback_term = open_process_for_terminate(child.id());
+
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        "PresentMon stdout pipe unavailable".to_owned()
+    })?;
+    let stderr = child.stderr.take();
+    let stderr_handle = stderr.map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_pipe.take(8192).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag_wd = Arc::clone(&stop_flag);
+    let wd_stop_h = client.stop_event_handle();
+    let wd_parent_h = parent_handle.raw_handle();
+    let wd_done_h = local_done.raw_handle();
+    let wd_job_h = if job_assigned { job.raw_handle() } else { 0 };
+    let wd_term_h = fallback_term.as_ref().map_or(0, |h| h.raw_handle());
+
+    let watchdog = std::thread::spawn(move || {
+        let handles = [wd_stop_h, wd_parent_h, wd_done_h];
+        if let Some(0 | 1) = wait_any_infinite(&handles) {
+            stop_flag_wd.store(true, Ordering::SeqCst);
+            if wd_job_h != 0 {
+                terminate_job_raw(wd_job_h);
+            }
+            if wd_term_h != 0 {
+                terminate_process_raw(wd_term_h);
+            }
+        }
+    });
+
+    let mut buf = [0u8; 4096];
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if client.write_all(&buf[..n]).is_err() {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    job.terminate();
+                    if let Some(ref ft) = fallback_term {
+                        ft.terminate_process();
+                    }
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    local_done.signal();
+    let _ = watchdog.join();
+    if stop_flag.load(Ordering::Acquire) {
+        let _ = child.kill();
+    }
+    let exit_status = child.wait().ok();
+    let stderr_tail = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if stop_flag.load(Ordering::Acquire) {
+        if let Ok(term_args) = build_terminate_session_args(session_name) {
+            let mut cleanup = Command::new(&pm_exe);
+            cleanup
+                .args(&term_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            if let Ok(mut c) = cleanup.spawn() {
+                for _ in 0..10 {
+                    if matches!(c.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        return Ok(());
+    }
+
+    match exit_status.and_then(|s| s.code()) {
+        Some(0) => Ok(()),
+        Some(code) => {
+            let trimmed = stderr_tail.trim();
+            if trimmed.is_empty() {
+                Err(format!("PresentMon exited with code {code}"))
+            } else {
+                Err(format!(
+                    "PresentMon exited with code {code}: {}",
+                    trimmed.chars().take(240).collect::<String>()
+                ))
+            }
+        }
+        None => Err("PresentMon process ended unexpectedly".into()),
+    }
+}
+
 fn confirm_recovery(message: &str) -> bool {
     #[cfg(windows)]
     {

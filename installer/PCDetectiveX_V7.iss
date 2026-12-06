@@ -102,6 +102,8 @@ Name: "arabic"; MessagesFile: "compiler:Languages\Arabic.isl"; InfoBeforeFile: "
 english.ShortcutsGroup=Shortcuts:
 english.DesktopShortcutTask=Create a desktop shortcut for PC DETECTIVE X V7
 english.RecoveryShortcutTask=Create a desktop shortcut for Recovery
+english.PermissionsGroup=Optional Permissions:
+english.PerfLogUsersTask=Enable automatic game FPS recording permission (adds your user account to Windows Performance Log Users — no driver or background service)
 english.LaunchAppDesc=Launch PC DETECTIVE X V7 (Standard User — non-elevated)
 english.GameActiveBlock=SAFE PAUSE: An active game or anti-cheat process is currently running.%n%nTo avoid any interference with your game or anti-cheat software, setup will stop safely without making any changes. Close all games first and try again.
 english.AppRunningRetryPrompt=PC DETECTIVE X (or one of its companion tools) is currently running from this folder and may have an active recording or recovery operation.%n%nThis installer will NOT forcibly close the application. Please save your work and close PC DETECTIVE X normally (including from the system tray), then click Retry — or click Cancel to abort safely.
@@ -121,6 +123,8 @@ english.UninstallPreserveFailed=SAFETY ABORT: Could not verify and preserve stan
 arabic.ShortcutsGroup=الاختصارات:
 arabic.DesktopShortcutTask=إنشاء اختصار على سطح المكتب لتطبيق PC DETECTIVE X V7
 arabic.RecoveryShortcutTask=إنشاء اختصار على سطح المكتب للاسترداد
+arabic.PermissionsGroup=الصلاحيات الاختيارية:
+arabic.PerfLogUsersTask=تفعيل صلاحية التسجيل التلقائي لمعدل إطارات الألعاب (يضيف حسابك إلى مجموعة Windows Performance Log Users — بدون تعريف نواة أو خدمة خلفية)
 arabic.LaunchAppDesc=تشغيل PC DETECTIVE X V7 (مستخدم قياسي — بدون تصعيد مسؤول)
 arabic.GameActiveBlock=توقف آمن: تم رصد لعبة أو نظام مكافحة غش نشط حالياً.%n%nحفاظاً على استقرار لعبتك وعدم التداخل مع مضادات الغش، سيتوقف المثبّت بأمان دون إجراء أي تغيير. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
 arabic.AppRunningRetryPrompt=تطبيق PC DETECTIVE X (أو إحدى أدواته المرافقة) يعمل حالياً من هذا المجلد وقد يحتوي على جلسة تسجيل نشطة أو عملية استرداد.%n%nلن يقوم هذا المثبّت بإغلاق التطبيق قسراً. يرجى حفظ عملك وإغلاق التطبيق بشكل طبيعي (بما في ذلك من أيقونة شريط المهام)، ثم الضغط على «إعادة المحاولة» — أو «إلغاء» للتوقف بأمان.
@@ -139,6 +143,7 @@ arabic.UninstallPreserveFailed=إيقاف أمان: تعذّر توثيق وحف
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"
 Name: "recoveryshortcut"; Description: "{cm:RecoveryShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"; Flags: unchecked
+Name: "perflogusers"; Description: "{cm:PerfLogUsersTask}"; GroupDescription: "{cm:PermissionsGroup}"; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\pc-detective-x.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -777,6 +782,34 @@ begin
   end;
 end;
 
+procedure GrantOptionalPerfLogUsersPermission(const AppDir, HelperScript, PsExe: string);
+var
+  DiagLog, PsParams: string;
+  ExecOk: Boolean;
+  ResultCode: Integer;
+begin
+  { Strictly optional and non-fatal: resolves the installing desktop user SID and adds them to
+    the localized group for SID S-1-5-32-559 with ZERO permanent service or kernel driver. }
+  if not WizardIsTaskSelected('perflogusers') then
+  begin
+    Log('PCDX:perflogusers-task=skipped');
+    Exit;
+  end;
+  DiagLog := ExpandConstant('{tmp}\pcdx_diag_perflogusers.log');
+  if FileExists(DiagLog) then
+    DeleteFile(DiagLog);
+  PsParams :=
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' + SafeQuotedArg(HelperScript) +
+    ' -Mode GrantPerfLogUsers' +
+    ' -DiagnosticLogPath ' + SafeQuotedArg(DiagLog);
+  ExecOk := Exec(PsExe, PsParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  LogHelperDiagnostics('GrantPerfLogUsers', DiagLog, ExecOk, ResultCode);
+  if ExecOk and (ResultCode = 0) then
+    Log('PCDX:perflogusers-task=ok')
+  else
+    Log('PCDX:perflogusers-task=nonfatal-warning exit-code=' + IntToStr(ResultCode));
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppDir, MainExe, OptExe, WorkerExe, EmergExe, HardenPs1, GameSafetyPs1, HelperScript, PsExe, AuditDir, DiagLog, PsParams: string;
@@ -868,6 +901,7 @@ begin
     PostInstallFailed := False;
     if UpgradeBackupCreated then
       CleanupUpgradeBackup(AppDir);
+    GrantOptionalPerfLogUsersPermission(AppDir, HelperScript, PsExe);
   end
   else
   begin

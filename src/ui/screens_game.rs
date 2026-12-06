@@ -9,7 +9,8 @@ use crate::diagnostics::game_perf::{
     is_supported_game_process, push_bounded_live_frame, rank_all_non_system_candidates,
     rank_game_process_candidates, reclassify_exit_with_code, select_auto_game_candidate,
     select_best_presentmon_provider, select_best_presentmon_provider_from,
-    session_cpu_temp_availability, summarize_frames_with_thresholds, validate_presentmon_provider,
+    session_cpu_temp_availability, summarize_frames_with_thresholds, uac_cancelled_notice,
+    validate_presentmon_provider,
     AnalysisScope, AnomalyWindowKind, CorrelatedFrameSpike, CorrelatedStutterEpisode,
     FocusTimeline, FrameCaptureStatus, FrameCaptureUnavailableReason, FramePacingRegime,
     FrameSample, FrameSpikeThresholds, FrameStatsSummary, GameCrashCategory, GameCrashDiagnosis,
@@ -50,8 +51,14 @@ use crate::ui::theme::{
 use crate::ui::ScreenTab;
 use crate::windows::disk_latency::DiskLatencySample;
 use crate::windows::{
-    query_foreground_process_id, SensorAvailability, WindowsEventQueryMetadata, WindowsSystemEvent,
+    query_foreground_process_id, EtwMonitoringPermissionState, SensorAvailability,
+    WindowsEventQueryMetadata, WindowsSystemEvent,
 };
+
+pub const INSTANT_FPS_BUTTON_EN: &str = "Start Live FPS Now (No Restart)";
+pub const INSTANT_FPS_BUTTON_AR: &str = "بدء قياس الفريمات الآن (بدون إعادة تشغيل)";
+pub const INSTANT_FPS_EXPLANATION_EN: &str = "Starts real PresentMon FPS recording immediately for this session using a one-time Windows UAC prompt (no restart, no game interruption, no game injection, no permanent service). After your next normal Windows restart or sign-in, FPS recording switches automatically to silent zero-UAC mode.";
+pub const INSTANT_FPS_EXPLANATION_AR: &str = "يبدأ تسجيل فريمات PresentMon الحقيقي فوراً لهذه الجلسة عبر موافقة UAC لمرة واحدة (بدون إعادة تشغيل، بدون مقاطعة اللعبة، بدون حقن، وبدون خدمة دائمة). وبعد إعادة تشغيل ويندوز أو تسجيل الدخول القادم بشكل طبيعي، ينتقل التسجيل تلقائياً للوضع الصامت بدون UAC.";
 use crossbeam_channel::Sender;
 use egui::{Color32, RichText, ScrollArea, Ui};
 use egui_plot::{Line, Plot, PlotPoints, VLine};
@@ -782,6 +789,12 @@ pub struct GameDetectiveState {
     // V6.3 Live PresentMon Console Streaming state
     pub live_capture_state: LiveCaptureState,
     pub live_capture_detail: String,
+    pub etw_permission_state: EtwMonitoringPermissionState,
+    pub live_capture_is_elevated: bool,
+    pub live_capture_notice: Option<(String, String)>,
+    pub request_setup_monitoring: bool,
+    pub worker_verified_for_instant: bool,
+    pub setup_monitoring_busy: bool,
     pub validated_provider: Option<PresentMonProviderInfo>,
     pub last_validated_path: String,
     pub provider_probe_done: bool,
@@ -896,6 +909,12 @@ impl Default for GameDetectiveState {
             last_applied_thresholds: None,
             live_capture_state: LiveCaptureState::Disabled,
             live_capture_detail: String::new(),
+            etw_permission_state: EtwMonitoringPermissionState::NotConfigured,
+            live_capture_is_elevated: false,
+            live_capture_notice: None,
+            request_setup_monitoring: false,
+            worker_verified_for_instant: true,
+            setup_monitoring_busy: false,
             validated_provider: None,
             last_validated_path: String::new(),
             provider_probe_done: false,
@@ -988,14 +1007,27 @@ fn smart_auto_reason_from_capture_state(
     pid: u32,
 ) -> Option<(String, String)> {
     match state.live_capture_state {
-        LiveCaptureState::AccessDenied => Some((
-            format!(
-                "Live FPS permission required for {game_name} (PID {pid}): open Settings -> Monitoring & Recovery Permissions and run one-time setup (Performance Log Users)"
-            ),
-            format!(
-                "يلزم إعداد صلاحية قياس الإطارات للعبة {game_name} (PID {pid}): افتح «الإعدادات ← صلاحيات المراقبة والاسترداد» واضغط «إكمال الإعداد» لمرة واحدة"
-            ),
-        )),
+        LiveCaptureState::AccessDenied => {
+            if state.etw_permission_state.is_instant_fallback_available() {
+                Some((
+                    format!(
+                        "Monitoring permission is configured (pending next sign-in) for {game_name} (PID {pid}) — click \"{INSTANT_FPS_BUTTON_EN}\" to capture FPS right now without restarting."
+                    ),
+                    format!(
+                        "صلاحية المراقبة مفعّلة (بانتظار تسجيل الدخول القادم) للعبة {game_name} (PID {pid}) — اضغط «{INSTANT_FPS_BUTTON_AR}» لقياس الفريمات فوراً بدون إعادة تشغيل."
+                    ),
+                ))
+            } else {
+                Some((
+                    format!(
+                        "Live FPS permission required for {game_name} (PID {pid}): click \"{INSTANT_FPS_BUTTON_EN}\" for immediate recording, or run One-Time Permission Setup."
+                    ),
+                    format!(
+                        "يلزم إعداد صلاحية قياس الإطارات للعبة {game_name} (PID {pid}): اضغط «{INSTANT_FPS_BUTTON_AR}» للقياس فوراً، أو أكمل إعداد الصلاحية لمرة واحدة."
+                    ),
+                ))
+            }
+        }
         LiveCaptureState::ProviderMissing => Some((
             format!(
                 "PresentMon executable missing for {game_name} — configure PresentMon path in Settings or Live FPS Monitor"
@@ -1919,34 +1951,24 @@ impl GameDetectiveState {
         }
     }
 
-    pub fn start_live_capture(&mut self, settings: &AppSettings, now_ms: i64) {
-        if !settings.allows_scoped_live_capture_for_game(self.smart_auto.active_run_is_auto) {
-            self.live_capture_state = LiveCaptureState::Disabled;
-            self.live_capture_detail = if settings.effective_safe_mode() {
-                "Blocked by Safe Mode".to_owned()
-            } else {
-                "Enable live PresentMon capture opt-in first".to_owned()
-            };
-            return;
-        }
-        let Some(target) = self
-            .active_session
-            .as_ref()
-            .filter(|s| s.is_active)
-            .map(|s| s.identity.clone())
-        else {
-            self.live_capture_state = LiveCaptureState::Error;
-            self.live_capture_detail =
-                "Select an active running game process before starting live capture".to_owned();
-            return;
-        };
+    /// Returns `true` when the Games & FPS UI should offer the explicit one-click
+    /// `Start Live FPS Now (No Restart)` fallback (blocked strictly when Safe Mode is active).
+    pub fn should_offer_instant_fps_fallback(&self, settings: &AppSettings) -> bool {
+        !settings.effective_safe_mode()
+            && self.viewed_saved_session.is_none()
+            && self.live_capture_handle.is_none()
+            && (self.etw_permission_state.is_instant_fallback_available()
+                || self.live_capture_state == LiveCaptureState::AccessDenied)
+    }
 
-        self.validate_configured_provider(settings);
-        let Some(provider) = self.validated_provider.clone() else {
-            return;
-        };
-
+    fn prepare_live_capture_session(
+        &mut self,
+        target: &TrackedGameIdentity,
+        settings: &AppSettings,
+        now_ms: i64,
+    ) {
         self.stop_live_capture();
+        self.live_capture_notice = None;
         self.live_frames.clear();
         self.full_aggregator.reset();
         self.gameplay_aggregator.reset();
@@ -1979,12 +2001,89 @@ impl GameDetectiveState {
         self.calibration_done_for_run = false;
         self.live_capture_state = LiveCaptureState::Starting;
         self.live_capture_detail = format!("PID {} ({})", target.pid, target.name);
+    }
+
+    pub fn start_live_capture(&mut self, settings: &AppSettings, now_ms: i64) {
+        if !settings.allows_scoped_live_capture_for_game(self.smart_auto.active_run_is_auto) {
+            self.live_capture_is_elevated = false;
+            self.live_capture_state = LiveCaptureState::Disabled;
+            self.live_capture_detail = if settings.effective_safe_mode() {
+                "Blocked by Safe Mode".to_owned()
+            } else {
+                "Enable live PresentMon capture opt-in first".to_owned()
+            };
+            return;
+        }
+        let Some(target) = self
+            .active_session
+            .as_ref()
+            .filter(|s| s.is_active)
+            .map(|s| s.identity.clone())
+        else {
+            self.live_capture_is_elevated = false;
+            self.live_capture_state = LiveCaptureState::Error;
+            self.live_capture_detail =
+                "Select an active running game process before starting live capture".to_owned();
+            return;
+        };
+
+        self.validate_configured_provider(settings);
+        let Some(provider) = self.validated_provider.clone() else {
+            return;
+        };
+
+        self.prepare_live_capture_session(&target, settings, now_ms);
+        self.live_capture_is_elevated = false;
 
         match LivePresentMonCaptureHandle::spawn(&provider, target, now_ms) {
             Ok(handle) => {
                 self.live_capture_handle = Some(handle);
             }
             Err((err_state, detail)) => {
+                self.live_capture_state = err_state;
+                self.live_capture_detail = detail;
+            }
+        }
+    }
+
+    /// Starts real PresentMon live FPS capture immediately for the current Windows session via the
+    /// verified elevated companion worker (`pcdx-optimizer-worker.exe fps-capture`). Invoked ONLY
+    /// on explicit user click (`Start Live FPS Now (No Restart)`), never silently in the background.
+    /// Strictly blocked when `Safe Mode: On` is active.
+    pub fn start_live_capture_elevated_instant(&mut self, settings: &AppSettings, now_ms: i64) {
+        if settings.effective_safe_mode() {
+            self.live_capture_is_elevated = false;
+            self.live_capture_state = LiveCaptureState::Disabled;
+            self.live_capture_detail = "Blocked by Safe Mode".to_owned();
+            return;
+        }
+        let Some(target) = self
+            .active_session
+            .as_ref()
+            .filter(|s| s.is_active)
+            .map(|s| s.identity.clone())
+        else {
+            self.live_capture_is_elevated = false;
+            self.live_capture_state = LiveCaptureState::Error;
+            self.live_capture_detail =
+                "Select an active running game process before starting live capture".to_owned();
+            return;
+        };
+
+        self.validate_configured_provider(settings);
+        let Some(provider) = self.validated_provider.clone() else {
+            return;
+        };
+
+        self.prepare_live_capture_session(&target, settings, now_ms);
+        self.live_capture_is_elevated = true;
+
+        match LivePresentMonCaptureHandle::spawn_elevated_via_worker(&provider, target, now_ms) {
+            Ok(handle) => {
+                self.live_capture_handle = Some(handle);
+            }
+            Err((err_state, detail)) => {
+                self.live_capture_is_elevated = false;
                 self.live_capture_state = err_state;
                 self.live_capture_detail = detail;
             }
@@ -2171,6 +2270,7 @@ impl GameDetectiveState {
                 }
             }
             self.flush_mature_focused_staging(thresholds, true);
+            self.live_capture_is_elevated = false;
             self.live_capture_state = final_state;
             self.live_capture_detail = reason.to_owned();
             if self.live_dirty_frames && !self.live_frames.is_empty() {
@@ -2181,6 +2281,7 @@ impl GameDetectiveState {
         } else if self.live_capture_state.is_active_pipeline() {
             let thresholds = self.last_applied_thresholds.unwrap_or_default();
             self.flush_mature_focused_staging(thresholds, true);
+            self.live_capture_is_elevated = false;
             self.live_capture_state = final_state;
             self.live_capture_detail = reason.to_owned();
             self.needs_finalize_current = true;
@@ -2299,6 +2400,7 @@ impl GameDetectiveState {
 
         let thresholds = FrameSpikeThresholds::from(settings);
         let mut exited_event: Option<(LiveCaptureState, String, String)> = None;
+        let mut uac_cancelled = false;
         let mut child_exit_code: Option<i32> = None;
         let mut started_or_received_frames = false;
         let mut started_identity: Option<TrackedGameIdentity> = None;
@@ -2339,6 +2441,9 @@ impl GameDetectiveState {
                             batch_received_unix_ms,
                         ));
                     }
+                    LiveCaptureEvent::UacCancelled => {
+                        uac_cancelled = true;
+                    }
                     LiveCaptureEvent::ProcessExited {
                         final_state,
                         detail,
@@ -2371,6 +2476,7 @@ impl GameDetectiveState {
                 self.smart_auto.reset_retry(id);
             }
             self.smart_auto.status_reason = None;
+            self.live_capture_notice = None;
         }
 
         if !self.calibration_done_for_run {
@@ -2436,7 +2542,16 @@ impl GameDetectiveState {
             self.live_dirty_frames = true;
         }
 
-        if let Some((prev_state, prev_detail, stderr_tail)) = exited_event {
+        if uac_cancelled {
+            self.live_capture_handle = None;
+            self.live_capture_is_elevated = false;
+            self.live_capture_state = LiveCaptureState::Stopped;
+            self.live_capture_detail.clear();
+            self.live_capture_notice = Some((
+                uac_cancelled_notice(Language::English).to_owned(),
+                uac_cancelled_notice(Language::Arabic).to_owned(),
+            ));
+        } else if let Some((prev_state, prev_detail, stderr_tail)) = exited_event {
             let (resolved_state, resolved_detail) = if let Some(code) = child_exit_code {
                 reclassify_exit_with_code(
                     prev_state,
@@ -2451,10 +2566,14 @@ impl GameDetectiveState {
                 (prev_state, prev_detail)
             };
             self.live_capture_handle = None;
+            self.live_capture_is_elevated = false;
             self.live_capture_state = resolved_state;
             self.live_capture_detail = resolved_detail;
             self.flush_mature_focused_staging(thresholds, true);
             self.live_dirty_frames = true;
+            if !self.live_frames.is_empty() {
+                self.needs_finalize_current = true;
+            }
         } else if let Some(code) = child_exit_code {
             let (resolved_state, resolved_detail) = reclassify_exit_with_code(
                 self.live_capture_state,
@@ -2466,10 +2585,14 @@ impl GameDetectiveState {
                     .max(self.live_frames.len()),
             );
             self.live_capture_handle = None;
+            self.live_capture_is_elevated = false;
             self.live_capture_state = resolved_state;
             self.live_capture_detail = resolved_detail;
             self.flush_mature_focused_staging(thresholds, true);
             self.live_dirty_frames = true;
+            if !self.live_frames.is_empty() {
+                self.needs_finalize_current = true;
+            }
         }
 
         if self.live_dirty_frames
@@ -2939,6 +3062,13 @@ impl GameDetectiveState {
                 out.push((
                     SeverityTone::Warn,
                     SmartAutoPhase::CapturePaused.label_logical(lang),
+                ));
+            } else if self.live_capture_state == LiveCaptureState::AccessDenied
+                && self.etw_permission_state.is_instant_fallback_available()
+            {
+                out.push((
+                    SeverityTone::Warn,
+                    tr_logical(lang, "INSTANT MODE AVAILABLE", "الوضع الفوري متاح"),
                 ));
             } else if matches!(
                 self.live_capture_state,
@@ -3464,6 +3594,20 @@ fn simplified_capture_status(
             tr_logical(lang, "Monitoring FPS", "جاري مراقبة الفريمات"),
         );
     }
+    if state.etw_permission_state.is_instant_fallback_available()
+        && matches!(
+            state.live_capture_state,
+            LiveCaptureState::AccessDenied
+                | LiveCaptureState::Ready
+                | LiveCaptureState::Disabled
+                | LiveCaptureState::Stopped
+        )
+    {
+        return (
+            SeverityTone::Warn,
+            tr_logical(lang, "Instant Mode Available", "الوضع الفوري متاح"),
+        );
+    }
     match state.live_capture_state {
         LiveCaptureState::AccessDenied => (
             SeverityTone::Critical,
@@ -3915,6 +4059,63 @@ pub fn render_game_detective_screen_with_store(
     );
 }
 
+fn resolve_attachable_game_identity(
+    state: &GameDetectiveState,
+    history: &[TelemetryFrame],
+) -> Option<TrackedGameIdentity> {
+    if state
+        .active_session
+        .as_ref()
+        .is_some_and(|s| s.is_active && s.identity.pid > 0)
+    {
+        return None;
+    }
+    state
+        .smart_auto
+        .detected_game
+        .as_ref()
+        .map(|d| d.identity.clone())
+        .or_else(|| {
+            let procs = history
+                .last()
+                .map(|f| f.top_processes.as_slice())
+                .unwrap_or(&[]);
+            select_auto_game_candidate(procs, std::process::id()).map(|p| identity_from_proc(&p))
+        })
+}
+
+fn trigger_instant_elevated_capture(
+    state: &mut GameDetectiveState,
+    settings: &mut AppSettings,
+    attachable_identity: Option<TrackedGameIdentity>,
+    cmd_tx: &Sender<CollectorCommand>,
+    tick_ms: i64,
+) {
+    if settings.effective_safe_mode() {
+        state.live_capture_is_elevated = false;
+        state.live_capture_state = LiveCaptureState::Disabled;
+        state.live_capture_detail = "Blocked by Safe Mode".to_owned();
+        return;
+    }
+    let has_active_game = state
+        .active_session
+        .as_ref()
+        .is_some_and(|s| s.is_active && s.identity.pid > 0);
+    if !has_active_game {
+        if let Some(id) = attachable_identity {
+            start_tracking(state, id, cmd_tx, tick_ms);
+        }
+    }
+    if let Some(ref s) = state.active_session {
+        state.smart_auto.clear_manual_stop(&s.identity);
+        state.smart_auto.status_reason = None;
+    }
+    state.live_capture_notice = None;
+    settings.presentmon_live_capture_enabled = true;
+    state.auto_detect_provider(settings);
+    state.start_live_capture_elevated_instant(settings, tick_ms);
+}
+
 fn render_tab15_status_strip(
     ui: &mut Ui,
     state: &mut GameDetectiveState,
@@ -3938,6 +4139,14 @@ fn render_tab15_status_strip(
                     Palette::ACCENT_CYAN,
                 );
                 rtl::pill(ui, lang, badge_tone, badge_text);
+                if state.live_capture_handle.is_some() && state.live_capture_is_elevated {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Info,
+                        tr_logical(lang, "Instant Mode (UAC)", "الوضع الفوري (UAC)"),
+                    );
+                }
                 for (ind_tone, ind_text) in state.smart_auto_indicators(settings, lang, tick_ms) {
                     rtl::pill(ui, lang, ind_tone, ind_text);
                 }
@@ -4114,6 +4323,117 @@ fn render_tab15_status_strip(
                     }
                 }
             });
+            if state.should_offer_instant_fps_fallback(settings) {
+                let has_active_game = state
+                    .active_session
+                    .as_ref()
+                    .is_some_and(|s| s.is_active && s.identity.pid > 0);
+                let attachable = resolve_attachable_game_identity(state, history);
+                let can_launch_now = has_active_game || attachable.is_some();
+                let perm_tone = if state.etw_permission_state.is_instant_fallback_available() {
+                    SeverityTone::Warn
+                } else {
+                    SeverityTone::Info
+                };
+                ui.add_space(6.0);
+                subcard_frame(false)
+                    .stroke(egui::Stroke::new(1.0, Palette::ACCENT_PURPLE))
+                    .show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::pill(
+                                    ui,
+                                    lang,
+                                    perm_tone,
+                                    state.etw_permission_state.label_logical(lang),
+                                );
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Primary,
+                                    tr_logical(lang, INSTANT_FPS_BUTTON_EN, INSTANT_FPS_BUTTON_AR),
+                                    false,
+                                    can_launch_now,
+                                    Some(tr_logical(
+                                        lang,
+                                        INSTANT_FPS_EXPLANATION_EN,
+                                        INSTANT_FPS_EXPLANATION_AR,
+                                    )),
+                                    Some(tr_logical(
+                                        lang,
+                                        "Launch or select a running game first to start live FPS capture",
+                                        "شغّل لعبة أو اختر لعبة قيد التشغيل أولاً لبدء قياس الفريمات",
+                                    )),
+                                    Some(210.0),
+                                )
+                                .clicked()
+                                    && capture_action_allowed(state, now_wall_ms)
+                                {
+                                    trigger_instant_elevated_capture(
+                                        state, settings, attachable, cmd_tx, tick_ms,
+                                    );
+                                }
+                                if state.etw_permission_state.needs_setup()
+                                    && rtl::button_styled_with_min_width(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Secondary,
+                                        if state.setup_monitoring_busy {
+                                            tr_logical(
+                                                lang,
+                                                "Completing Setup (check UAC)…",
+                                                "جارٍ إكمال الإعداد (تحقق من UAC)…",
+                                            )
+                                        } else {
+                                            tr_logical(
+                                                lang,
+                                                "One-Time Permission Setup",
+                                                "إعداد الصلاحية لمرة واحدة",
+                                            )
+                                        },
+                                        false,
+                                        !state.setup_monitoring_busy
+                                            && state.worker_verified_for_instant,
+                                        Some(tr_logical(
+                                            lang,
+                                            "Adds your account to Performance Log Users so future Windows sessions record FPS automatically with zero UAC.",
+                                            "يضيف حسابك إلى مجموعة Performance Log Users لتعمل مراقبة الإطارات تلقائياً بدون UAC في الجلسات القادمة.",
+                                        )),
+                                        Some(tr_logical(
+                                            lang,
+                                            "Requires PC Detective X installed in Program Files",
+                                            "يتطلب تثبيت PC Detective X داخل Program Files",
+                                        )),
+                                        Some(180.0),
+                                    )
+                                    .clicked()
+                                {
+                                    state.request_setup_monitoring = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    INSTANT_FPS_EXPLANATION_EN,
+                                    INSTANT_FPS_EXPLANATION_AR,
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                        });
+                    });
+            }
+            if let Some((ref notice_en, ref notice_ar)) = state.live_capture_notice {
+                ui.add_space(4.0);
+                rtl::small(
+                    ui,
+                    lang,
+                    tr_logical(lang, notice_en, notice_ar),
+                    Palette::ACCENT_CYAN,
+                );
+            }
             if state.live_capture_handle.is_none() {
                 if let Some((ref reason_en, ref reason_ar)) = state.smart_auto.status_reason {
                     let msg = match lang {
@@ -4126,7 +4446,8 @@ fn render_tab15_status_strip(
                             | LiveCaptureState::ProviderMissing
                             | LiveCaptureState::Unsupported
                             | LiveCaptureState::Error
-                    ) {
+                    ) && !state.etw_permission_state.is_instant_fallback_available()
+                    {
                         Palette::ACCENT_ROSE
                     } else {
                         Palette::ACCENT_AMBER
@@ -4284,6 +4605,14 @@ fn render_subpage_live_fps_monitor(
                     Palette::ACCENT_CYAN,
                 );
                 rtl::pill(ui, lang, tone, badge);
+                if state.live_capture_handle.is_some() && state.live_capture_is_elevated {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Info,
+                        tr_logical(lang, "Instant Mode (UAC)", "الوضع الفوري (UAC)"),
+                    );
+                }
                 if let Some(info) = &state.validated_provider {
                     rtl::pill(ui, lang, SeverityTone::Ok, &info.ready_label(lang));
                 }
@@ -4415,39 +4744,136 @@ fn render_subpage_live_fps_monitor(
                 }
             });
 
-            if state.live_capture_state == LiveCaptureState::AccessDenied {
-                ui.add_space(6.0);
-                rtl::empty_state(
-                    ui,
-                    lang,
-                    SeverityTone::Warn,
-                    tr_logical(
-                        lang,
-                        "One-Time Live FPS Permission Setup Needed",
-                        "يلزم إكمال إعداد صلاحية قياس الإطارات لمرة واحدة",
-                    ),
-                    tr_logical(
-                        lang,
-                        "Windows requires Performance Log Users permission to stream live PresentMon FPS under your standard account. Open Settings -> Monitoring & Recovery Permissions to complete one-time setup (then sign out and back in once).",
-                        "يتطلب ويندوز صلاحية مجموعة Performance Log Users لتسجيل إطارات PresentMon بحسابك العادي دون تشغيل كمسؤول. افتح «الإعدادات ← صلاحيات المراقبة والاسترداد» لإكمال الإعداد لمرة واحدة ثم سجّل الخروج وأعد الدخول.",
-                    ),
-                );
-                ui.add_space(4.0);
-                if rtl::button_styled_with_min_width(
-                    ui,
-                    lang,
-                    ButtonVariant::Primary,
-                    tr_logical(lang, "Open Permissions Setup", "فتح إعداد الصلاحيات"),
-                    false,
-                    true,
-                    None,
-                    None,
-                    Some(168.0),
-                )
-                .clicked()
-                {
-                    *navigate_tab = Some(ScreenTab::SettingsAndPerformance);
-                }
+            if state.should_offer_instant_fps_fallback(settings) {
+                ui.add_space(8.0);
+                let can_launch_now = has_active_game || attachable_identity.is_some();
+                let (card_title, perm_tone) =
+                    if state.etw_permission_state.is_instant_fallback_available() {
+                        (
+                            tr_logical(
+                                lang,
+                                "Instant Live FPS Ready — No Restart Needed",
+                                "القياس الفوري للفريمات جاهز — بدون إعادة تشغيل",
+                            ),
+                            SeverityTone::Warn,
+                        )
+                    } else {
+                        (
+                            tr_logical(
+                                lang,
+                                "Start Live FPS Now or Complete One-Time Setup",
+                                "ابدأ قياس الفريمات الآن أو أكمل الإعداد لمرة واحدة",
+                            ),
+                            SeverityTone::Info,
+                        )
+                    };
+                subcard_frame(false)
+                    .stroke(egui::Stroke::new(1.1, Palette::ACCENT_PURPLE))
+                    .show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::strong(ui, lang, card_title, Palette::ACCENT_PURPLE_SOFT);
+                                rtl::pill(
+                                    ui,
+                                    lang,
+                                    perm_tone,
+                                    state.etw_permission_state.label_logical(lang),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    INSTANT_FPS_EXPLANATION_EN,
+                                    INSTANT_FPS_EXPLANATION_AR,
+                                ),
+                                Palette::TEXT_SECONDARY,
+                            );
+                            ui.add_space(8.0);
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Primary,
+                                    tr_logical(lang, INSTANT_FPS_BUTTON_EN, INSTANT_FPS_BUTTON_AR),
+                                    false,
+                                    can_launch_now,
+                                    Some(tr_logical(
+                                        lang,
+                                        INSTANT_FPS_EXPLANATION_EN,
+                                        INSTANT_FPS_EXPLANATION_AR,
+                                    )),
+                                    Some(tr_logical(
+                                        lang,
+                                        "Select or launch a game first to start live FPS capture",
+                                        "اختر لعبة أو شغّل لعبة أولاً لبدء قياس الفريمات",
+                                    )),
+                                    Some(220.0),
+                                )
+                                .clicked()
+                                    && capture_action_allowed(state, now_wall_ms)
+                                {
+                                    trigger_instant_elevated_capture(
+                                        state,
+                                        settings,
+                                        attachable_identity.clone(),
+                                        cmd_tx,
+                                        tick_ms,
+                                    );
+                                }
+                                if state.etw_permission_state.needs_setup()
+                                    && rtl::button_styled_with_min_width(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Secondary,
+                                        if state.setup_monitoring_busy {
+                                            tr_logical(
+                                                lang,
+                                                "Completing Setup (check UAC)…",
+                                                "جارٍ إكمال الإعداد (تحقق من UAC)…",
+                                            )
+                                        } else {
+                                            tr_logical(
+                                                lang,
+                                                "One-Time Permission Setup",
+                                                "إعداد الصلاحية لمرة واحدة",
+                                            )
+                                        },
+                                        false,
+                                        !state.setup_monitoring_busy
+                                            && state.worker_verified_for_instant,
+                                        None,
+                                        None,
+                                        Some(180.0),
+                                    )
+                                    .clicked()
+                                {
+                                    state.request_setup_monitoring = true;
+                                }
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(
+                                        lang,
+                                        "Open Permissions Setup",
+                                        "فتح إعداد الصلاحيات",
+                                    ),
+                                    false,
+                                    true,
+                                    None,
+                                    None,
+                                    Some(168.0),
+                                )
+                                .clicked()
+                                {
+                                    *navigate_tab = Some(ScreenTab::SettingsAndPerformance);
+                                }
+                            });
+                        });
+                    });
             } else if matches!(
                 state.live_capture_state,
                 LiveCaptureState::ProviderMissing
@@ -4482,6 +4908,21 @@ fn render_subpage_live_fps_monitor(
                         .localized_description(&state.live_capture_detail, lang),
                     Palette::TEXT_MUTED,
                 );
+            }
+            if let Some((ref notice_en, ref notice_ar)) = state.live_capture_notice {
+                ui.add_space(6.0);
+                subcard_frame(false)
+                    .stroke(egui::Stroke::new(1.0, Palette::ACCENT_CYAN))
+                    .show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(lang, notice_en, notice_ar),
+                                Palette::TEXT_PRIMARY,
+                            );
+                        });
+                    });
             }
 
             ui.add_space(8.0);

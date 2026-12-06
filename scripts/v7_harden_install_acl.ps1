@@ -21,7 +21,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('VerifyOnly', 'HardenAndVerify', 'CheckUninstallSafety', 'PreserveEmergencyForUninstall', 'BackupBeforeUpgrade', 'RestoreUpgradeBackup', 'CleanupUpgradeBackup')]
+    [ValidateSet('VerifyOnly', 'HardenAndVerify', 'CheckUninstallSafety', 'PreserveEmergencyForUninstall', 'BackupBeforeUpgrade', 'RestoreUpgradeBackup', 'CleanupUpgradeBackup', 'GrantPerfLogUsers')]
     [string]$Mode = 'VerifyOnly',
 
     [string]$InstallDir = 'C:\Program Files\PC Detective X',
@@ -39,8 +39,11 @@ param(
 
     [string]$DiagnosticLogPath = '',
 
+    [string]$TargetUserSid = '',
+
     [switch]$AllowNonProgramFilesForTest,
-    [switch]$SkipGamingGateForTest
+    [switch]$SkipGamingGateForTest,
+    [switch]$DryRunForTest
 )
 
 Set-StrictMode -Version Latest
@@ -136,6 +139,128 @@ public static class PcdxWin32HardLinkProbe {
     }
 }
 '@
+}
+
+if (-not ('PcdxWin32PerfGroup' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public static class PcdxWin32PerfGroup {
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint TOKEN_QUERY = 0x0008;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LOCALGROUP_MEMBERS_INFO_0 {
+        public IntPtr lgrmi0_sid;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint NetLocalGroupAddMembers(
+        string servername,
+        string groupname,
+        uint level,
+        ref LOCALGROUP_MEMBERS_INFO_0 buf,
+        uint totalentries);
+
+    public static string TryGetDesktopShellUserSid() {
+        IntPtr hwnd = GetShellWindow();
+        if (hwnd == IntPtr.Zero) return "";
+        uint pid = 0;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (pid <= 4) return "";
+        IntPtr proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (proc == IntPtr.Zero) return "";
+        try {
+            IntPtr tok = IntPtr.Zero;
+            if (!OpenProcessToken(proc, TOKEN_QUERY, out tok) || tok == IntPtr.Zero) return "";
+            try {
+                using (var id = new WindowsIdentity(tok)) {
+                    return id.User != null ? id.User.Value : "";
+                }
+            } finally {
+                CloseHandle(tok);
+            }
+        } finally {
+            CloseHandle(proc);
+        }
+    }
+
+    public static uint AddSidToLocalGroup(string localizedGroupName, string userSidStr) {
+        var sid = new SecurityIdentifier(userSidStr);
+        byte[] bytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bytes, 0);
+        IntPtr ptr = Marshal.AllocHGlobal(bytes.Length);
+        try {
+            Marshal.Copy(bytes, 0, ptr, bytes.Length);
+            var member = new LOCALGROUP_MEMBERS_INFO_0 { lgrmi0_sid = ptr };
+            return NetLocalGroupAddMembers(null, localizedGroupName, 0, ref member, 1);
+        } finally {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+}
+'@
+}
+
+function Test-ValidInteractiveUserSid {
+    param([string]$SidValue)
+    if ([string]::IsNullOrWhiteSpace($SidValue)) {
+        return $false
+    }
+    return ($SidValue -match '^S-1-5-21-\d+-\d+-\d+-(500|[1-9]\d{3,})$')
+}
+
+function Resolve-LocalizedPerfLogUsersGroupName {
+    # Always resolve from well-known SID S-1-5-32-559 (never hardcode English group names).
+    $groupSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-559')
+    $ntAccount = $groupSid.Translate([System.Security.Principal.NTAccount]).Value
+    if ($ntAccount.Contains('\')) {
+        return $ntAccount.Split('\', 2)[1]
+    }
+    return $ntAccount
+}
+
+function Resolve-InteractiveInstallingUserSid {
+    param([string]$ExplicitSid = '')
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitSid)) {
+        if (-not (Test-ValidInteractiveUserSid -SidValue $ExplicitSid)) {
+            throw "SECURITY ABORT: Rejected non-interactive or invalid target user SID '$ExplicitSid'."
+        }
+        return $ExplicitSid
+    }
+    # Prefer the kernel-verified desktop shell (explorer.exe) user SID so both Split-Token UAC
+    # and Over-the-Shoulder separate-admin UAC target the actual logged-on installing user.
+    $shellSid = ''
+    try {
+        $shellSid = [PcdxWin32PerfGroup]::TryGetDesktopShellUserSid()
+    } catch {
+        $shellSid = ''
+    }
+    if (Test-ValidInteractiveUserSid -SidValue $shellSid) {
+        return $shellSid
+    }
+    $curSid = ([Security.Principal.WindowsIdentity]::GetCurrent()).User.Value
+    if (Test-ValidInteractiveUserSid -SidValue $curSid) {
+        return $curSid
+    }
+    throw "SECURITY ABORT: Unable to resolve a valid interactive Windows user SID for S-1-5-32-559 setup."
 }
 
 function Get-FileHardLinkCount {
@@ -899,6 +1024,49 @@ if ($Mode -eq 'RestoreUpgradeBackup') {
         verified           = $true
     }
     Write-Output ($outRestore | ConvertTo-Json -Depth 5)
+    exit 0
+}
+
+if ($Mode -eq 'GrantPerfLogUsers') {
+    $script:CurrentOp = 'grant-perf-log-users'
+    if (-not $DryRunForTest -and (-not (Test-IsAdministrator))) {
+        throw 'SECURITY ABORT: GrantPerfLogUsers requires Administrator privileges.'
+    }
+    $resolvedUserSid = Resolve-InteractiveInstallingUserSid -ExplicitSid $TargetUserSid
+    $localizedGroupName = Resolve-LocalizedPerfLogUsersGroupName
+    if ([string]::IsNullOrWhiteSpace($localizedGroupName)) {
+        throw 'Unable to resolve localized group name for SID S-1-5-32-559.'
+    }
+    $alreadyMember = $false
+    $granted = $false
+    if ($DryRunForTest) {
+        $granted = $true
+        Write-HelperDiag ("grant-perf-log-users dry-run sid=$resolvedUserSid group_sid=S-1-5-32-559")
+    } else {
+        $rc = [uint32][PcdxWin32PerfGroup]::AddSidToLocalGroup($localizedGroupName, $resolvedUserSid)
+        if ($rc -eq 0) {
+            $granted = $true
+            $alreadyMember = $false
+        } elseif ($rc -eq 1378) {
+            $granted = $true
+            $alreadyMember = $true
+        } else {
+            throw "NetLocalGroupAddMembers for S-1-5-32-559 failed (win32=$rc)."
+        }
+        Write-HelperDiag ("grant-perf-log-users ok already_member=$alreadyMember group_sid=S-1-5-32-559")
+    }
+    $outPerf = [ordered]@{
+        mode                       = 'GrantPerfLogUsers'
+        group_sid                  = 'S-1-5-32-559'
+        group_name                 = $localizedGroupName
+        target_user_sid            = $resolvedUserSid
+        granted                    = $granted
+        already_member             = $alreadyMember
+        dry_run                    = [bool]$DryRunForTest
+        permanent_services_created = 0
+        kernel_drivers_installed   = 0
+    }
+    Write-Output ($outPerf | ConvertTo-Json -Depth 5)
     exit 0
 }
 

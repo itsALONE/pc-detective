@@ -49,6 +49,7 @@ fn run() -> Result<(), String> {
     let cmd = args.next().unwrap_or_else(|| "help".into());
     match cmd.as_str() {
         "recovery-ui" => interactive::dispatch(args.collect()),
+        "fps-capture" => interactive::dispatch_fps_capture(args.collect()),
         "help" => {
             println!(
                 "pcdx-optimizer-worker (protocol v{WORKER_PROTOCOL_VERSION}) — short-lived privileged worker (no service, no driver)\n\
@@ -311,7 +312,7 @@ fn run() -> Result<(), String> {
 #[cfg(all(windows, not(debug_assertions)))]
 fn attach_parent_console_if_cli() {
     let first_arg = std::env::args().nth(1).unwrap_or_default();
-    if first_arg == "recovery-ui" {
+    if first_arg == "recovery-ui" || first_arg == "fps-capture" {
         return;
     }
     #[link(name = "kernel32")]

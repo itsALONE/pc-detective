@@ -86,7 +86,9 @@ $requiredIssPatterns = @(
     @{ Name = 'Recovery-preserving uninstall check'; Pattern = 'HasAuthenticatedRecoveryStore' },
     @{ Name = 'Emergency Recovery preservation on uninstall'; Pattern = 'PreserveEmergencyForUninstall' },
     @{ Name = 'Compile-time binary SHA-256 pins'; Pattern = 'ExpectedWorkerExeSha256' },
-    @{ Name = 'Compile-time game safety SHA-256 pin'; Pattern = 'ExpectedGameSafetySha256' }
+    @{ Name = 'Compile-time game safety SHA-256 pin'; Pattern = 'ExpectedGameSafetySha256' },
+    @{ Name = 'Optional Performance Log Users task'; Pattern = 'Name:\s*"perflogusers"' },
+    @{ Name = 'Non-fatal S-1-5-32-559 permission helper'; Pattern = 'GrantOptionalPerfLogUsersPermission' }
 )
 foreach ($chk in $requiredIssPatterns) {
     if ($issText -notmatch $chk.Pattern) {
