@@ -1,33 +1,33 @@
 # PC DETECTIVE X V7 (`R6_5_0`) — Post-Gaming Validation & Release Acceptance Results (`2026-12-06`)
 
-> **GAMING SAFETY GATE STATUS:** **VERIFIED CLEAR** (`GAMING_GATE_CLEAR=True`, `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off` / `0 GB`). Stages 1–5 completed cleanly on `feat/v7-comprehensive-optimizer` at **`fbf7c85`**; Stages 6–7 remain honestly marked `BLOCKED` / `PENDING` below.
+> **GAMING SAFETY GATE STATUS:** **VERIFIED CLEAR** (`GAMING_GATE_CLEAR=True`, `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off` / `0 GB`). Stages 1–5 completed cleanly on `feat/v7-comprehensive-optimizer` at **`47f56fc`** (building on `19d558c` / `fbf7c85`); Stages 6–7 remain honestly marked `NOT RUN` / `BLOCKED` / `PENDING` below.
 
 ---
 
-## Verified Execution Summary (`fbf7c85` — `2026-12-06`)
+## Verified Execution Summary (`47f56fc` — `2026-12-06`)
 
 | Stage | Scope | Status | Verified Evidence |
 |---|---|---|---|
-| **Stage 1** | Gaming Safety Gate, `rustc 1.94.1`, clean Git baseline (`f4421a6` -> `19d558c` -> `fbf7c85`) | **PASS** | `GAMING_GATE_CLEAR=True`, `IS_ADMIN=False`, clean working tree |
-| **Pre-Build Checks** | Neutral `Checking…` loading state, `CreateProcessWithTokenW` 237-char stdin pipe for elevated-launch scan, `message_ar` Arabic shaping in Recovery Diagnostics, zero missing glyphs (`More`/`Advanced +`), RTL apostrophe isolation | **PASS** | Commits `19d558c` & `fbf7c85` + 4 new passing unit tests + refreshed DX12 visual review |
+| **Stage 1** | Gaming Safety Gate, `rustc 1.94.1`, clean Git baseline (`fbf7c85` -> `ed1f242` -> `47f56fc`) | **PASS** | `GAMING_GATE_CLEAR=True`, `IS_ADMIN=False`, clean working tree |
+| **UX / RTL / User-Control Overhaul** | Dedicated `Windows Defender` tab + live Tamper Protection check, High-Risk Warning Modals for Xbox & 42 non-AV Security items + per-item `Access Denied` isolation, primary physical NIC auto-selection, Hardware consolidated Storage, Health Check fixes (`System Restore` / `wuauserv` / stale copy), Crashes 3-card Simple View + RTL split-pane, full-width RTL Running Apps/Events/RAM/CPU, larger typography, 2×2 Reports redesign, 3-tier Settings + CPU temp guide jump & highlight | **PASS** | Commit `47f56fc` + new `tests/v7_r6_5_0_ux_rtl_pack_test.rs` + `16/16` live DX12 `1920x1080` visual review pack |
 | **Stage 2A/2B** | `cargo +1.94.1 fmt -- --check` & `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (all 3 crates) | **PASS** | `0` format diffs, `0` Clippy warnings across `recovery`, `optimizer`, root |
-| **Stage 2C** | Full 3-crate Release test suite (`--release --locked --offline`) | **PASS** | **`441 passed, 0 failed, 3 ignored`** (`recovery` `36/0/1`, `optimizer` `58/0/0`, `root` `347/0/2`, `target/r650-full-release-tests.log` + re-run in `v7_build_recovery_package.ps1` at `fbf7c85`) |
-| **Stage 3** | `v7_release_qa.ps1 -Mode Safe`, `v7_installer_acl_simulation.ps1`, `optimizer/tests/*.ps1` | **PASS** | Safe QA `fd4c6904387e4a80a8129487028ca306/report.json` (`0`), ACL sim **`37/37`**, all 6 optimizer PS1 probe/guard suites `PASS` |
-| **Stage 4** | Dependency-ordered 4-EXE build (`v7_build_recovery_package.ps1`) + Inno Setup `6.7.3` `R6_5_0` installer (`package_v7_installer.ps1`) | **PASS** | `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`8,967,794` B), **SHA-256 `8946DA9F44EE2E06F1D1EB0E143412605517048C664C975AF2CD13F91A9B0333`**, `PE=2` GUI/worker, `asInvoker`, `0` `VCRUNTIME140.dll`, cross-binary SHA-256 pins verified |
-| **Stage 5** | `24` fresh DX12 screenshots (EN & AR RTL), Win32 `EnumWindows` zero-console probe, 60s steady-state idle overhead vs `R6_4_6` | **PASS** | `C:\PCDX\visual_evidence\v7_r6_5_0_ui\` (`24/24` PNGs, visually verified), `0` visible consoles, `0` lingering children, `WS 155.7->156.9 MB` (vs `R6_4_6` `157.2 MB`), `Handles 968->960` (vs `R6_4_6` `986`), `CpuAvg 0.141%` (`0.000%–0.016%` idle floor), clean `WM_CLOSE` exit `0` |
-| **Stage 6A** | Clean Host QA (`-Mode Host`) & Live Disposable VM Acceptance (`QA10` Win10 + `QA11` Win11) | **BLOCKED** | Physical host preserves `%LOCALAPPDATA%\PCDetectiveX` & `C:\ProgramData\PCDetectiveX\Recovery` (clean-host preflight intentionally blocks); guest credentials not stored on host. All VMs remain `Off` (`0 GB`) with prior checkpoints untouched. |
-| **Stage 6B** | Live Non-Elevated DXGI ETW Gameplay FPS Capture (`S-1-5-32-559` -> fresh logon -> PresentMon 2.6.0 -> Before & After) | **PENDING** | Hyper-V Basic Display Adapter yields `0` DXGI swapchain rows; pending controlled physical GPU trial or clean WDDM environment. |
+| **Stage 2C** | Full 3-crate Release test suite (`--release --locked --offline`, via `v7_build_recovery_package.ps1`) | **PASS** | **`448 passed, 0 failed, 3 ignored`** (`recovery` `36/0/1`, `optimizer` `60/0/0`, `root` `352/0/2`, `target/recovery-validation-20261206T101532296Z`) |
+| **Stage 3** | `v7_release_qa.ps1 -Mode Safe`, `v7_installer_acl_simulation.ps1`, `optimizer/tests/read_only.ps1` | **PASS** | Safe QA `f9d05b206a294d84be671a9c1dce188a/report.json` (`PASS`), ACL sim **`37/37`**, `read_only.ps1` `PASS` |
+| **Stage 4** | Dependency-ordered 4-EXE build (`v7_build_recovery_package.ps1`) + Inno Setup `6.7.3` `R6_5_0` installer (`package_v7_installer.ps1`) | **PASS** | `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,019,414` B), **SHA-256 `0BD32AA7DB7B19986E43EB6EE028D811D552948CDA7F52F7A4444438115304E6`**, `PE=2` GUI/worker, `asInvoker`, `0` `VCRUNTIME140.dll`, cross-binary SHA-256 pins verified |
+| **Stage 5** | Dedicated 16-shot `1920x1080` live DX12 EN/AR review pack (`C:\PCDX\visual_evidence\r6_5_0_review_pack\`) | **PASS** | **`16/16` PNGs** (`01_tweaks_windows_defender_tab_en.png`..`16_cpu_temp_guide_ar.png`) captured from final `pc-detective-x.exe` (`796578F6...`) and every screenshot visually inspected & verified clean |
+| **Stage 6A** | Clean Host QA (`-Mode Host`) & Live Disposable VM Acceptance (`QA10` Win10 + `QA11` Win11) | **NOT RUN / BLOCKED** | Physical host preserves `%LOCALAPPDATA%\PCDetectiveX` & `C:\ProgramData\PCDetectiveX\Recovery` (clean-host preflight intentionally blocks); guest credentials not stored on host. All VMs remain `Off` (`0 GB`) with prior checkpoints untouched. |
+| **Stage 6B** | Manual physical installation & re-test of updated `R6_5_0` + Live Non-Elevated DXGI ETW Gameplay FPS Capture | **PENDING** | Awaiting user manual installation & testing on physical PC (`PCDetectiveX-7.0.0-rc1-Setup.exe` was NOT auto-installed). |
 | **Stage 7** | Public GA Gate — EV/OV Authenticode code signing + SmartScreen reputation | **BLOCKED** | External signing certificate prerequisite (`NO-GO` for Public GA). |
 
 ---
 
-## Verified `R6_5_0` Binary & Installer Digests (`fbf7c85`)
+## Verified `R6_5_0` Binary & Installer Digests (`47f56fc`)
 
-- `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`: `8946DA9F44EE2E06F1D1EB0E143412605517048C664C975AF2CD13F91A9B0333`
-- `pc-detective-x.exe` (`PE=2`): `4041B7614974B7C4BB2DBD41997A52CE2CDD8F4E891CFE53823CDE5D71D11A26`
-- `pcdx-optimizer-worker.exe` (`PE=2`): `56ECEE5CFACEF63CEFD108C83C756619019BD0123CAF04D054F7F6117984C0B5`
-- `pcdx-emergency-recovery.exe` (`PE=3`): `CD2EE957BA036CFF1CB116CFFC641E993174165E46F6812EE9F17A588040CE12`
-- `pcdx-optimizer.exe` (`PE=3`): `2ABB8E3ADBA7EC7B14117401DAE1B483E9D861B29683644179675803941401D8`
+- `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,019,414` B): `0BD32AA7DB7B19986E43EB6EE028D811D552948CDA7F52F7A4444438115304E6`
+- `pc-detective-x.exe` (`PE=2`, `18,056,704` B): `796578F6D3B2F89FEEE7B21A669919CBDFAF8990303EB7EAC552925B0B29349D`
+- `pcdx-optimizer-worker.exe` (`PE=2`, `1,618,432` B): `26F6CE23627BB018075DB334904AFC2F87D5E8E93CAF3687010D3DF25F3E4534`
+- `pcdx-emergency-recovery.exe` (`PE=3`, `1,292,800` B): `BE78DFFFF42ADC19D9311F47B8D025B6037949CDA755744F2B850E1137BC74CF`
+- `pcdx-optimizer.exe` (`PE=3`, `950,784` B): `EFE9F999A780C9E252238CCA17B33780CD0A4894539E42473C084D24C75B005E`
 - **Preserved `R6_4_6` Baseline (100% Untouched):** `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`)
 
 ---

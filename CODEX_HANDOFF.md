@@ -1,5 +1,49 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### R6_5_0 Comprehensive UX, RTL, Readability, User-Control & 16-Shot Review Pack Update (`47f56fc` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
+
+**Gaming Safety Gate:** **CLEAR** (`GAMING_GATE_CLEAR=True`, `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off` / `0 GB`). Zero modifications to physical Windows settings, zero physical auto-installation, zero remote `git push`.
+
+#### 1. User-Requested UX, RTL, Readability & User-Control Improvements Implemented (`47f56fc`)
+1. **Dedicated `Windows Defender` Tab & Full High-Risk User Control (`optimizer/catalog.tsv`, `optimizer/src/catalog.rs`, `optimizer/src/bin/support/interactive.rs`, `recovery/src/real_adapters.rs`, `src/ui/screens_optimizer.rs`):**
+   - Added dedicated **`Windows Defender`** (`حماية ويندوز (Defender)`) category tab showing live read-only **Tamper Protection** status (`ON`/`OFF`/`Unknown`), real service states (`WinDefend`, `WdNisSvc`), `Requires Tamper Protection OFF` badges, and direct **`Open Windows Security`** buttons on banner and cards. Strictly **ZERO** Defender-disabling or Tamper-Protection bypass code.
+   - Unlocked Xbox services and the 42 non-AV `Security & Protection` catalog entries (`138` production adapters total, `2` read-only `Protected` Defender entries) behind explicit bilingual **High-Risk Setting Warning Modals** with full Recovery rollback metadata and per-item `Protected by Windows — Access Denied` error isolation so protected Windows items never abort an entire batch.
+   - Network tab automatically selects the primary active physical Ethernet/Wi-Fi adapter (`Realtek Gaming 2.5GbE Family Controller`) and never selects VPN or Hyper-V virtual adapters.
+2. **Hardware Consolidated Storage (`optimizer/src/hardware.rs`, `src/ui/screens_optimizer.rs`):**
+   - Removed the redundant top standalone `Storage` panel/progress bar and consolidated drive manufacturer/model, SSD/bus type, and exact total capacity into one clean line inside the bottom `Smart Hardware & Windows Compatibility Profile` grid (`KINGSTON SNV2S2000G — SSD (NVMe) • 2.0 TB (1.82 TiB / 1,863 GB)`).
+3. **Health Check Accuracy (`src/diagnostics/v7_health_check.rs`, `src/ui/screens_optimizer_health.rs`):**
+   - Eliminated false `System Restore` warning on `AccessDenied` or when `Recovery Ready`; stripped stale `"if you plan to test live tweaks after VM acceptance"` wording (including from persisted legacy snapshots via `sanitize_legacy_health_snapshot`); eliminated false `wuauserv` warning when configured as `Manual (Trigger Start)` + `Stopped`.
+4. **Crashes & Freezes Consumer Simple View + RTL Split-Pane (`src/app.rs`):**
+   - Redesigned `render_freeze_detective` into 3 plain-language cards (`What Happened / ماذا حدث؟`, `Possible Causes / الأسباب المحتملة`, `Recommended Steps / ماذا تفعل الآن؟`) with forensic jargon collapsed under `Technical Forensic Details / التفاصيل التقنية الجنائية`; reversed split-pane properly for Arabic RTL (Incident list RIGHT, details LEFT) and fixed stale selection auto-focus.
+5. **Arabic RTL & Full-Width Tables Across Detective Screens (`src/ui/rtl.rs`, `src/app.rs`, `src/ui/screens_game.rs`):**
+   - Added explicit RTL/LTR `rtl::table_row_proportional` and `rtl::collapsing_section` helpers; fixed Running Apps (`اسم العملية` rightmost flowing right-to-left, full width), System Events (full width, wide right-aligned `الملخص`), RAM (numbered sections `1.`–`4.` and top collapsible header flush-right), and CPU (`شبكة حمل جميع الأنوية والخيوط المنطقية` flush-right). Localized stray English header badges (`إجمالي المعالج`, `عملية مرصودة`). Raised `screens_game.rs` Before/During/After `responsive_cols` minimum width (`260 -> 325px`) to prevent narrow-window Arabic RTL clipping.
+6. **Readable Typography & Redesigned Reports Center (`src/ui/mod.rs`, `src/app.rs`):**
+   - Increased base readability across Detective/Reports/Settings (`Heading 20.5`, `Body 15.0`, `Button 14.0`, `Small 13.0`, `Monospace 13.5`). Redesigned `Reports & Export` into balanced full-width 2×2 action cards (`JSON`, `HTML`, `CSV`, `Open Reports Folder`) with localized right-aligned Arabic collector status (`جاهز — جامع قراءات ويندوز الأصيل للقراءة فقط يعمل الآن`).
+7. **3-Tier Priority Settings & CPU Temperature Activation Guide (`src/app.rs`):**
+   - Reorganized Settings into Top (**Essential & Recommended** with `Recommended / موصى به` badges: Auto Game FPS Recording + Permissions, Windows Integration, unified CPU Temperature Sensor Setup), Middle (Game History, Optional Ping, Display Preferences), and Bottom Collapsible (Advanced Technical Settings).
+   - Added prominent 2-option CPU temperature activation guide on the CPU screen (`Option 1: Signed PawnIO` recommended; `Option 2: HWiNFO64 Sensors-Only + Shared Memory`) whose action button jumps straight to Settings, scrolls directly to the CPU Temperature Sensor card, and temporarily highlights its border.
+
+#### 2. Consolidated Verification Results & Final Artifacts (`47f56fc`)
+- **Formatting (`cargo +1.94.1 fmt -- --check`, 3 crates):** **PASS** (`0` diffs).
+- **Clippy (`cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings`, 3 crates):** **PASS** (`0` warnings).
+- **Full 3-Crate Release Test Suite (`--release --locked --offline`, via `v7_build_recovery_package.ps1`):** **PASS — `448 passed, 0 failed, 3 ignored`** (`recovery` `36/0/1`, `optimizer` `60/0/0`, `root` `352/0/2`, including new `tests/v7_r6_5_0_ux_rtl_pack_test.rs`).
+- **Safe Static QA (`v7_release_qa.ps1 -Mode Safe`):** **PASS** (`target/release-qa/f9d05b206a294d84be671a9c1dce188a/report.json`).
+- **Offline Installer ACL / Hardening / Upgrade Simulation (`tests/v7_installer_acl_simulation.ps1`):** **PASS (`37/37`)**.
+- **Optimizer Read-Only Probe (`optimizer/tests/read_only.ps1`):** **PASS**.
+- **Verified 4-EXE Dependency-Ordered Build (`dist/V7_RECOVERY_20261206T101532296Z`) & `R6_5_0` Bilingual Installer (`Inno Setup 6.7.3`):**
+  - **Installer (`9,019,414` bytes):** `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`  
+    **SHA-256:** `0BD32AA7DB7B19986E43EB6EE028D811D552948CDA7F52F7A4444438115304E6`
+  - `pc-detective-x.exe` (`PE=2`, `asInvoker`, `18,056,704` B): `796578F6D3B2F89FEEE7B21A669919CBDFAF8990303EB7EAC552925B0B29349D`
+  - `pcdx-optimizer-worker.exe` (`PE=2`, `asInvoker`, `1,618,432` B): `26F6CE23627BB018075DB334904AFC2F87D5E8E93CAF3687010D3DF25F3E4534`
+  - `pcdx-emergency-recovery.exe` (`PE=3`, `asInvoker`, `1,292,800` B): `BE78DFFFF42ADC19D9311F47B8D025B6037949CDA755744F2B850E1137BC74CF`
+  - `pcdx-optimizer.exe` (`PE=3`, `asInvoker`, `950,784` B): `EFE9F999A780C9E252238CCA17B33780CD0A4894539E42473C084D24C75B005E`
+- **Dedicated 16-Shot `1920x1080` DX12 Review Pack (`C:\PCDX\visual_evidence\r6_5_0_review_pack\`):** **PASS (`16/16` PNGs captured from final `pc-detective-x.exe` `796578F6...` and visually inspected end-to-end — `01` through `16` verified clean)**.
+- **Preservation Confirmed:** `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`), `%LOCALAPPDATA%\PCDetectiveX\data`, hardened `C:\ProgramData\PCDetectiveX\Recovery`, older `visual_evidence` folders, and all 3 Hyper-V VMs (`Off`, `0 GB`) remain **100% UNTOUCHED**.
+- **Honest Non-Passed Gates:** Manual physical installation & re-test of updated `R6_5_0` (`PENDING` user action); Clean-builder Host QA & disposable `QA10`/`QA11` VM re-run (`NOT RUN` / `BLOCKED` on this host to preserve user data); Live non-elevated DXGI ETW gameplay capture (`PENDING`); EV/OV Authenticode code signing (`BLOCKED` external Public GA gate).
+- **Verdict:** **GO for manual physical-PC testing by the user**; **NO-GO for Public GA** until clean-builder VM acceptance, live ETW verification, and Authenticode code signing complete.
+
+---
+
 ### R6_5_0 Post-Gaming Validation, Final Fixes & Verified Candidate Installer (`19d558c`, `fbf7c85` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
 
 **Gaming Safety Gate:** **CLEAR** (`GAMING_GATE_CLEAR=True`, `IS_ADMIN=False`, `rustc 1.94.1`, all 3 Hyper-V VMs `Off` / `0 GB`). Zero modifications to physical Windows settings, zero physical installation, zero remote `git push`.
