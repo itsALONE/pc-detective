@@ -1,5 +1,36 @@
 # PC DETECTIVE X — CODEX & ANTIGRAVITY ENGINEERING HANDOFF
 
+### R6_5_2 End-User Polish, Friendly Names, Smart Restart Modal & GitHub Readiness (`48c8fa8` -> `ec17e61` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
+
+**Gaming Safety Gate:** **VERIFIED CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits; zero active games or anti-cheat processes/drivers; `IS_ADMIN=False`). (Briefly paused mid-run when `ROB RUN` + `EasyAntiCheat_EOS` were detected, saved clean local checkpoint `48c8fa8`, and resumed only after `GAMING_GATE_CLEAR=True HITS=0` was re-verified.) Zero auto-installation, zero physical Windows modifications, zero remote `git push`.
+
+#### 1. Implemented Improvements (`48c8fa8` -> `ec17e61`)
+1. **One-Time Smart Restart Modal & De-duplicated Setup Banner (`src/app.rs`, `src/diagnostics/game_perf.rs`, `src/ui/screens_game.rs`):**
+   - Clean centered First-Run Restart Modal (`render_first_run_restart_modal` / `should_show_first_run_restart_modal`) shown once when `etw_permission_state == PendingSignOut`, explaining in plain EN & AR that a single Windows restart enables silent automatic zero-UAC FPS capture, with explicit reminder to save open work and finish downloads, **"Restart Windows Now"** (with 5-second safety confirmation, strictly blocked in `Safe Mode` / test / preview), and **"Later (Run Temporarily Now)"** (session dismissal; permanently hidden once Windows is restarted/signed in to `Ready`).
+   - Scoped `First-Time Permission Setup` banner strictly to `Games & FPS` (`should_show_first_launch_banner_on_screen`) so it never repeats across `Running Apps`, `System Resources`, `Tweaks`, or `Settings`, and eliminated all raw English fallback strings inside Arabic mode (`localize_live_capture_detail` + localized `screens_game.rs` PresentMon messages).
+2. **Cleaner Top Header Bar (`src/app.rs`):** Moved `Recovery` out of the top bar (kept easily accessible via `Recovery & Restore` in both the Detective sidebar and Optimizer) and moved `Safe Mode` into `Advanced View` and `Settings -> Advanced Technical Settings`, keeping the `Simple View` top bar crisp and uncluttered.
+3. **Beginner-Safe `Simple View` in `Tweaks` (`src/ui/screens_optimizer.rs`):** Automatically hides `High Risk` tweaks (`is_high_risk_tweak_hidden_in_simple_view` — e.g. BitLocker `svc.bdesvc`, sensitive security/update/policy services, `Risk::High`) and the `Security & Protection` chip in `Simple View`, while exposing all `High Risk` tweaks in `Advanced View` with red `High Risk` / `خطورة عالية` badges and surfacing hidden search hits via `"X matching tweaks found in Advanced View — Switch to Advanced View"`.
+4. **Cached Real Friendly App & Game Names (`src/ui/app_names.rs`):** Safe, read-only, bounded-LRU (`256` entries) resolver combining curated app/game titles, Windows PE `FileDescription` / `ProductName` via `version.dll` FFI (zero new crates, strict UNC/device path rejection), and clean `.exe` stem fallback. Displayed prominently alongside subtle `.exe` filenames in `Running Apps`, `Games & FPS`, `Game History`, `Before & After -> Gameplay FPS`, and `System Resources` (using a compact single-widget `LayoutJob` stacked block so rows stay tight at all viewports).
+5. **Clearer `System Resources` Auto-Idle Layout (`src/ui/screens_optimizer_benchmark.rs`):** Replaced cramped narrow pills with full-width, readable desktop/open-apps callout strips (native icons + friendly names + RAM) and added a prominent RTL-mirrored 3-column Key Deltas KPI strip (`Processes`, `RAM In Use`, `Running Services`) with clean Arabic `قبل: 7420 MB • بعد: 5810 MB` bidi formatting.
+6. **Shareable Benchmark Summary Card + GitHub `README.md` (`src/diagnostics/v7_benchmark.rs`, `src/ui/screens_optimizer_benchmark.rs`, `README.md`):** One-click **"Copy Benchmark Summary"** (`نسخ ملخص الأداء`) and **"Export Summary (.md)"** (`تصدير الملخص (.md)`) generating honest EN/AR Markdown summaries (hardware, Before vs. After system resources, Before vs. After FPS / `1% Low` / stutters with honest partial/missing baseline handling and zero fabricated data), plus a comprehensive, beginner-friendly root `README.md` tailored for GitHub visitors.
+
+#### 2. Verified Build, QA, Screenshots & Final Artifacts (`ec17e61`)
+- **Full 12-Stage `v7_build_recovery_package.ps1`:** **12/12 PASS** (`cargo +1.94.1 fmt --check` `0` diffs, `clippy --all-targets --locked --offline -- -D warnings` `0` warnings, full 3-crate Release tests **`466 passed, 0 failed, 3 ignored`**: `recovery 36/0/1`, `optimizer 63/0/0`, `root 367/0/2` incl. 4 new `v7_r6_5_2_end_user_polish_test` tests; package `dist/V7_RECOVERY_20261206T184628153Z`).
+- **Safe Static QA (`v7_release_qa.ps1 -Mode Safe`):** **PASS** (`target/release-qa/83165cf68ce64d51840ecb4e22919935/report.json`).
+- **Offline Installer ACL / Hardening / Upgrade / `S-1-5-32-559` Simulation (`tests/v7_installer_acl_simulation.ps1`):** **PASS (`39 passed, 0 failed`, `S01..S42`)**.
+- **Updated EN & AR DX12 Visual Review Pack (`C:\PCDX\visual_evidence\r6_5_2_review_pack\`):** **PASS (`10/10` PNGs visually verified spotless):** `01`/`02` `Games & FPS (Simple View)`, `03`/`04` `Running Apps` (real icons + PE friendly names), `05`/`06` `Before & After -> System Resources` (full-width context strip + 3-column KPI strip + Copy/Export Summary), `07`/`08` `Tweaks (Simple View)` (`High Risk` hidden), `09`/`10` `First-Run Smart Restart Modal` EN & AR.
+- **Recompiled Bilingual Installer (`Inno Setup 6.7.3`, stage `PCDetectiveX_V7_INSTALLER_STAGE_e6fc35df806d415b8a7d697bd6967407`, `13/13` payload hashes verified):**
+  - **Installer (`9,126,309` bytes):** `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`  
+    **SHA-256:** `26FFDE4E9A8780E71FB39CE8901EFFC1ECE682AAA060EDA64317123E0E91F484`
+  - `pc-detective-x.exe` (`PE=2`, `asInvoker`): `2F893F72F0AAECE086B48D50A5814675DA8A5BA552D1268F82543343B7F1DFC4`
+  - `pcdx-optimizer-worker.exe` (`PE=2`, `asInvoker`): `58872D05D7405249C41022FC4D417F9CA40DC5CF45A6EAFAAFB71D00ADBCD6D1`
+  - `pcdx-emergency-recovery.exe` (`PE=3`, `asInvoker`): `BE78DFFFF42ADC19D9311F47B8D025B6037949CDA755744F2B850E1137BC74CF`
+  - `pcdx-optimizer.exe` (`PE=3`, `asInvoker`): `791D64642BAA1C44B33810C0B37304C533577A936189BF929BDCDE9F035F30A8`
+  - Synced `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`, `RELEASE_MANIFEST.json`, and `SHA256SUMS.txt`.
+  - Preserved `dist\R6_5_1_PRESERVED\` (`88A43C4D...`), `dist\R6_4_6_PRESERVED\PCDetectiveX-7.0.0-rc1-Setup.exe` (`91CABDC0FC5818F9B70D742C5977C82D9953760DCD3BFDBBD88A56AAF26545CD`), `%LOCALAPPDATA%\PCDetectiveX\data`, `C:\ProgramData\PCDetectiveX\Recovery`, and all Hyper-V VMs remain **100% UNTOUCHED**.
+
+---
+
 ### R6_5_1 Production UX Polish, Auto-Baselines, Native Icons & Alt+Tab Stutter Fix (`003f74b` on `feat/v7-comprehensive-optimizer` — `2026-12-06`)
 
 **Gaming Safety Gate:** **CLEAR** (`Find-ActiveGamesOrAntiCheat` = `0` hits; zero active games or anti-cheat processes/drivers; idle Steam tray client only; `IS_ADMIN=False`). Zero auto-installation, zero physical Windows modifications, zero remote `git push`.

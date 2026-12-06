@@ -1,7 +1,7 @@
-# PC DETECTIVE X V7 (`R6_5_1`) — Release Readiness, Test Matrix & Release-Blocker Audit
+# PC DETECTIVE X V7 (`R6_5_2`) — Release Readiness, Test Matrix & Release-Blocker Audit
 
-> **HONEST RELEASE STATUS: GO FOR CONTROLLED MANUAL PHYSICAL LIVE FPS TESTING (`003f74b`) / NO-GO FOR PUBLIC GA.**  
-> All updated `R6_5_1` Production UX Polish, 3.0s Alt+Tab Focus-Return Grace Window, Continuous Auto Best Idle & Per-Game Auto Baselines, Native Windows Icons, and Tweaks Search/Pending Polish changes (`003f74b` on `feat/v7-comprehensive-optimizer`) passed consolidated post-gaming validation: `cargo fmt --check` (`0` diffs), `cargo clippy --all-targets -- -D warnings` (`0` warnings), full 3-crate Release tests (**`462 passed, 0 failed, 3 ignored`**), `v7_release_qa.ps1 -Mode Safe` (`PASS`, `53ed7db1...`), `tests/v7_installer_acl_simulation.ps1` (**`39/39 PASS`**), `optimizer/tests/read_only.ps1` (`PASS`), 4-EXE dependency-ordered build + Inno Setup `6.7.3` installer compilation (`88A43C4DE3F285534BF314FD45FED8C867A8D672C47599B43CB02DD31D843B26`), and **`8/8` fresh `1920x1080` live DX12 EN/AR review pack captures** visually verified spotless in `C:\PCDX\visual_evidence\r6_5_1_review_pack\`. **Public GA remains `NO-GO`** pending clean-builder Host QA + disposable Win10/Win11 VM acceptance (`NOT RUN / BLOCKED` on this physical host to protect existing user/recovery data), real-GPU live instant & zero-UAC ETW gameplay verification (`PENDING`), and EV/OV Authenticode code signing (`BLOCKED`).
+> **HONEST RELEASE STATUS: GO FOR CONTROLLED MANUAL PHYSICAL LIVE FPS TESTING (`ec17e61`) / NO-GO FOR PUBLIC GA.**  
+> All updated `R6_5_2` End-User Polish, One-Time Smart Restart Modal, Non-Repeating Setup Banner, Clean Top Header Bar, Beginner-Safe `High Risk` Tweak Hiding in `Simple View`, Cached PE Friendly App & Game Names (`src/ui/app_names.rs`), System Resources KPI Layout, Shareable Benchmark Summary Copy/Export, and GitHub `README.md` changes (`48c8fa8` -> `ec17e61` on `feat/v7-comprehensive-optimizer`) passed consolidated post-gaming validation: `cargo fmt --check` (`0` diffs), `cargo clippy --all-targets -- -D warnings` (`0` warnings), full 3-crate Release tests (**`466 passed, 0 failed, 3 ignored`**), `v7_release_qa.ps1 -Mode Safe` (`PASS`, `83165cf6...`), `tests/v7_installer_acl_simulation.ps1` (**`39/39 PASS`**), `optimizer/tests/read_only.ps1` (`PASS`), 4-EXE dependency-ordered build + Inno Setup `6.7.3` installer compilation (`26FFDE4E9A8780E71FB39CE8901EFFC1ECE682AAA060EDA64317123E0E91F484`), and **`10/10` fresh live DX12 EN/AR review pack captures** visually verified spotless in `C:\PCDX\visual_evidence\r6_5_2_review_pack\`. **Public GA remains `NO-GO`** pending clean-builder Host QA + disposable Win10/Win11 VM acceptance (`NOT RUN / BLOCKED` on this physical host to protect existing user/recovery data), real-GPU live instant & zero-UAC ETW gameplay verification (`PENDING`), and EV/OV Authenticode code signing (`BLOCKED`).
 
 ---
 
@@ -12,9 +12,9 @@
 | **Product Name** | PC DETECTIVE X V7 (`R6_5_0` Production UX Overhaul) |
 | **Installer Release Version** | `7.0.0-rc1` (`VersionInfoVersion = 7.0.0.1`) |
 | **Active Git Branch** | `feat/v7-comprehensive-optimizer` (local only; ZERO remote pushes) |
-| **Latest Production Code Commit** | `003f74b` (`R6_5_1` clean Games Simple View, 3.0s Alt+Tab grace window, auto best idle/game baselines, native Windows icons, Tweaks polish on top of `8a50c46`, `bb992d9`, `bb28e81`; prior verified `R6_4_6` preserved at `15f59e4`) |
-| **Verified `R6_5_1` Installer (`003f74b`, `Inno 6.7.3`)** | `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,099,952` B) — SHA-256 `88A43C4DE3F285534BF314FD45FED8C867A8D672C47599B43CB02DD31D843B26` |
-| **Verified 4 Release EXEs (`003f74b`)** | `pc-detective-x.exe` (`9C542E3A...`, `PE=2`), `pcdx-optimizer-worker.exe` (`58872D05...`, `PE=2`), `pcdx-emergency-recovery.exe` (`BE78DFFF...`, `PE=3`), `pcdx-optimizer.exe` (`791D6464...`, `PE=3`) |
+| **Latest Production Code Commit** | `ec17e61` (`R6_5_2` smart restart modal, clean top bar, beginner-safe Simple View High Risk hiding, cached PE friendly names, System Resources KPI strip, Copy/Export Markdown benchmark summary, GitHub `README.md` on top of `48c8fa8`, `003f74b`, `8a50c46`, `bb992d9`, `bb28e81`; prior verified `R6_4_6` preserved at `15f59e4`) |
+| **Verified `R6_5_2` Installer (`ec17e61`, `Inno 6.7.3`)** | `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,126,309` B) — SHA-256 `26FFDE4E9A8780E71FB39CE8901EFFC1ECE682AAA060EDA64317123E0E91F484` |
+| **Verified 4 Release EXEs (`ec17e61`)** | `pc-detective-x.exe` (`2F893F72...`, `PE=2`), `pcdx-optimizer-worker.exe` (`58872D05...`, `PE=2`), `pcdx-emergency-recovery.exe` (`BE78DFFF...`, `PE=3`), `pcdx-optimizer.exe` (`791D6464...`, `PE=3`) |
 | **Pinned Rust Toolchain** | `1.94.1-x86_64-pc-windows-msvc` (`--locked --offline`, `+crt-static`) |
 | **Main App & Worker Execution Level** | `level="asInvoker"` (standard user GUI; `PE=2` zero console windows; zero `VCRUNTIME140.dll`) |
 | **Protected Install Target** | `C:\Program Files\PC Detective X` (`SE_DACL_PROTECTED`, Admin/SYSTEM Full, Users `RX 0x1200A9`) |
@@ -48,13 +48,13 @@
 
 > **Honest Non-Transfer Rule:** `R6_4_4` (`31967f7`) achieved `28/28 PASS` on BOTH `QA10` (Win10 `19045`) and `QA11` (Win11 `26300`), and `R6_4_6` (`15f59e4`) fixed and verified the pre-existing ProgramData ACL repair on physical PC. Because `R6_5_0` modifies production binaries and installer assets, **prior `R6_4_4`/`R6_4_6` acceptance results are NEVER blindly transferred to `R6_5_0`**.
 
-| Suite | `R6_4_4` Historical Baseline | `R6_5_1` Verified Status (`003f74b`) |
+| Suite | `R6_4_4` Historical Baseline | `R6_5_2` Verified Status (`ec17e61`) |
 |---|---|---|
-| Offline Installer ACL & Upgrade Simulation (`tests/v7_installer_acl_simulation.ps1`) | `30/30` -> `37/37` (`R6_4_6`) | **PASS (`39/39`) at `003f74b`** |
-| Consolidated 3-Crate `fmt` + `clippy -D warnings` + Release Tests | `410/413` PASS (`R6_4_4`/`R6_4_5`) | **PASS (`462 passed, 0 failed, 3 ignored`, `0` warnings) at `003f74b`** |
-| `v7_release_qa.ps1 -Mode Safe` + `optimizer/tests/read_only.ps1` | PASS | **PASS (`53ed7db1...` + `read_only.ps1`) at `003f74b`** |
-| `R6_5_1` 4-EXE Build & Inno Setup `6.7.3` Installer Compilation | `R6_4_6` `91CABDC0...` preserved | **PASS (`88A43C4DE3F285534BF314FD45FED8C867A8D672C47599B43CB02DD31D843B26`)** |
-| Fresh `1920x1080` DX12 EN/AR Visual Evidence Review Pack & Zero-Console Proof | `24/24` on `fbf7c85` | **PASS (`8/8` `R6_5_1` PNGs in `C:\PCDX\visual_evidence\r6_5_1_review_pack\` + `18/18` `r6_5_0_review_pack`; `0` visible console windows)** |
+| Offline Installer ACL & Upgrade Simulation (`tests/v7_installer_acl_simulation.ps1`) | `30/30` -> `37/37` (`R6_4_6`) | **PASS (`39/39`) at `ec17e61`** |
+| Consolidated 3-Crate `fmt` + `clippy -D warnings` + Release Tests | `410/413` PASS (`R6_4_4`/`R6_4_5`) | **PASS (`466 passed, 0 failed, 3 ignored`, `0` warnings) at `ec17e61`** |
+| `v7_release_qa.ps1 -Mode Safe` + `optimizer/tests/read_only.ps1` | PASS | **PASS (`83165cf6...` + `read_only.ps1`) at `ec17e61`** |
+| `R6_5_2` 4-EXE Build & Inno Setup `6.7.3` Installer Compilation | `R6_4_6` `91CABDC0...` & `R6_5_1` `88A43C4D...` preserved | **PASS (`26FFDE4E9A8780E71FB39CE8901EFFC1ECE682AAA060EDA64317123E0E91F484`)** |
+| Fresh DX12 EN/AR Visual Evidence Review Pack & Zero-Console Proof | `24/24` on `fbf7c85` | **PASS (`10/10` `R6_5_2` PNGs in `C:\PCDX\visual_evidence\r6_5_2_review_pack\` + `8/8` `r6_5_1_review_pack` + `18/18` `r6_5_0_review_pack`; `0` visible console windows)** |
 | Live `INST-01..INST-14` & `VM-01..VM-14` on Disposable `QA10` + `QA11` | `28/28 PASS` on `R6_4_4` | **NOT RUN / BLOCKED on current physical host** (clean-host preflight protects existing user/recovery data; guest credentials not stored on host; all VMs `Off`) |
 | Non-Elevated `S-1-5-32-559` ETW PresentMon Live Gameplay Acceptance | N/A (new in `R6_5_0`) | **PENDING** (requires real GPU / manual physical trial or clean WDDM environment) |
 | Clean Host QA Builder (`v7_release_qa.ps1 -Mode Host`) | `8/8 PASS` (`R6_4_4`/`R6_4_5`) | **NOT RUN / BLOCKED on current physical PC** by preserved real user data (`%LOCALAPPDATA%\PCDetectiveX` & `C:\ProgramData\PCDetectiveX\Recovery`); requires separate clean builder |
