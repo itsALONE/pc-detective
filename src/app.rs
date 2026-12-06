@@ -560,9 +560,7 @@ impl PcDetectiveApp {
             .as_deref()
             .map(str::trim)
         {
-            Some("pending_signout") => {
-                crate::windows::EtwMonitoringPermissionState::PendingSignOut
-            }
+            Some("pending_signout") => crate::windows::EtwMonitoringPermissionState::PendingSignOut,
             Some("not_configured") => crate::windows::EtwMonitoringPermissionState::NotConfigured,
             Some("ready") => crate::windows::EtwMonitoringPermissionState::Ready,
             _ => crate::windows::inspect_etw_monitoring_permission(),

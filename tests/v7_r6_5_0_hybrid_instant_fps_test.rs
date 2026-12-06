@@ -27,9 +27,7 @@ use pc_detective_x::ui::screens_game::{
     render_game_detective_screen_with_store, GameDetectiveState, GameSubPage,
     INSTANT_FPS_BUTTON_AR, INSTANT_FPS_BUTTON_EN,
 };
-use pc_detective_x::windows::{
-    classify_etw_monitoring_permission, EtwMonitoringPermissionState,
-};
+use pc_detective_x::windows::{classify_etw_monitoring_permission, EtwMonitoringPermissionState};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64},
@@ -41,7 +39,7 @@ fn test_game_identity() -> TrackedGameIdentity {
         pid: 4242,
         name: "TestGame.exe".to_owned(),
         start_time_secs: 1_795_090_000,
-        exe_path: Some(r"C:\Games\TestGame\TestGame.exe".to_owned()),
+        exe_path: r"C:\Games\TestGame\TestGame.exe".to_owned(),
     }
 }
 
@@ -102,12 +100,9 @@ fn collect_rendered_text(out: &egui::FullOutput) -> String {
     parts.join("\n")
 }
 
-fn render_games_headless(
-    state: &mut GameDetectiveState,
-    settings: &mut AppSettings,
-) -> String {
+fn render_games_headless(state: &mut GameDetectiveState, settings: &mut AppSettings) -> String {
     let ctx = egui::Context::default();
-    configure_workstation_theme_and_fonts(&ctx, settings.language, settings.ui_scale);
+    configure_workstation_theme_and_fonts(&ctx);
     let (cmd_tx, _cmd_rx) = bounded::<CollectorCommand>(16);
     let input = RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
@@ -142,8 +137,14 @@ fn hybrid_01_three_state_etw_permission_classification_and_labels() {
     assert!(ready_elevated.is_zero_uac_ready());
     assert!(!ready_elevated.is_instant_fallback_available());
     assert!(!ready_elevated.needs_setup());
-    assert_eq!(ready_elevated.label_logical(Language::English), "Ready (Zero-UAC)");
-    assert_eq!(ready_elevated.label_logical(Language::Arabic), "جاهز (بدون UAC)");
+    assert_eq!(
+        ready_elevated.label_logical(Language::English),
+        "Ready (Zero-UAC)"
+    );
+    assert_eq!(
+        ready_elevated.label_logical(Language::Arabic),
+        "جاهز (بدون UAC)"
+    );
 
     let ready_both = classify_etw_monitoring_permission(true, true);
     assert_eq!(ready_both, EtwMonitoringPermissionState::Ready);
@@ -167,7 +168,10 @@ fn hybrid_01_three_state_etw_permission_classification_and_labels() {
     assert!(!setup_needed.is_zero_uac_ready());
     assert!(!setup_needed.is_instant_fallback_available());
     assert!(setup_needed.needs_setup());
-    assert_eq!(setup_needed.label_logical(Language::English), "Setup Needed");
+    assert_eq!(
+        setup_needed.label_logical(Language::English),
+        "Setup Needed"
+    );
     assert_eq!(setup_needed.label_logical(Language::Arabic), "يلزم الإعداد");
 }
 
@@ -190,7 +194,10 @@ fn hybrid_02_instant_capture_transitions_uac_cancel_teardown_and_safe_mode_block
         classify_uac_launch_error_kind(5),
         UacLaunchErrorKind::AccessDenied
     );
-    assert_eq!(classify_uac_launch_error_kind(2), UacLaunchErrorKind::Failed);
+    assert_eq!(
+        classify_uac_launch_error_kind(2),
+        UacLaunchErrorKind::Failed
+    );
 
     // 2. Safe Mode strictly blocks instant fallback visibility & launch
     let mut settings = AppSettings {
@@ -308,7 +315,11 @@ fn hybrid_02_instant_capture_transitions_uac_cancel_teardown_and_safe_mode_block
         .as_ref()
         .expect("Persistent record must retain real FPS metrics");
     assert_eq!(full.frame_count, 60);
-    assert!((full.avg_fps - 120.0).abs() < 2.0, "avg_fps={}", full.avg_fps);
+    assert!(
+        (full.avg_fps - 120.0).abs() < 2.0,
+        "avg_fps={}",
+        full.avg_fps
+    );
     assert!(full.canonical_1_pct_low_fps().is_some());
 
     // 5. Toggling Safe Mode ON while an elevated handle is active immediately stops it
@@ -365,7 +376,8 @@ fn hybrid_03_bilingual_en_and_ar_rtl_instant_fallback_ui_and_safe_mode_hiding() 
         INSTANT_FPS_BUTTON_EN
     );
     assert!(txt_en.contains("Sign-Out Pending — Instant Mode Available"));
-    assert!(txt_en.contains("no restart, no game interruption, no game injection, no permanent service"));
+    assert!(txt_en
+        .contains("no restart, no game interruption, no game injection, no permanent service"));
     assert!(
         !txt_en.contains("CAPTURE BLOCKED"),
         "PendingSignOut must not dead-end at CAPTURE BLOCKED"

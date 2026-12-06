@@ -298,14 +298,14 @@ mod win32_ipc {
             buf: *mut u8,
             len: u32,
             read: *mut u32,
-            overlapped: *mut Overlapped,
+            overlapped: *mut c_void,
         ) -> i32;
         fn WriteFile(
             file: isize,
             buf: *const u8,
             len: u32,
             written: *mut u32,
-            overlapped: *mut Overlapped,
+            overlapped: *mut c_void,
         ) -> i32;
         fn GetOverlappedResult(
             file: isize,
@@ -459,9 +459,7 @@ mod win32_ipc {
                     &mut actual_sd,
                 );
                 if rc != 0 {
-                    return Err(format!(
-                        "FPS stream handle owner check failed (win32={rc})"
-                    ));
+                    return Err(format!("FPS stream handle owner check failed (win32={rc})"));
                 }
                 let _guard = LocalAllocGuard(actual_sd);
                 if owner.is_null() || EqualSid(expected, owner) == 0 {
@@ -636,10 +634,7 @@ mod win32_ipc {
                 CreateNamedPipeW(
                     pipe_name.as_ptr(),
                     PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                    PIPE_TYPE_BYTE
-                        | PIPE_READMODE_BYTE
-                        | PIPE_WAIT
-                        | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     1,
                     4096,
                     65536,
@@ -724,7 +719,8 @@ mod win32_ipc {
                 } else {
                     2
                 };
-                let wait = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms) };
+                let wait =
+                    unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms) };
                 if wait == WAIT_OBJECT_0 {
                     let mut dummy = 0u32;
                     let ok = unsafe { GetOverlappedResult(self.pipe, &*pending.ov, &mut dummy, 1) };
@@ -789,7 +785,7 @@ mod win32_ipc {
                     buf.as_mut_ptr(),
                     buf.len().min(u32::MAX as usize) as u32,
                     &mut read_now,
-                    &mut ov,
+                    (&mut ov as *mut Overlapped).cast(),
                 )
             };
             if ok != 0 {
@@ -914,7 +910,13 @@ mod win32_ipc {
                 let mut written = 0u32;
                 let chunk_len = data.len().min(u32::MAX as usize) as u32;
                 let ok = unsafe {
-                    WriteFile(self.pipe, data.as_ptr(), chunk_len, &mut written, null_mut())
+                    WriteFile(
+                        self.pipe,
+                        data.as_ptr(),
+                        chunk_len,
+                        &mut written,
+                        null_mut(),
+                    )
                 };
                 if ok == 0 {
                     return Err(io::Error::last_os_error());
@@ -1166,7 +1168,8 @@ mod win32_ipc {
                 len += 1;
             }
         }
-        let parent_sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_ptr, len) });
+        let parent_sid =
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_ptr, len) });
         if !parent_sid.eq_ignore_ascii_case(expected_user_sid) {
             return Err(crate::recovery_report::PROFILE_MISMATCH.into());
         }
@@ -1256,7 +1259,10 @@ mod tests {
     #[test]
     fn win32_ffi_struct_sizes_match_x64_abi() {
         assert_eq!(std::mem::size_of::<Overlapped>(), 32);
-        assert_eq!(std::mem::size_of::<JobObjectExtendedLimitInformation>(), 144);
+        assert_eq!(
+            std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+            144
+        );
     }
 
     #[cfg(windows)]

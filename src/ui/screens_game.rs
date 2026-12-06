@@ -10,19 +10,18 @@ use crate::diagnostics::game_perf::{
     rank_game_process_candidates, reclassify_exit_with_code, select_auto_game_candidate,
     select_best_presentmon_provider, select_best_presentmon_provider_from,
     session_cpu_temp_availability, summarize_frames_with_thresholds, uac_cancelled_notice,
-    validate_presentmon_provider,
-    AnalysisScope, AnomalyWindowKind, CorrelatedFrameSpike, CorrelatedStutterEpisode,
-    FocusTimeline, FrameCaptureStatus, FrameCaptureUnavailableReason, FramePacingRegime,
-    FrameSample, FrameSpikeThresholds, FrameStatsSummary, GameCrashCategory, GameCrashDiagnosis,
-    GameDiagnosticInput, GameFocusState, GameSession, GameSessionSummary, GameTelemetryAggregates,
-    GameTimeWindow, GameTimelineEntry, GameplaySegmentWindow, IncidentSnapshotWindow,
-    LiveCaptureEvent, LiveCaptureState, LivePresentMonCaptureHandle, PlainDiagnosticVerdict,
-    PlainLanguageGameDiagnosis, PresentMonFrameCapture, PresentMonProviderInfo,
-    ProcessCandidateKind, RollingEventWindowTracker, SmartAutoMonitorState, SmartAutoPhase,
-    SmartAutoRunKey, SpikeCorrelationStatus, StreamingFrameAggregator, StutterCauseCandidate,
-    StutterClassification, StutterEpisode, StutterSeverity, SupportedGameMatchReason,
-    TelemetrySliceMetrics, TelemetryWindowStatus, TimelineEntryKind, DEFAULT_POST_EVENT_WINDOW_MS,
-    DEFAULT_PRE_EVENT_WINDOW_MS, OFFICIAL_PRESENTMON_GITHUB_URL,
+    validate_presentmon_provider, AnalysisScope, AnomalyWindowKind, CorrelatedFrameSpike,
+    CorrelatedStutterEpisode, FocusTimeline, FrameCaptureStatus, FrameCaptureUnavailableReason,
+    FramePacingRegime, FrameSample, FrameSpikeThresholds, FrameStatsSummary, GameCrashCategory,
+    GameCrashDiagnosis, GameDiagnosticInput, GameFocusState, GameSession, GameSessionSummary,
+    GameTelemetryAggregates, GameTimeWindow, GameTimelineEntry, GameplaySegmentWindow,
+    IncidentSnapshotWindow, LiveCaptureEvent, LiveCaptureState, LivePresentMonCaptureHandle,
+    PlainDiagnosticVerdict, PlainLanguageGameDiagnosis, PresentMonFrameCapture,
+    PresentMonProviderInfo, ProcessCandidateKind, RollingEventWindowTracker, SmartAutoMonitorState,
+    SmartAutoPhase, SmartAutoRunKey, SpikeCorrelationStatus, StreamingFrameAggregator,
+    StutterCauseCandidate, StutterClassification, StutterEpisode, StutterSeverity,
+    SupportedGameMatchReason, TelemetrySliceMetrics, TelemetryWindowStatus, TimelineEntryKind,
+    DEFAULT_POST_EVENT_WINDOW_MS, DEFAULT_PRE_EVENT_WINDOW_MS, OFFICIAL_PRESENTMON_GITHUB_URL,
 };
 use crate::diagnostics::stutter_evidence::{
     build_session_stutter_diagnosis_summary, episode_feedback_key, DiagnosticCandidate,
@@ -5067,24 +5066,25 @@ fn render_subpage_live_fps_monitor(
             if view_mode.is_advanced() {
                 render_advanced_presentmon_and_thresholds(ui, state, settings, current_thresholds);
             } else {
-                egui::CollapsingHeader::new(rtl::rich(
+                rtl::collapsing_section(
+                    ui,
                     lang,
+                    ("v66_adv_pm_cfg", state.active_subpage),
                     tr_logical(
                         lang,
                         "Advanced PresentMon Source, CSV Fallback & Spike Thresholds",
                         "إعدادات PresentMon المتقدمة واستيراد CSV وعتبات التقطيع",
                     ),
-                ))
-                .id_salt(("v66_adv_pm_cfg", state.active_subpage))
-                .default_open(false)
-                .show(ui, |ui| {
-                    render_advanced_presentmon_and_thresholds(
-                        ui,
-                        state,
-                        settings,
-                        current_thresholds,
-                    );
-                });
+                    false,
+                    |ui| {
+                        render_advanced_presentmon_and_thresholds(
+                            ui,
+                            state,
+                            settings,
+                            current_thresholds,
+                        );
+                    },
+                );
             }
         });
     });
