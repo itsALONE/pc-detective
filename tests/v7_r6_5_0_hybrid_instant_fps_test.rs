@@ -371,9 +371,9 @@ fn hybrid_03_bilingual_en_and_ar_rtl_instant_fallback_ui_and_safe_mode_hiding() 
 
     let txt_en = render_games_headless(&mut gd_en, &mut settings_en);
     let btn_count_en = txt_en.matches(INSTANT_FPS_BUTTON_EN).count();
-    assert!(
-        btn_count_en >= 2,
-        "Expected '{}' in both top banner and FPS tab (found {btn_count_en}):\n{txt_en}",
+    assert_eq!(
+        btn_count_en, 1,
+        "Expected '{}' exactly once on FPS tab without duplicate banner (found {btn_count_en}):\n{txt_en}",
         INSTANT_FPS_BUTTON_EN
     );
     assert!(txt_en.contains("Sign-Out Pending — Instant Mode Available"));
@@ -383,6 +383,16 @@ fn hybrid_03_bilingual_en_and_ar_rtl_instant_fallback_ui_and_safe_mode_hiding() 
         !txt_en.contains("CAPTURE BLOCKED"),
         "PendingSignOut must not dead-end at CAPTURE BLOCKED"
     );
+
+    // Switching to another sub-tab still surfaces the single unified Instant Mode callout in the header
+    gd_en.active_subpage = GameSubPage::GameplayAndStutters;
+    let txt_stutters_en = render_games_headless(&mut gd_en, &mut settings_en);
+    assert_eq!(
+        txt_stutters_en.matches(INSTANT_FPS_BUTTON_EN).count(),
+        1,
+        "Other sub-tabs should show the single unified header callout once"
+    );
+    gd_en.active_subpage = GameSubPage::LiveFpsMonitor;
 
     // NotConfigured + AccessDenied also surfaces One-Time Permission Setup alongside Instant Mode
     gd_en.etw_permission_state = EtwMonitoringPermissionState::NotConfigured;

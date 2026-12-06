@@ -5,11 +5,15 @@
 //! Zero background polling; never fabricates benchmark results; never claims causality
 //! from incomparable sessions or background process count.
 
+use crate::collectors::TelemetryFrame;
 use crate::diagnostics::v7_benchmark::{
-    compare_benchmark_groups, BenchmarkComparisonReport, BenchmarkLibraryState,
-    BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning, BenchmarkVerdict,
-    CaptureQualityTier, ConditionVerificationStatus, MetricOutcome, SavedBenchmarkComparison,
-    SessionConditionAnnotations, StatisticalConfidence,
+    compare_benchmark_groups, detect_open_user_apps, evaluate_settled_idle_window,
+    format_open_apps_summary, is_boot_strictly_later, is_lighter_idle_state,
+    normalize_game_baseline_key, select_best_game_baselines, BenchmarkComparisonReport,
+    BenchmarkLibraryState, BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning,
+    BenchmarkVerdict, CaptureQualityTier, ConditionVerificationStatus, DetectedOpenApp,
+    MetricOutcome, SavedBenchmarkComparison, SessionConditionAnnotations, StatisticalConfidence,
+    AUTO_IDLE_BOOT_SETTLE_SECS,
 };
 use crate::settings::Language;
 use crate::ui::i18n::tr_logical;
@@ -92,6 +96,8 @@ pub struct OptimizerBenchmarkUiState {
     workload: String,
     confirm_clear: bool,
     settling: Option<(SeriesStage, std::time::Instant)>,
+    last_auto_idle_eval_ms: i64,
+    pub auto_idle_paused_for_gaming: bool,
     pub(crate) baseline_selection_changed: bool,
     pub store: BenchmarkStore,
     pub library: BenchmarkLibraryState,
@@ -126,6 +132,8 @@ impl OptimizerBenchmarkUiState {
                 .unwrap_or_default(),
             confirm_clear: false,
             settling: None,
+            last_auto_idle_eval_ms: 0,
+            auto_idle_paused_for_gaming: false,
             baseline_selection_changed: false,
             store,
             library,
@@ -146,7 +154,9 @@ impl OptimizerBenchmarkUiState {
     }
 
     pub(super) fn record_transactions(&mut self, applied: Option<u64>, restored: &[u64]) {
-        if self.library.system_before.is_none() || self.library.system_restored.is_some() {
+        if (self.library.system_before.is_none() && self.library.auto_idle_before.is_none())
+            || self.library.system_restored.is_some()
+        {
             return;
         }
         let mut next = self.library.clone();
@@ -159,6 +169,215 @@ impl OptimizerBenchmarkUiState {
         if changed {
             self.save_library(next);
         }
+    }
+
+    /// Evaluates lightweight read-only continuous "Best Idle State" tracking on existing telemetry
+    /// frames. Strictly paused while any game/anti-cheat is active; rate-limited to <= 1 check/15s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_auto_idle_tick(
+        &mut self,
+        scan: Option<&pcdx_optimizer::scan::Scan>,
+        scan_utc: Option<&str>,
+        power_plan: Option<&str>,
+        recent_frames: &[TelemetryFrame],
+        game_active: bool,
+        now_ms: i64,
+        boot_uptime_secs: u64,
+    ) -> bool {
+        self.auto_idle_paused_for_gaming = game_active;
+        if game_active {
+            return false;
+        }
+        if self.last_auto_idle_eval_ms > 0
+            && now_ms.saturating_sub(self.last_auto_idle_eval_ms) < 15_000
+        {
+            return false;
+        }
+        self.last_auto_idle_eval_ms = now_ms;
+
+        let boot_settled = boot_uptime_secs >= AUTO_IDLE_BOOT_SETTLE_SECS;
+        let samples: Vec<(i64, f32, f64)> = recent_frames
+            .iter()
+            .map(|f| {
+                (
+                    f.timestamp_unix_ms,
+                    f.cpu_total_pct,
+                    f.disk_total_read_mbps + f.disk_total_write_mbps,
+                )
+            })
+            .collect();
+        let Some((sample_count, sample_span_ms, cpu_pct, disk_io_mbps)) =
+            evaluate_settled_idle_window(&samples, now_ms, boot_settled, game_active)
+        else {
+            return false;
+        };
+
+        let latest = recent_frames.last();
+        let Ok(candidate) = build_auto_idle_snapshot(
+            scan,
+            scan_utc,
+            power_plan,
+            latest,
+            sample_count,
+            sample_span_ms,
+            Some(cpu_pct),
+            Some(disk_io_mbps),
+            boot_uptime_secs,
+        ) else {
+            return false;
+        };
+
+        self.apply_auto_idle_candidate(candidate)
+    }
+
+    /// Captures a quick automatic pre-apply safety baseline right before the first `Apply Changes`
+    /// if no Before baseline exists yet, ensuring users never lose their original idle baseline.
+    pub fn capture_pre_apply_safety_baseline(
+        &mut self,
+        scan: Option<&pcdx_optimizer::scan::Scan>,
+        scan_utc: Option<&str>,
+        power_plan: Option<&str>,
+        recent_frames: &[TelemetryFrame],
+        boot_uptime_secs: u64,
+    ) -> bool {
+        if self.library.auto_idle_before.is_some() || self.library.system_before.is_some() {
+            return false;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (sample_count, sample_span_ms, cpu_pct, disk_io_mbps) = sample_window(
+            recent_frames.iter().map(|f| {
+                (
+                    f.timestamp_unix_ms,
+                    f.cpu_total_pct,
+                    f.disk_total_read_mbps + f.disk_total_write_mbps,
+                )
+            }),
+            now_ms,
+        );
+        let latest = recent_frames.last();
+        let Ok(snapshot) = build_auto_idle_snapshot(
+            scan,
+            scan_utc,
+            power_plan,
+            latest,
+            sample_count,
+            sample_span_ms,
+            cpu_pct.or_else(|| latest.map(|f| f.cpu_total_pct)),
+            disk_io_mbps
+                .or_else(|| latest.map(|f| f.disk_total_read_mbps + f.disk_total_write_mbps)),
+            boot_uptime_secs,
+        ) else {
+            return false;
+        };
+        let mut next = self.library.clone();
+        next.auto_idle_before = Some(snapshot);
+        self.save_library(next);
+        true
+    }
+
+    /// Applies an evaluated idle snapshot to either `auto_idle_before` (before tweaks) or
+    /// `auto_idle_after_reboot` (strictly later boot after tweaks were applied) when lighter.
+    pub fn apply_auto_idle_candidate(&mut self, candidate: SystemResourceSnapshot) -> bool {
+        let has_active_tweaks = self
+            .library
+            .series_transactions
+            .difference(&self.library.restored_transactions)
+            .next()
+            .is_some();
+
+        if !has_active_tweaks {
+            let should_update = self
+                .library
+                .auto_idle_before
+                .as_ref()
+                .is_none_or(|cur| is_lighter_idle_state(&candidate, cur));
+            if should_update {
+                let mut next = self.library.clone();
+                next.auto_idle_before = Some(candidate);
+                self.save_library(next);
+                return true;
+            }
+            return false;
+        }
+
+        let prior_boot = self
+            .library
+            .system_after
+            .as_ref()
+            .and_then(|s| s.boot_utc.as_deref())
+            .or_else(|| {
+                self.library
+                    .auto_idle_before
+                    .as_ref()
+                    .and_then(|s| s.boot_utc.as_deref())
+            })
+            .or_else(|| {
+                self.library
+                    .system_before
+                    .as_ref()
+                    .and_then(|s| s.boot_utc.as_deref())
+            });
+        if !is_boot_strictly_later(prior_boot, candidate.boot_utc.as_deref()) {
+            return false;
+        }
+        let should_update = self
+            .library
+            .auto_idle_after_reboot
+            .as_ref()
+            .is_none_or(|cur| is_lighter_idle_state(&candidate, cur));
+        if should_update {
+            let mut next = self.library.clone();
+            next.auto_idle_after_reboot = Some(candidate);
+            self.save_library(next);
+            return true;
+        }
+        false
+    }
+
+    /// Automatically selects & persists the highest-quality valid gameplay session per game as
+    /// that game's baseline unless the user has manually overridden or cleared that game.
+    pub fn sync_auto_best_game_baselines(&mut self, runs: &[BenchmarkRunSnapshot]) {
+        let best_per_game = select_best_game_baselines(runs);
+        let mut persist_needed = false;
+        if self.library.auto_baseline_best_per_game != best_per_game {
+            self.library.auto_baseline_best_per_game = best_per_game.clone();
+            persist_needed = true;
+        }
+        for (game_key, best_sid) in &best_per_game {
+            if self
+                .library
+                .manual_baseline_override_games
+                .contains(game_key)
+            {
+                continue;
+            }
+            let game_already_has_selection = runs.iter().any(|r| {
+                normalize_game_baseline_key(&r.conditions) == *game_key
+                    && (self.selected_baseline_ids.contains(&r.session_id)
+                        || self.selected_candidate_ids.contains(&r.session_id))
+            });
+            if !game_already_has_selection {
+                self.selected_baseline_ids.insert(best_sid.clone());
+                if !self.library.baseline_session_ids.contains(best_sid) {
+                    self.library.baseline_session_ids.push(best_sid.clone());
+                    persist_needed = true;
+                }
+            }
+        }
+        if persist_needed {
+            let _ = self.store.save(&self.library);
+        }
+    }
+
+    pub fn is_auto_selected_best_baseline(&self, run: &BenchmarkRunSnapshot) -> bool {
+        let key = normalize_game_baseline_key(&run.conditions);
+        !self.library.manual_baseline_override_games.contains(&key)
+            && self.selected_baseline_ids.contains(&run.session_id)
+            && self
+                .library
+                .auto_baseline_best_per_game
+                .get(&key)
+                .is_some_and(|sid| sid == &run.session_id)
     }
 
     fn save_library(&mut self, next: BenchmarkLibraryState) {
@@ -312,6 +531,7 @@ pub fn render_benchmark_subview(
     host: &OptimizerHostContext<'_>,
 ) {
     let runs = state.benchmark.collect_available_runs(host);
+    state.benchmark.sync_auto_best_game_baselines(&runs);
     let run_map: BTreeMap<String, BenchmarkRunSnapshot> = runs
         .iter()
         .map(|r| (r.session_id.clone(), r.clone()))
@@ -496,6 +716,12 @@ pub fn render_benchmark_subview(
                 )
                 .clicked()
                 {
+                    for run in &runs {
+                        let gk = normalize_game_baseline_key(&run.conditions);
+                        if !gk.is_empty() {
+                            state.benchmark.library.manual_baseline_override_games.insert(gk);
+                        }
+                    }
                     state.benchmark.selected_baseline_ids.clear();
                     state.benchmark.selected_candidate_ids.clear();
                 }
@@ -541,10 +767,30 @@ pub fn render_benchmark_subview(
                         .benchmark
                         .selected_candidate_ids
                         .contains(&run.session_id);
+                    let is_auto_best = state.benchmark.is_auto_selected_best_baseline(run);
                     subcard_frame(in_base || in_cand).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
                             rtl::row_wrapped(ui, lang, |ui| {
+                                crate::ui::icons::draw_process_icon(
+                                    ui,
+                                    run.conditions.executable.as_deref(),
+                                    &run.conditions.game_name,
+                                    true,
+                                    20.0,
+                                );
                                 rtl::strong(ui, lang, &run.conditions.game_name, Palette::TEXT_PRIMARY);
+                                if is_auto_best {
+                                    rtl::pill(
+                                        ui,
+                                        lang,
+                                        SeverityTone::Ok,
+                                        tr_logical(
+                                            lang,
+                                            "Auto-Selected Best Baseline",
+                                            "تم اختيار أفضل جلسة أساس تلقائياً",
+                                        ),
+                                    );
+                                }
                                 if run.conditions.is_synthetic_fixture {
                                     rtl::pill(
                                         ui,
@@ -612,6 +858,14 @@ pub fn render_benchmark_subview(
                                 )
                                 .clicked()
                                 {
+                                    let gk = normalize_game_baseline_key(&run.conditions);
+                                    if !gk.is_empty() {
+                                        state
+                                            .benchmark
+                                            .library
+                                            .manual_baseline_override_games
+                                            .insert(gk);
+                                    }
                                     if in_base {
                                         state.benchmark.selected_baseline_ids.remove(&run.session_id);
                                     } else {
@@ -1421,6 +1675,82 @@ fn service_host_count(hosts: &BTreeMap<String, u32>) -> usize {
     hosts.values().collect::<BTreeSet<_>>().len()
 }
 
+fn boot_identity_from_scan(scan: Option<&pcdx_optimizer::scan::Scan>) -> Option<String> {
+    let obs = scan?.get("boot")?;
+    if obs.status != pcdx_optimizer::scan::Status::Known {
+        return None;
+    }
+    let row = obs.rows.first()?;
+    (row.key == "utc" && chrono::DateTime::parse_from_rfc3339(&row.detail).is_ok())
+        .then(|| row.detail.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_auto_idle_snapshot(
+    scan: Option<&pcdx_optimizer::scan::Scan>,
+    scan_utc: Option<&str>,
+    power_plan: Option<&str>,
+    latest_frame: Option<&TelemetryFrame>,
+    sample_count: usize,
+    sample_span_ms: i64,
+    cpu_pct: Option<f32>,
+    disk_io_mbps: Option<f64>,
+    boot_uptime_secs: u64,
+) -> Result<SystemResourceSnapshot, String> {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut perf = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetPerformanceInfo(&mut perf, perf.cb) }.map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now();
+    let open_user_apps = latest_frame
+        .map(|f| detect_open_user_apps(&f.top_processes))
+        .unwrap_or_default();
+    let clean_desktop = open_user_apps.is_empty();
+    let workload = format_open_apps_summary(&open_user_apps, Language::English);
+    let running_services = scan
+        .and_then(|s| s.get("services"))
+        .filter(|o| o.status == pcdx_optimizer::scan::Status::Known && !o.rows.is_empty())
+        .map(|o| {
+            o.rows
+                .iter()
+                .filter(|r| r.detail.ends_with("runtime=Running"))
+                .count()
+        });
+    let boot_utc = boot_identity_from_scan(scan).or_else(|| {
+        if boot_uptime_secs > 0 {
+            let boot_dt = now - chrono::Duration::seconds(boot_uptime_secs as i64);
+            Some(boot_dt.to_rfc3339())
+        } else {
+            None
+        }
+    });
+    Ok(SystemResourceSnapshot {
+        captured_at_utc: now.to_rfc3339(),
+        service_hosts: scan.and_then(service_host_inventory),
+        process_count: perf.ProcessCount,
+        thread_count: perf.ThreadCount,
+        handle_count: perf.HandleCount,
+        sample_count,
+        sample_span_ms,
+        cpu_pct,
+        disk_io_mbps,
+        running_services,
+        boot_utc,
+        inventory_utc: scan_utc.map(str::to_owned),
+        power_scheme: power_plan
+            .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
+            .map(str::to_owned),
+        workload,
+        auto_captured: true,
+        open_user_apps,
+        clean_desktop,
+        ram_used_mb: latest_frame.map(|f| f.memory.in_use_physical_mb),
+        ram_total_mb: latest_frame.map(|f| f.memory.total_physical_mb),
+    })
+}
+
 fn capture_live_system_snapshot(
     state: &OptimizerUiState,
     host: &OptimizerHostContext<'_>,
@@ -1445,6 +1775,16 @@ fn capture_live_system_snapshot(
     let frame = host.latest_frame.filter(|f| {
         (0..=5000).contains(&now.timestamp_millis().saturating_sub(f.timestamp_unix_ms))
     });
+    let open_user_apps = frame
+        .map(|f| detect_open_user_apps(&f.top_processes))
+        .unwrap_or_default();
+    let clean_desktop = open_user_apps.is_empty();
+    let manual_workload = state.benchmark.workload.trim().to_owned();
+    let workload = if manual_workload.is_empty() {
+        format_open_apps_summary(&open_user_apps, Language::English)
+    } else {
+        manual_workload
+    };
     let running_services = state
         .scan
         .as_ref()
@@ -1475,13 +1815,256 @@ fn capture_live_system_snapshot(
             .and_then(|h| h.active_power_plan.as_deref())
             .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
             .map(str::to_owned),
-        workload: state.benchmark.workload.trim().to_owned(),
+        workload,
+        auto_captured: false,
+        open_user_apps,
+        clean_desktop,
         ram_used_mb: frame.map(|f| f.memory.in_use_physical_mb),
         ram_total_mb: frame.map(|f| f.memory.total_physical_mb),
     })
 }
 
+fn render_open_apps_context_strip(
+    ui: &mut Ui,
+    lang: Language,
+    label_prefix: &str,
+    apps: &[DetectedOpenApp],
+) {
+    rtl::row_wrapped(ui, lang, |ui| {
+        rtl::small(ui, lang, label_prefix, Palette::TEXT_MUTED);
+        if apps.is_empty() {
+            rtl::pill(
+                ui,
+                lang,
+                SeverityTone::Ok,
+                tr_logical(
+                    lang,
+                    "Clean Desktop (no major user apps open)",
+                    "سطح مكتب نظيف (لا توجد تطبيقات مستخدم كبرى مفتوحة)",
+                ),
+            );
+        } else {
+            rtl::small(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Best observed state with running apps:",
+                    "أفضل حالة مرصودة مع البرامج المفتوحة:",
+                ),
+                Palette::TEXT_SECONDARY,
+            );
+            for app in apps.iter().take(6) {
+                crate::ui::icons::draw_process_icon(
+                    ui,
+                    Some(app.exe_path.as_str()),
+                    &app.name,
+                    false,
+                    16.0,
+                );
+                let txt = if app.working_set_mb > 0 {
+                    format!("{} ({} MB)", app.name, app.working_set_mb)
+                } else {
+                    app.name.clone()
+                };
+                rtl::pill(ui, lang, SeverityTone::Neutral, &txt);
+            }
+        }
+    });
+}
+
+fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Language) {
+    let auto_before = state.benchmark.library.auto_idle_before.as_ref();
+    let auto_after = state.benchmark.library.auto_idle_after_reboot.as_ref();
+    let (badge_tone, badge_text) = if state.benchmark.auto_idle_paused_for_gaming {
+        (
+            SeverityTone::Warn,
+            tr_logical(lang, "Paused While Gaming", "متوقف مؤقتاً أثناء اللعب"),
+        )
+    } else if auto_before.is_some() && auto_after.is_some() {
+        (
+            SeverityTone::Ok,
+            tr_logical(lang, "Auto Comparison Ready", "المقارنة التلقائية جاهزة"),
+        )
+    } else if auto_before.is_some() {
+        (
+            SeverityTone::Info,
+            tr_logical(lang, "Auto Baseline Active", "الأساس التلقائي نشط"),
+        )
+    } else {
+        (
+            SeverityTone::Neutral,
+            tr_logical(
+                lang,
+                "Observing Idle (<10% CPU / 30s)",
+                "يراقب السكون (<10% معالج / 30 ث)",
+            ),
+        )
+    };
+
+    card_frame().show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                rtl::subheading(
+                    ui,
+                    lang,
+                    tr_logical(
+                        lang,
+                        "Automatic Best Idle State Comparison",
+                        "المقارنة التلقائية لأفضل حالة سكون للنظام",
+                    ),
+                    Palette::ACCENT_CYAN,
+                );
+                rtl::pill(ui, lang, badge_tone, badge_text);
+            });
+            ui.add_space(4.0);
+            rtl::small(
+                ui,
+                lang,
+                tr_logical(
+                    lang,
+                    "Continuously tracks your lightest settled Windows idle state (<10% CPU for 30s, paused while gaming) before tweaks and after reboot — zero manual typing or waiting.",
+                    "يتتبّع تلقائياً أخف حالة سكون مستقرة لويندوز (<10% معالج لمدة 30 ثانية، ويتوقف فوراً أثناء اللعب) قبل التحسينات وبعد إعادة التشغيل — بدون كتابة يدوية أو انتظار.",
+                ),
+                Palette::TEXT_SECONDARY,
+            );
+            ui.add_space(8.0);
+
+            match (auto_before, auto_after) {
+                (None, _) => {
+                    subcard_frame(false).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::label_colored(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Waiting for Windows to settle below 10% CPU for 30 seconds to record your Automatic Before Baseline. A quick safety baseline is also captured automatically right before you apply your first tweaks.",
+                                    "بانتظار استقرار ويندوز تحت 10% معالج لمدة 30 ثانية لتسجيل الأساس التلقائي قبل التحسينات. كما يُحفظ أساس أمان سريع تلقائياً قبل تطبيق أول تعديلات.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                        });
+                    });
+                }
+                (Some(before), None) => {
+                    subcard_frame(true).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            let hdr = if lang == Language::Arabic {
+                                format!("الأساس التلقائي قبل التحسينات ({})", before.captured_at_utc)
+                            } else {
+                                format!("Auto Baseline — Before Tweaks ({})", before.captured_at_utc)
+                            };
+                            rtl::strong(ui, lang, &hdr, Palette::ACCENT_PURPLE_SOFT);
+                            ui.add_space(4.0);
+                            render_open_apps_context_strip(
+                                ui,
+                                lang,
+                                tr_logical(lang, "Before context:", "سياق قبل التحسين:"),
+                                &before.open_user_apps,
+                            );
+                            ui.add_space(6.0);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Processes", "العمليات"), Some(before.process_count as f64), None, "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Threads", "الخيوط"), Some(before.thread_count as f64), None, "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Handles", "المقابض"), Some(before.handle_count as f64), None, "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Running Services", "الخدمات النشطة"), before.running_services.map(|v| v as f64), None, "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "RAM In Use", "الذاكرة المستخدمة"), before.ram_used_mb.map(|v| v as f64), None, " MB", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "CPU Usage", "استخدام المعالج"), before.cpu_pct.map(f64::from), None, "%", true);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Disk Activity", "نشاط القرص"), before.disk_io_mbps, None, " MB/s", true);
+                            ui.add_space(4.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "After you apply tweaks and reboot Windows, your lightest post-reboot idle state will populate automatically here.",
+                                    "بعد تطبيق التحسينات وإعادة تشغيل ويندوز، ستظهر أخف حالة سكون بعد إعادة التشغيل تلقائياً هنا للمقارنة.",
+                                ),
+                                Palette::TEXT_MUTED,
+                            );
+                        });
+                    });
+                }
+                (Some(before), Some(after)) => {
+                    subcard_frame(true).show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            let hdr = if lang == Language::Arabic {
+                                format!(
+                                    "مقارنة أفضل حالة سكون تلقائياً: قبل ({}) ← بعد إعادة التشغيل ({})",
+                                    before.captured_at_utc, after.captured_at_utc
+                                )
+                            } else {
+                                format!(
+                                    "Automatic Best Idle Comparison: Auto Baseline ({}) -> Auto After Reboot ({})",
+                                    before.captured_at_utc, after.captured_at_utc
+                                )
+                            };
+                            rtl::strong(ui, lang, &hdr, Palette::ACCENT_EMERALD);
+                            ui.add_space(4.0);
+                            render_open_apps_context_strip(
+                                ui,
+                                lang,
+                                tr_logical(lang, "Before:", "قبل:"),
+                                &before.open_user_apps,
+                            );
+                            render_open_apps_context_strip(
+                                ui,
+                                lang,
+                                tr_logical(lang, "After Reboot:", "بعد إعادة التشغيل:"),
+                                &after.open_user_apps,
+                            );
+                            ui.add_space(6.0);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Processes", "العمليات"), Some(before.process_count as f64), Some(after.process_count as f64), "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Threads", "الخيوط"), Some(before.thread_count as f64), Some(after.thread_count as f64), "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Handles", "المقابض"), Some(before.handle_count as f64), Some(after.handle_count as f64), "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Running Services", "الخدمات النشطة"), before.running_services.map(|v| v as f64), after.running_services.map(|v| v as f64), "", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "RAM In Use", "الذاكرة المستخدمة"), before.ram_used_mb.map(|v| v as f64), after.ram_used_mb.map(|v| v as f64), " MB", false);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "CPU Usage", "استخدام المعالج"), before.cpu_pct.map(f64::from), after.cpu_pct.map(f64::from), "%", true);
+                            render_system_metric_row(ui, lang, tr_logical(lang, "Disk Activity", "نشاط القرص"), before.disk_io_mbps, after.disk_io_mbps, " MB/s", true);
+                        });
+                    });
+                }
+            }
+        });
+    });
+}
+
 fn render_system_resource_comparison(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    host: &OptimizerHostContext<'_>,
+) {
+    // 1. Primary Automatic Best Idle State Comparison (zero clicks, zero manual typing)
+    render_auto_best_idle_card(ui, state, lang);
+    ui.add_space(8.0);
+
+    // 2. Optional Manual On-Demand Snapshots (collapsed by default in Simple View, open in Advanced View)
+    if host.view_mode.is_advanced() {
+        render_manual_system_snapshot_card(ui, state, lang, host);
+    } else {
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::collapsing_section(
+                    ui,
+                    lang,
+                    "r651_manual_sys_snapshots",
+                    tr_logical(
+                        lang,
+                        "Manual On-Demand Snapshots (Prepare Capture / Save Snapshot / Clear Series)",
+                        "اللقطات اليدوية عند الطلب (تهيئة القياس / حفظ اللقطة / مسح السلسلة)",
+                    ),
+                    false,
+                    |ui| {
+                        render_manual_system_snapshot_card(ui, state, lang, host);
+                    },
+                );
+            });
+        });
+    }
+}
+
+fn render_manual_system_snapshot_card(
     ui: &mut Ui,
     state: &mut OptimizerUiState,
     lang: Language,

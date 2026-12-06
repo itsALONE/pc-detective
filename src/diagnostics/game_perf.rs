@@ -210,12 +210,12 @@ impl AnalysisScope {
 
 /// Default cooldown window (seconds) excluded at the start of a gameplay segment so alt-tab / focus
 /// transition jitter does not pollute real gameplay metrics.
-pub const DEFAULT_GAMEPLAY_TRANSITION_COOLDOWN_S: f64 = 1.5;
+pub const DEFAULT_GAMEPLAY_TRANSITION_COOLDOWN_S: f64 = 3.0;
 /// Pre-transition buffer (seconds) before a detected focus transition so frames slowing down just
 /// as Alt+Tab / window switching begins are attributed to the transition rather than gameplay.
 pub const DEFAULT_FOCUS_PRE_TRANSITION_BUFFER_S: f64 = 0.5;
 /// Default cooldown window (seconds) after regaining focus before counting focused gameplay frames.
-pub const DEFAULT_FOCUS_TRANSITION_COOLDOWN_S: f64 = 1.5;
+pub const DEFAULT_FOCUS_TRANSITION_COOLDOWN_S: f64 = 3.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FocusTransitionEvent {
@@ -641,12 +641,15 @@ pub fn filter_focused_gameplay_samples(
                 .map(|tl| tl.classify_sample_time(s.time_s))
                 .unwrap_or(GameFocusState::Unknown),
             explicit => {
-                // Re-check timeline transitions so newly captured pre-transition frames get caught
+                // Re-check timeline transitions and background intervals so late-detected
+                // focus-loss frames and the post-Alt+Tab grace window are ALWAYS excluded.
                 if let Some(tl) = timeline {
-                    if !tl.transitions.is_empty()
-                        && tl.classify_sample_time(s.time_s) == GameFocusState::TransitionCooldown
-                    {
-                        GameFocusState::TransitionCooldown
+                    let classified = tl.classify_sample_time(s.time_s);
+                    if matches!(
+                        classified,
+                        GameFocusState::TransitionCooldown | GameFocusState::Background
+                    ) {
+                        classified
                     } else {
                         explicit
                     }

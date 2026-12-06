@@ -1931,14 +1931,14 @@ fn v64_gameplay_segment_cooldown_and_scope_isolation() {
         transition_cooldown_s: DEFAULT_GAMEPLAY_TRANSITION_COOLDOWN_S,
         active: false,
     };
-    assert!((window.effective_start_s() - 6.5).abs() < 1e-9);
+    assert!((window.effective_start_s() - 8.0).abs() < 1e-9);
 
     let (kept, transition_excluded) = filter_gameplay_segment_samples(&samples, &window);
-    // [5.0, 5.5, 6.0] fall inside 1.5s transition cooldown after 5.0s mark
-    assert_eq!(transition_excluded, 3);
-    // [6.5 ..= 15.0] inclusive at 0.5s step = 18 samples
-    assert_eq!(kept.len(), 18);
-    assert!(kept.iter().all(|s| s.time_s >= 6.5 && s.time_s <= 15.0));
+    // [5.0, 5.5, 6.0, 6.5, 7.0, 7.5] fall inside 3.0s transition cooldown after 5.0s mark
+    assert_eq!(transition_excluded, 6);
+    // [8.0 ..= 15.0] inclusive at 0.5s step = 15 samples
+    assert_eq!(kept.len(), 15);
+    assert!(kept.iter().all(|s| s.time_s >= 8.0 && s.time_s <= 15.0));
     assert!(kept.iter().all(|s| s.frame_time_ms < 10.0));
 
     let gp_summary = summarize_frames(&kept, true);
@@ -2766,15 +2766,15 @@ fn test_v641_presentmon_provider_lifecycle_and_safe_mode_preserved() {
     assert!(args.contains(&"--session_name".to_owned()));
 
     let mut s = AppSettings::default();
-    assert!((s.focus_transition_cooldown_s - 1.5).abs() < 1e-6);
-    assert!((s.sanitized_focus_transition_cooldown_s() - 1.5).abs() < 1e-6);
+    assert!((s.focus_transition_cooldown_s - 3.0).abs() < 1e-6);
+    assert!((s.sanitized_focus_transition_cooldown_s() - 3.0).abs() < 1e-6);
 
     s.focus_transition_cooldown_s = 0.05;
     assert!((s.sanitized_focus_transition_cooldown_s() - 0.2).abs() < 1e-6);
     s.focus_transition_cooldown_s = 42.0;
     assert!((s.sanitized_focus_transition_cooldown_s() - 10.0).abs() < 1e-6);
     s.focus_transition_cooldown_s = f64::NAN;
-    assert!((s.sanitized_focus_transition_cooldown_s() - 1.5).abs() < 1e-6);
+    assert!((s.sanitized_focus_transition_cooldown_s() - 3.0).abs() < 1e-6);
 
     s.safe_mode = true;
     assert!(s.effective_safe_mode());

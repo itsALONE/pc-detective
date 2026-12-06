@@ -292,7 +292,7 @@ fn v6141_rob_run_exact_repro_prior_completed_sessions_attaches_and_never_sticks_
     let store = Arc::new(TelemetryStore::open(&dir.path().join("t.db")).unwrap());
     let settings = AppSettings {
         language: Language::English,
-        view_mode: UiViewMode::Simple,
+        view_mode: UiViewMode::Advanced,
         safe_mode: false,
         presentmon_live_capture_enabled: true,
         smart_auto_capture_enabled: true,
@@ -568,7 +568,7 @@ fn v6141_manual_stop_respects_same_run_allows_pid_reuse_and_new_run_and_shows_pa
     let store = Arc::new(TelemetryStore::open(&dir.path().join("t.db")).unwrap());
     let settings = AppSettings {
         language: Language::Arabic,
-        view_mode: UiViewMode::Simple,
+        view_mode: UiViewMode::Advanced,
         smart_auto_capture_enabled: true,
         presentmon_live_capture_enabled: true,
         presentmon_exe_path: r"Z:\__nonexistent__\PresentMon_test.exe".to_owned(),
@@ -968,7 +968,7 @@ fn v6141_smart_auto_phases_and_live_fps_monitor_attachable_button_work_in_en_and
         let store = Arc::new(TelemetryStore::open(&dir.path().join("t.db")).unwrap());
         let settings = AppSettings {
             language: lang,
-            view_mode: UiViewMode::Simple,
+            view_mode: UiViewMode::Advanced,
             smart_auto_capture_enabled: true,
             presentmon_live_capture_enabled: false,
             presentmon_exe_path: r"Z:\__nonexistent__\PresentMon_test.exe".to_owned(),

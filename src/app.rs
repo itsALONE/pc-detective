@@ -609,6 +609,74 @@ impl PcDetectiveApp {
                 optimizer_ui.open_high_risk_modal_for_preview(trimmed);
             }
         }
+        if let Ok(search_q) = std::env::var("PCDX_OPTIMIZER_SEARCH") {
+            let trimmed = search_q.trim();
+            if !trimmed.is_empty() {
+                optimizer_ui.search_query = trimmed.to_owned();
+            }
+        }
+        if std::env::var("PCDX_DEMO_AUTO_IDLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        {
+            optimizer_ui.sub_view = OptimizerSubView::Benchmark;
+            optimizer_ui.benchmark.active_tab =
+                crate::ui::screens_optimizer_benchmark::BenchmarkViewTab::SystemResources;
+            optimizer_ui.benchmark.library.auto_idle_before = Some(
+                crate::diagnostics::v7_benchmark::SystemResourceSnapshot {
+                    captured_at_utc: "2026-12-06T12:15:00Z".into(),
+                    boot_utc: Some("2026-12-06T10:00:00Z".into()),
+                    power_scheme: Some("Balanced".into()),
+                    workload: "Best observed state with running apps: Brave (640 MB), Discord (380 MB)".into(),
+                    auto_captured: true,
+                    clean_desktop: false,
+                    open_user_apps: vec![
+                        crate::diagnostics::v7_benchmark::DetectedOpenApp {
+                            name: "Brave".into(),
+                            exe_path: r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe".into(),
+                            working_set_mb: 640,
+                        },
+                        crate::diagnostics::v7_benchmark::DetectedOpenApp {
+                            name: "Discord".into(),
+                            exe_path: r"C:\Windows\System32\notepad.exe".into(),
+                            working_set_mb: 380,
+                        },
+                    ],
+                    process_count: 194,
+                    thread_count: 2810,
+                    handle_count: 94200,
+                    running_services: Some(92),
+                    ram_used_mb: Some(7420),
+                    ram_total_mb: Some(32768),
+                    cpu_pct: Some(3.8),
+                    disk_io_mbps: Some(0.24),
+                    sample_count: 18,
+                    sample_span_ms: 32_000,
+                    ..Default::default()
+                },
+            );
+            optimizer_ui.benchmark.library.auto_idle_after_reboot =
+                Some(crate::diagnostics::v7_benchmark::SystemResourceSnapshot {
+                    captured_at_utc: "2026-12-06T14:40:00Z".into(),
+                    boot_utc: Some("2026-12-06T14:25:00Z".into()),
+                    power_scheme: Some("High Performance".into()),
+                    workload: "Clean Desktop (no major user apps open)".into(),
+                    auto_captured: true,
+                    clean_desktop: true,
+                    open_user_apps: Vec::new(),
+                    process_count: 162,
+                    thread_count: 2340,
+                    handle_count: 79850,
+                    running_services: Some(76),
+                    ram_used_mb: Some(5810),
+                    ram_total_mb: Some(32768),
+                    cpu_pct: Some(1.6),
+                    disk_io_mbps: Some(0.05),
+                    sample_count: 20,
+                    sample_span_ms: 34_000,
+                    ..Default::default()
+                });
+        }
         if std::env::var("PCDX_PREVIEW_RECOVERY_READY")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
@@ -2114,6 +2182,41 @@ impl PcDetectiveApp {
                 Some(&self.session_store),
                 latest_ts_ms,
             );
+            // Continuous read-only "Best Idle State" tracking (strictly paused while gaming).
+            if !self.optimizer_ui.disable_auto_scan_for_test {
+                let game_active = self
+                    .game_detective
+                    .active_session
+                    .as_ref()
+                    .is_some_and(|s| s.is_active)
+                    || self.game_detective.smart_auto.detected_game.is_some()
+                    || self.game_detective.live_capture_handle.is_some()
+                    || latest_procs.iter().any(|p| {
+                        let low = p.name.to_ascii_lowercase();
+                        low.contains("easyanticheat")
+                            || low.contains("battleye")
+                            || low.contains("vgtray")
+                            || low.contains("gameoverlayui")
+                    });
+                let history_slice = self.history.make_contiguous();
+                let power_plan = self
+                    .optimizer_ui
+                    .hardware
+                    .as_ref()
+                    .and_then(|h| h.active_power_plan.as_deref())
+                    .map(str::to_owned);
+                let scan_utc = self.optimizer_ui.scan_timestamp_utc.clone();
+                let scan_clone = self.optimizer_ui.scan.as_ref();
+                self.optimizer_ui.benchmark.observe_auto_idle_tick(
+                    scan_clone,
+                    scan_utc.as_deref(),
+                    power_plan.as_deref(),
+                    history_slice,
+                    game_active,
+                    latest_ts_ms,
+                    windows_boot_uptime_secs(),
+                );
+            }
         }
         self.game_detective
             .drain_live_capture(&self.settings, latest_ts_ms);
@@ -3340,6 +3443,11 @@ impl PcDetectiveApp {
                         .clicked()
                         {
                             self.settings.view_mode = vm;
+                            if vm == UiViewMode::Simple
+                                && !self.game_detective.active_subpage.is_simple_primary()
+                            {
+                                self.game_detective.active_subpage = GameSubPage::LiveFpsMonitor;
+                            }
                         }
                     }
 
@@ -3522,6 +3630,26 @@ impl PcDetectiveApp {
                 .show(ctx, |ui| {
                     render_optimizer_apply_bar(ui, &mut self.optimizer_ui, lang, adv_view);
                 });
+            if std::mem::take(&mut self.optimizer_ui.request_pre_apply_safety_baseline) {
+                let history_slice = self.history.make_contiguous();
+                let power_plan = self
+                    .optimizer_ui
+                    .hardware
+                    .as_ref()
+                    .and_then(|h| h.active_power_plan.as_deref())
+                    .map(str::to_owned);
+                let scan_utc = self.optimizer_ui.scan_timestamp_utc.clone();
+                let scan_ref = self.optimizer_ui.scan.as_ref();
+                self.optimizer_ui
+                    .benchmark
+                    .capture_pre_apply_safety_baseline(
+                        scan_ref,
+                        scan_utc.as_deref(),
+                        power_plan.as_deref(),
+                        history_slice,
+                        windows_boot_uptime_secs(),
+                    );
+            }
         }
 
         // Main Content Area (Detective 15 Tabs | Optimizer | Recovery)
@@ -3580,6 +3708,30 @@ impl PcDetectiveApp {
                                 lang,
                                 &host_ctx,
                             );
+                            if std::mem::take(&mut self.optimizer_ui.request_switch_to_advanced_view)
+                            {
+                                self.settings.view_mode = UiViewMode::Advanced;
+                            }
+                            if std::mem::take(
+                                &mut self.optimizer_ui.request_pre_apply_safety_baseline,
+                            ) {
+                                let history_slice = self.history.make_contiguous();
+                                let power_plan = self
+                                    .optimizer_ui
+                                    .hardware
+                                    .as_ref()
+                                    .and_then(|h| h.active_power_plan.as_deref())
+                                    .map(str::to_owned);
+                                let scan_utc = self.optimizer_ui.scan_timestamp_utc.clone();
+                                let scan_ref = self.optimizer_ui.scan.as_ref();
+                                self.optimizer_ui.benchmark.capture_pre_apply_safety_baseline(
+                                    scan_ref,
+                                    scan_utc.as_deref(),
+                                    power_plan.as_deref(),
+                                    history_slice,
+                                    windows_boot_uptime_secs(),
+                                );
+                            }
                             if std::mem::take(
                                 &mut self.optimizer_ui.benchmark.baseline_selection_changed,
                             ) {
@@ -8524,12 +8676,21 @@ impl PcDetectiveApp {
                                         egui::Stroke::NONE,
                                         |ui, col_idx, _| match col_idx {
                                             0 => {
-                                                rtl::strong(
-                                                    ui,
-                                                    lang,
-                                                    &p.name,
-                                                    Palette::TEXT_PRIMARY,
-                                                );
+                                                rtl::row_wrapped(ui, lang, |ui| {
+                                                    crate::ui::icons::draw_process_icon(
+                                                        ui,
+                                                        Some(p.exe_path.as_str()),
+                                                        &p.name,
+                                                        false,
+                                                        18.0,
+                                                    );
+                                                    rtl::strong(
+                                                        ui,
+                                                        lang,
+                                                        &p.name,
+                                                        Palette::TEXT_PRIMARY,
+                                                    );
+                                                });
                                             }
                                             1 => {
                                                 ui.label(format!("{}", p.pid));
@@ -12338,6 +12499,17 @@ pub fn build_plain_incident_summary(
                 "أعد تشغيل الجهاز إذا استمرت المشكلة، وافتح «التفاصيل التقنية الجنائية» عند الحاجة للرموز التفصيلية.".into(),
             ],
         },
+    }
+}
+
+fn windows_boot_uptime_secs() -> u64 {
+    #[cfg(windows)]
+    {
+        unsafe { windows::Win32::System::SystemInformation::GetTickCount64() / 1000 }
+    }
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 

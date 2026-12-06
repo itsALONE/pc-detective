@@ -258,7 +258,7 @@ fn default_frame_stutter_delta_ms() -> f64 {
 }
 
 fn default_focus_transition_cooldown_s() -> f64 {
-    1.5
+    3.0
 }
 
 impl Default for AppSettings {

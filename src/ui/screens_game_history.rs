@@ -356,6 +356,13 @@ pub(crate) fn render_session_mode_banner(
                         "جلسة محفوظة (أرشيف للقراءة فقط)",
                     ),
                 );
+                crate::ui::icons::draw_process_icon(
+                    ui,
+                    s.exe_path.as_deref(),
+                    &s.game_name,
+                    true,
+                    18.0,
+                );
                 rtl::strong(ui, lang, &s.game_name, Palette::ACCENT_CYAN);
                 rtl::pill(ui, lang, status_tone(s.status), s.status.label(lang));
                 rtl::pill(
@@ -912,6 +919,13 @@ pub(crate) fn render_subpage_session_history(
                         rtl::card_scope(ui, lang, |ui| {
                             // Row 1: Game Identity & Badges
                             rtl::row_wrapped(ui, lang, |ui| {
+                                crate::ui::icons::draw_process_icon(
+                                    ui,
+                                    s.exe_path.as_deref(),
+                                    &s.game_name,
+                                    true,
+                                    20.0,
+                                );
                                 rtl::strong(ui, lang, &s.game_name, Palette::TEXT_PRIMARY);
                                 rtl::pill(ui, lang, status_tone(s.status), s.status.label(lang));
                                 if s.pinned {

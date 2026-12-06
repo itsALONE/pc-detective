@@ -563,6 +563,24 @@ impl GameSubPage {
         GameSubPage::CompareSessions,
     ];
 
+    /// Focused 4-tab layout shown in Simple View (`FPS`, `Stutters`, `Game History`, `Compare`).
+    pub const SIMPLE_PRIMARY: [GameSubPage; 4] = [
+        GameSubPage::LiveFpsMonitor,
+        GameSubPage::GameplayAndStutters,
+        GameSubPage::SessionHistory,
+        GameSubPage::CompareSessions,
+    ];
+
+    pub const fn is_simple_primary(self) -> bool {
+        matches!(
+            self,
+            GameSubPage::LiveFpsMonitor
+                | GameSubPage::GameplayAndStutters
+                | GameSubPage::SessionHistory
+                | GameSubPage::CompareSessions
+        )
+    }
+
     pub fn from_arg(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "1" | "game" | "games" | "selection" => Some(Self::GameSelection),
@@ -886,7 +904,7 @@ pub struct GameDetectiveState {
 impl Default for GameDetectiveState {
     fn default() -> Self {
         Self {
-            active_subpage: GameSubPage::GameSelection,
+            active_subpage: GameSubPage::LiveFpsMonitor,
             last_capture_action_ms: 0,
             selected_candidate: None,
             active_session: None,
@@ -1951,11 +1969,13 @@ impl GameDetectiveState {
     }
 
     /// Returns `true` when the Games & FPS UI should offer the explicit one-click
-    /// `Start Live FPS Now (No Restart)` fallback (blocked strictly when Safe Mode is active).
+    /// `Start Live FPS Now (No Restart)` fallback (blocked strictly when Safe Mode is active
+    /// and automatically hidden while actively capturing).
     pub fn should_offer_instant_fps_fallback(&self, settings: &AppSettings) -> bool {
         !settings.effective_safe_mode()
             && self.viewed_saved_session.is_none()
             && self.live_capture_handle.is_none()
+            && self.live_capture_state != LiveCaptureState::Capturing
             && (self.etw_permission_state.is_instant_fallback_available()
                 || self.live_capture_state == LiveCaptureState::AccessDenied)
     }
@@ -2225,7 +2245,7 @@ impl GameDetectiveState {
                     let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
                     if self
                         .live_capture_started_unix_ms
-                        .is_none_or(|s| (estimated_anchor - s).abs() > 1_500)
+                        .is_none_or(|s| (estimated_anchor - s).abs() > 200)
                     {
                         self.live_capture_started_unix_ms = Some(estimated_anchor);
                         self.focus_timeline
@@ -4115,6 +4135,37 @@ fn trigger_instant_elevated_capture(
     state.start_live_capture_elevated_instant(settings, tick_ms);
 }
 
+fn simple_view_single_status_badge(
+    state: &GameDetectiveState,
+    settings: &AppSettings,
+    lang: Language,
+) -> (SeverityTone, &'static str) {
+    if state.viewed_saved_session.is_some() {
+        return (SeverityTone::Info, tr_logical(lang, "Archive", "أرشيف"));
+    }
+    if settings.effective_safe_mode() {
+        return (
+            SeverityTone::Warn,
+            tr_logical(lang, "Safe Mode", "الوضع الآمن"),
+        );
+    }
+    if state.live_capture_handle.is_some()
+        || state.live_capture_state == LiveCaptureState::Capturing
+    {
+        return (
+            SeverityTone::Ok,
+            tr_logical(lang, "Recording FPS", "جارٍ تسجيل FPS"),
+        );
+    }
+    if state.should_offer_instant_fps_fallback(settings) {
+        return (
+            SeverityTone::Warn,
+            tr_logical(lang, "Instant Mode Available", "الوضع الفوري متاح"),
+        );
+    }
+    (SeverityTone::Info, tr_logical(lang, "Ready", "جاهز"))
+}
+
 fn render_tab15_status_strip(
     ui: &mut Ui,
     state: &mut GameDetectiveState,
@@ -4125,11 +4176,139 @@ fn render_tab15_status_strip(
 ) {
     let lang = settings.language;
     let view_mode = settings.view_mode;
-    let (badge_tone, badge_text) = simplified_capture_status(state, settings, lang);
     let now_wall_ms = chrono::Utc::now().timestamp_millis();
+    let is_fps_subpage = state.active_subpage == GameSubPage::LiveFpsMonitor;
 
     status_strip_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
+            if !view_mode.is_advanced() {
+                // Clean, uncluttered single-row Simple View header:
+                // [Game Icon + Game Name] + 1 clear status badge + concise Avg / 1% Low summary
+                let (simple_tone, simple_badge) =
+                    simple_view_single_status_badge(state, settings, lang);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if let Some(ref saved) = state.viewed_saved_session {
+                        crate::ui::icons::draw_process_icon(
+                            ui,
+                            saved.summary.exe_path.as_deref(),
+                            &saved.summary.game_name,
+                            true,
+                            20.0,
+                        );
+                        rtl::strong(ui, lang, &saved.summary.game_name, Palette::TEXT_PRIMARY);
+                    } else if let Some(ref session) = state.active_session {
+                        crate::ui::icons::draw_process_icon(
+                            ui,
+                            Some(session.identity.exe_path.as_str()),
+                            &session.identity.name,
+                            true,
+                            20.0,
+                        );
+                        rtl::strong(ui, lang, &session.identity.name, Palette::TEXT_PRIMARY);
+                    } else if let Some(ref det) = state.smart_auto.detected_game {
+                        crate::ui::icons::draw_process_icon(
+                            ui,
+                            Some(det.identity.exe_path.as_str()),
+                            &det.identity.name,
+                            true,
+                            20.0,
+                        );
+                        rtl::strong(ui, lang, &det.identity.name, Palette::TEXT_PRIMARY);
+                    } else {
+                        rtl::strong(
+                            ui,
+                            lang,
+                            TextKey::GameHeading.logical(lang),
+                            Palette::ACCENT_CYAN,
+                        );
+                    }
+                    rtl::pill(ui, lang, simple_tone, simple_badge);
+                    if let FrameCaptureStatus::Available { summary, .. } = &state.frame_capture {
+                        let foc_ref = state
+                            .focused_summary_cache
+                            .as_ref()
+                            .filter(|f| f.frame_count > 0)
+                            .unwrap_or(summary);
+                        if foc_ref.frame_count > 0 {
+                            let fps_pill = if lang == Language::Arabic {
+                                format!(
+                                    "المعدل {:.0} FPS | أدنى 1% {:.0}",
+                                    foc_ref.avg_fps,
+                                    foc_ref.canonical_1_pct_low_fps().unwrap_or(foc_ref.avg_fps)
+                                )
+                            } else {
+                                format!(
+                                    "Avg {:.0} FPS | 1% Low {:.0}",
+                                    foc_ref.avg_fps,
+                                    foc_ref.canonical_1_pct_low_fps().unwrap_or(foc_ref.avg_fps)
+                                )
+                            };
+                            rtl::small(ui, lang, &fps_pill, Palette::ACCENT_EMERALD);
+                        }
+                    }
+                });
+
+                // Never duplicate the Sign-Out Pending / Instant Mode callout when the FPS sub-tab
+                // is already visible (it renders the single unified callout inside FPS), and hide
+                // it automatically while actively capturing.
+                if !is_fps_subpage && state.should_offer_instant_fps_fallback(settings) {
+                    let has_active_game = state
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|s| s.is_active && s.identity.pid > 0);
+                    let attachable = resolve_attachable_game_identity(state, history);
+                    let can_launch_now = has_active_game || attachable.is_some();
+                    ui.add_space(6.0);
+                    subcard_frame(false)
+                        .stroke(egui::Stroke::new(1.0, Palette::ACCENT_PURPLE))
+                        .show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            INSTANT_FPS_EXPLANATION_EN,
+                                            INSTANT_FPS_EXPLANATION_AR,
+                                        ),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                    if rtl::button_styled_with_min_width(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Primary,
+                                        tr_logical(
+                                            lang,
+                                            INSTANT_FPS_BUTTON_EN,
+                                            INSTANT_FPS_BUTTON_AR,
+                                        ),
+                                        false,
+                                        can_launch_now,
+                                        None,
+                                        Some(tr_logical(
+                                            lang,
+                                            "Launch or select a running game first to start live FPS capture",
+                                            "شغّل لعبة أو اختر لعبة قيد التشغيل أولاً لبدء قياس الفريمات",
+                                        )),
+                                        Some(210.0),
+                                    )
+                                    .clicked()
+                                        && capture_action_allowed(state, now_wall_ms)
+                                    {
+                                        trigger_instant_elevated_capture(
+                                            state, settings, attachable, cmd_tx, tick_ms,
+                                        );
+                                    }
+                                });
+                            });
+                        });
+                }
+                return;
+            }
+
+            // Advanced View: full forensic header and detailed indicator pills
+            let (badge_tone, badge_text) = simplified_capture_status(state, settings, lang);
             rtl::row_wrapped(ui, lang, |ui| {
                 rtl::strong(
                     ui,
@@ -4159,11 +4338,15 @@ fn render_tab15_status_strip(
                 }
 
                 if let Some(ref session) = state.active_session {
-                    let game_lbl = if view_mode.is_advanced() {
-                        format!("{} (PID {})", session.identity.name, session.identity.pid)
-                    } else {
-                        session.identity.name.clone()
-                    };
+                    crate::ui::icons::draw_process_icon(
+                        ui,
+                        Some(session.identity.exe_path.as_str()),
+                        &session.identity.name,
+                        true,
+                        18.0,
+                    );
+                    let game_lbl =
+                        format!("{} (PID {})", session.identity.name, session.identity.pid);
                     rtl::pill(ui, lang, SeverityTone::Info, &game_lbl);
                 }
 
@@ -4189,8 +4372,7 @@ fn render_tab15_status_strip(
                     rtl::pill(ui, lang, SeverityTone::Ok, &fps_pill);
                 }
 
-                // The dedicated Game Selection and Live FPS pages own manual capture controls.
-                if !view_mode.is_advanced() || state.viewed_saved_session.is_some() {
+                if state.viewed_saved_session.is_some() {
                     return;
                 }
                 // Quick Primary Action aligned cleanly on the strip
@@ -4322,7 +4504,7 @@ fn render_tab15_status_strip(
                     }
                 }
             });
-            if state.should_offer_instant_fps_fallback(settings) {
+            if !is_fps_subpage && state.should_offer_instant_fps_fallback(settings) {
                 let has_active_game = state
                     .active_session
                     .as_ref()
@@ -4424,14 +4606,16 @@ fn render_tab15_status_strip(
                         });
                     });
             }
-            if let Some((ref notice_en, ref notice_ar)) = state.live_capture_notice {
-                ui.add_space(4.0);
-                rtl::small(
-                    ui,
-                    lang,
-                    tr_logical(lang, notice_en, notice_ar),
-                    Palette::ACCENT_CYAN,
-                );
+            if !is_fps_subpage {
+                if let Some((ref notice_en, ref notice_ar)) = state.live_capture_notice {
+                    ui.add_space(4.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(lang, notice_en, notice_ar),
+                        Palette::ACCENT_CYAN,
+                    );
+                }
             }
             if state.live_capture_handle.is_none() {
                 if let Some((ref reason_en, ref reason_ar)) = state.smart_auto.status_reason {
@@ -4473,7 +4657,12 @@ fn render_tab15_subnav_bar(
         rtl::card_scope(ui, lang, |ui| {
             rtl::row_wrapped(ui, lang, |ui| {
                 let is_saved_archive = state.viewed_saved_session.is_some();
-                for page in GameSubPage::ALL {
+                let visible_pages: &[GameSubPage] = if simple_view {
+                    &GameSubPage::SIMPLE_PRIMARY
+                } else {
+                    &GameSubPage::ALL
+                };
+                for &page in visible_pages {
                     let selected = state.active_subpage == page;
                     let lbl = page.label_logical_for_mode(
                         lang,
@@ -4496,14 +4685,16 @@ fn render_tab15_subnav_bar(
                         state.active_subpage = page;
                     }
                 }
-                if let Some(d) = diagnosis {
-                    if d.has_confirmed_incident {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            SeverityTone::Critical,
-                            tr_logical(lang, "Crash Logged", "تم رصد عطل"),
-                        );
+                if !simple_view {
+                    if let Some(d) = diagnosis {
+                        if d.has_confirmed_incident {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Critical,
+                                tr_logical(lang, "Crash Logged", "تم رصد عطل"),
+                            );
+                        }
                     }
                 }
             });
@@ -4595,28 +4786,30 @@ fn render_subpage_live_fps_monitor(
 
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
-            let (tone, badge) = simplified_capture_status(state, settings, lang);
-            rtl::row_wrapped(ui, lang, |ui| {
-                rtl::subheading(
-                    ui,
-                    lang,
-                    GameSubPage::LiveFpsMonitor.label_logical(lang, false),
-                    Palette::ACCENT_CYAN,
-                );
-                rtl::pill(ui, lang, tone, badge);
-                if state.live_capture_handle.is_some() && state.live_capture_is_elevated {
-                    rtl::pill(
+            if view_mode.is_advanced() {
+                let (tone, badge) = simplified_capture_status(state, settings, lang);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::subheading(
                         ui,
                         lang,
-                        SeverityTone::Info,
-                        tr_logical(lang, "Instant Mode (UAC)", "الوضع الفوري (UAC)"),
+                        GameSubPage::LiveFpsMonitor.label_logical(lang, false),
+                        Palette::ACCENT_CYAN,
                     );
-                }
-                if let Some(info) = &state.validated_provider {
-                    rtl::pill(ui, lang, SeverityTone::Ok, &info.ready_label(lang));
-                }
-            });
-            ui.add_space(4.0);
+                    rtl::pill(ui, lang, tone, badge);
+                    if state.live_capture_handle.is_some() && state.live_capture_is_elevated {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Info,
+                            tr_logical(lang, "Instant Mode (UAC)", "الوضع الفوري (UAC)"),
+                        );
+                    }
+                    if let Some(info) = &state.validated_provider {
+                        rtl::pill(ui, lang, SeverityTone::Ok, &info.ready_label(lang));
+                    }
+                });
+                ui.add_space(4.0);
+            }
 
             if settings.effective_safe_mode() {
                 rtl::empty_state(
@@ -4662,88 +4855,109 @@ fn render_subpage_live_fps_monitor(
                 None
             };
             let is_capturing = state.live_capture_handle.is_some();
+            let offer_instant = state.should_offer_instant_fps_fallback(settings);
 
-            // Primary Capture Controls Strip
-            rtl::row_wrapped(ui, lang, |ui| {
-                let start_enabled = (has_active_game || attachable_identity.is_some()) && !is_capturing;
-                let start_lbl = if !settings.presentmon_live_capture_enabled {
-                    tr_logical(
-                        lang,
-                        "Enable & Start Live FPS Monitoring",
-                        "تفعيل وبدء مراقبة الإطارات الحية",
-                    )
-                } else {
-                    TextKey::GameBtnStartLiveCapture.logical(lang)
-                };
-                if rtl::button_styled(
-                    ui,
-                    lang,
-                    ButtonVariant::Primary,
-                    start_lbl,
-                    false,
-                    start_enabled,
-                    Some(tr_logical(
-                        lang,
-                        "Launch PresentMon read-only live FPS capture for the selected or detected game",
-                        "تشغيل مراقبة PresentMon الحية للقراءة فقط للعبة المختارة أو المكتشفة",
-                    )),
-                    Some(if !has_active_game && attachable_identity.is_none() {
-                        tr_logical(
+            // Primary Capture Controls Strip (minimal in Simple View to eliminate duplicate controls)
+            let show_controls_strip = view_mode.is_advanced() || !offer_instant;
+            if show_controls_strip {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    let start_enabled =
+                        (has_active_game || attachable_identity.is_some()) && !is_capturing;
+                    if view_mode.is_advanced() || !is_capturing {
+                        let start_lbl = if !settings.presentmon_live_capture_enabled {
+                            tr_logical(
+                                lang,
+                                "Enable & Start Live FPS Monitoring",
+                                "تفعيل وبدء مراقبة الإطارات الحية",
+                            )
+                        } else {
+                            TextKey::GameBtnStartLiveCapture.logical(lang)
+                        };
+                        if rtl::button_styled(
+                            ui,
                             lang,
-                            "Select a running game in the Game tab first",
-                            "اختر لعبة قيد التشغيل من تبويب اللعبة أولاً",
+                            ButtonVariant::Primary,
+                            start_lbl,
+                            false,
+                            start_enabled,
+                            Some(tr_logical(
+                                lang,
+                                "Launch PresentMon read-only live FPS capture for the selected or detected game",
+                                "تشغيل مراقبة PresentMon الحية للقراءة فقط للعبة المختارة أو المكتشفة",
+                            )),
+                            Some(if !has_active_game && attachable_identity.is_none() {
+                                tr_logical(
+                                    lang,
+                                    "Launch a game to start automatic FPS recording",
+                                    "شغّل أي لعبة لبدء تسجيل الفريمات تلقائياً",
+                                )
+                            } else {
+                                tr_logical(
+                                    lang,
+                                    "Monitoring is already running",
+                                    "المراقبة قيد التشغيل بالفعل",
+                                )
+                            }),
                         )
-                    } else {
-                        tr_logical(lang, "Monitoring is already running", "المراقبة قيد التشغيل بالفعل")
-                    }),
-                )
-                .clicked()
-                    && capture_action_allowed(state, now_wall_ms)
-                {
-                    if !has_active_game {
-                        if let Some(id) = attachable_identity.clone() {
-                            start_tracking(state, id, cmd_tx, tick_ms);
+                        .clicked()
+                            && capture_action_allowed(state, now_wall_ms)
+                        {
+                            if !has_active_game {
+                                if let Some(id) = attachable_identity.clone() {
+                                    start_tracking(state, id, cmd_tx, tick_ms);
+                                }
+                            }
+                            if let Some(ref s) = state.active_session {
+                                state.smart_auto.clear_manual_stop(&s.identity);
+                                state.smart_auto.status_reason = None;
+                            }
+                            settings.presentmon_live_capture_enabled = true;
+                            state.auto_detect_provider(settings);
+                            state.start_live_capture(settings, tick_ms);
                         }
                     }
-                    if let Some(ref s) = state.active_session {
-                        state.smart_auto.clear_manual_stop(&s.identity);
-                        state.smart_auto.status_reason = None;
+
+                    if (view_mode.is_advanced() || is_capturing)
+                        && rtl::button_styled(
+                            ui,
+                            lang,
+                            ButtonVariant::Destructive,
+                            TextKey::GameBtnStopLiveCapture.logical(lang),
+                            false,
+                            is_capturing,
+                            Some(tr_logical(
+                                lang,
+                                "Stop PresentMon FPS capture",
+                                "إيقاف التقاط الفريمات",
+                            )),
+                            Some(tr_logical(
+                                lang,
+                                "No active capture running",
+                                "لا توجد مراقبة نشطة حالياً",
+                            )),
+                        )
+                        .clicked()
+                        && capture_action_allowed(state, now_wall_ms)
+                    {
+                        state.stop_live_capture_manual();
                     }
-                    settings.presentmon_live_capture_enabled = true;
-                    state.auto_detect_provider(settings);
-                    state.start_live_capture(settings, tick_ms);
-                }
 
-                if rtl::button_styled(
-                    ui,
-                    lang,
-                    ButtonVariant::Destructive,
-                    TextKey::GameBtnStopLiveCapture.logical(lang),
-                    false,
-                    is_capturing,
-                    Some(tr_logical(lang, "Stop PresentMon FPS capture", "إيقاف التقاط الفريمات")),
-                    Some(tr_logical(lang, "No active capture running", "لا توجد مراقبة نشطة حالياً")),
-                )
-                .clicked()
-                    && capture_action_allowed(state, now_wall_ms)
-                {
-                    state.stop_live_capture_manual();
-                }
+                    if view_mode.is_advanced()
+                        && !has_active_game
+                        && rtl::btn_secondary(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Go to Game Selection", "الانتقال لاختيار اللعبة"),
+                            None,
+                        )
+                        .clicked()
+                    {
+                        state.active_subpage = GameSubPage::GameSelection;
+                    }
+                });
+            }
 
-                if !has_active_game
-                    && rtl::btn_secondary(
-                        ui,
-                        lang,
-                        tr_logical(lang, "Go to Game Selection", "الانتقال لاختيار اللعبة"),
-                        None,
-                    )
-                    .clicked()
-                {
-                    state.active_subpage = GameSubPage::GameSelection;
-                }
-            });
-
-            if state.should_offer_instant_fps_fallback(settings) {
+            if offer_instant {
                 ui.add_space(8.0);
                 let can_launch_now = has_active_game || attachable_identity.is_some();
                 let (card_title, perm_tone) =
@@ -5000,7 +5214,6 @@ fn render_subpage_live_fps_monitor(
                         live_capture_active,
                         false,
                     );
-                    ui.add_space(6.0);
                     let game_title = state
                         .active_session
                         .as_ref()
@@ -5017,7 +5230,10 @@ fn render_subpage_live_fps_monitor(
                         hw: &hw_agg,
                         crash_diagnosis: state.last_diagnosis.as_ref(),
                     });
-                    render_plain_diagnostic_card(ui, lang, view_mode, &plain_diag, None);
+                    if view_mode.is_advanced() {
+                        ui.add_space(6.0);
+                        render_plain_diagnostic_card(ui, lang, view_mode, &plain_diag, None);
+                    }
                     ui.add_space(8.0);
                     let link_id = egui::Id::new(("game_fps_subpage_axes", plot_salt));
                     let noop_markers = |_plot_ui: &mut egui_plot::PlotUi| {};
@@ -5038,6 +5254,29 @@ fn render_subpage_live_fps_monitor(
                         },
                         &noop_markers,
                     );
+                    if !view_mode.is_advanced() {
+                        ui.add_space(6.0);
+                        rtl::collapsing_section(
+                            ui,
+                            lang,
+                            ("r651_simple_diag_interp", state.active_subpage),
+                            tr_logical(
+                                lang,
+                                "Diagnostic Interpretation",
+                                "التفسير التشخيصي الذكي",
+                            ),
+                            false,
+                            |ui| {
+                                render_plain_diagnostic_card(
+                                    ui,
+                                    lang,
+                                    view_mode,
+                                    &plain_diag,
+                                    None,
+                                );
+                            },
+                        );
+                    }
 
                     if view_mode.is_advanced() {
                         ui.add_space(4.0);

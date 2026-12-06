@@ -960,6 +960,38 @@ mod readback_tests {
     }
 
     #[test]
+    fn clear_submitted_selections_immediately_resets_pending_to_zero_and_keeps_newer_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-instant-clear-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let mut ui = OptimizerUiState::new_with_data_dir(dir.clone());
+        ui.selections.insert("visual.animation".into(), false);
+        ui.typed_selections
+            .insert("svc.sysmain".into(), "disabled:keep".into());
+        ui.selections.insert("gaming.mode".into(), true);
+        ui.submitted_specs
+            .insert("visual.animation".into(), "0".into());
+        ui.submitted_specs
+            .insert("svc.sysmain".into(), "disabled:keep".into());
+        // Simulate newer edit: user changed gaming.mode after submit, not in submitted_specs
+        assert_eq!(ui.effective_live_pending_spec_entries().len(), 3);
+        ui.clear_submitted_selections_immediately();
+        assert!(!ui.selections.contains_key("visual.animation"));
+        assert!(!ui.typed_selections.contains_key("svc.sysmain"));
+        assert_eq!(ui.selections.get("gaming.mode"), Some(&true));
+        assert_eq!(ui.effective_live_pending_spec_entries().len(), 1);
+        // When all staged changes were submitted, counter resets immediately to 0
+        ui.submitted_specs.insert("gaming.mode".into(), "1".into());
+        ui.clear_submitted_selections_immediately();
+        assert_eq!(ui.effective_live_pending_spec_entries().len(), 0);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn reenable_requires_a_supported_single_disabled_optional_service() {
         let cat = catalog().unwrap();
         let svc = &cat["svc.xblgamesave"];
@@ -2272,6 +2304,14 @@ pub struct OptimizerUiState {
     pub detective_kind_filter: Option<FindingKind>,
     pub search_query: String,
     pub only_real_tweaks: bool,
+    /// When `false` (default), tweaks marked `Unavailable` on this PC are hidden to reduce clutter.
+    /// In `Advanced View`, users can toggle `Show Unavailable` to inspect them.
+    pub show_unavailable: bool,
+    /// One-shot UI intent set when the user clicks "Switch to Advanced View" from a Simple View search hint.
+    pub request_switch_to_advanced_view: bool,
+    /// One-shot intent set right when the user confirms `Apply Changes` so `app.rs` saves a quick
+    /// automatic Before idle safety baseline if none exists yet.
+    pub request_pre_apply_safety_baseline: bool,
     confirm_apply_live: bool,
     pub pending_high_risk: Option<PendingHighRiskPrompt>,
     pub selections: Selection,
@@ -2341,6 +2381,9 @@ impl OptimizerUiState {
             detective_kind_filter: None,
             search_query: String::new(),
             only_real_tweaks: true,
+            show_unavailable: false,
+            request_switch_to_advanced_view: false,
+            request_pre_apply_safety_baseline: false,
             confirm_apply_live: false,
             pending_high_risk: None,
             selections: Selection::new(),
@@ -2421,19 +2464,51 @@ impl OptimizerUiState {
         completed
     }
 
+    /// Immediately clears all submitted pending selections as soon as `Apply Changes` returns
+    /// success so card `Pending` badges and the bottom `X pending changes` counter reset to `0`
+    /// instantly instead of lingering while the background `Checking…` refresh finishes.
+    /// Any *newer* user edits staged after submit are strictly preserved.
+    pub fn clear_submitted_selections_immediately(&mut self) {
+        self.confirm_apply_live = false;
+        self.readback_unconfirmed.clear();
+        for (id, submitted) in &self.submitted_specs {
+            if self.typed_selections.get(id) == Some(submitted) {
+                self.typed_selections.remove(id);
+            }
+            if !self.typed_selections.contains_key(id)
+                && self
+                    .selections
+                    .get(id)
+                    .is_some_and(|v| (if *v { "1" } else { "0" }) == submitted)
+            {
+                self.selections.remove(id);
+            }
+            // Power plans are always staged as boolean `true` when selected.
+            if matches!(id.as_str(), "power.balanced" | "power.performance")
+                && submitted == "1"
+                && self.selections.get(id) == Some(&true)
+            {
+                self.selections.remove(id);
+            }
+        }
+    }
+
     fn refresh_after_worker(&mut self) {
+        let apply_ok = self.live_recovery.last_apply_succeeded();
         let applied = self
             .live_recovery
             .last_apply_outcome()
-            .filter(|o| self.live_recovery.last_apply_succeeded() && o.applied_count > 0)
+            .filter(|o| apply_ok && o.applied_count > 0)
             .and_then(|o| o.tx_id);
         self.benchmark
             .record_transactions(applied, &self.live_recovery.restored_production_ids);
+        if apply_ok && !self.submitted_specs.is_empty() {
+            self.clear_submitted_selections_immediately();
+        }
         if self.disable_auto_scan_for_test {
             return;
         }
-        self.reconcile_on_readback =
-            self.live_recovery.last_apply_succeeded() && !self.submitted_specs.is_empty();
+        self.reconcile_on_readback = apply_ok && !self.submitted_specs.is_empty();
         self.retry_readback_once = self.reconcile_on_readback;
         self.trigger_async_readonly_scan();
         self.trigger_async_recovery_probe();
@@ -4129,6 +4204,133 @@ fn plain_state_for_tweak(
     }
 }
 
+/// Curated bilingual synonyms/aliases for smarter tweak discovery in both EN and AR.
+pub fn tweak_search_aliases(id: &str) -> &'static str {
+    match id {
+        "reg.gamedvr-enabled" | "reg.appcaptureenabled" | "reg.allowgamedvr" => {
+            "background game recording game recording game dvr xbox game bar capture clip record تسجيل الألعاب التسجيل في الخلفية شريط الألعاب"
+        }
+        "privacy.advertising" => {
+            "advertising ads ad id windows advertising id personalized ads إعلانات معرف الإعلانات الإعلانات المخصصة"
+        }
+        "svc.diagtrack" | "reg.allowtelemetry" => {
+            "telemetry diagtrack diagnostics diagnostic data connected user experiences tracking التتبع التشخيص القياس عن بعد بيانات التشخيص"
+        }
+        "power.balanced" | "power.performance" => {
+            "power plan power scheme balanced high performance battery cpu boost خطة الطاقة متوازن أداء عال البطارية"
+        }
+        "svc.sysmain" | "reg.enableprefetcher" => {
+            "superfetch sysmain prefetch prefetcher preloading memory cache سوبرفيتش التحميل المسبق"
+        }
+        "svc.wsearch" => {
+            "windows search indexing indexer search index بحث ويندوز الفهرسة فهرسة البحث"
+        }
+        "svc.spooler" => "print printer print spooler الطابعة الطباعة",
+        "reg.networkthrottlingindex" => {
+            "network throttling ping latency internet packet multimedia الشبكة البنق زمن الاستجابة"
+        }
+        "reg.powerthrottlingoff" => {
+            "power throttling cpu throttling background throttling خفض الطاقة المعالج"
+        }
+        "svc.windefend" | "svc.wdnissvc" => {
+            "windows defender microsoft defender antivirus virus security tamper protection حماية ويندوز ديفندر مكافح الفيروسات"
+        }
+        "svc.xblauthmanager" | "svc.xblgamesave" | "svc.xboxgipsvc" | "svc.xboxnetapisvc" => {
+            "xbox xbox live game pass controller cloud saves إكس بوكس"
+        }
+        "gaming.mode" => "game mode gaming mode وضع اللعب وضع الألعاب",
+        "visual.animation" => "animations window animation visual effects تأثيرات بصرية حركة النوافذ",
+        _ => "",
+    }
+}
+
+/// Smarter multi-token search matching across catalog ID, target, EN/AR catalog names &
+/// explanations, localized plain-language titles/descriptions, and common synonyms/aliases.
+pub fn matches_tweak_search(def: &Definition, raw_query: &str) -> bool {
+    let q = raw_query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let meta = optimizer_tweak_meta::plain_meta_for(&def.id);
+    let mut haystack = String::with_capacity(256);
+    haystack.push_str(&def.id);
+    haystack.push(' ');
+    haystack.push_str(&def.target);
+    haystack.push(' ');
+    haystack.push_str(&def.name.en);
+    haystack.push(' ');
+    haystack.push_str(&def.name.ar);
+    haystack.push(' ');
+    haystack.push_str(&def.explanation.en);
+    haystack.push(' ');
+    haystack.push_str(&def.explanation.ar);
+    if let Some(m) = meta {
+        haystack.push(' ');
+        haystack.push_str(m.title_en);
+        haystack.push(' ');
+        haystack.push_str(m.title_ar);
+        haystack.push(' ');
+        haystack.push_str(m.short_en);
+        haystack.push(' ');
+        haystack.push_str(m.short_ar);
+    }
+    let aliases = tweak_search_aliases(&def.id);
+    if !aliases.is_empty() {
+        haystack.push(' ');
+        haystack.push_str(aliases);
+    }
+    let hay_lower = haystack.to_lowercase();
+    q.split_whitespace().all(|tok| hay_lower.contains(tok))
+}
+
+fn query_matches_power_plan(q_lower: &str) -> bool {
+    let hay = "power plan power scheme balanced high performance battery cpu خطة الطاقة متوازن أداء عال البطارية";
+    q_lower.split_whitespace().all(|tok| hay.contains(tok))
+}
+
+/// Returns `true` when a tweak is confirmed unavailable ("not installed on this PC") in a completed
+/// read-only scan, so Simple View hides it cleanly by default while preserving Checking… and
+/// Protected Defender cards.
+pub fn is_tweak_unavailable_on_host(
+    def: &Definition,
+    obs: &Observation,
+    scan: Option<&Scan>,
+    lang: Language,
+) -> bool {
+    let Some(s) = scan else {
+        return false;
+    };
+    if def.class == Class::Protected {
+        return false;
+    }
+    if obs.status == Status::Unavailable {
+        return true;
+    }
+    if matches!(obs.status, Status::AccessDenied | Status::PolicyControlled) {
+        return false;
+    }
+    if can_reenable_guarded_service(def, s, obs) {
+        return false;
+    }
+    matches!(
+        plain_state_for_tweak(def, obs, Some(s), false, lang).0,
+        PlainToggleState::Unavailable(_)
+    )
+}
+
+/// Counts total matches across the full Advanced View catalog (all categories + full catalog)
+/// when a Simple View search produces 0 visible cards.
+pub fn count_advanced_search_matches(catalog: &Catalog, raw_query: &str) -> usize {
+    let q = raw_query.trim();
+    if q.is_empty() {
+        return 0;
+    }
+    catalog
+        .values()
+        .filter(|def| matches_tweak_search(def, q))
+        .count()
+}
+
 enum DisplayCard<'a> {
     UnifiedPowerPlan,
     SingleTweak(&'a pcdx_optimizer::Card<'a>),
@@ -4232,6 +4434,25 @@ fn render_tweaks_subview(
                         {
                             state.only_real_tweaks = false;
                             state.class_filter = None;
+                        }
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            tr_logical(lang, "Show Unavailable", "إظهار غير المتاح"),
+                            state.show_unavailable,
+                            true,
+                            Some(tr_logical(
+                                lang,
+                                "Show or hide Windows components that are not installed on this PC",
+                                "إظهار أو إخفاء مكونات ويندوز غير المثبّتة على هذا الجهاز",
+                            )),
+                            None,
+                            Some(124.0),
+                        )
+                        .clicked()
+                        {
+                            state.show_unavailable = !state.show_unavailable;
                         }
                     }
                 });
@@ -4367,7 +4588,7 @@ fn render_tweaks_subview(
         category: state.category_filter,
         class: state.class_filter,
         status: state.status_filter,
-        query: &state.search_query,
+        query: "",
     };
     let mut rows = cards(&state.catalog, scan_ref, &state.selections, &filter);
 
@@ -4378,6 +4599,21 @@ fn render_tweaks_subview(
     }
     if show_real_only && !viewing_defender_group {
         rows.retain(|c| has_production_adapter(&c.definition.id));
+    }
+    if !state.search_query.trim().is_empty() {
+        rows.retain(|c| matches_tweak_search(c.definition, &state.search_query));
+    }
+
+    // Hide `Unavailable` ("component not installed on this PC") cards by default in Simple View
+    // (and in Advanced View unless `Show Unavailable` is toggled on), never while initial Checking… runs.
+    let hide_unavailable = state.scan.is_some()
+        && !state.is_scanning()
+        && !viewing_defender_group
+        && (!adv_view || !state.show_unavailable);
+    if hide_unavailable {
+        rows.retain(|c| {
+            !is_tweak_unavailable_on_host(c.definition, &c.observed, state.scan.as_ref(), lang)
+        });
     }
 
     // Check if the unified Power Plan card should be included
@@ -4391,14 +4627,22 @@ fn render_tweaks_subview(
         )
     };
     let power_matches_query = q_lower.is_empty()
-        || "power plan balanced high performance طاقة متوازن أداء عال".contains(&q_lower)
+        || query_matches_power_plan(&q_lower)
         || rows.iter().any(|c| {
             matches!(
                 c.definition.id.as_str(),
                 "power.balanced" | "power.performance"
             )
         });
-    let include_unified_power = power_matches_group && power_matches_query;
+    let power_available = state.scan.is_none()
+        || state.is_scanning()
+        || state
+            .scan
+            .as_ref()
+            .and_then(|s| PowerSchemes::from_scan(s).ok())
+            .is_some();
+    let include_unified_power =
+        power_matches_group && power_matches_query && (!hide_unavailable || power_available);
 
     // Remove separate power.balanced / power.performance entries so Power Plan is NEVER two independent switches
     rows.retain(|c| {
@@ -4584,18 +4828,61 @@ fn render_tweaks_subview(
     ui.add_space(6.0);
 
     if display_cards.is_empty() {
+        let adv_match_count = if !adv_view && !q_lower.is_empty() {
+            count_advanced_search_matches(&state.catalog, &state.search_query)
+        } else {
+            0
+        };
         card_frame().show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
-                rtl::label_colored(
-                    ui,
-                    lang,
-                    tr_logical(
+                if adv_match_count > 0 {
+                    let hint_msg = if lang == Language::Arabic {
+                        format!(
+                            "تم العثور على {adv_match_count} تحسين مطابق في العرض المتقدم — الانتقال إلى العرض المتقدم"
+                        )
+                    } else {
+                        format!(
+                            "{adv_match_count} matching tweaks found in Advanced View — Switch to Advanced View"
+                        )
+                    };
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::label_colored(ui, lang, &hint_msg, Palette::ACCENT_CYAN);
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Primary,
+                            tr_logical(
+                                lang,
+                                "Switch to Advanced View",
+                                "الانتقال إلى العرض المتقدم",
+                            ),
+                            false,
+                            true,
+                            None,
+                            None,
+                            Some(180.0),
+                        )
+                        .clicked()
+                        {
+                            state.request_switch_to_advanced_view = true;
+                            state.only_real_tweaks = false;
+                            state.show_unavailable = true;
+                            state.group_filter = OptimizerCategoryGroup::All;
+                            state.category_filter = None;
+                        }
+                    });
+                } else {
+                    rtl::label_colored(
+                        ui,
                         lang,
-                        "No optimizations match your search or selected category.",
-                        "لا توجد تحسينات تطابق البحث أو الفئة المختارة.",
-                    ),
-                    Palette::TEXT_MUTED,
-                );
+                        tr_logical(
+                            lang,
+                            "No optimizations match your search or selected category.",
+                            "لا توجد تحسينات تطابق البحث أو الفئة المختارة.",
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                }
             });
         });
     } else {
@@ -6728,6 +7015,7 @@ pub fn render_optimizer_apply_bar(
                                     .collect::<Vec<_>>()
                                     .join(",");
                                 state.confirm_apply_live = false;
+                                state.request_pre_apply_safety_baseline = true;
                                 state.submitted_specs = live_staged_specs.iter().cloned().collect();
                                 state.live_recovery.start_apply(spec);
                             }

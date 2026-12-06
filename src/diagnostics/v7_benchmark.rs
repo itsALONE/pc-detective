@@ -11,13 +11,15 @@
 //! - Never claims causal improvements from incomparable sessions.
 //! - Strictly separates `is_synthetic_fixture` test data from live recorded sessions.
 
+use crate::collectors::ProcessTelemetry;
 use crate::diagnostics::game_perf::AnalysisScope;
+use crate::settings::Language;
 use crate::storage::game_sessions::{SavedDataOrigin, SavedGameSessionRecord, SavedSessionSummary};
 use crate::windows::network::PingTestResult;
 use pcdx_recovery::keystore::atomic_replace_file;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -1834,6 +1836,23 @@ pub struct SavedBenchmarkComparison {
     pub report: BenchmarkComparisonReport,
 }
 
+/// Auto-detected running user desktop application captured with an idle system snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedOpenApp {
+    pub name: String,
+    #[serde(default)]
+    pub exe_path: String,
+    #[serde(default)]
+    pub working_set_mb: u64,
+}
+
+/// Minimum sustained low-CPU settle window (30 seconds) before accepting an automatic idle state.
+pub const AUTO_IDLE_SETTLE_WINDOW_MS: i64 = 30_000;
+/// Maximum CPU % across the settle window for a sample to qualify as settled Windows idle.
+pub const AUTO_IDLE_MAX_CPU_PCT: f32 = 10.0;
+/// Minimum Windows uptime (120s) before automatic idle sampling starts (post-boot settle guard).
+pub const AUTO_IDLE_BOOT_SETTLE_SECS: u64 = 120;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemResourceSnapshot {
     /// Process IDs identify shared service hosts only within this single observation.
@@ -1851,6 +1870,15 @@ pub struct SystemResourceSnapshot {
     pub power_scheme: Option<String>,
     #[serde(default)]
     pub workload: String,
+    /// `true` when captured automatically by the continuous best-idle background monitor.
+    #[serde(default)]
+    pub auto_captured: bool,
+    /// User-facing desktop apps observed during this snapshot (auto-detected, zero manual typing).
+    #[serde(default)]
+    pub open_user_apps: Vec<DetectedOpenApp>,
+    /// `true` when no major user-facing desktop apps were open during this observation.
+    #[serde(default)]
+    pub clean_desktop: bool,
     pub captured_at_utc: String,
     pub process_count: u32,
     pub thread_count: u32,
@@ -1872,6 +1900,18 @@ pub struct BenchmarkLibraryState {
     pub system_rebooted: Option<SystemResourceSnapshot>,
     #[serde(default)]
     pub system_restored: Option<SystemResourceSnapshot>,
+    /// Continuously tracked lightest idle state observed BEFORE tweaks were applied.
+    #[serde(default)]
+    pub auto_idle_before: Option<SystemResourceSnapshot>,
+    /// Continuously tracked lightest post-reboot idle state observed AFTER tweaks were applied.
+    #[serde(default)]
+    pub auto_idle_after_reboot: Option<SystemResourceSnapshot>,
+    /// Automatically selected highest-quality valid gameplay baseline session ID per normalized game key.
+    #[serde(default)]
+    pub auto_baseline_best_per_game: BTreeMap<String, String>,
+    /// Normalized game keys where the user manually set or cleared baseline selection (never clobbered).
+    #[serde(default)]
+    pub manual_baseline_override_games: BTreeSet<String>,
     #[serde(default)]
     pub series_transactions: std::collections::BTreeSet<u64>,
     #[serde(default)]
@@ -1879,6 +1919,382 @@ pub struct BenchmarkLibraryState {
     pub baseline_session_ids: Vec<String>,
     pub annotations: BTreeMap<String, SessionConditionAnnotations>,
     pub history: Vec<SavedBenchmarkComparison>,
+}
+
+/// Identifies major user-facing desktop applications from a read-only process telemetry snapshot,
+/// aggregating multi-process apps (e.g. Chrome/Brave/Edge/Discord) by friendly name with total RAM.
+pub fn detect_open_user_apps(procs: &[ProcessTelemetry]) -> Vec<DetectedOpenApp> {
+    const KNOWN_APPS: &[(&str, &str)] = &[
+        ("discord", "Discord"),
+        ("brave", "Brave"),
+        ("chrome", "Chrome"),
+        ("msedge", "Edge"),
+        ("firefox", "Firefox"),
+        ("opera", "Opera"),
+        ("vivaldi", "Vivaldi"),
+        ("steam", "Steam"),
+        ("steamwebhelper", "Steam"),
+        ("epicgameslauncher", "Epic Games"),
+        ("stremio", "Stremio"),
+        ("spotify", "Spotify"),
+        ("obs64", "OBS Studio"),
+        ("obs32", "OBS Studio"),
+        ("telegram", "Telegram"),
+        ("whatsapp", "WhatsApp"),
+        ("slack", "Slack"),
+        ("ms-teams", "Teams"),
+        ("teams", "Teams"),
+        ("code", "VS Code"),
+        ("cursor", "Cursor"),
+        ("vlc", "VLC"),
+        ("qbittorrent", "qBittorrent"),
+        ("battle.net", "Battle.net"),
+        ("eadesktop", "EA App"),
+        ("upc", "Ubisoft Connect"),
+        ("riotclientux", "Riot Client"),
+        ("photoshop", "Photoshop"),
+        ("blender", "Blender"),
+        ("notion", "Notion"),
+        ("obsidian", "Obsidian"),
+        ("thunderbird", "Thunderbird"),
+        ("notepad++", "Notepad++"),
+        ("winword", "Word"),
+        ("excel", "Excel"),
+        ("powerpnt", "PowerPoint"),
+    ];
+
+    const IGNORED_SUBSTRINGS: &[&str] = &[
+        "pc-detective-x",
+        "pcdx-",
+        "presentmon",
+        "msedgewebview2",
+        "crashpad",
+        "updater",
+        "nvcontainer",
+        "nvdisplay",
+        "nvidia web helper",
+        "nvidia share",
+        "rtss",
+        "msiafterburner",
+        "hwinfo",
+        "svchost",
+        "explorer",
+        "searchhost",
+        "startmenuexperiencehost",
+        "shellexperiencehost",
+        "textinputhost",
+        "runtimebroker",
+        "applicationframehost",
+        "widgetservice",
+        "widgets",
+        "phoneexperiencehost",
+        "securityhealth",
+        "msmpeng",
+        "mpdefender",
+        "nissrv",
+        "smartscreen",
+        "dwm",
+        "csrss",
+        "lsass",
+        "services",
+        "wininit",
+        "winlogon",
+        "sihost",
+        "taskhostw",
+        "ctfmon",
+        "fontdrvhost",
+        "audiodg",
+        "conhost",
+        "system",
+        "registry",
+        "memcompression",
+        "vmmem",
+        "codex",
+        "antigravity",
+    ];
+
+    let mut aggregated: BTreeMap<String, DetectedOpenApp> = BTreeMap::new();
+    for p in procs {
+        let stem = p
+            .name
+            .trim()
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE")
+            .to_ascii_lowercase();
+        if stem.is_empty() {
+            continue;
+        }
+        if IGNORED_SUBSTRINGS.iter().any(|ig| stem.contains(ig)) {
+            continue;
+        }
+        let known_label = KNOWN_APPS
+            .iter()
+            .find(|(k, _)| *k == stem)
+            .map(|(_, label)| (*label).to_owned());
+
+        let friendly = if let Some(lbl) = known_label {
+            lbl
+        } else {
+            let path_low = p.exe_path.to_ascii_lowercase();
+            let is_windows_dir = path_low.is_empty()
+                || path_low.contains(r"\windows\")
+                || path_low.contains(r"\windowsapps\microsoft.")
+                || path_low.contains(r"\system32\");
+            let looks_background_daemon = stem.ends_with("service")
+                || stem.ends_with("svc")
+                || stem.ends_with("helper")
+                || stem.ends_with("agent")
+                || stem.ends_with("broker")
+                || stem.ends_with("daemon");
+            if is_windows_dir || looks_background_daemon || p.working_set_mb < 120 {
+                continue;
+            }
+            let raw = p
+                .name
+                .trim()
+                .trim_end_matches(".exe")
+                .trim_end_matches(".EXE");
+            let mut chars = raw.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => continue,
+            }
+        };
+
+        let entry = aggregated
+            .entry(friendly.clone())
+            .or_insert_with(|| DetectedOpenApp {
+                name: friendly,
+                exe_path: String::new(),
+                working_set_mb: 0,
+            });
+        entry.working_set_mb = entry.working_set_mb.saturating_add(p.working_set_mb);
+        // Prefer main launcher/browser exe path (not helper subprocesses) when choosing icon path.
+        if entry.exe_path.is_empty()
+            || (!p.exe_path.is_empty()
+                && !stem.contains("helper")
+                && entry.exe_path.to_ascii_lowercase().contains("helper"))
+        {
+            entry.exe_path = p.exe_path.clone();
+        }
+    }
+
+    let mut out: Vec<DetectedOpenApp> = aggregated.into_values().collect();
+    out.sort_by(|a, b| {
+        b.working_set_mb
+            .cmp(&a.working_set_mb)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out.truncate(8);
+    out
+}
+
+/// Formats an honest human-readable open-apps context label for a captured idle snapshot.
+pub fn format_open_apps_summary(apps: &[DetectedOpenApp], lang: Language) -> String {
+    if apps.is_empty() {
+        return match lang {
+            Language::English => "Clean Desktop (no major user apps open)".to_owned(),
+            Language::Arabic => "سطح مكتب نظيف (لا توجد تطبيقات مستخدم كبرى مفتوحة)".to_owned(),
+        };
+    }
+    let list = apps
+        .iter()
+        .take(5)
+        .map(|a| {
+            if a.working_set_mb > 0 {
+                format!("{} ({} MB)", a.name, a.working_set_mb)
+            } else {
+                a.name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(if lang == Language::Arabic {
+            "، "
+        } else {
+            ", "
+        });
+    match lang {
+        Language::English => format!("Best observed state with running apps: {list}"),
+        Language::Arabic => format!("أفضل حالة مرصودة مع البرامج المفتوحة: {list}"),
+    }
+}
+
+/// Checks whether a sequence of `(timestamp_ms, cpu_pct, disk_mbps)` telemetry readings represents
+/// a genuine settled Windows idle period (`< 10%` CPU sustained for `>= 30s`, boot settled, no game).
+pub fn evaluate_settled_idle_window(
+    samples: &[(i64, f32, f64)],
+    now_ms: i64,
+    boot_settled: bool,
+    game_active: bool,
+) -> Option<(usize, i64, f32, f64)> {
+    if game_active || !boot_settled {
+        return None;
+    }
+    let window_start = now_ms.saturating_sub(AUTO_IDLE_SETTLE_WINDOW_MS + 15_000);
+    let mut valid: Vec<(i64, f32, f64)> = Vec::new();
+    let mut prev_ts: Option<i64> = None;
+    for &(ts, cpu, disk) in samples {
+        if ts < window_start
+            || ts > now_ms
+            || prev_ts.is_some_and(|p| ts <= p)
+            || !(0.0..=100.0).contains(&cpu)
+            || !disk.is_finite()
+            || disk < 0.0
+        {
+            continue;
+        }
+        prev_ts = Some(ts);
+        valid.push((ts, cpu, disk));
+    }
+    let last_ts = valid.last()?.0;
+    if now_ms.saturating_sub(last_ts) > 6_000 {
+        return None;
+    }
+    let trailing_cutoff = last_ts.saturating_sub(AUTO_IDLE_SETTLE_WINDOW_MS);
+    let trailing: Vec<(i64, f32, f64)> = valid
+        .into_iter()
+        .filter(|(ts, _, _)| *ts >= trailing_cutoff)
+        .collect();
+    let first_ts = trailing.first()?.0;
+    let span_ms = last_ts.saturating_sub(first_ts);
+    if trailing.len() < 5 || span_ms < AUTO_IDLE_SETTLE_WINDOW_MS {
+        return None;
+    }
+    if trailing
+        .iter()
+        .any(|(_, cpu, _)| *cpu >= AUTO_IDLE_MAX_CPU_PCT)
+    {
+        return None;
+    }
+    let n = trailing.len();
+    let avg_cpu = (trailing.iter().map(|(_, c, _)| f64::from(*c)).sum::<f64>() / n as f64) as f32;
+    let avg_disk = trailing.iter().map(|(_, _, d)| *d).sum::<f64>() / n as f64;
+    Some((n, span_ms, avg_cpu, avg_disk))
+}
+
+/// Returns `true` when `candidate` is strictly lighter / cleaner than `current` as an idle baseline.
+/// Clean Desktop always outranks a desktop with open major apps; within the same tier, lower RAM
+/// (with process count and CPU % tie-breakers) wins deterministically.
+pub fn is_lighter_idle_state(
+    candidate: &SystemResourceSnapshot,
+    current: &SystemResourceSnapshot,
+) -> bool {
+    if candidate.clean_desktop && !current.clean_desktop {
+        return true;
+    }
+    if !candidate.clean_desktop && current.clean_desktop {
+        return false;
+    }
+    if !candidate.clean_desktop && candidate.open_user_apps.len() != current.open_user_apps.len() {
+        return candidate.open_user_apps.len() < current.open_user_apps.len();
+    }
+    match (candidate.ram_used_mb, current.ram_used_mb) {
+        (Some(cand_ram), Some(cur_ram)) if cand_ram.abs_diff(cur_ram) >= 16 => cand_ram < cur_ram,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        _ => {
+            if candidate.process_count != current.process_count {
+                candidate.process_count < current.process_count
+            } else {
+                match (candidate.cpu_pct, current.cpu_pct) {
+                    (Some(c), Some(cur)) => c + 0.25 < cur,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when `current_boot_utc` is strictly later than `prior_boot_utc` (valid RFC-3339).
+pub fn is_boot_strictly_later(
+    prior_boot_utc: Option<&str>,
+    current_boot_utc: Option<&str>,
+) -> bool {
+    let (Some(old), Some(now)) = (prior_boot_utc, current_boot_utc) else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(old)
+        .ok()
+        .zip(chrono::DateTime::parse_from_rfc3339(now).ok())
+        .is_some_and(|(o, n)| n > o)
+}
+
+/// Canonical normalized key identifying a game for automatic per-game baseline selection.
+pub fn normalize_game_baseline_key(cond: &BenchmarkConditions) -> String {
+    let raw = cond
+        .executable
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name().and_then(|f| f.to_str()))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cond.game_name);
+    raw.trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .to_ascii_lowercase()
+}
+
+/// Returns `true` when a recorded run qualifies for automatic Best Baseline selection:
+/// must be a real (non-synthetic) PresentMon FPS capture with valid FPS metrics, sufficient
+/// frame count (`>= MIN_BENCHMARK_FRAMES`), sufficient duration (`>= MIN_BENCHMARK_DURATION_S`),
+/// and non-`Insufficient` quality tier.
+pub fn is_valid_auto_baseline_run(run: &BenchmarkRunSnapshot) -> bool {
+    !run.conditions.is_synthetic_fixture
+        && run.avg_fps.is_some_and(|v| v.is_finite() && v > 0.0)
+        && run.conditions.sample_count >= MIN_BENCHMARK_FRAMES
+        && run.conditions.capture_duration_s.is_finite()
+        && run.conditions.capture_duration_s >= MIN_BENCHMARK_DURATION_S
+        && run.conditions.capture_quality != CaptureQualityTier::Insufficient
+}
+
+fn quality_tier_rank(tier: CaptureQualityTier) -> u8 {
+    match tier {
+        CaptureQualityTier::High => 3,
+        CaptureQualityTier::Moderate => 2,
+        CaptureQualityTier::Low => 1,
+        CaptureQualityTier::Insufficient => 0,
+    }
+}
+
+/// Automatically selects the longest / highest-quality valid PresentMon gameplay session per game
+/// as that game's recommended `Before` baseline, skipping `0 frames`, `No FPS data`, and
+/// `Insufficient` sessions deterministically.
+pub fn select_best_game_baselines(runs: &[BenchmarkRunSnapshot]) -> BTreeMap<String, String> {
+    let mut best: BTreeMap<String, &BenchmarkRunSnapshot> = BTreeMap::new();
+    for run in runs {
+        if !is_valid_auto_baseline_run(run) {
+            continue;
+        }
+        let key = normalize_game_baseline_key(&run.conditions);
+        if key.is_empty() {
+            continue;
+        }
+        let replace = match best.get(&key) {
+            None => true,
+            Some(cur) => {
+                let cand_rank = quality_tier_rank(run.conditions.capture_quality);
+                let cur_rank = quality_tier_rank(cur.conditions.capture_quality);
+                if cand_rank != cur_rank {
+                    cand_rank > cur_rank
+                } else if (run.conditions.capture_duration_s - cur.conditions.capture_duration_s)
+                    .abs()
+                    > 0.5
+                {
+                    run.conditions.capture_duration_s > cur.conditions.capture_duration_s
+                } else if run.conditions.sample_count != cur.conditions.sample_count {
+                    run.conditions.sample_count > cur.conditions.sample_count
+                } else {
+                    run.recorded_at_unix_ms < cur.recorded_at_unix_ms
+                }
+            }
+        };
+        if replace {
+            best.insert(key, run);
+        }
+    }
+    best.into_iter()
+        .map(|(k, r)| (k, r.session_id.clone()))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

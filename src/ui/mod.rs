@@ -1,6 +1,7 @@
 pub mod charts;
 pub mod dashboard;
 pub mod i18n;
+pub mod icons;
 pub mod locale_catalog;
 pub mod rtl;
 pub mod screens_game;

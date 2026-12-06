@@ -235,6 +235,7 @@ fn rtl_card_scope_row_wrapped_pill_and_checkbox_keep_compact_bounds() {
     let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
     let settings = AppSettings {
         language: Language::Arabic,
+        view_mode: pc_detective_x::settings::UiViewMode::Advanced,
         ..Default::default()
     };
     let mut state = GameDetectiveState::default();
