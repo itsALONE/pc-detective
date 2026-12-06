@@ -10402,7 +10402,11 @@ impl PcDetectiveApp {
     /// Renders the beginner-friendly First-Time Welcome & Quick Setup Guide modal (shown once
     /// on first launch, and re-openable anytime from Settings). Returns `true` if visible this frame
     /// so the separate Smart Restart modal never overlaps it.
-    fn render_first_run_welcome_guide_modal(&mut self, ctx: &egui::Context, lang: Language) -> bool {
+    fn render_first_run_welcome_guide_modal(
+        &mut self,
+        ctx: &egui::Context,
+        lang: Language,
+    ) -> bool {
         use crate::windows::EtwMonitoringPermissionState;
         let force_demo_welcome = std::env::var("PCDX_DEMO_WELCOME_GUIDE")
             .ok()
@@ -11225,11 +11229,7 @@ impl PcDetectiveApp {
                         rtl::subheading(
                             ui,
                             lang,
-                            tr_logical(
-                                lang,
-                                "Setup Readiness Checklist",
-                                "قائمة جاهزية الإعداد",
-                            ),
+                            tr_logical(lang, "Setup Readiness Checklist", "قائمة جاهزية الإعداد"),
                             Palette::ACCENT_CYAN,
                         );
                         if rtl::button_styled_with_min_width(

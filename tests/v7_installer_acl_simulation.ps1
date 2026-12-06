@@ -693,9 +693,18 @@ try {
         }
     }
     Invoke-Scenario 'S38' 'VM-10 interrupted Intent (Applying) & UndoIntent (RollingBack) CRC32 fixtures pass end-to-end against real pcdx-emergency-recovery.exe binary' {
-        $emergExe = Join-Path $RepoRoot 'dist\V7_RC1_RELEASE_PACKAGE\bin\pcdx-emergency-recovery.exe'
-        if (-not (Test-Path -LiteralPath $emergExe -PathType Leaf)) {
-            throw "Expected verified pcdx-emergency-recovery.exe at $emergExe"
+        $emergCandidates = @(
+            (Join-Path $RepoRoot 'recovery\target\release\pcdx-emergency-recovery.exe'),
+            (Join-Path $RepoRoot 'dist\V7_RC1_RELEASE_PACKAGE\bin\pcdx-emergency-recovery.exe')
+        )
+        $latestRecPkg = Get-ChildItem -LiteralPath (Join-Path $RepoRoot 'dist') -Directory -Filter 'V7_RECOVERY_*' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($latestRecPkg) {
+            $emergCandidates = @((Join-Path $latestRecPkg.FullName 'bin\pcdx-emergency-recovery.exe')) + $emergCandidates
+        }
+        $emergExe = $emergCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+        if (-not $emergExe) {
+            throw "Expected verified pcdx-emergency-recovery.exe in recovery\target\release or dist\V7_RECOVERY_*"
         }
         if (-not ('PcdxCrc32SimTest' -as [type])) {
             Add-Type -TypeDefinition 'using System; using System.Text; public static class PcdxCrc32SimTest { public static uint Compute(string domain, ulong seq, uint prev, string payload) { byte[] dom = Encoding.UTF8.GetBytes(domain); byte[] s = BitConverter.GetBytes(seq); byte[] p = BitConverter.GetBytes(prev); byte[] pl = Encoding.UTF8.GetBytes(payload); uint crc = 0xFFFFFFFFu; foreach (var arr in new[] { dom, s, p, pl }) { foreach (byte b in arr) { crc ^= b; for (int k = 0; k < 8; k++) crc = (crc & 1u) != 0 ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1); } } return ~crc; } }'

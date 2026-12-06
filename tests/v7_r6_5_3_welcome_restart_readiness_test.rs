@@ -49,10 +49,8 @@ fn r653_first_run_welcome_guide_visibility_reopen_and_clean_first_run_store() {
     assert!(should_show_first_run_welcome_guide(true, true, true));
 
     // 2. Clean first-run store guarantee: brand-new empty directory loads ZERO leftover/sample sessions
-    let fresh_dir = std::env::temp_dir().join(format!(
-        "pcdx_r653_fresh_first_run_{}",
-        std::process::id()
-    ));
+    let fresh_dir =
+        std::env::temp_dir().join(format!("pcdx_r653_fresh_first_run_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&fresh_dir);
     let store = GameSessionStore::open(
         fresh_dir.clone(),
@@ -71,11 +69,11 @@ fn r653_first_run_welcome_guide_visibility_reopen_and_clean_first_run_store() {
     assert!(!default_settings.welcome_guide_completed);
 
     // 4. Headless EN & AR rendering of Welcome Guide modal (all 3 steps + save/download reminder)
-    let db_path = std::env::temp_dir().join(format!(
-        "pcdx_r653_welcome_modal_{}.redb",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&db_path);
+    let work_dir =
+        std::env::temp_dir().join(format!("pcdx_r653_welcome_modal_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).expect("create isolated test dir");
+    let db_path = work_dir.join("telemetry.redb");
     let telemetry = Arc::new(TelemetryStore::open(&db_path).expect("temp telemetry store"));
     let ctx = egui::Context::default();
     configure_workstation_theme_and_fonts(&ctx);
@@ -125,7 +123,7 @@ fn r653_first_run_welcome_guide_visibility_reopen_and_clean_first_run_store() {
         app.complete_welcome_guide_for_test();
         assert!(!app.is_welcome_guide_visible_for_test());
     }
-    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_dir_all(&work_dir);
 }
 
 #[test]
@@ -151,7 +149,10 @@ fn r653_post_apply_restart_prompt_rules_safe_mode_guard_and_rendering() {
         .map(|d| d.id.clone())
         .collect();
     if !reboot_ids.is_empty() {
-        assert!(any_staged_spec_requires_restart(&state.catalog, &reboot_ids));
+        assert!(any_staged_spec_requires_restart(
+            &state.catalog,
+            &reboot_ids
+        ));
     }
     assert!(!any_staged_spec_requires_restart(&state.catalog, &[]));
 
@@ -218,11 +219,13 @@ fn r653_settings_readiness_checklist_states_and_reopen_button() {
     assert!(s2.paused_by_safe_mode);
 
     // Render Settings screen in EN & AR and verify checklist + Welcome Guide re-open button appear
-    let db_path = std::env::temp_dir().join(format!(
-        "pcdx_r653_settings_checklist_{}.redb",
+    let work_dir = std::env::temp_dir().join(format!(
+        "pcdx_r653_settings_checklist_{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).expect("create isolated settings test dir");
+    let db_path = work_dir.join("telemetry.redb");
     let telemetry = Arc::new(TelemetryStore::open(&db_path).expect("temp telemetry store"));
     let ctx = egui::Context::default();
     configure_workstation_theme_and_fonts(&ctx);
@@ -258,5 +261,5 @@ fn r653_settings_readiness_checklist_states_and_reopen_button() {
     assert!(text.contains("Restart Required"));
     assert!(text.contains("Protected Recovery:"));
     assert!(text.contains("Automatic Background Monitoring:"));
-    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_dir_all(&work_dir);
 }

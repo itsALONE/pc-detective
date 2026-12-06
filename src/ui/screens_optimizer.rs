@@ -2536,8 +2536,12 @@ impl OptimizerUiState {
         self.benchmark
             .record_transactions(applied, &self.live_recovery.restored_production_ids);
         let submitted_needed_restart = std::mem::take(&mut self.submitted_requires_restart);
-        if should_prompt_post_apply_restart(apply_ok, applied_count, submitted_needed_restart, false)
-        {
+        if should_prompt_post_apply_restart(
+            apply_ok,
+            applied_count,
+            submitted_needed_restart,
+            false,
+        ) {
             self.post_apply_restart_required = true;
             self.post_apply_restart_dismissed = false;
             self.post_apply_restart_confirm_armed = false;

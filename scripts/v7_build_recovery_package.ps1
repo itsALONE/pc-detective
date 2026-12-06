@@ -84,7 +84,12 @@ try {
         Copy-Item -LiteralPath $src -Destination "$pkg/scripts/$name"
         $hashes += "$( (Get-FileHash -LiteralPath $src).Hash )  scripts/$name"
     }
-    Copy-Item -LiteralPath "$base/VM_ACCEPTANCE_RUNBOOK_W10_W11.md" -Destination $pkg
+    $runbook = Join-Path $base 'VM_ACCEPTANCE_RUNBOOK_W10_W11.md'
+    if (Test-Path -LiteralPath $runbook) {
+        Copy-Item -LiteralPath $runbook -Destination $pkg
+    } elseif (Test-Path -LiteralPath (Join-Path $root 'docs/V7_POST_GAMING_VALIDATION_QUEUE.md')) {
+        Copy-Item -LiteralPath (Join-Path $root 'docs/V7_POST_GAMING_VALIDATION_QUEUE.md') -Destination $pkg
+    }
     foreach ($line in $hashes) {
         $expected,$rel = $line -split '\s+',2
         if ((Get-FileHash -LiteralPath (Join-Path $pkg $rel)).Hash -ne $expected) { throw "Copy mismatch: $rel" }
