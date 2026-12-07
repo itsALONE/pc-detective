@@ -240,6 +240,18 @@ pub fn auto_isolate_technical_tokens(input: &str) -> String {
                     end += 1;
                     continue;
                 }
+                // Bridge " / " between two technical tokens (e.g. "327 / 1861 GB",
+                // "7.0.0-rc1 / R6.5.3", "10.4 / 31.8 GB") while leaving Arabic slash phrases
+                // like "الأدنى 18 / الأعلى 155" untouched so Arabic words flow naturally RTL.
+                if cur == ' '
+                    && chars.get(end + 1) == Some(&'/')
+                    && chars.get(end + 2) == Some(&' ')
+                    && end + 3 < chars.len()
+                    && is_tech_start(&chars, end + 3)
+                {
+                    end += 3;
+                    continue;
+                }
                 // Bridge single space across multi-word technical expressions like
                 // "Kernel-Power Event ID 41", "45.5 °C", "1,500 MB", "RTX 4070 Ti".
                 if cur == ' ' && end + 1 < chars.len() && is_tech_start(&chars, end + 1) {
@@ -535,6 +547,48 @@ where
     }
     if is_already_visually_shaped(input) {
         return input.split('\n').map(strip_bidi_controls).collect();
+    }
+
+    // Pure non-Arabic / ASCII strings (e.g. "155.0 FPS", "-32 (-16.5%)", "327 / 1861 GB",
+    // "795 MB", or English GitHub release notes) must NEVER be forced through Level::rtl()
+    // BiDi reordering, which would reverse units ("FPS 155.0"), signs ("32-"), or trailing periods.
+    if !contains_arabic(input) && !input.chars().any(is_bidi_format_control) {
+        let effective_width = max_width.max(40.0);
+        let space_w = char_width(' ').max(2.0);
+        let mut out_lines = Vec::new();
+        for raw_para in input.split('\n') {
+            if raw_para.is_empty() {
+                out_lines.push(String::new());
+                continue;
+            }
+            let mut cur_line = String::new();
+            let mut cur_w = 0.0f32;
+            for word in raw_para.split_whitespace() {
+                let word_w: f32 = word.chars().map(&mut char_width).sum();
+                let needed = if cur_line.is_empty() {
+                    word_w
+                } else {
+                    space_w + word_w
+                };
+                if !cur_line.is_empty() && cur_w + needed > effective_width {
+                    out_lines.push(std::mem::take(&mut cur_line));
+                    cur_w = 0.0;
+                }
+                if !cur_line.is_empty() {
+                    cur_line.push(' ');
+                    cur_w += space_w;
+                }
+                cur_line.push_str(word);
+                cur_w += word_w;
+            }
+            if !cur_line.is_empty() {
+                out_lines.push(cur_line);
+            }
+        }
+        if out_lines.is_empty() {
+            out_lines.push(String::new());
+        }
+        return out_lines;
     }
 
     let isolated = auto_isolate_technical_tokens(input);

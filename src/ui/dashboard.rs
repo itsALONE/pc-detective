@@ -94,13 +94,13 @@ pub fn evaluate_ssd_dashboard_state(
         }
     } else if any_smart_ok {
         match first_temp_c {
-            Some(t) => format!("SMART سليم • {t}°C"),
-            None => "SMART سليم".to_owned(),
+            Some(t) => format!("حالة SMART سليمة • {t}°C"),
+            None => "حالة SMART سليمة".to_owned(),
         }
     } else {
         match first_temp_c {
-            Some(t) => format!("{t}°C • SMART غير متاح"),
-            None => "SMART غير متاح".to_owned(),
+            Some(t) => format!("{t}°C • حالة SMART غير متاحة"),
+            None => "حالة SMART غير متاحة".to_owned(),
         }
     };
 
@@ -181,7 +181,7 @@ pub fn evaluate_ssd_dashboard_state(
             health_en,
             health_ar,
             note_en: format!("{avail_gb} GB free — consider clearing unused files soon."),
-            note_ar: format!("{avail_gb} GB متاحة — يُفضل تفريغ بعض الملفات قريباً."),
+            note_ar: format!("يتوفر {avail_gb} GB فقط — يُفضّل تفريغ بعض الملفات قريباً."),
             is_actionable_warning: true,
         }
     } else if pct >= 85.0 && avail_gb < 150 {
@@ -199,7 +199,7 @@ pub fn evaluate_ssd_dashboard_state(
             health_en,
             health_ar,
             note_en: format!("{avail_gb} GB free — adequate for now, monitor before big installs."),
-            note_ar: format!("{avail_gb} GB متاحة — كافية حالياً، راقبها قبل التثبيتات الكبيرة."),
+            note_ar: format!("يتوفر {avail_gb} GB — كافية حالياً، راقبها قبل التثبيتات الكبيرة."),
             is_actionable_warning: false,
         }
     } else if (70.0..85.0).contains(&pct) {
@@ -217,7 +217,7 @@ pub fn evaluate_ssd_dashboard_state(
             health_en,
             health_ar,
             note_en: format!("{avail_gb} GB free — ample capacity remaining."),
-            note_ar: format!("{avail_gb} GB متاحة — مساحة كافية متبقية."),
+            note_ar: format!("يتوفر {avail_gb} GB — مساحة كافية متبقية."),
             is_actionable_warning: false,
         }
     } else {
@@ -235,7 +235,7 @@ pub fn evaluate_ssd_dashboard_state(
             health_en,
             health_ar,
             note_en: format!("{avail_gb} GB free — ample capacity remaining."),
-            note_ar: format!("{avail_gb} GB متاحة — مساحة كافية متبقية."),
+            note_ar: format!("يتوفر {avail_gb} GB — مساحة كافية متبقية."),
             is_actionable_warning: false,
         }
     }
@@ -1109,8 +1109,9 @@ fn paint_pill_at(
     align_left: bool,
 ) -> f32 {
     let col = tone.color();
+    let text_col = tone.pill_text_color();
     let font = FontId::new(10.5, egui::FontFamily::Proportional);
-    let galley = ui.fonts(|f| f.layout_no_wrap(rtl::visual_str(lang, text), font, col));
+    let galley = ui.fonts(|f| f.layout_no_wrap(rtl::visual_str(lang, text), font, text_col));
     let w = galley.size().x + 12.0;
     let h = galley.size().y + 4.0;
     let x = if align_left { anchor_x } else { anchor_x - w };
@@ -1118,13 +1119,13 @@ fn paint_pill_at(
     painter.rect(
         r,
         Rounding::same(9.0),
-        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26),
+        tone.pill_fill(),
         Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 140),
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 165),
         ),
     );
-    painter.galley(Pos2::new(r.left() + 6.0, r.top() + 2.0), galley, col);
+    painter.galley(Pos2::new(r.left() + 6.0, r.top() + 2.0), galley, text_col);
     w
 }
 

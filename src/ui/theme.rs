@@ -88,8 +88,20 @@ impl SeverityTone {
     }
 
     pub fn pill_fill(self) -> Color32 {
-        let c = self.color();
-        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28)
+        match self {
+            SeverityTone::Ok => Color32::from_rgb(11, 48, 39),
+            _ => {
+                let c = self.color();
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28)
+            }
+        }
+    }
+
+    pub fn pill_text_color(self) -> Color32 {
+        match self {
+            SeverityTone::Ok => Color32::from_rgb(134, 239, 198),
+            _ => self.color(),
+        }
     }
 
     pub fn from_evidence(status: EvidenceStatus) -> Self {

@@ -4307,14 +4307,21 @@ fn render_tab15_status_strip(
                             .unwrap_or(summary);
                         if foc_ref.frame_count > 0 {
                             let fps_pill = if lang == Language::Arabic {
-                                format!(
-                                    "المعدل {:.0} FPS | أدنى 1% {:.0}",
-                                    foc_ref.avg_fps,
+                                let avg_iso = crate::ui::i18n::isolate_ltr(&format!(
+                                    "{:.0} FPS",
+                                    foc_ref.avg_fps
+                                ));
+                                let low1_iso = crate::ui::i18n::isolate_ltr(&format!(
+                                    "{:.0} FPS",
                                     foc_ref.canonical_1_pct_low_fps().unwrap_or(foc_ref.avg_fps)
+                                ));
+                                format!(
+                                    "المعدل: {avg_iso} | أدنى {}: {low1_iso}",
+                                    crate::ui::i18n::isolate_ltr("1%")
                                 )
                             } else {
                                 format!(
-                                    "Avg {:.0} FPS | 1% Low {:.0}",
+                                    "Avg {:.0} FPS | 1% Low {:.0} FPS",
                                     foc_ref.avg_fps,
                                     foc_ref.canonical_1_pct_low_fps().unwrap_or(foc_ref.avg_fps)
                                 )
@@ -5490,7 +5497,7 @@ pub(crate) fn render_hero_fps_kpis(
 
     let avg_sub = if lang == Language::Arabic {
         format!(
-            "{} إطار خلال {:.1} ث | الأدنى {:.0} / الأعلى {:.0}",
+            "{} إطار خلال {:.1} ث | الأدنى: {:.0} / الأعلى: {:.0}",
             active_sum.frame_count, active_sum.duration_s, active_sum.min_fps, active_sum.max_fps
         )
     } else {

@@ -886,7 +886,12 @@ pub fn render_benchmark_subview(
                                 }
                                 let fps_lbl = match (run.avg_fps, run.low_1_pct_fps) {
                                     (Some(a), Some(l1)) => if lang == Language::Arabic {
-                                        format!("المتوسط {a:.1} FPS • أدنى 1% {l1:.1}")
+                                        format!(
+            "المتوسط: {} • أدنى {}: {}",
+            crate::ui::i18n::isolate_ltr(&format!("{a:.1} FPS")),
+            crate::ui::i18n::isolate_ltr("1%"),
+            crate::ui::i18n::isolate_ltr(&format!("{l1:.1} FPS")),
+        )
                                     } else {
                                         format!("Avg {a:.1} FPS • 1% Low {l1:.1}")
                                     },

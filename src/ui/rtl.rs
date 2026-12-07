@@ -859,14 +859,15 @@ pub fn checkbox_enabled(
 }
 
 pub fn pill(ui: &mut Ui, lang: Language, tone: SeverityTone, logical: &str) {
-    let color = tone.color();
+    let border_color = tone.color();
+    let text_color = tone.pill_text_color();
     let visual = visual_str(lang, logical);
     let mut font_id = TextStyle::Small.resolve(ui.style());
     font_id.size = font_id.size.max(11.0);
 
     // Measure atomic single-line pill first so wrapping rows move the whole pill to a fresh
     // line rather than squeezing it into a tall narrow strip at the end of a filled line.
-    let single_galley = ui.fonts(|f| f.layout_no_wrap(visual.clone(), font_id.clone(), color));
+    let single_galley = ui.fonts(|f| f.layout_no_wrap(visual.clone(), font_id.clone(), text_color));
     let pad_x = 8.0;
     let pad_y = 2.5;
     let row_cap = ui.max_rect().width().max(120.0);
@@ -874,7 +875,7 @@ pub fn pill(ui: &mut Ui, lang: Language, tone: SeverityTone, logical: &str) {
         single_galley
     } else {
         let max_text_w = (row_cap - pad_x * 2.0).max(110.0);
-        let job = wrapped_job(ui, lang, logical, font_id, color, max_text_w);
+        let job = wrapped_job(ui, lang, logical, font_id, text_color, max_text_w);
         ui.fonts(|f| f.layout_job(job))
     };
     let desired = galley.size() + egui::vec2(pad_x * 2.0, pad_y * 2.0);
@@ -885,10 +886,14 @@ pub fn pill(ui: &mut Ui, lang: Language, tone: SeverityTone, logical: &str) {
         } else {
             Rounding::same(9.0)
         };
-        ui.painter()
-            .rect(rect, rounding, tone.pill_fill(), Stroke::new(1.0, color));
+        ui.painter().rect(
+            rect,
+            rounding,
+            tone.pill_fill(),
+            Stroke::new(1.0, border_color),
+        );
         let text_pos = egui::pos2(rect.left() + pad_x - galley.rect.min.x, rect.top() + pad_y);
-        ui.painter().galley(text_pos, galley, color);
+        ui.painter().galley(text_pos, galley, text_color);
     }
 }
 

@@ -3465,7 +3465,7 @@ impl PcDetectiveApp {
 
                 let mut corner_rendered_inline = false;
                 let mut smart_ind_rendered_inline = false;
-                let min_corner_width = if has_update { 285.0 } else { 132.0 };
+                let min_corner_width = if has_update { 320.0 } else { 142.0 };
 
                 let mut jump_to_settings = false;
                 let mut switch_lang_clicked: Option<Language> = None;
@@ -3569,16 +3569,18 @@ impl PcDetectiveApp {
                         jump_to_settings = true;
                     }
 
-                    // Compact update indicator badge directly beside Settings / الإعدادات
+                    // Compact high-contrast update indicator badge directly beside Settings / الإعدادات
                     if has_update {
                         let badge_text = rtl::rich(lang, tr_logical(lang, "Update", "تحديث"))
-                            .size(10.5)
+                            .size(11.0)
                             .strong()
-                            .color(Palette::ACCENT_EMERALD);
+                            .color(Color32::from_rgb(236, 253, 245));
                         let badge_btn = egui::Button::new(badge_text)
-                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 32))
-                            .stroke(egui::Stroke::new(1.0, Palette::ACCENT_EMERALD))
-                            .rounding(egui::Rounding::same(10.0));
+                            .fill(Color32::from_rgb(14, 72, 56))
+                            .stroke(egui::Stroke::new(1.2, Color32::from_rgb(52, 211, 153)))
+                            .rounding(egui::Rounding::same(10.0))
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(egui::vec2(52.0, 22.0));
                         if ui
                             .add(badge_btn)
                             .on_hover_text(rtl::rich(
@@ -3667,6 +3669,7 @@ impl PcDetectiveApp {
                             .fill(Color32::from_rgb(18, 33, 49))
                             .stroke(egui::Stroke::new(1.2, Palette::ACCENT_CYAN))
                             .rounding(egui::Rounding::same(8.0))
+                            .wrap_mode(egui::TextWrapMode::Extend)
                             .min_size(egui::vec2(114.0, 26.0));
                             let lang_resp =
                                 ui.add(lang_btn).on_hover_text(rtl::rich(lang, switch_tip));
@@ -3684,14 +3687,15 @@ impl PcDetectiveApp {
                                 };
                                 let upd_btn = egui::Button::new(
                                     rtl::rich(lang, &upd_label)
-                                        .size(11.5)
+                                        .size(12.0)
                                         .strong()
-                                        .color(Palette::ACCENT_EMERALD),
+                                        .color(Color32::from_rgb(236, 253, 245)),
                                 )
-                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 28))
-                                .stroke(egui::Stroke::new(1.1, Palette::ACCENT_EMERALD))
+                                .fill(Color32::from_rgb(14, 72, 56))
+                                .stroke(egui::Stroke::new(1.3, Color32::from_rgb(52, 211, 153)))
                                 .rounding(egui::Rounding::same(8.0))
-                                .min_size(egui::vec2(138.0, 26.0));
+                                .wrap_mode(egui::TextWrapMode::Extend)
+                                .min_size(egui::vec2(158.0, 26.0));
                                 let upd_resp = ui.add(upd_btn).on_hover_text(rtl::rich(
                                     lang,
                                     tr_logical(
@@ -3734,6 +3738,7 @@ impl PcDetectiveApp {
                         .fill(Color32::from_rgb(18, 33, 49))
                         .stroke(egui::Stroke::new(1.2, Palette::ACCENT_CYAN))
                         .rounding(egui::Rounding::same(8.0))
+                        .wrap_mode(egui::TextWrapMode::Extend)
                         .min_size(egui::vec2(114.0, 26.0));
                         let lang_resp =
                             ui.add(lang_btn).on_hover_text(rtl::rich(lang, switch_tip));
@@ -3750,14 +3755,15 @@ impl PcDetectiveApp {
                             };
                             let upd_btn = egui::Button::new(
                                 rtl::rich(lang, &upd_label)
-                                    .size(11.5)
+                                    .size(12.0)
                                     .strong()
-                                    .color(Palette::ACCENT_EMERALD),
+                                    .color(Color32::from_rgb(236, 253, 245)),
                             )
-                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 28))
-                            .stroke(egui::Stroke::new(1.1, Palette::ACCENT_EMERALD))
+                            .fill(Color32::from_rgb(14, 72, 56))
+                            .stroke(egui::Stroke::new(1.3, Color32::from_rgb(52, 211, 153)))
                             .rounding(egui::Rounding::same(8.0))
-                            .min_size(egui::vec2(138.0, 26.0));
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(egui::vec2(158.0, 26.0));
                             let upd_resp = ui.add(upd_btn);
                             update_pill_rect = Some(upd_resp.rect);
                             if upd_resp.clicked() {
@@ -5061,11 +5067,11 @@ impl PcDetectiveApp {
                 latest.memory.commit_limit_mb.value,
             );
             let ram_display = format!("{:.1}%", ram_eval.used_pct);
-            let ram_model = format!(
-                "{:.1} GB {}",
-                ram_eval.total_gb,
-                tr_logical(lang, "Physical RAM", "ذاكرة عشوائية فعلية")
-            );
+            let ram_model = if lang == Language::Arabic {
+                format!("ذاكرة عشوائية فعلية ({:.1} GB)", ram_eval.total_gb)
+            } else {
+                format!("{:.1} GB Physical RAM", ram_eval.total_gb)
+            };
             let ram_avail_col = if ram_eval.is_severe_pressure {
                 Palette::ACCENT_ROSE
             } else if ram_eval.tone == SeverityTone::Warn {
@@ -10711,7 +10717,7 @@ impl PcDetectiveApp {
                 );
             });
 
-        let modal_w = (screen_rect.width() - 48.0).clamp(400.0, 640.0);
+        let modal_w = (screen_rect.width() - 48.0).clamp(420.0, 680.0);
         egui::Window::new("first_run_welcome_guide_window")
             .id(egui::Id::new("first_run_welcome_guide_window"))
             .title_bar(false)
@@ -10727,7 +10733,7 @@ impl PcDetectiveApp {
                     .fill(Palette::BG_CARD)
                     .stroke(egui::Stroke::new(1.5, Palette::ACCENT_PURPLE))
                     .rounding(egui::Rounding::same(12.0))
-                    .inner_margin(egui::Margin::same(18.0)),
+                    .inner_margin(egui::Margin::same(22.0)),
             )
             .show(ctx, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
@@ -10749,7 +10755,7 @@ impl PcDetectiveApp {
                             tr_logical(lang, "Quick Setup Guide", "دليل الإعداد السريع"),
                         );
                     });
-                    ui.add_space(5.0);
+                    ui.add_space(7.0);
                     rtl::small(
                         ui,
                         lang,
@@ -10760,10 +10766,14 @@ impl PcDetectiveApp {
                         ),
                         Palette::TEXT_SECONDARY,
                     );
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
+
+                    let step_margin = egui::Margin::symmetric(15.0, 12.0);
 
                     // Step 1: Automatic Background FPS & Idle Monitoring
-                    subcard_frame(false).show(ui, |ui| {
+                    subcard_frame(false)
+                        .inner_margin(step_margin)
+                        .show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
                             let (step1_tone, step1_lbl) = if readiness.auto_monitoring_enabled {
                                 (SeverityTone::Ok, tr_logical(lang, "Enabled", "مفعّلة"))
@@ -10788,7 +10798,7 @@ impl PcDetectiveApp {
                                 );
                                 rtl::pill(ui, lang, step1_tone, step1_lbl);
                             });
-                            ui.add_space(3.0);
+                            ui.add_space(6.0);
                             rtl::small(
                                 ui,
                                 lang,
@@ -10800,7 +10810,7 @@ impl PcDetectiveApp {
                                 Palette::TEXT_SECONDARY,
                             );
                             if !readiness.auto_monitoring_enabled && !safe_mode {
-                                ui.add_space(5.0);
+                                ui.add_space(8.0);
                                 if rtl::button_styled_with_min_width(
                                     ui,
                                     lang,
@@ -10823,10 +10833,12 @@ impl PcDetectiveApp {
                             }
                         });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
 
                     // Step 2: Protected Recovery Setup (Prepare Recovery)
-                    subcard_frame(false).show(ui, |ui| {
+                    subcard_frame(false)
+                        .inner_margin(step_margin)
+                        .show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
                             let (step2_tone, step2_lbl) = if readiness.recovery_ready {
                                 (SeverityTone::Ok, tr_logical(lang, "Ready", "جاهز"))
@@ -10846,7 +10858,7 @@ impl PcDetectiveApp {
                                 );
                                 rtl::pill(ui, lang, step2_tone, step2_lbl);
                             });
-                            ui.add_space(3.0);
+                            ui.add_space(6.0);
                             rtl::small(
                                 ui,
                                 lang,
@@ -10858,7 +10870,7 @@ impl PcDetectiveApp {
                                 Palette::TEXT_SECONDARY,
                             );
                             if !readiness.recovery_ready {
-                                ui.add_space(5.0);
+                                ui.add_space(8.0);
                                 rtl::row_wrapped(ui, lang, |ui| {
                                     if worker_ok && !safe_mode {
                                         if rtl::button_styled_with_min_width(
@@ -10903,10 +10915,11 @@ impl PcDetectiveApp {
                             }
                         });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
 
                     // Step 3: Smart Restart Guidance
                     subcard_frame(false)
+                        .inner_margin(step_margin)
                         .stroke(egui::Stroke::new(1.0, Palette::ACCENT_AMBER))
                         .show(ui, |ui| {
                             rtl::card_scope(ui, lang, |ui| {
@@ -10936,7 +10949,7 @@ impl PcDetectiveApp {
                                     );
                                     rtl::pill(ui, lang, step3_tone, step3_lbl);
                                 });
-                                ui.add_space(3.0);
+                                ui.add_space(6.0);
                                 rtl::small(
                                     ui,
                                     lang,
@@ -10948,7 +10961,7 @@ impl PcDetectiveApp {
                                     Palette::ACCENT_AMBER,
                                 );
                                 if let Some((ref fb, ok)) = self.welcome_guide_restart_feedback {
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
                                     rtl::small(
                                         ui,
                                         lang,
@@ -10966,7 +10979,7 @@ impl PcDetectiveApp {
                                     let restart_blocked = safe_mode
                                         || self.headless_test_mode
                                         || force_demo_welcome;
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     rtl::row_wrapped(ui, lang, |ui| {
                                         if !self.welcome_guide_restart_confirm_armed {
                                             if rtl::button_styled_with_min_width(
@@ -11727,13 +11740,15 @@ impl PcDetectiveApp {
                     );
                     if let Some(rel) = self.update_checker.available_release() {
                         if let Some(ref notes) = rel.notes_summary {
-                            ui.add_space(3.0);
-                            let notes_lang = if crate::ui::i18n::contains_arabic(notes) {
-                                lang
+                            ui.add_space(4.0);
+                            if crate::ui::i18n::contains_arabic(notes) {
+                                rtl::small(ui, lang, notes, Palette::TEXT_MUTED);
                             } else {
-                                Language::English
-                            };
-                            rtl::small(ui, notes_lang, notes, Palette::TEXT_MUTED);
+                                ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    rtl::small(ui, Language::English, notes, Palette::TEXT_MUTED);
+                                });
+                            }
                         }
                     }
                     ui.add_space(8.0);

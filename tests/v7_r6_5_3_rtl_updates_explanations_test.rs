@@ -12,7 +12,9 @@ use pc_detective_x::diagnostics::update_checker::{
 };
 use pc_detective_x::settings::{AppSettings, Language, UiViewMode};
 use pc_detective_x::storage::TelemetryStore;
-use pc_detective_x::ui::i18n::auto_isolate_technical_tokens;
+use pc_detective_x::ui::i18n::{
+    auto_isolate_technical_tokens, wrap_and_shape_arabic_with_measurer,
+};
 use pc_detective_x::ui::rtl;
 use pc_detective_x::ui::screens_optimizer::{
     everyday_tweak_guidance, render_optimizer_screen, service_startup_modes_guide, OptimizerUiState,
@@ -173,9 +175,46 @@ fn r653_top_bar_leading_nav_and_opposite_corner_language_switcher_ltr_and_rtl() 
             g.lang_switch_rect,
             g.nav_settings_rect
         );
-        assert!(g.update_pill_rect.is_some());
+        let upd_rect = g
+            .update_pill_rect
+            .expect("AR RTL top bar update pill must be rendered");
+        assert!(
+            upd_rect.width() >= 145.0
+                && upd_rect.left() >= g.lang_switch_rect.right()
+                && upd_rect.right() < g.nav_settings_rect.left(),
+            "AR RTL update pill must stay full-width, unclipped, and separated from nav: upd={upd_rect:?} lang={:?} set={:?}",
+            g.lang_switch_rect,
+            g.nav_settings_rect
+        );
         assert!(text.contains("English (LTR)"));
         assert!(text.contains("v7.1.0"));
+
+        // Verify narrower 1280x800 viewport also keeps AR update pill & corner language switcher unclipped
+        let mut narrow_g = g;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |c| app.render_ui_frame_for_test(c),
+            );
+            narrow_g = app.top_bar_geometry_for_test();
+        }
+        let narrow_upd = narrow_g
+            .update_pill_rect
+            .expect("AR update pill must stay rendered at 1280x800");
+        assert!(
+            narrow_g.lang_switch_rect.left() >= narrow_g.panel_rect.left() - 2.0
+                && narrow_upd.width() >= 145.0
+                && narrow_upd.right() <= narrow_g.panel_rect.right() + 2.0,
+            "AR top-bar corner controls must never clip at 1280x800: lang={:?} upd={narrow_upd:?} panel={:?}",
+            narrow_g.lang_switch_rect,
+            narrow_g.panel_rect
+        );
     }
 
     let _ = std::fs::remove_dir_all(&work_dir);
@@ -206,6 +245,55 @@ fn r653_arabic_rtl_numeric_comparisons_and_ranges_never_reverse() {
     assert!(
         shaped.contains("2–5"),
         "Visual Arabic string must preserve `2–5` range order: {shaped:?}"
+    );
+
+    // Pure-ASCII metrics, signed deltas, fractions, and English release notes passed through
+    // Arabic word-wrapping must keep strict LTR order (never "FPS 155.0", "32-", "MB 795", or leading ".").
+    for ascii_case in [
+        "155.0 FPS",
+        "88.7 FPS",
+        "795 MB",
+        "-32 (-16.5%)",
+        "-1610 MB (-21.7%)",
+        "-0.19 MB/s (-79.2%)",
+        "327 / 1861 GB",
+        "Includes UI polish and RTL refinements.",
+    ] {
+        let lines = wrap_and_shape_arabic_with_measurer(ascii_case, 600.0, |_| 7.0);
+        assert_eq!(
+            lines.join(" "),
+            ascii_case,
+            "Pure-ASCII metric/delta must stay verbatim LTR inside Arabic wrapper"
+        );
+    }
+
+    // Technical slash pairs inside mixed Arabic prose stay LTR ("7.0.0-rc1 / R6.5.3", "327 / 1861 GB")
+    let ver_ar = "يتوفر إصدار جديد: v7.1.0 (الإصدار الحالي: 7.0.0-rc1 / R6.5.3).";
+    let ver_visual = rtl::visual_str(Language::Arabic, ver_ar);
+    assert!(
+        ver_visual.contains("7.0.0-rc1 / R6.5.3"),
+        "Version slash pair must stay LTR in Arabic RTL: {ver_visual:?}"
+    );
+    let frac_ar = "المساحة المتاحة: 327 / 1861 GB";
+    let frac_visual = rtl::visual_str(Language::Arabic, frac_ar);
+    assert!(
+        frac_visual.contains("327 / 1861 GB"),
+        "Storage fraction must stay LTR in Arabic RTL: {frac_visual:?}"
+    );
+
+    // Games & FPS summary pill with isolated 1% and FPS value keeps 89 FPS to the left of 1%:
+    let games_summary = format!(
+        "المعدل: {} | أدنى {}: {}",
+        pc_detective_x::ui::i18n::isolate_ltr("154 FPS"),
+        pc_detective_x::ui::i18n::isolate_ltr("1%"),
+        pc_detective_x::ui::i18n::isolate_ltr("89 FPS"),
+    );
+    let games_visual = rtl::visual_str(Language::Arabic, &games_summary);
+    let pos_89 = games_visual.find("89 FPS").expect("89 FPS present");
+    let pos_1pct = games_visual.find("1%").expect("1% present");
+    assert!(
+        pos_89 < pos_1pct,
+        "In RTL visual order `89 FPS` must appear to the left of `1%` (`أدنى 1%: 89 FPS`): {games_visual:?}"
     );
 }
 
