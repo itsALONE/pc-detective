@@ -65,7 +65,7 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3` SHA-256: `D453E39FDCC8D977444DB1F5E1730BA0D96181294F8BA6E3B28B3875B97A40E3`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
+1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`7.0.0-rc1` · `R6.5.3` + `P1–P4`, `9,208,246` bytes, SHA-256: `0B5574D8F3F9DBF14123777CE336BBA288FE0621F79D37D4E7E1149D6AD3F6C6`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
 2. During setup (`Select Additional Tasks`), the option **"Enable automatic game FPS recording permission"** is checked by default (and can be unchecked freely):
    - Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.
 3. On first launch after setup, PC Detective displays a one-time **Welcome & Quick Setup Guide** (always re-openable from `Settings -> Setup Readiness Checklist`) walking through automatic monitoring, `Prepare Recovery`, and smart restart guidance (with an explicit reminder to save open work and finish active downloads):

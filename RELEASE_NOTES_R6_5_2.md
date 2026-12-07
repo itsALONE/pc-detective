@@ -63,19 +63,19 @@
 
 | File | Size | SHA-256 |
 |---|---|---|
-| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3`) | `9,175,468` bytes (~8.75 MB) | `D453E39FDCC8D977444DB1F5E1730BA0D96181294F8BA6E3B28B3875B97A40E3` |
+| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3` + `P1–P4` · `5eef174`) | `9,208,246` bytes (~8.78 MB) | `0B5574D8F3F9DBF14123777CE336BBA288FE0621F79D37D4E7E1149D6AD3F6C6` |
 
 Verify in PowerShell before running:
 ```powershell
 (Get-FileHash .\PCDetectiveX-7.0.0-rc1-Setup.exe -Algorithm SHA256).Hash
-# Expected: D453E39FDCC8D977444DB1F5E1730BA0D96181294F8BA6E3B28B3875B97A40E3
+# Expected: 0B5574D8F3F9DBF14123777CE336BBA288FE0621F79D37D4E7E1149D6AD3F6C6
 ```
 
 Bundled cross-pinned release binaries inside the installer (also listed in `RELEASE_MANIFEST.json` & `SHA256SUMS.txt`):
-- `pc-detective-x.exe`: `0389BF42C5DA68DEF485DF2751D0C36A4F4526291FB45F16F6C5F84AE874C7FB`
-- `pcdx-optimizer-worker.exe`: `5BA4F81F3A178EFD864095B8630BAD54327AF25907BDD83001B7CFF2C9EEAB34`
-- `pcdx-emergency-recovery.exe`: `7D90B9F3A4FF46221AD93CEDA8AD97EFA589E695F8DC48CEB5319336390C92FF`
-- `pcdx-optimizer.exe`: `AC26D23BC282244191FB46C4C251E65B24ADF08F9EC3727788F19EF0ECA22B3C`
+- `pc-detective-x.exe`: `5117EB10BD660C23BA88F9366EB3D263A46E591DDCF692C41E4D0746F19F4F91`
+- `pcdx-optimizer-worker.exe`: `B4D71D27A7C36AD46A3A8AC12627DBA4A5EF7F5D8DAF7DE1D4FA17D080D204E2`
+- `pcdx-emergency-recovery.exe`: `CC8A7AC56ED94C9908B05844AB001651F0006ED23DAE64A5E972685FC458F718`
+- `pcdx-optimizer.exe`: `E582FFE0A9318FADCABB2D98034873B9024C806C78A1D96558DCD2B1156C6E23`
 - `tools/PresentMon/PresentMon-2.6.0-x64.exe` (official Intel PresentMon): `B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF`
 
 ---
@@ -90,11 +90,12 @@ Bundled cross-pinned release binaries inside the installer (also listed in `RELE
 
 ---
 
-## Verification Summary (`R6.5.3` Final Release Candidate)
+## Verification Summary (`R6.5.3` + `P1–P4` Final Release Candidate · `5eef174`)
 
 - **Formatting & Lints:** `cargo fmt --check` (`0` diffs) & `cargo clippy --all-targets --locked --offline -- -D warnings` (`0` warnings across all 3 crates).
-- **Automated Tests:** **`473 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 374/0/2`, including `v7_r6_5_3_rtl_updates_explanations_test`, `v7_r6_5_3_welcome_restart_readiness_test`, & `v7_r6_5_2_end_user_polish_test`).
+- **Automated Tests:** **`479 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 380/0/2`, including `v7_r6_5_4_audit_remediation_test`, `v7_r6_5_3_rtl_updates_explanations_test`, `v7_r6_5_3_welcome_restart_readiness_test`, & `v7_r6_5_2_end_user_polish_test`).
 - **Installer Security & ACL Simulation (`tests/v7_installer_acl_simulation.ps1`):** **`39/39 PASS`** (`S01..S42`).
-- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`**.
+- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`01b15865...`).
+- **Installer Package (`Inno Setup 6.7.3`):** `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,208,246` bytes, SHA-256 `0B5574D8F3F9DBF14123777CE336BBA288FE0621F79D37D4E7E1149D6AD3F6C6`), sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`).
 - **Visual Review (`EN LTR` + `AR RTL` DX12):** **`14/14` `R6.5.3` screenshots visually verified** (`r6_5_3_review_pack`, plus preserved `10/10` `r6_5_2_review_pack`).
 - **Remaining Pre-GA Gates:** Live clean-builder Host QA & disposable Win10/Win11 VM acceptance, live real-GPU ETW gameplay verification, and EV/OV Authenticode code signing.
