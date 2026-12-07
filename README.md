@@ -31,12 +31,12 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
   - `Simple View` hides `High Risk` toggles (such as disk encryption or critical security/policy services) so everyday users only see safe, reversible optimizations.
   - `Advanced View` unlocks full catalog inspection, technical IDs, sampling controls, `Safe Mode`, and explicit confirmation modals for high-risk settings.
 - **Before & After Benchmarking (Separate & Honest):**
-  - **Automatic Best Idle State Comparison (`System Resources`):** Passively records your lightest settled desktop idle state (`<10% CPU` for 30s, strictly paused while gaming) before tweaks and after reboot, highlighting key deltas (`Processes`, `RAM In Use`, `Running Services`) alongside open-app context.
-  - **Gameplay FPS Comparison (`Gameplay FPS`):** Auto-selects the cleanest PresentMon baseline per game and compares `Avg FPS`, `1% Low`, `0.1% Low`, frame times, and stutters with A/A noise floor honesty.
+  - **Automatic Best Idle State Comparison (`System Resources`):** Passively records your lightest settled desktop idle state (`<10% CPU` for 30s, strictly paused while gaming) before tweaks and after reboot, highlighting key deltas (`Processes`, `RAM In Use`, `Running Services`) in local time with a **Context-Mismatch Guard** when open apps differ and a one-click **Reset Auto Baseline** option.
+  - **Gameplay FPS Comparison (`Gameplay FPS`):** Auto-selects the cleanest PresentMon baseline per game and compares `Avg FPS`, `1% Low`, `0.1% Low`, frame times, and stutters with A/A noise floor honesty and clickable interactive chart legends.
   - **One-Click Shareable Summary:** Copy or export a clean Markdown Before & After summary (`Copy Benchmark Summary` / `Export Summary (.md)`) ready for GitHub, Reddit, or Discord.
-- **Everyday Plain-Language Optimizer Guidance (145/145 Items):** Every service, startup mode (`Automatic`, `Auto (Delayed)`, `Manual`, `Disabled`), scheduled task, and tweak explains what it does, **When to keep ON** vs. **When safe to turn OFF**, and honest **Expected impact** in clear English and Arabic (searchable in both languages, including plain everyday terms).
-- **Verified In-App GitHub Update Checker & Self-Updater (`itsALONE/pc-detective`):** Non-blocking startup & on-demand checks against [github.com/itsALONE/pc-detective/releases](https://github.com/itsALONE/pc-detective/releases) (supporting both full releases and pre-releases, paused in `Safe Mode`) with a single high-contrast top-bar notification pill and a `Settings -> Software Updates` card offering both **`Open GitHub Release Page`** and explicit user-triggered **`Update`** (downloads the official installer over allowlisted GitHub HTTPS, verifies the `SHA-256` digest via Windows CNG before execution, blocks during active games/anti-cheat or `Safe Mode`, and cleanly closes & relaunches the updated app).
-- **Full Bilingual UI:** Native English (LTR) and Arabic (RTL) layouts, directional top bar with corner-isolated language switcher, shaped Arabic typography (`μs` units, drive letters, comparisons, plurals & Event Log channels), mirrored tables/cards, and live language switching.
+- **Everyday Plain-Language Optimizer Guidance (145/145 Items):** Every service, startup mode (`Automatic`, `Auto (Delayed)`, `Manual`, `Disabled`), scheduled task, and tweak explains what it does, **When to keep ON** vs. **When safe to turn OFF**, and honest **Expected impact** in clear English and Arabic (searchable in both languages, including plain everyday terms), with a **Batch Preview** inside `Undo Last Change`.
+- **Verified In-App GitHub Update Checker & Self-Updater (`itsALONE/pc-detective`):** Non-blocking startup & on-demand checks against [github.com/itsALONE/pc-detective/releases](https://github.com/itsALONE/pc-detective/releases) (supporting both full releases and pre-releases, pinned to the immutable official trust root, paused in `Safe Mode`) with a single high-contrast top-bar notification pill and a `Settings -> Software Updates` card offering both **`Open GitHub Release Page`** and explicit user-triggered **`Update`** (downloads the official `*-Setup.exe` over allowlisted GitHub HTTPS into a `BCryptGenRandom` directory, verifies the `SHA-256` digest via Windows CNG and re-checks before elevation via UTF-16LE `-EncodedCommand`, blocks during active games/anti-cheat, active recovery ops, or `Safe Mode`, passes `/LANG=arabic`/`/LANG=english`, cleanly exits even with `Minimize to Tray`, and auto-relaunches with status feedback on cancel/failure).
+- **Full Bilingual UI:** Native English (LTR) and Arabic (RTL) layouts, directional top bar with corner-isolated language switcher, shaped Arabic typography (`μs` units, drive letters, arrows `120 -> 45 FPS`, negative comparisons `< -5%`, NBSP units, plurals & Event Log channels), clickable external chart legends across every plot, structured bilingual status banners, and live language switching.
 
 ---
 
@@ -65,7 +65,7 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`7.0.0-rc1` · `R6.5.3` + `P1–P4`, `9,208,246` bytes, SHA-256: `0B5574D8F3F9DBF14123777CE336BBA288FE0621F79D37D4E7E1149D6AD3F6C6`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
+1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`7.0.0-rc1` · `R6.5.4`, `9,235,300` bytes, SHA-256: `A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
 2. During setup (`Select Additional Tasks`), the option **"Enable automatic game FPS recording permission"** is checked by default (and can be unchecked freely):
    - Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.
 3. On first launch after setup, PC Detective displays a one-time **Welcome & Quick Setup Guide** (always re-openable from `Settings -> Setup Readiness Checklist`) walking through automatic monitoring, `Prepare Recovery`, and smart restart guidance (with an explicit reminder to save open work and finish active downloads):
@@ -101,13 +101,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl
 - **No Magic FPS Claims:** Reducing idle background processes or RAM usage is measured and reported separately under `System Resources`; PC Detective never claims that lowering background process counts guarantees higher in-game FPS.
 - **Hardware-Dependent Tweaks:** Network adapter settings, power plans, and GPU/display behaviors vary across drivers and silicon; always validate with Before & After measurements.
 - **No Defender / Anti-Cheat Bypass:** Protected OS components owned by `TrustedInstaller` or guarded by Tamper Protection are never bypassed or force-modified.
-- **Unsigned Release Candidate:** Pre-release RC builds (`7.0.0-rc1`) are not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (R6.5.2 / R6.5.3)](RELEASE_NOTES_R6_5_2.md).
+- **Unsigned Release Candidate:** Pre-release RC builds (`7.0.0-rc1`) are not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (R6.5.4 / R6.5.3)](RELEASE_NOTES_R6_5_2.md).
 
 ---
 
 ## Documentation & Release Verification
 
-- [Release Notes — R6.5.2 / R6.5.3 (7.0.0-rc1)](RELEASE_NOTES_R6_5_2.md)
+- [Release Notes — R6.5.4 / R6.5.3 (7.0.0-rc1)](RELEASE_NOTES_R6_5_2.md)
 - [Release Readiness & Test Matrix](docs/V7_RELEASE_READINESS_AND_TEST_MATRIX.md)
 - [R6.5 Implementation Checklist](docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md)
 - [Post-Gaming Validation Queue](docs/V7_POST_GAMING_VALIDATION_QUEUE.md)

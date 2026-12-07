@@ -1,14 +1,36 @@
-# PC Detective V7 — Release Notes (`R6.5.2` / `R6.5.3` / Audit Remediation `P1–P4` · `7.0.0-rc1`)
+# PC Detective V7 — Release Notes (`R6.5.4` · `7.0.0-rc1`)
 
 **Repository:** [https://github.com/itsALONE/pc-detective](https://github.com/itsALONE/pc-detective)  
-**Release Candidate:** `7.0.0-rc1` (`R6.5.3` + Full `P1–P4` Audit Remediation — Optimizer/Services/Recovery Hardening, Verified In-App Self-Update & Auto-Relaunch, Arabic RTL & Chart Polish, and `PC Detective` Branding)  
+**Release Candidate:** `7.0.0-rc1` (`R6.5.4` — Bulletproof In-App Self-Update, Rollback & Per-User Service Hardening, Native `powrprof.dll` Scan, Context-Mismatch Benchmark Guard, Clickable Interactive Chart Legends Across All Plots, Setup Readiness Actions, Structured Bilingual Status Banner & Arabic RTL BiDi Polish)  
 **Target Platform:** Windows 10 (1903+) & Windows 11 (64-bit / x64)  
 **Languages:** Full English (LTR) & Arabic (RTL)  
 **Architecture:** Native Rust + DirectX 12 GUI · **0 Kernel Drivers** · **0 Permanent Background Services** · **Fail-Closed Encrypted Recovery**
 
 ---
 
-## What's New in Audit Remediation (`P1–P4`) & `itsALONE/pc-detective` Release
+## What's New in `R6.5.4` (`751ac77` — Final Audit Fixes & Improvement Ideas 1–6)
+
+1. **Bulletproof In-App Self-Update Lifecycle & Security (`itsALONE/pc-detective`):**
+   - Sets `force_exit = true` on verified update exit so `Minimize to Tray` never blocks closing; keeps `update_checker.poll()` active even when `suspend_ui_when_minimized` is enabled; cancels active downloads immediately if `Safe Mode` is toggled mid-download.
+   - Enforces live `pcdx_recovery::gaming::require_clear()` and `optimizer_ui.is_recovery_busy()` checks before launching updates, pins `DEFAULT_GITHUB_UPDATES_REPO` (`itsALONE/pc-detective`) as the immutable trust root, blocks explicit URL ports and raw/percent-encoded traversal (`%2e`, `%2f`, `%5c`) prior to URL normalization, skips non-SemVer tags, and strips UTF-8/UTF-16 BOMs with exact asset-filename SHA-256 matching.
+   - Downloads into a `BCryptGenRandom`-randomized directory, launches via UTF-16LE Base64 `-EncodedCommand` (zero temp `.ps1`), re-verifies installer `SHA-256` immediately before elevation (`TOCTOU` guard), passes `/LANG=arabic` or `/LANG=english`, drops `/CLOSEAPPLICATIONS`, relaunches the installed Program Files binary on exit `0`, and relaunches the previous app with `--update-notice=cancelled|failed|hash_mismatch` on UAC cancel or error so the app never silently vanishes.
+2. **Rollback, Batch Undo, Native `powrprof.dll` Scan & Unified 7-NIC Path:**
+   - Added `values_equivalent_for_restore_complete` so stop-mode service rollbacks (`auto:stop`/`manual:stop`) reliably restart stopped services while `:keep` startup-only rollbacks allow natural Windows runtime drift.
+   - Grouped `Undo Last Change` batches strictly by `unique_marker` + sequence + user SID (with structured partial-rollback JSON reporting and a bilingual **Batch Preview** inside the `Undo Last Change` modal), returned clean structured JSON from `Restore All` parsed before substring heuristics, and fixed `restore-all-v2` exit code & counts.
+   - Replaced `Add-Type` / `csc.exe` C# compilation in `inspect.ps1` (`cpu-limit`) with native Win32 `powrprof.dll` readback in Rust (`read_windows_cpu_ac_max_percent`), unified all 7 NIC properties via `nic_property_spec`, added the 4 missing policy IDs to no-op filtering, fixed missing-NIC selection reset and profile staging (`:keep` + High-Risk omission), and reset `PSModulePath` + backed up `game_safety.ps1` in `v7_harden_install_acl.ps1`.
+3. **Before & After Context-Mismatch Guard, Reset Auto Baseline & Local Time:**
+   - Added an amber **Context Mismatch** warning whenever `Before` and `After` idle snapshots differ in open user apps (Clean Desktop vs open apps), added a confirmed **Reset Auto Baseline** button (and cleared `auto_idle_before` on `Clear series`), formatted all timestamps in local time (`YYYY-MM-DD HH:MM:SS`), relaxed Eco Mode idle freshness tolerance (`12s`), and removed duplicate headers.
+4. **Clickable Interactive Chart Legends Everywhere (`0` In-Plot `Legend::default()` Remaining):**
+   - Replaced the remaining 4 in-plot `Legend::default()` boxes (`Before & After` FPS & Frame-Time charts, `Live Hardware Monitor`, and `GPU History`) and upgraded all 6 `Games & FPS` chart legends to unified, RTL-aware clickable toggle chips (`rtl::interactive_chart_legend`).
+5. **Setup Readiness One-Click Actions & Structured Bilingual `StatusBanner`:**
+   - Added a direct one-click **`Complete Setup (UAC)`** / **`Open Games & FPS`** action button to Item #1 (`FPS Permission`) of `Settings -> Setup Readiness Checklist`.
+   - Replaced fragile string-keyword error matching with structured `StatusBanner { tone, en, ar, is_default }` so `EN <-> AR` switching updates immediately and paths containing `error`/`fail` never turn green statuses red.
+6. **Arabic RTL BiDi & UX Polish:**
+   - Fixed `120 -> 45 FPS` arrow splitting and `انتقال -> 60 FPS` false `>` isolation, `< -5%` negative comparisons, NBSP (`\u{00A0}`) bridging, `+` sign reversal (`+3 قفزة`, `t+14.2s`, `+2 خلفية/انتقال`), Arabic plurals (`نوبة واحدة مؤكدة`, `قفزتان أماميتان`), `PawnIO v2.2.0 و IntelMSR.bin` / `Riot Vanguard و FACEIT Anti-Cheat` spacing, `Segment t=...` localization, `3.0s` Alt+Tab note, `Security` (`الأمان`) Event Log filter pill, `Game History` empty-filter state + dismissible banner, sticky scrollable Welcome Guide footer + `Esc` dismiss before backdrop on both first-run modals, and `Safe Mode` guard on startup recovery probe.
+
+---
+
+## Earlier `P1–P4` Audit Remediation & `itsALONE/pc-detective` Release
 
 ### P1 — Optimizer, Services, Recovery & Rollback Reliability
 - **Reliable Post-Reboot Undo/Restore for `:keep` & `Manual` Services:** Rollback conflict checks exclude transient Windows runtime state (`Running`/`Stopped`) on startup-only (`:keep`) and `Manual` services so `Undo` and `Restore All` never fail with false external-conflict errors after reboots.
@@ -63,19 +85,19 @@
 
 | File | Size | SHA-256 |
 |---|---|---|
-| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3` + `P1–P4` · `5eef174`) | `9,208,246` bytes (~8.78 MB) | `0B5574D8F3F9DBF14123777CE336BBA288FE0621F79D37D4E7E1149D6AD3F6C6` |
+| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.4` · `751ac77`) | `9,235,300` bytes (~8.81 MB) | `A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1` |
 
 Verify in PowerShell before running:
 ```powershell
 (Get-FileHash .\PCDetectiveX-7.0.0-rc1-Setup.exe -Algorithm SHA256).Hash
-# Expected: 0B5574D8F3F9DBF14123777CE336BBA288FE0621F79D37D4E7E1149D6AD3F6C6
+# Expected: A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1
 ```
 
 Bundled cross-pinned release binaries inside the installer (also listed in `RELEASE_MANIFEST.json` & `SHA256SUMS.txt`):
-- `pc-detective-x.exe`: `5117EB10BD660C23BA88F9366EB3D263A46E591DDCF692C41E4D0746F19F4F91`
-- `pcdx-optimizer-worker.exe`: `B4D71D27A7C36AD46A3A8AC12627DBA4A5EF7F5D8DAF7DE1D4FA17D080D204E2`
-- `pcdx-emergency-recovery.exe`: `CC8A7AC56ED94C9908B05844AB001651F0006ED23DAE64A5E972685FC458F718`
-- `pcdx-optimizer.exe`: `E582FFE0A9318FADCABB2D98034873B9024C806C78A1D96558DCD2B1156C6E23`
+- `pc-detective-x.exe`: `E54C9D8FF2A82AD40A9DFA11E6205AD8BBB88CE8C180F359E6ED9717008DBA90`
+- `pcdx-optimizer-worker.exe`: `F23DB1937C04720F7A64D3C941EE00D5FBD1CEA02B6011CE5C5C39A9D48E26D8`
+- `pcdx-emergency-recovery.exe`: `C700B33540FADB09BA072F5F23CED4AAAABC63A10B5CEBC4F883E32BC0BFF526`
+- `pcdx-optimizer.exe`: `7E652A1941B73F03CA721501EFBF87F669CDA3CF2E3D6E4377B57F21465AFCAE`
 - `tools/PresentMon/PresentMon-2.6.0-x64.exe` (official Intel PresentMon): `B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF`
 
 ---
@@ -83,19 +105,20 @@ Bundled cross-pinned release binaries inside the installer (also listed in `RELE
 ## Important Transparency Notice — Unsigned Release Candidate (`RC`)
 
 > **Windows SmartScreen & Browser Download Warnings:**  
-> This `7.0.0-rc1` (`R6.5.3`) Release Candidate is **not yet signed with an EV/OV Authenticode code-signing certificate**. Because it is an unsigned executable, **Windows Defender SmartScreen ("Windows protected your PC") or your web browser may show an "Unrecognized app" warning** until EV/OV Authenticode signing and SmartScreen reputation are completed for General Availability (GA).
+> This `7.0.0-rc1` (`R6.5.4`) Release Candidate is **not yet signed with an EV/OV Authenticode code-signing certificate**. Because it is an unsigned executable, **Windows Defender SmartScreen ("Windows protected your PC") or your web browser may show an "Unrecognized app" warning** until EV/OV Authenticode signing and SmartScreen reputation are completed for General Availability (GA).
 >
 > - Always verify the exact `SHA-256` digest above before running the installer.
 > - PC Detective installs **zero kernel drivers**, **zero permanent background services**, never disables Windows Defender Tamper Protection, and protects rollback snapshots under `C:\ProgramData\PCDetectiveX\Recovery` with locked `SYSTEM`/`Administrators` ACLs.
 
 ---
 
-## Verification Summary (`R6.5.3` + `P1–P4` Final Release Candidate · `5eef174`)
+## Verification Summary (`R6.5.4` Final Release Candidate · `751ac77`)
 
-- **Formatting & Lints:** `cargo fmt --check` (`0` diffs) & `cargo clippy --all-targets --locked --offline -- -D warnings` (`0` warnings across all 3 crates).
-- **Automated Tests:** **`479 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 380/0/2`, including `v7_r6_5_4_audit_remediation_test`, `v7_r6_5_3_rtl_updates_explanations_test`, `v7_r6_5_3_welcome_restart_readiness_test`, & `v7_r6_5_2_end_user_polish_test`).
+- **Formatting & Lints:** `cargo +1.94.1 fmt --check` (`0` diffs) & `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (`0` warnings across all 3 crates).
+- **Automated Release Tests:** **`489 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 390/0/2`, including `v7_r6_5_4_final_polish_ideas_test`, `v7_r6_5_4_audit_remediation_test`, `v7_r6_5_3_rtl_updates_explanations_test`, `v7_r6_5_3_welcome_restart_readiness_test`, & `v7_r6_5_2_end_user_polish_test`).
 - **Installer Security & ACL Simulation (`tests/v7_installer_acl_simulation.ps1`):** **`39/39 PASS`** (`S01..S42`).
-- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`01b15865...`).
-- **Installer Package (`Inno Setup 6.7.3`):** `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,208,246` bytes, SHA-256 `0B5574D8F3F9DBF14123777CE336BBA288FE0621F79D37D4E7E1149D6AD3F6C6`), sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`).
-- **Visual Review (`EN LTR` + `AR RTL` DX12):** **`14/14` `R6.5.3` screenshots visually verified** (`r6_5_3_review_pack`, plus preserved `10/10` `r6_5_2_review_pack`).
+- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`318ae9716ad84a42acca7289324505c4`).
+- **Read-Only PowerShell AST Audit (`optimizer/tests/read_only.ps1`):** **`PASS`**.
+- **Installer Package (`Inno Setup 6.7.3`):** `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,235,300` bytes, SHA-256 `A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1`), sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`, `base_commit: "751ac77"`).
+- **Visual Review (`EN LTR` + `AR RTL` DX12):** **`14/14` `R6.5.3` + `12/12` `R6.5.4` screenshots visually verified** (plus preserved `10/10` `r6_5_2_review_pack`).
 - **Remaining Pre-GA Gates:** Live clean-builder Host QA & disposable Win10/Win11 VM acceptance, live real-GPU ETW gameplay verification, and EV/OV Authenticode code signing.
