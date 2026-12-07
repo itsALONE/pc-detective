@@ -1648,17 +1648,58 @@ fn render_profiles_list_column(ui: &mut Ui, state: &mut OptimizerUiState, lang: 
             if let Some(prof) = action_load_preview {
                 let count = prof.entry_count();
                 let name = localized_profile_title(&prof, lang);
-                state.selections = prof.to_selection();
-                state.typed_selections.clear();
+                // Stage safely: use `:keep` for services (never silently upgrading disables to `:stop`),
+                // route any High-Risk entries through explicit confirmation, and skip un-GUIDed NIC/TCP
+                // items that require adapter selection.
+                let mut safe_toggles = pcdx_optimizer::Selection::new();
+                let mut safe_typed = std::collections::BTreeMap::new();
+                let mut high_risk_skipped = 0usize;
+                for entry in &prof.entries {
+                    if pcdx_recovery::real_adapters::is_high_risk_warning_tweak(&entry.id) {
+                        high_risk_skipped += 1;
+                        continue;
+                    }
+                    if pcdx_recovery::real_adapters::is_any_production_service(&entry.id) {
+                        safe_typed.insert(
+                            entry.id.clone(),
+                            if entry.desired {
+                                "manual:keep".to_owned()
+                            } else {
+                                "disabled:keep".to_owned()
+                            },
+                        );
+                    } else if !crate::ui::screens_optimizer::is_multi_state_tweak(&entry.id)
+                        && !entry.id.starts_with("nic.")
+                        && !entry.id.starts_with("tcp.")
+                    {
+                        safe_toggles.insert(entry.id.clone(), entry.desired);
+                    }
+                }
+                state.selections = safe_toggles;
+                state.typed_selections = safe_typed;
                 state.sim_error = None;
                 state.sub_view = OptimizerSubView::Review;
+                let hr_en = if high_risk_skipped > 0 {
+                    format!(
+                        " ({high_risk_skipped} High-Risk item(s) omitted — use Save & Apply to review High-Risk confirmations)"
+                    )
+                } else {
+                    String::new()
+                };
+                let hr_ar = if high_risk_skipped > 0 {
+                    format!(
+                        " (تم استبعاد {high_risk_skipped} إعداد عالي الخطورة — استخدم «حفظ وتطبيق» لمراجعة التأكيدات)"
+                    )
+                } else {
+                    String::new()
+                };
                 state.profiles.set_feedback(
                     SeverityTone::Info,
                     format!(
-                        "Loaded '{name}' ({count} setting(s)) into Dry Run Preview. Zero Windows settings were modified."
+                        "Loaded '{name}' ({count} setting(s)) into Dry Run Preview{hr_en}. Zero Windows settings were modified."
                     ),
                     format!(
-                        "تم تحميل «{name}» ({count} إعداداً) في المعاينة الجافة. لم يتم تعديل أي إعداد في ويندوز."
+                        "تم تحميل «{name}» ({count} إعداداً) في المعاينة الجافة{hr_ar}. لم يتم تعديل أي إعداد في ويندوز."
                     ),
                 );
             }

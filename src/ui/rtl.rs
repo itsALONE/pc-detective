@@ -147,15 +147,14 @@ fn horizontal_label_job_if_needed(
             .sum::<f32>()
     });
     let avail = ui.available_width();
+    let row_cap = ui.max_rect().width().max(avail);
     if single_w > avail.max(80.0) {
-        Some(wrapped_job(
-            ui,
-            lang,
-            logical,
-            font_id,
-            color,
-            avail.max(120.0),
-        ))
+        let wrap_w = if avail < 180.0 && row_cap > avail {
+            (row_cap - 16.0).max(avail.max(140.0))
+        } else {
+            avail.max(140.0)
+        };
+        Some(wrapped_job(ui, lang, logical, font_id, color, wrap_w))
     } else {
         None
     }
@@ -679,10 +678,10 @@ pub fn segmented_option(
     }
     if enabled {
         if let Some(tip) = tooltip {
-            resp = resp.on_hover_text(rich(lang, tip));
+            resp = resp.on_hover_text(tooltip_job(ui, lang, tip));
         }
     } else if let Some(reason) = disabled_reason {
-        resp = resp.on_disabled_hover_text(rich(lang, reason));
+        resp = resp.on_disabled_hover_text(tooltip_job(ui, lang, reason));
     }
     resp
 }
@@ -1164,7 +1163,7 @@ pub fn hero_metric_tile(
         });
     });
     if let Some(tip) = tooltip_logical {
-        inner.response.on_hover_text(rich(lang, tip));
+        inner.response.on_hover_text(tooltip_job(ui, lang, tip));
     }
 }
 
@@ -2521,7 +2520,7 @@ pub fn hardware_gauge_card(
     }
 
     let response = if !explanation_text.trim().is_empty() {
-        response.on_hover_text(visual_str(lang, explanation_text))
+        response.on_hover_text(tooltip_job(ui, lang, explanation_text))
     } else {
         response
     };
@@ -2713,4 +2712,151 @@ pub fn table_row_proportional(
                 }
             });
         });
+}
+
+/// Renders an external, RTL-aware clickable legend strip for `egui_plot` charts so users can
+/// toggle individual series on/off without overlapping chart curves or triggering egui_plot's
+/// LTR-only internal legend box.
+///
+/// Each tuple is `(series_key, logical_label, series_color)`. Any key present in `hidden` is
+/// rendered as dimmed/unchecked and clicking toggles its visibility cleanly.
+pub fn interactive_chart_legend(
+    ui: &mut Ui,
+    lang: Language,
+    items: &[(&str, &str, Color32)],
+    hidden: &mut std::collections::BTreeSet<String>,
+) {
+    row_wrapped(ui, lang, |ui| {
+        for &(key, label_logical, color) in items {
+            let is_hidden = hidden.contains(key);
+            let fill = if is_hidden {
+                Color32::from_rgba_unmultiplied(18, 24, 38, 150)
+            } else {
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26)
+            };
+            let stroke_col = if is_hidden {
+                Color32::from_rgb(55, 65, 85)
+            } else {
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 145)
+            };
+            let text_col = if is_hidden {
+                Palette::TEXT_MUTED
+            } else {
+                Palette::TEXT_PRIMARY
+            };
+            let shaped = visual_str(lang, label_logical);
+            let mut rt = RichText::new(shaped).size(11.5).color(text_col);
+            if is_hidden {
+                rt = rt.strikethrough();
+            } else {
+                rt = rt.strong();
+            }
+            let dot = if is_hidden { "○ " } else { "● " };
+            let mut job = egui::text::LayoutJob::default();
+            if lang == Language::Arabic {
+                job.append(
+                    rt.text(),
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(11.5),
+                        color: text_col,
+                        strikethrough: if is_hidden {
+                            Stroke::new(1.0, Palette::TEXT_MUTED)
+                        } else {
+                            Stroke::NONE
+                        },
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    if is_hidden { " ○" } else { " ●" },
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(11.5),
+                        color: if is_hidden {
+                            Palette::TEXT_MUTED
+                        } else {
+                            color
+                        },
+                        ..Default::default()
+                    },
+                );
+            } else {
+                job.append(
+                    dot,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(11.5),
+                        color: if is_hidden {
+                            Palette::TEXT_MUTED
+                        } else {
+                            color
+                        },
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    rt.text(),
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(11.5),
+                        color: text_col,
+                        strikethrough: if is_hidden {
+                            Stroke::new(1.0, Palette::TEXT_MUTED)
+                        } else {
+                            Stroke::NONE
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+            let btn = egui::Button::new(job)
+                .fill(fill)
+                .stroke(Stroke::new(1.0, stroke_col))
+                .rounding(Rounding::same(12.0))
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .min_size(egui::vec2(24.0, 22.0));
+            let tip = if is_hidden {
+                crate::ui::i18n::tr_logical(
+                    lang,
+                    "Hidden — click to show this series on the chart",
+                    "مخفي — انقر لإظهار هذه السلسلة على المخطط",
+                )
+            } else {
+                crate::ui::i18n::tr_logical(
+                    lang,
+                    "Click to hide this series on the chart",
+                    "انقر لإخفاء هذه السلسلة مؤقتاً من المخطط",
+                )
+            };
+            let mut resp = ui.add(btn).on_hover_text(tooltip_job(ui, lang, tip));
+            if resp.hovered() {
+                resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                if is_hidden {
+                    hidden.remove(key);
+                } else {
+                    hidden.insert(key.to_owned());
+                }
+            }
+        }
+    });
+}
+
+/// Stateful interactive chart legend backed by `egui` temporary context memory (`ui.data_mut`),
+/// allowing any chart anywhere in the app to toggle series cleanly without extra state plumbing.
+pub fn interactive_chart_legend_mem(
+    ui: &mut Ui,
+    lang: Language,
+    id_salt: impl std::hash::Hash,
+    items: &[(&str, &str, Color32)],
+) -> std::collections::BTreeSet<String> {
+    let id = ui.make_persistent_id(id_salt);
+    let mut hidden: std::collections::BTreeSet<String> = ui
+        .data_mut(|d| d.get_temp::<std::collections::BTreeSet<String>>(id))
+        .unwrap_or_default();
+    interactive_chart_legend(ui, lang, items, &mut hidden);
+    ui.data_mut(|d| d.insert_temp(id, hidden.clone()));
+    hidden
 }

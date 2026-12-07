@@ -48,6 +48,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
 
 # Exact bitmask matching optimizer/src/worker.rs:1648 and recovery/src/keystore.rs:863:
 # FILE_WRITE_DATA(0x2) | FILE_APPEND_DATA(0x4) | FILE_WRITE_EA(0x10) | FILE_DELETE_CHILD(0x40) |
@@ -688,7 +689,8 @@ $script:UPGRADE_BACKUP_FILES = @(
     'pcdx-emergency-recovery.exe',
     'SHA256SUMS.txt',
     'RELEASE_MANIFEST.json',
-    'scripts\v7_harden_install_acl.ps1'
+    'scripts\v7_harden_install_acl.ps1',
+    'scripts\game_safety.ps1'
 )
 
 function Test-ValidUpgradeBackup {

@@ -477,15 +477,28 @@ fn emergency_rollback_v2(
                 .iter()
                 .filter(|r| r.adapter_error_resource.is_some())
                 .count();
-            serde_json::json!({
+            let restored = rows.iter().filter(|r| !r.has_failure()).count();
+            let out = serde_json::json!({
                 "mode": "restore-all-v2",
-                "restored_count": rows.len(),
+                "ok": conflicts == 0 && adapter_errors == 0,
+                "restored_count": restored,
+                "total_count": rows.len(),
                 "conflict_count": conflicts,
                 "adapter_error_count": adapter_errors,
                 "rows": rows,
                 "gui_required": false,
                 "new_restore_point_required": false,
-            })
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            if conflicts > 0 || adapter_errors > 0 {
+                return Err(format!(
+                    "Restore All completed with {conflicts} conflict(s) and {adapter_errors} adapter error(s)"
+                ));
+            }
+            return Ok(());
         };
         println!(
             "{}",

@@ -8,21 +8,23 @@
 use crate::collectors::TelemetryFrame;
 use crate::diagnostics::v7_benchmark::{
     compare_benchmark_groups, detect_open_user_apps, evaluate_settled_idle_window,
-    format_open_apps_summary, format_shareable_benchmark_summary, is_boot_strictly_later,
-    is_lighter_idle_state, normalize_game_baseline_key, select_best_game_baselines,
-    BenchmarkComparisonReport, BenchmarkLibraryState, BenchmarkRunSnapshot, BenchmarkStore,
-    BenchmarkStoreWarning, BenchmarkVerdict, CaptureQualityTier, ConditionVerificationStatus,
-    DetectedOpenApp, MetricOutcome, SavedBenchmarkComparison, SessionConditionAnnotations,
-    ShareableBenchmarkHardware, ShareableBenchmarkInput, StatisticalConfidence,
-    AUTO_IDLE_BOOT_SETTLE_SECS,
+    format_open_apps_summary, format_shareable_benchmark_summary, has_open_apps_context_mismatch,
+    is_boot_strictly_later, is_lighter_idle_state, normalize_game_baseline_key,
+    select_best_game_baselines, BenchmarkComparisonReport, BenchmarkLibraryState,
+    BenchmarkRunSnapshot, BenchmarkStore, BenchmarkStoreWarning, BenchmarkVerdict,
+    CaptureQualityTier, ConditionVerificationStatus, DetectedOpenApp, MetricOutcome,
+    SavedBenchmarkComparison, SessionConditionAnnotations, ShareableBenchmarkHardware,
+    ShareableBenchmarkInput, StatisticalConfidence, AUTO_IDLE_BOOT_SETTLE_SECS,
 };
 use crate::settings::Language;
 use crate::ui::i18n::{tr, tr_logical};
 use crate::ui::rtl;
-use crate::ui::screens_optimizer::{OptimizerHostContext, OptimizerUiState};
+use crate::ui::screens_optimizer::{
+    format_utc_rfc3339_as_local, OptimizerHostContext, OptimizerUiState,
+};
 use crate::ui::theme::{card_frame, subcard_frame, ButtonVariant, Palette, SeverityTone};
 use egui::{Color32, TextEdit, Ui};
-use egui_plot::{Bar, BarChart, Legend, Plot};
+use egui_plot::{Bar, BarChart, Plot};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -70,17 +72,13 @@ impl SeriesStage {
         match self {
             Self::Before => true,
             Self::After => state.system_before.is_some(),
-            Self::Rebooted => state
-                .system_after
-                .as_ref()
-                .and_then(|s| s.boot_utc.as_deref())
-                .zip(boot)
-                .and_then(|(old, now)| {
-                    chrono::DateTime::parse_from_rfc3339(old)
-                        .ok()
-                        .zip(chrono::DateTime::parse_from_rfc3339(now).ok())
-                })
-                .is_some_and(|(old, now)| now > old),
+            Self::Rebooted => is_boot_strictly_later(
+                state
+                    .system_after
+                    .as_ref()
+                    .and_then(|s| s.boot_utc.as_deref()),
+                boot,
+            ),
             Self::Restored => {
                 state.system_after.is_some()
                     && !state.series_transactions.is_empty()
@@ -96,6 +94,8 @@ pub struct OptimizerBenchmarkUiState {
     stage: SeriesStage,
     workload: String,
     confirm_clear: bool,
+    confirm_reset_auto: bool,
+    hidden_chart_series: BTreeSet<String>,
     settling: Option<(SeriesStage, std::time::Instant)>,
     last_auto_idle_eval_ms: i64,
     pub auto_idle_paused_for_gaming: bool,
@@ -132,6 +132,8 @@ impl OptimizerBenchmarkUiState {
                 .map(|s| s.workload.clone())
                 .unwrap_or_default(),
             confirm_clear: false,
+            confirm_reset_auto: false,
+            hidden_chart_series: BTreeSet::new(),
             settling: None,
             last_auto_idle_eval_ms: 0,
             auto_idle_paused_for_gaming: false,
@@ -1420,13 +1422,23 @@ fn render_comparison_report_cards(
     let use_two_cols = ui.available_width() >= 900.0;
     if use_two_cols {
         ui.columns(2, |cols| {
-            render_fps_chart_card(&mut cols[0], report, lang);
-            render_frametime_chart_card(&mut cols[1], report, lang);
+            render_fps_chart_card(
+                &mut cols[0],
+                report,
+                &mut state.benchmark.hidden_chart_series,
+                lang,
+            );
+            render_frametime_chart_card(
+                &mut cols[1],
+                report,
+                &mut state.benchmark.hidden_chart_series,
+                lang,
+            );
         });
     } else {
-        render_fps_chart_card(ui, report, lang);
+        render_fps_chart_card(ui, report, &mut state.benchmark.hidden_chart_series, lang);
         ui.add_space(8.0);
-        render_frametime_chart_card(ui, report, lang);
+        render_frametime_chart_card(ui, report, &mut state.benchmark.hidden_chart_series, lang);
     }
 
     ui.add_space(8.0);
@@ -1514,7 +1526,12 @@ fn find_metric_optional(
         .unwrap_or((None, None))
 }
 
-fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: Language) {
+fn render_fps_chart_card(
+    ui: &mut Ui,
+    report: &BenchmarkComparisonReport,
+    hidden: &mut BTreeSet<String>,
+    lang: Language,
+) {
     let entries = [
         (
             1.0,
@@ -1572,23 +1589,42 @@ fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: 
                     Palette::TEXT_MUTED,
                 );
             } else {
+                let before_color = Color32::from_rgb(56, 189, 248);
+                let after_color = Color32::from_rgb(16, 185, 129);
+                let before_lbl = tr_logical(lang, "Before (Baseline)", "قبل (الأساس)");
+                let after_lbl = tr_logical(lang, "After (Candidate)", "بعد (المرشّح)");
+                rtl::interactive_chart_legend(
+                    ui,
+                    lang,
+                    &[
+                        ("bench_fps_before", before_lbl, before_color),
+                        ("bench_fps_after", after_lbl, after_color),
+                    ],
+                    hidden,
+                );
+                ui.add_space(4.0);
+                let show_before = !hidden.contains("bench_fps_before");
+                let show_after = !hidden.contains("bench_fps_after");
                 let before_bars = BarChart::new(before_vec)
                     .name(tr(lang, "Before (Baseline)", "قبل (الأساس)"))
-                    .color(Color32::from_rgb(56, 189, 248));
+                    .color(before_color);
                 let after_bars = BarChart::new(after_vec)
                     .name(tr(lang, "After (Candidate)", "بعد (المرشّح)"))
-                    .color(Color32::from_rgb(16, 185, 129));
+                    .color(after_color);
 
                 Plot::new("v7_bench_fps_plot")
                     .height(190.0)
-                    .legend(Legend::default())
                     .allow_drag(false)
                     .allow_zoom(false)
                     .allow_scroll(false)
                     .include_y(0.0)
                     .show(ui, |plot_ui| {
-                        plot_ui.bar_chart(before_bars);
-                        plot_ui.bar_chart(after_bars);
+                        if show_before {
+                            plot_ui.bar_chart(before_bars);
+                        }
+                        if show_after {
+                            plot_ui.bar_chart(after_bars);
+                        }
                     });
                 if !unavailable_names.is_empty() {
                     let note = if lang == Language::Arabic {
@@ -1609,7 +1645,12 @@ fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: 
     });
 }
 
-fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: Language) {
+fn render_frametime_chart_card(
+    ui: &mut Ui,
+    report: &BenchmarkComparisonReport,
+    hidden: &mut BTreeSet<String>,
+    lang: Language,
+) {
     let entries = [
         (
             1.0,
@@ -1667,23 +1708,42 @@ fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, 
                     Palette::TEXT_MUTED,
                 );
             } else {
+                let before_color = Color32::from_rgb(245, 158, 11);
+                let after_color = Color32::from_rgb(139, 92, 246);
+                let before_lbl = tr_logical(lang, "Before (ms)", "قبل (ms)");
+                let after_lbl = tr_logical(lang, "After (ms)", "بعد (ms)");
+                rtl::interactive_chart_legend(
+                    ui,
+                    lang,
+                    &[
+                        ("bench_ft_before", before_lbl, before_color),
+                        ("bench_ft_after", after_lbl, after_color),
+                    ],
+                    hidden,
+                );
+                ui.add_space(4.0);
+                let show_before = !hidden.contains("bench_ft_before");
+                let show_after = !hidden.contains("bench_ft_after");
                 let before_bars = BarChart::new(before_vec)
                     .name(tr(lang, "Before (ms)", "قبل (ms)"))
-                    .color(Color32::from_rgb(245, 158, 11));
+                    .color(before_color);
                 let after_bars = BarChart::new(after_vec)
                     .name(tr(lang, "After (ms)", "بعد (ms)"))
-                    .color(Color32::from_rgb(139, 92, 246));
+                    .color(after_color);
 
                 Plot::new("v7_bench_ft_plot")
                     .height(190.0)
-                    .legend(Legend::default())
                     .allow_drag(false)
                     .allow_zoom(false)
                     .allow_scroll(false)
                     .include_y(0.0)
                     .show(ui, |plot_ui| {
-                        plot_ui.bar_chart(before_bars);
-                        plot_ui.bar_chart(after_bars);
+                        if show_before {
+                            plot_ui.bar_chart(before_bars);
+                        }
+                        if show_after {
+                            plot_ui.bar_chart(after_bars);
+                        }
                     });
                 if !unavailable_names.is_empty() {
                     let note = if lang == Language::Arabic {
@@ -2207,9 +2267,39 @@ fn render_key_system_delta_kpis(
     ui.add_space(8.0);
 }
 
-fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Language) {
-    let auto_before = state.benchmark.library.auto_idle_before.as_ref();
-    let auto_after = state.benchmark.library.auto_idle_after_reboot.as_ref();
+fn render_context_mismatch_warning(ui: &mut Ui, lang: Language) {
+    subcard_frame(false)
+        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
+        .stroke(egui::Stroke::new(1.0, Palette::ACCENT_AMBER))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Warn,
+                        tr_logical(lang, "Context Mismatch", "اختلاف في البرامج المفتوحة"),
+                    );
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Before and After snapshots were recorded with different open user apps. RAM and process count deltas may reflect those apps rather than tweaks alone — close background apps and let Windows settle idle for a fair Clean Desktop comparison.",
+                            "تختلف البرامج المفتوحة بين لقطة «قبل» ولقطة «بعد». قد يعود فرق الذاكرة أو العمليات لتلك البرامج وليس للتحسينات وحدها — أغلق البرامج المفتوحة واترك ويندوز مستقراً لمقارنة عادلة على «سطح مكتب نظيف».",
+                        ),
+                        Palette::TEXT_PRIMARY,
+                    );
+                });
+            });
+        });
+    ui.add_space(6.0);
+}
+
+fn render_auto_best_idle_card(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    let auto_before = state.benchmark.library.auto_idle_before.clone();
+    let auto_after = state.benchmark.library.auto_idle_after_reboot.clone();
+    let has_any_auto = auto_before.is_some() || auto_after.is_some();
     let (badge_tone, badge_text) = if state.benchmark.auto_idle_paused_for_gaming {
         (
             SeverityTone::Warn,
@@ -2250,7 +2340,79 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
                     Palette::ACCENT_CYAN,
                 );
                 rtl::pill(ui, lang, badge_tone, badge_text);
+                if has_any_auto
+                    && !state.benchmark.confirm_reset_auto
+                    && rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, "Reset Auto Baseline", "إعادة تعيين الأساس التلقائي"),
+                        false,
+                        true,
+                        Some(tr_logical(
+                            lang,
+                            "Clears the saved Automatic Before & After-Reboot idle baselines so a fresh Clean Desktop baseline can be recorded.",
+                            "يمسح الأساس التلقائي المحفوظ قبل وبعد إعادة التشغيل لتسجيل أساس جديد على سطح مكتب نظيف.",
+                        )),
+                        None,
+                    )
+                    .clicked()
+                {
+                    state.benchmark.confirm_reset_auto = true;
+                }
             });
+            if state.benchmark.confirm_reset_auto {
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Clear saved automatic idle baseline(s) and start observing fresh?",
+                            "هل تريد مسح الأساس التلقائي المحفوظ والبدء برصد أساس جديد؟",
+                        ),
+                        Palette::ACCENT_AMBER,
+                    );
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Destructive,
+                        tr_logical(lang, "Confirm Reset", "تأكيد إعادة التعيين"),
+                        false,
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        let mut next = state.benchmark.library.clone();
+                        next.auto_idle_before = None;
+                        next.auto_idle_after_reboot = None;
+                        state.benchmark.save_library(next);
+                        state.benchmark.confirm_reset_auto = false;
+                        state.benchmark.last_feedback = Some((
+                            SeverityTone::Info,
+                            "Automatic idle baseline cleared; observing for a fresh settled Windows idle state.".into(),
+                            "تم مسح الأساس التلقائي؛ سيبدأ رصد حالة سكون جديدة ومستقرة لويندوز.".into(),
+                        ));
+                    }
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, "Cancel", "إلغاء"),
+                        false,
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        state.benchmark.confirm_reset_auto = false;
+                    }
+                });
+            }
             ui.add_space(4.0);
             rtl::small(
                 ui,
@@ -2264,7 +2426,7 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
             );
             ui.add_space(8.0);
 
-            match (auto_before, auto_after) {
+            match (auto_before.as_ref(), auto_after.as_ref()) {
                 (None, _) => {
                     subcard_frame(false).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
@@ -2284,10 +2446,11 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
                 (Some(before), None) => {
                     subcard_frame(true).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
+                            let before_ts = format_utc_rfc3339_as_local(&before.captured_at_utc);
                             let hdr = if lang == Language::Arabic {
-                                format!("الأساس التلقائي قبل التحسينات ({})", before.captured_at_utc)
+                                format!("الأساس التلقائي قبل التحسينات ({before_ts})")
                             } else {
-                                format!("Auto Baseline — Before Tweaks ({})", before.captured_at_utc)
+                                format!("Auto Baseline — Before Tweaks ({before_ts})")
                             };
                             rtl::strong(ui, lang, &hdr, Palette::ACCENT_PURPLE_SOFT);
                             ui.add_space(4.0);
@@ -2323,15 +2486,15 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
                 (Some(before), Some(after)) => {
                     subcard_frame(true).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
+                            let before_ts = format_utc_rfc3339_as_local(&before.captured_at_utc);
+                            let after_ts = format_utc_rfc3339_as_local(&after.captured_at_utc);
                             let hdr = if lang == Language::Arabic {
                                 format!(
-                                    "مقارنة أفضل حالة سكون تلقائياً: قبل ({}) ← بعد إعادة التشغيل ({})",
-                                    before.captured_at_utc, after.captured_at_utc
+                                    "مقارنة أفضل حالة سكون تلقائياً: قبل ({before_ts}) ← بعد إعادة التشغيل ({after_ts})"
                                 )
                             } else {
                                 format!(
-                                    "Automatic Best Idle Comparison: Auto Baseline ({}) -> Auto After Reboot ({})",
-                                    before.captured_at_utc, after.captured_at_utc
+                                    "Automatic Best Idle Comparison: Auto Baseline ({before_ts}) -> Auto After Reboot ({after_ts})"
                                 )
                             };
                             rtl::strong(ui, lang, &hdr, Palette::ACCENT_EMERALD);
@@ -2348,6 +2511,9 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
                                 tr_logical(lang, "After Reboot:", "بعد إعادة التشغيل:"),
                                 &after.open_user_apps,
                             );
+                            if has_open_apps_context_mismatch(before, after) {
+                                render_context_mismatch_warning(ui, lang);
+                            }
                             ui.add_space(4.0);
                             render_key_system_delta_kpis(ui, lang, before, Some(after));
                             render_system_metric_row(ui, lang, tr_logical(lang, "Processes", "العمليات"), Some(before.process_count as f64), Some(after.process_count as f64), "", false);
@@ -2465,9 +2631,17 @@ fn render_manual_system_snapshot_card(
                 if state.benchmark.confirm_clear {
                     if rtl::button(ui,lang,tr_logical(lang,"Confirm clear", "تأكيد المسح")).clicked() {
                         let mut next = state.benchmark.library.clone();
-                        next.system_before=None; next.system_after=None; next.system_rebooted=None; next.system_restored=None; next.auto_idle_after_reboot=None;
-                        next.series_transactions.clear(); next.restored_transactions.clear(); state.benchmark.settling = None;
-                        state.benchmark.save_library(next); state.benchmark.confirm_clear=false;
+                        next.system_before = None;
+                        next.system_after = None;
+                        next.system_rebooted = None;
+                        next.system_restored = None;
+                        next.auto_idle_before = None;
+                        next.auto_idle_after_reboot = None;
+                        next.series_transactions.clear();
+                        next.restored_transactions.clear();
+                        state.benchmark.settling = None;
+                        state.benchmark.save_library(next);
+                        state.benchmark.confirm_clear = false;
                     }
                     if rtl::button(ui,lang,tr_logical(lang,"Cancel", "إلغاء")).clicked() {state.benchmark.confirm_clear=false;}
                 }
@@ -2509,10 +2683,28 @@ fn render_manual_system_snapshot_card(
                     .as_deref()
                     .and_then(crate::ui::screens_optimizer::readable_power_plan_name)
                     .unwrap_or("—");
-                let info = format!("{} · {} {} / {:.1}s · {}: {} · {}: {} · {}",
-                    snapshot.captured_at_utc, snapshot.sample_count,tr_logical(lang,"samples","عينة"),snapshot.sample_span_ms as f64/1000.0,
-                    tr_logical(lang,"Power plan","خطة الطاقة"),clean_plan,
-                    tr_logical(lang,"Service inventory","فحص الخدمات"),snapshot.inventory_utc.as_deref().unwrap_or("—"),snapshot.workload);
+                let local_captured = format_utc_rfc3339_as_local(&snapshot.captured_at_utc);
+                let local_inv = snapshot
+                    .inventory_utc
+                    .as_deref()
+                    .map(format_utc_rfc3339_as_local)
+                    .unwrap_or_else(|| "—".to_string());
+                let auto_en_summary = format_open_apps_summary(&snapshot.open_user_apps, Language::English);
+                let workload_display = if snapshot.workload.trim().is_empty()
+                    || snapshot.workload.trim() == auto_en_summary
+                {
+                    format_open_apps_summary(&snapshot.open_user_apps, lang)
+                } else {
+                    snapshot.workload.clone()
+                };
+                let info = format!(
+                    "{local_captured} · {} {} / {:.1}s · {}: {clean_plan} · {}: {local_inv} · {workload_display}",
+                    snapshot.sample_count,
+                    tr_logical(lang, "samples", "عينة"),
+                    snapshot.sample_span_ms as f64 / 1000.0,
+                    tr_logical(lang, "Power plan", "خطة الطاقة"),
+                    tr_logical(lang, "Service inventory", "فحص الخدمات"),
+                );
                 rtl::small(ui,lang,&info,Palette::TEXT_SECONDARY);
             }
             if !state.benchmark.library.series_transactions.is_empty() {
@@ -2552,10 +2744,11 @@ fn render_manual_system_snapshot_card(
                 (Some(before), None) => {
                     subcard_frame(true).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
+                            let before_ts = format_utc_rfc3339_as_local(&before.captured_at_utc);
                             let hdr = if lang == Language::Arabic {
-                                format!("لقطة قبل التحسين محفوظة ({}).", before.captured_at_utc)
+                                format!("لقطة قبل التحسين محفوظة ({before_ts}).")
                             } else {
-                                format!("Before snapshot captured ({}).", before.captured_at_utc)
+                                format!("Before snapshot captured ({before_ts}).")
                             };
                             rtl::strong(ui, lang, &hdr, Palette::ACCENT_PURPLE_SOFT);
                             ui.add_space(4.0);
@@ -2572,27 +2765,24 @@ fn render_manual_system_snapshot_card(
                 (Some(before), Some(after)) => {
                     subcard_frame(true).show(ui, |ui| {
                         rtl::card_scope(ui, lang, |ui| {
+                            let before_ts = format_utc_rfc3339_as_local(&before.captured_at_utc);
+                            let after_ts = format_utc_rfc3339_as_local(&after.captured_at_utc);
                             let hdr = if lang == Language::Arabic {
-                                format!("المقارنة الفعلية: قبل ({}) ← بعد ({})", before.captured_at_utc, format_args!("{} {}", stage.label(lang), after.captured_at_utc))
+                                format!(
+                                    "المقارنة الفعلية لموارد النظام: قبل ({before_ts}) ← {} ({after_ts})",
+                                    stage.label(lang),
+                                )
                             } else {
-                                if lang == Language::Arabic {
-                    format!(
-                        "مقارنة موارد النظام المقاسة: قبل ({}) -> بعد ({} {})",
-                        before.captured_at_utc,
-                        stage.label(lang),
-                        after.captured_at_utc
-                    )
-                } else {
-                    format!(
-                        "Measured System Comparison: Before ({}) -> After ({} {})",
-                        before.captured_at_utc,
-                        stage.label(lang),
-                        after.captured_at_utc
-                    )
-                }
+                                format!(
+                                    "Measured System Comparison: Before ({before_ts}) -> {} ({after_ts})",
+                                    stage.label(lang),
+                                )
                             };
                             rtl::strong(ui, lang, &hdr, Palette::ACCENT_EMERALD);
                             ui.add_space(6.0);
+                            if has_open_apps_context_mismatch(before, after) {
+                                render_context_mismatch_warning(ui, lang);
+                            }
                             if let (Some(old), Some(new)) = (&before.service_hosts,&after.service_hosts) {
                                 render_system_metric_row(ui, lang, tr_logical(lang,"Distinct processes hosting running services","العمليات المستضيفة لخدمات نشطة"),Some(service_host_count(old) as f64),Some(service_host_count(new) as f64),"",false);
                                 for (first, second, en, ar) in [(old,new,"No longer running","لم تعد نشطة"),(new,old,"Newly running","أصبحت نشطة")] {

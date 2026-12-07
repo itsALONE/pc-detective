@@ -232,6 +232,30 @@ pub fn inspect() -> Result<Scan, String> {
     }
     let mut scan: Scan = serde_json::from_slice(&stdout)
         .map_err(|e| format!("invalid scan: {e}: {}", String::from_utf8_lossy(&stderr)))?;
+    // Native Win32 `powrprof.dll` read for `cpu-limit` (zero `Add-Type`/`csc.exe` overhead,
+    // works identically across Arabic, English, and all Windows UI languages + WDAC/AppLocker).
+    #[cfg(windows)]
+    {
+        match pcdx_recovery::real_adapters::read_windows_cpu_ac_max_percent() {
+            Ok(pct) => {
+                scan.insert(
+                    "cpu-limit".to_owned(),
+                    Observation {
+                        status: Status::Known,
+                        rows: vec![Reading {
+                            key: "AC percent".to_owned(),
+                            detail: pct.to_string(),
+                            enabled: None,
+                        }],
+                    },
+                );
+            }
+            Err(_) => {
+                scan.entry("cpu-limit".to_owned())
+                    .or_insert_with(|| Observation::empty(Status::Unknown));
+            }
+        }
+    }
     for sensor in scan.values_mut() {
         sensor.rows.sort()
     }

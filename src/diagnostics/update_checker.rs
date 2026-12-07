@@ -15,10 +15,14 @@ use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering as AtomicOrdering},
+    Arc,
+};
 use std::time::Duration;
 
 pub const APP_RELEASE_VERSION: &str = "7.0.0-rc1";
-pub const APP_BUILD_LABEL: &str = "R6.5.3";
+pub const APP_BUILD_LABEL: &str = "R6.5.4";
 pub const DEFAULT_GITHUB_UPDATES_REPO: &str = "itsALONE/pc-detective";
 
 const MAX_INSTALLER_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
@@ -248,14 +252,19 @@ pub fn validate_github_repo_slug(slug: &str) -> Option<(String, String)> {
 /// Strictly validates that a release URL points to `https://github.com/...` with no credentials.
 pub fn validate_github_release_url(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
+    let lower_raw = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.len() > 512
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || lower_raw.contains("..")
+        || lower_raw.contains("%2e")
+        || lower_raw.contains("%2f")
+        || lower_raw.contains("%5c")
     {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https" || parsed.port().is_some() {
         return None;
     }
     if parsed.host_str() != Some("github.com") {
@@ -264,7 +273,13 @@ pub fn validate_github_release_url(raw_url: &str) -> Option<String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    if !parsed.path().starts_with('/') || parsed.path().contains("..") {
+    let lower_path = parsed.path().to_ascii_lowercase();
+    if !parsed.path().starts_with('/')
+        || lower_path.contains("..")
+        || lower_path.contains("%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c")
+    {
         return None;
     }
     Some(parsed.to_string())
@@ -294,14 +309,23 @@ pub fn validate_github_asset_download_url(raw_url: &str, repo_slug: &str) -> Opt
 /// Validates an allowlisted HTTPS redirect target for GitHub API or GitHub Release CDN downloads.
 fn validate_allowlisted_https_redirect(raw_url: &str, allow_cdn: bool) -> Option<String> {
     let trimmed = raw_url.trim();
+    let lower_raw = trimmed.to_ascii_lowercase();
     if trimmed.is_empty()
         || trimmed.len() > 2048
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || lower_raw.contains("..")
+        || lower_raw.contains("%2e")
+        || lower_raw.contains("%2f")
+        || lower_raw.contains("%5c")
     {
         return None;
     }
     let parsed = url::Url::parse(trimmed).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
@@ -316,7 +340,13 @@ fn validate_allowlisted_https_redirect(raw_url: &str, allow_cdn: bool) -> Option
     } else {
         host == "api.github.com"
     };
-    if !allowed || parsed.path().contains("..") {
+    let lower_path = parsed.path().to_ascii_lowercase();
+    if !allowed
+        || lower_path.contains("..")
+        || lower_path.contains("%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c")
+    {
         return None;
     }
     Some(parsed.to_string())
@@ -341,16 +371,64 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Parses a 64-character SHA-256 hex digest matching `asset_name` from a `.sha256` file,
-/// `SHA256SUMS.txt`, or release notes body (`<64hex>  <asset_name>` or standalone `<64hex>`).
+/// Decodes downloaded checksum file bytes cleanly, stripping UTF-8 BOM (`0xEF 0xBB 0xBF`)
+/// and transparently decoding UTF-16 LE / UTF-16 BE BOM files produced by PowerShell redirection.
+pub fn decode_checksum_bytes(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .trim_start_matches('\u{FEFF}')
+            .to_owned();
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .trim_start_matches('\u{FEFF}')
+            .to_owned();
+    }
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(stripped)
+        .trim_start_matches('\u{FEFF}')
+        .to_owned()
+}
+
+fn token_matches_exact_asset_name(tok: &str, want_lower: &str) -> bool {
+    let clean = tok
+        .trim_matches(|c: char| matches!(c, '`' | '*' | '(' | ')' | ',' | ';' | ':' | '"' | '\''))
+        .trim_start_matches("./")
+        .trim_start_matches(".\\");
+    let leaf = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    leaf.eq_ignore_ascii_case(want_lower)
+}
+
+/// Parses a 64-character SHA-256 hex digest matching `asset_name` from a `.sha256` file
+/// or `SHA256SUMS.txt` (`<64hex>  <asset_name>` or single-line standalone `<64hex>`).
+/// Strips UTF-8 BOM (`\u{FEFF}`) and matches `asset_name` by exact filename token so
+/// `.exe.sig` or `.exe.sha256` lines never shadow the real `.exe` digest.
 pub fn parse_sha256_for_asset(text: &str, asset_name: &str) -> Option<String> {
+    parse_sha256_for_asset_inner(text, asset_name, true)
+}
+
+fn parse_sha256_for_asset_inner(
+    text: &str,
+    asset_name: &str,
+    allow_single_line_standalone: bool,
+) -> Option<String> {
     let want_lower = asset_name.trim().to_ascii_lowercase();
     let mut standalone_candidates = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
+    let mut non_empty_lines = 0usize;
+    for raw_line in text.trim_start_matches('\u{FEFF}').lines() {
+        let trimmed = raw_line.trim_start_matches('\u{FEFF}').trim();
         if trimmed.is_empty() {
             continue;
         }
+        non_empty_lines += 1;
         let tokens: Vec<&str> = trimmed
             .split(|c: char| c.is_whitespace() || matches!(c, '`' | '*' | '(' | ')' | ',' | ';'))
             .filter(|t| !t.is_empty())
@@ -359,49 +437,166 @@ pub fn parse_sha256_for_asset(text: &str, asset_name: &str) -> Option<String> {
         let Some(hex) = hex_tok else {
             continue;
         };
-        if !want_lower.is_empty() && trimmed.to_ascii_lowercase().contains(&want_lower) {
+        if !want_lower.is_empty()
+            && tokens
+                .iter()
+                .any(|t| token_matches_exact_asset_name(t, &want_lower))
+        {
             return Some(hex.to_ascii_lowercase());
         }
-        if tokens.len() <= 2 {
+        if allow_single_line_standalone && tokens.len() <= 2 {
             standalone_candidates.push(hex.to_ascii_lowercase());
         }
     }
-    if standalone_candidates.len() == 1 {
+    if allow_single_line_standalone && non_empty_lines == 1 && standalone_candidates.len() == 1 {
         return standalone_candidates.into_iter().next();
     }
     None
 }
 
-/// Builds a detached non-elevated PowerShell updater script that waits for the current
-/// `pc-detective-x.exe` PID to exit, runs the SHA-256-verified Inno Setup installer, and
-/// automatically relaunches `pc-detective-x.exe` upon exit code 0 before cleaning up temp files.
+/// Encodes a PowerShell script as UTF-16LE Base64 suitable for `powershell.exe -EncodedCommand`,
+/// eliminating ANSI code-page corruption on Arabic/non-ASCII Windows usernames, curly-quote lexer
+/// issues, and mutable `.ps1` launcher files in `%TEMP%`.
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode_std(&utf16_bytes)
+}
+
+fn base64_encode_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn ps_single_quote_escape(raw: &str) -> String {
+    // PowerShell 5.1 treats both ASCII `'` and Unicode curly single quotes (U+2018..U+201B)
+    // as single-quote delimiters; escape all of them safely by doubling.
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Builds a hardened detached PowerShell updater script (executed via `-EncodedCommand` UTF-16LE)
+/// that waits for `current_pid` to exit, re-verifies the installer `SHA-256` immediately before
+/// elevation (TOCTOU guard), passes `/LANG=arabic` or `/LANG=english`, relaunches the installed
+/// `Program Files` binary on exit 0, and relaunches the previous app with a clear `--update-notice`
+/// flag if UAC is cancelled or setup aborts so the application never silently vanishes.
+pub fn build_self_update_launcher_script_v2(
+    current_pid: u32,
+    installer_path: &Path,
+    expected_sha256: &str,
+    relaunch_exe: &Path,
+    temp_dir: &Path,
+    lang: Language,
+) -> String {
+    let inst = ps_single_quote_escape(&installer_path.to_string_lossy());
+    let exe = ps_single_quote_escape(&relaunch_exe.to_string_lossy());
+    let dir = ps_single_quote_escape(&temp_dir.to_string_lossy());
+    let sha_upper = expected_sha256.trim().to_ascii_uppercase();
+    let lang_arg = match lang {
+        Language::Arabic => "/LANG=arabic",
+        Language::English => "/LANG=english",
+    };
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+$targetPid = {current_pid}
+$installer = '{inst}'
+$expectedHash = '{sha_upper}'
+$fallbackExe = '{exe}'
+$tempDir = '{dir}'
+$relaunchNotice = $null
+for ($i = 0; $i -lt 100; $i++) {{
+    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
+    Start-Sleep -Milliseconds 250
+}}
+try {{
+    if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {{
+        $relaunchNotice = 'failed'
+    }} else {{
+        $actualHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($actualHash -ne $expectedHash) {{
+            $relaunchNotice = 'hash_mismatch'
+        }} else {{
+            try {{
+                $proc = Start-Process -FilePath $installer -ArgumentList '/SP-','/SILENT','/NORESTART','{lang_arg}' -Wait -PassThru
+                if ($proc -and $proc.ExitCode -eq 0) {{
+                    $installedExe = Join-Path $env:ProgramFiles 'PC Detective X\pc-detective-x.exe'
+                    if (Test-Path -LiteralPath $installedExe -PathType Leaf) {{
+                        Start-Process -FilePath $installedExe | Out-Null
+                    }} elseif (Test-Path -LiteralPath $fallbackExe -PathType Leaf) {{
+                        Start-Process -FilePath $fallbackExe | Out-Null
+                    }}
+                }} elseif ($proc -and ($proc.ExitCode -eq 2 -or $proc.ExitCode -eq 5)) {{
+                    $relaunchNotice = 'cancelled'
+                }} else {{
+                    $relaunchNotice = 'failed'
+                }}
+            }} catch {{
+                $msg = $_.Exception.Message
+                if ($msg -match 'cancel|1223|ألغ') {{
+                    $relaunchNotice = 'cancelled'
+                }} else {{
+                    $relaunchNotice = 'failed'
+                }}
+            }}
+        }}
+    }}
+    if ($relaunchNotice -and (Test-Path -LiteralPath $fallbackExe -PathType Leaf)) {{
+        Start-Process -FilePath $fallbackExe -ArgumentList "--update-notice=$relaunchNotice" | Out-Null
+    }}
+}} finally {{
+    Start-Sleep -Seconds 1
+    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+}}
+"#
+    )
+}
+
+/// Backward-compatible helper delegating to `build_self_update_launcher_script_v2`.
 pub fn build_self_update_launcher_script(
     current_pid: u32,
     installer_path: &Path,
     relaunch_exe: &Path,
     temp_dir: &Path,
 ) -> String {
-    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
-    let inst = esc(installer_path);
-    let exe = esc(relaunch_exe);
-    let dir = esc(temp_dir);
-    format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
-$targetPid = {current_pid}
-for ($i = 0; $i -lt 80; $i++) {{
-    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
-    Start-Sleep -Milliseconds 250
-}}
-try {{
-    $proc = Start-Process -FilePath '{inst}' -ArgumentList '/SP-','/SILENT','/CLOSEAPPLICATIONS','/NORESTART' -Wait -PassThru
-    if ($proc -and $proc.ExitCode -eq 0 -and (Test-Path -LiteralPath '{exe}' -PathType Leaf)) {{
-        Start-Process -FilePath '{exe}'
-    }}
-}} finally {{
-    Start-Sleep -Seconds 1
-    Remove-Item -LiteralPath '{dir}' -Recurse -Force -ErrorAction SilentlyContinue
-}}
-"#
+    build_self_update_launcher_script_v2(
+        current_pid,
+        installer_path,
+        &"0".repeat(64),
+        relaunch_exe,
+        temp_dir,
+        Language::English,
     )
 }
 
@@ -594,6 +789,7 @@ pub fn parse_github_latest_release_json(
     let mut installer_asset_name: Option<String> = None;
     let mut installer_download_url: Option<String> = None;
     let mut checksum_asset_url: Option<String> = None;
+    let mut verified_assets: Vec<(String, String)> = Vec::new();
     if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
         for asset in assets {
             let Some(name) = asset.get("name").and_then(|v| v.as_str()).map(str::trim) else {
@@ -610,28 +806,55 @@ pub fn parse_github_latest_release_json(
             else {
                 continue;
             };
-            let lower = name.to_ascii_lowercase();
-            if installer_asset_name.is_none()
-                && lower.ends_with(".exe")
-                && (lower.contains("setup") || lower.starts_with("pcdetective"))
-            {
-                if let Some(safe_name) = sanitize_single_exe_filename(name) {
-                    installer_asset_name = Some(safe_name);
-                    installer_download_url = Some(valid_url.clone());
-                }
-            }
-            if lower.ends_with("-setup.exe.sha256")
-                || lower.ends_with(".exe.sha256")
-                || (checksum_asset_url.is_none()
-                    && (lower == "sha256sums.txt" || lower.ends_with(".sha256")))
-            {
-                checksum_asset_url = Some(valid_url);
+            verified_assets.push((name.to_owned(), valid_url));
+        }
+    }
+    // Pass 1: Prefer explicit `*-Setup.exe` installer asset over any generic `.exe`.
+    for (name, valid_url) in &verified_assets {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with("-setup.exe") || (lower.ends_with(".exe") && lower.contains("setup")) {
+            if let Some(safe_name) = sanitize_single_exe_filename(name) {
+                installer_asset_name = Some(safe_name);
+                installer_download_url = Some(valid_url.clone());
+                break;
             }
         }
     }
+    if installer_asset_name.is_none() {
+        for (name, valid_url) in &verified_assets {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".exe") && lower.starts_with("pcdetective") {
+                if let Some(safe_name) = sanitize_single_exe_filename(name) {
+                    installer_asset_name = Some(safe_name);
+                    installer_download_url = Some(valid_url.clone());
+                    break;
+                }
+            }
+        }
+    }
+    // Pass 2: Match checksum file strictly to the selected installer asset (`<installer>.sha256`
+    // first, else `SHA256SUMS.txt`) so unrelated `.exe.sha256` files never overwrite it.
+    if let Some(ref inst_name) = installer_asset_name {
+        let exact_sha_name = format!("{}.sha256", inst_name.to_ascii_lowercase());
+        for (name, valid_url) in &verified_assets {
+            if name.eq_ignore_ascii_case(&exact_sha_name) {
+                checksum_asset_url = Some(valid_url.clone());
+                break;
+            }
+        }
+        if checksum_asset_url.is_none() {
+            for (name, valid_url) in &verified_assets {
+                if name.eq_ignore_ascii_case("sha256sums.txt") {
+                    checksum_asset_url = Some(valid_url.clone());
+                    break;
+                }
+            }
+        }
+    }
+    // Only extract a body-embedded checksum when the exact installer filename appears on the same line.
     let expected_sha256 = installer_asset_name
         .as_deref()
-        .and_then(|name| parse_sha256_for_asset(raw_body, name));
+        .and_then(|name| parse_sha256_for_asset_inner(raw_body, name, false));
 
     Ok(ReleaseInfo {
         tag_name,
@@ -648,10 +871,19 @@ pub fn parse_github_latest_release_json(
 }
 
 /// Parses a GitHub `/releases` JSON array (supporting BOTH pre-releases like `rc1`/`rc2` and
-/// stable releases) and selects the highest semantic/RC published non-draft release.
+/// stable releases) and selects the highest valid SemVer published non-draft release.
+/// Non-SemVer tags (e.g. `R6.5.4`, `nightly`) are skipped so they never poison version comparison.
 pub fn parse_github_releases_list_json(
     json: &serde_json::Value,
     fallback_repo_slug: &str,
+) -> Result<ReleaseInfo, UpdateErrorKind> {
+    parse_github_releases_list_json_with_policy(json, fallback_repo_slug, true)
+}
+
+fn parse_github_releases_list_json_with_policy(
+    json: &serde_json::Value,
+    fallback_repo_slug: &str,
+    allow_prereleases: bool,
 ) -> Result<ReleaseInfo, UpdateErrorKind> {
     if json.is_object() {
         return parse_github_latest_release_json(json, fallback_repo_slug);
@@ -667,6 +899,12 @@ pub fn parse_github_releases_list_json(
         let Ok(info) = parse_github_latest_release_json(item, fallback_repo_slug) else {
             continue;
         };
+        if parse_release_version(&info.tag_name).is_none() {
+            continue;
+        }
+        if !allow_prereleases && info.prerelease {
+            continue;
+        }
         let replace = match &best {
             None => true,
             Some(cur) => {
@@ -781,22 +1019,25 @@ fn fetch_latest_release_blocking(repo_slug: &str, current_version: &str) -> Upda
     };
 
     match r.into_json::<serde_json::Value>() {
-        Ok(json) => match parse_github_releases_list_json(&json, repo_slug) {
-            Ok(info) => {
-                if is_newer_release(current_version, &info.tag_name) {
-                    UpdateStatus::UpdateAvailable(info)
-                } else {
-                    UpdateStatus::UpToDate {
-                        checked_tag: info.tag_name,
-                        release_url: info.html_url,
+        Ok(json) => {
+            let allow_prereleases = current_version.contains('-');
+            match parse_github_releases_list_json_with_policy(&json, repo_slug, allow_prereleases) {
+                Ok(info) => {
+                    if is_newer_release(current_version, &info.tag_name) {
+                        UpdateStatus::UpdateAvailable(info)
+                    } else {
+                        UpdateStatus::UpToDate {
+                            checked_tag: info.tag_name,
+                            release_url: info.html_url,
+                        }
                     }
                 }
+                Err(kind) => UpdateStatus::OfflineOrError {
+                    kind,
+                    detail: "Failed to validate release payload".to_owned(),
+                },
             }
-            Err(kind) => UpdateStatus::OfflineOrError {
-                kind,
-                detail: "Failed to validate release payload".to_owned(),
-            },
-        },
+        }
         Err(e) => UpdateStatus::OfflineOrError {
             kind: UpdateErrorKind::InvalidResponse,
             detail: e.to_string(),
@@ -820,9 +1061,10 @@ fn read_response_bounded(resp: ureq::Response, max_bytes: usize) -> Result<Vec<u
 
 fn run_self_update_blocking(
     info: ReleaseInfo,
-    repo_slug: String,
     relaunch_exe: PathBuf,
     current_pid: u32,
+    lang: Language,
+    cancel_flag: Arc<AtomicBool>,
     tx: crossbeam_channel::Sender<SelfUpdateStatus>,
 ) {
     let fail = |en: &str, ar: &str| {
@@ -831,6 +1073,31 @@ fn run_self_update_blocking(
             message_ar: ar.to_owned(),
         });
     };
+    let is_cancelled = || cancel_flag.load(AtomicOrdering::Acquire);
+
+    // Immutable trust root: executable self-update downloads are ALWAYS pinned to the official
+    // repository (`itsALONE/pc-detective`), never an untrusted `settings.json` override.
+    let trusted_repo = DEFAULT_GITHUB_UPDATES_REPO;
+
+    // Live OS-wide Gaming & Anti-Cheat Safety Gate check before touching network or disk.
+    let _ = tx.send(SelfUpdateStatus::Working {
+        stage_en: "Checking Gaming & Anti-Cheat Safety Gate…".to_owned(),
+        stage_ar: "جارٍ فحص بوابة أمان اللعب ومكافحة الغش…".to_owned(),
+    });
+    if is_cancelled() {
+        fail(
+            "Update cancelled because Safe Mode was enabled.",
+            "تم إلغاء التحديث بسبب تفعيل الوضع الآمن.",
+        );
+        return;
+    }
+    if pcdx_recovery::gaming::require_clear().is_err() {
+        fail(
+            "Active game or anti-cheat detected — close games before installing an update.",
+            "تم رصد لعبة نشطة أو نظام مكافحة غش — أغلق الألعاب أولاً قبل تثبيت التحديث.",
+        );
+        return;
+    }
 
     let Some(asset_name) = info
         .installer_asset_name
@@ -846,11 +1113,11 @@ fn run_self_update_blocking(
     let Some(installer_url) = info
         .installer_download_url
         .as_deref()
-        .and_then(|u| validate_github_asset_download_url(u, &repo_slug))
+        .and_then(|u| validate_github_asset_download_url(u, trusted_repo))
     else {
         fail(
-            "Blocked unverified installer download URL outside the configured GitHub repository.",
-            "تم حظر رابط تنزيل غير موثّق خارج مستودع GitHub المعتمد.",
+            "Blocked unverified installer download URL outside the official itsALONE/pc-detective repository.",
+            "تم حظر رابط تنزيل غير موثّق خارج مستودع itsALONE/pc-detective الرسمي.",
         );
         return;
     };
@@ -870,8 +1137,16 @@ fn run_self_update_blocking(
         ),
     });
 
+    if is_cancelled() {
+        fail(
+            "Update cancelled because Safe Mode was enabled.",
+            "تم إلغاء التحديث بسبب تفعيل الوضع الآمن.",
+        );
+        return;
+    }
+
     let expected_sha = if let Some(cs_url_raw) = info.checksum_asset_url.as_deref() {
-        let Some(cs_url) = validate_github_asset_download_url(cs_url_raw, &repo_slug) else {
+        let Some(cs_url) = validate_github_asset_download_url(cs_url_raw, trusted_repo) else {
             fail(
                 "Blocked unverified checksum asset URL.",
                 "تم حظر رابط ملف البصمة غير الموثّق.",
@@ -888,7 +1163,7 @@ fn run_self_update_blocking(
         ) {
             Ok(resp) => match read_response_bounded(resp, MAX_CHECKSUM_DOWNLOAD_BYTES) {
                 Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
+                    let text = decode_checksum_bytes(&bytes);
                     parse_sha256_for_asset(&text, &asset_name)
                         .or_else(|| info.expected_sha256.clone())
                 }
@@ -907,6 +1182,14 @@ fn run_self_update_blocking(
         );
         return;
     };
+
+    if is_cancelled() {
+        fail(
+            "Update cancelled because Safe Mode was enabled.",
+            "تم إلغاء التحديث بسبب تفعيل الوضع الآمن.",
+        );
+        return;
+    }
 
     let _ = tx.send(SelfUpdateStatus::Working {
         stage_en: format!("Downloading {asset_name} from GitHub…"),
@@ -950,6 +1233,14 @@ fn run_self_update_blocking(
         }
     };
 
+    if is_cancelled() {
+        fail(
+            "Update cancelled because Safe Mode was enabled.",
+            "تم إلغاء التحديث بسبب تفعيل الوضع الآمن.",
+        );
+        return;
+    }
+
     let _ = tx.send(SelfUpdateStatus::Working {
         stage_en: "Verifying Windows CNG SHA-256 checksum…".to_owned(),
         stage_ar: "جارٍ مطابقة بصمة SHA-256 قبل التشغيل…".to_owned(),
@@ -965,15 +1256,35 @@ fn run_self_update_blocking(
         return;
     }
 
-    let temp_dir = std::env::temp_dir().join(format!(
-        "pcdx-self-update-{}-{}",
-        current_pid,
-        chrono::Utc::now().timestamp_millis()
-    ));
-    if std::fs::create_dir_all(&temp_dir).is_err() {
+    // Re-check Gaming Safety Gate and Safe Mode right before writing & spawning the updater.
+    if is_cancelled() {
         fail(
-            "Failed to create temporary update directory.",
-            "تعذّر إنشاء مجلد التحديث المؤقت.",
+            "Update cancelled because Safe Mode was enabled.",
+            "تم إلغاء التحديث بسبب تفعيل الوضع الآمن.",
+        );
+        return;
+    }
+    if pcdx_recovery::gaming::require_clear().is_err() {
+        fail(
+            "Active game or anti-cheat started during download — update aborted safely.",
+            "تم رصد لعبة أو نظام مكافحة غش أثناء التنزيل — تم إلغاء التحديث حفاظاً على الأمان.",
+        );
+        return;
+    }
+
+    let Ok(nonce) = pcdx_recovery::crypto::generate_nonce_hex() else {
+        fail(
+            "Failed to generate random staging directory via Windows CNG.",
+            "تعذّر توليد مجلد مؤقت عشوائي عبر Windows CNG.",
+        );
+        return;
+    };
+    let temp_dir = std::env::temp_dir().join(format!("pcdx-upd-{nonce}"));
+    // Use `create_dir` (NOT `create_dir_all`) so a pre-planted directory/junction fails closed.
+    if std::fs::create_dir(&temp_dir).is_err() {
+        fail(
+            "Failed to create isolated temporary update directory.",
+            "تعذّر إنشاء مجلد التحديث المؤقت المعزول.",
         );
         return;
     }
@@ -986,17 +1297,16 @@ fn run_self_update_blocking(
         );
         return;
     }
-    let launcher_path = temp_dir.join("pcdx_apply_update.ps1");
-    let script =
-        build_self_update_launcher_script(current_pid, &installer_path, &relaunch_exe, &temp_dir);
-    if std::fs::write(&launcher_path, script).is_err() {
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        fail(
-            "Failed to prepare update relaunch script.",
-            "تعذّر تجهيز نص تشغيل التحديث وإعادة الإطلاق.",
-        );
-        return;
-    }
+
+    let script = build_self_update_launcher_script_v2(
+        current_pid,
+        &installer_path,
+        &actual_sha,
+        &relaunch_exe,
+        &temp_dir,
+        lang,
+    );
+    let encoded_cmd = encode_powershell_utf16le_base64(&script);
 
     #[cfg(windows)]
     {
@@ -1016,9 +1326,9 @@ fn run_self_update_blocking(
                 "Hidden",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-File",
+                "-EncodedCommand",
             ])
-            .arg(&launcher_path)
+            .arg(&encoded_cmd)
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
             .spawn()
         {
@@ -1038,6 +1348,7 @@ fn run_self_update_blocking(
     }
     #[cfg(not(windows))]
     {
+        let _ = encoded_cmd;
         let _ = std::fs::remove_dir_all(&temp_dir);
         fail(
             "In-app self-update is supported on Windows.",
@@ -1107,6 +1418,7 @@ pub struct UpdateCheckerController {
     pub self_update: SelfUpdateStatus,
     pending_rx: Option<Receiver<UpdateStatus>>,
     self_update_rx: Option<Receiver<SelfUpdateStatus>>,
+    self_update_cancel: Option<Arc<AtomicBool>>,
     startup_check_dispatched: bool,
     ready_to_exit_for_update: bool,
 }
@@ -1137,9 +1449,12 @@ impl UpdateCheckerController {
     }
 
     /// Synchronizes controller state whenever Safe Mode is toggled at runtime so in-flight
-    /// checks and stale Update Available pills never remain active in Safe Mode.
+    /// checks, active downloads, and stale Update Available pills never remain active in Safe Mode.
     pub fn sync_safe_mode(&mut self, safe_mode: bool) {
         if safe_mode {
+            if let Some(flag) = self.self_update_cancel.take() {
+                flag.store(true, AtomicOrdering::Release);
+            }
             self.pending_rx = None;
             self.self_update_rx = None;
             self.ready_to_exit_for_update = false;
@@ -1205,13 +1520,33 @@ impl UpdateCheckerController {
     }
 
     /// Starts a verified, non-blocking in-app self-update download + SHA-256 check + relaunch.
-    /// Strictly refuses in Safe Mode, headless test mode, or while an active game/anti-cheat runs.
+    /// Strictly refuses in Safe Mode, headless test mode, while an active game/anti-cheat runs,
+    /// or while an optimizer/recovery worker job is active.
     pub fn start_self_update(
         &mut self,
         repo_slug: &str,
         safe_mode: bool,
         headless_test_mode: bool,
         game_active: bool,
+    ) {
+        self.start_self_update_with_options(
+            repo_slug,
+            safe_mode,
+            headless_test_mode,
+            game_active,
+            false,
+            Language::English,
+        );
+    }
+
+    pub fn start_self_update_with_options(
+        &mut self,
+        _repo_slug: &str,
+        safe_mode: bool,
+        headless_test_mode: bool,
+        game_active: bool,
+        recovery_busy: bool,
+        lang: Language,
     ) {
         if self.is_updating() {
             return;
@@ -1240,6 +1575,15 @@ impl UpdateCheckerController {
             };
             return;
         }
+        if recovery_busy {
+            self.self_update = SelfUpdateStatus::Failed {
+                message_en:
+                    "Wait for the active Optimizer/Recovery operation to finish before updating."
+                        .to_owned(),
+                message_ar: "انتظر اكتمال عملية المحسّن أو الاسترداد الجارية قبل التحديث.".to_owned(),
+            };
+            return;
+        }
         let Some(info) = self.available_release().cloned() else {
             return;
         };
@@ -1258,21 +1602,25 @@ impl UpdateCheckerController {
             return;
         };
         let (tx, rx) = bounded(8);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         self.self_update = SelfUpdateStatus::Working {
             stage_en: "Starting verified update download…".to_owned(),
             stage_ar: "جارٍ بدء تنزيل التحديث الموثّق…".to_owned(),
         };
         self.self_update_rx = Some(rx);
-        let repo = repo_slug.trim().to_owned();
+        self.self_update_cancel = Some(Arc::clone(&cancel_flag));
         let pid = std::process::id();
         std::thread::spawn(move || {
-            run_self_update_blocking(info, repo, current_exe, pid, tx);
+            run_self_update_blocking(info, current_exe, pid, lang, cancel_flag, tx);
         });
     }
 
     /// Starts a manual or automatic non-blocking check against GitHub Releases.
-    pub fn trigger_check(&mut self, repo_slug: &str, safe_mode: bool, headless_test_mode: bool) {
+    pub fn trigger_check(&mut self, _repo_slug: &str, safe_mode: bool, headless_test_mode: bool) {
         self.open_link_feedback = None;
+        if !self.is_updating() && matches!(self.self_update, SelfUpdateStatus::Failed { .. }) {
+            self.self_update = SelfUpdateStatus::Idle;
+        }
         if safe_mode {
             self.pending_rx = None;
             self.status = UpdateStatus::BlockedBySafeMode;
@@ -1289,7 +1637,9 @@ impl UpdateCheckerController {
         if self.pending_rx.is_some() {
             return;
         }
-        let repo = repo_slug.trim().to_owned();
+        // Always check the trusted official repository (`itsALONE/pc-detective`) so an untrusted
+        // local settings.json edit cannot hijack update checks or installer downloads.
+        let repo = DEFAULT_GITHUB_UPDATES_REPO.to_owned();
         let (tx, rx) = bounded(1);
         self.status = UpdateStatus::Checking;
         self.pending_rx = Some(rx);

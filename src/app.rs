@@ -411,6 +411,76 @@ fn trigger_windows_restart_safe(lang: Language) -> Result<(), String> {
     .to_owned())
 }
 
+/// Structured bilingual global status banner so switching English <-> Arabic immediately
+/// updates displayed text and tone never relies on fragile error-keyword string scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBanner {
+    pub tone: SeverityTone,
+    pub en: String,
+    pub ar: String,
+    pub is_default: bool,
+}
+
+impl StatusBanner {
+    pub fn default_ready() -> Self {
+        Self {
+            tone: SeverityTone::Ok,
+            en: TextKey::ReadyBanner.en().to_owned(),
+            ar: TextKey::ReadyBanner.ar().to_owned(),
+            is_default: true,
+        }
+    }
+
+    pub fn default_safe_mode() -> Self {
+        Self {
+            tone: SeverityTone::Info,
+            en: TextKey::SafeModeBanner.en().to_owned(),
+            ar: TextKey::SafeModeBanner.ar().to_owned(),
+            is_default: true,
+        }
+    }
+
+    pub fn custom(tone: SeverityTone, en: impl Into<String>, ar: impl Into<String>) -> Self {
+        Self {
+            tone,
+            en: en.into(),
+            ar: ar.into(),
+            is_default: false,
+        }
+    }
+
+    pub fn text(&self, lang: Language) -> &str {
+        match lang {
+            Language::English => &self.en,
+            Language::Arabic => &self.ar,
+        }
+    }
+}
+
+fn parse_update_notice_banner_from_args() -> Option<StatusBanner> {
+    let notice = std::env::args().find_map(|arg| {
+        arg.strip_prefix("--update-notice=")
+            .map(|v| v.trim().to_ascii_lowercase())
+    })?;
+    match notice.as_str() {
+        "cancelled" => Some(StatusBanner::custom(
+            SeverityTone::Warn,
+            "Update cancelled at Windows UAC prompt; your previous PC Detective installation is unchanged.",
+            "تم إلغاء التحديث عند نافذة موافقة ويندوز (UAC)؛ بقي تثبيت PC Detective السابق دون أي تغيير.",
+        )),
+        "hash_mismatch" => Some(StatusBanner::custom(
+            SeverityTone::Critical,
+            "Update aborted before launch because installer SHA-256 verification failed.",
+            "تم إحباط التحديث قبل التشغيل لأن التحقق من بصمة SHA-256 للمثبّت فشل.",
+        )),
+        _ => Some(StatusBanner::custom(
+            SeverityTone::Critical,
+            "The update installer exited without completing; your previous PC Detective installation was relaunched safely.",
+            "أغلق مثبّت التحديث دون اكتمال؛ أُعيد تشغيل تثبيت PC Detective السابق بأمان.",
+        )),
+    }
+}
+
 pub struct PcDetectiveApp {
     settings: AppSettings,
     last_saved_settings: AppSettings,
@@ -425,7 +495,7 @@ pub struct PcDetectiveApp {
     inventory: Option<HardwareInventory>,
     findings: Vec<DiagnosticFinding>,
     process_search: String,
-    status_banner: String,
+    status_banner: StatusBanner,
     ai_prompt: String,
     api_key_editor: String,
     ai_response: String,
@@ -687,13 +757,13 @@ impl PcDetectiveApp {
         } else {
             crate::windows::startup_tray::create_tray().ok()
         };
-        let status_banner = if settings.effective_safe_mode() {
-            TextKey::SafeModeBanner
-                .logical(settings.language)
-                .to_owned()
-        } else {
-            TextKey::ReadyBanner.logical(settings.language).to_owned()
-        };
+        let status_banner = parse_update_notice_banner_from_args().unwrap_or_else(|| {
+            if settings.effective_safe_mode() {
+                StatusBanner::default_safe_mode()
+            } else {
+                StatusBanner::default_ready()
+            }
+        });
 
         let now_init_ms = chrono::Utc::now().timestamp_millis();
         let init_policy = RetentionPolicy::from_settings(&settings);
@@ -1872,11 +1942,9 @@ impl PcDetectiveApp {
         let slice = hist_mut.make_contiguous();
         let findings = analyze_system_state(slice, &events);
         let status_banner = if settings.effective_safe_mode() {
-            TextKey::SafeModeBanner
-                .logical(settings.language)
-                .to_owned()
+            StatusBanner::default_safe_mode()
         } else {
-            TextKey::ReadyBanner.logical(settings.language).to_owned()
+            StatusBanner::default_ready()
         };
 
         let test_sessions_dir = store
@@ -2081,17 +2149,7 @@ impl PcDetectiveApp {
     }
 
     pub fn localized_status_banner(&self, lang: Language) -> String {
-        if self.status_banner == TextKey::ReadyBanner.en()
-            || self.status_banner == TextKey::ReadyBanner.ar()
-        {
-            TextKey::ReadyBanner.logical(lang).to_owned()
-        } else if self.status_banner == TextKey::SafeModeBanner.en()
-            || self.status_banner == TextKey::SafeModeBanner.ar()
-        {
-            TextKey::SafeModeBanner.logical(lang).to_owned()
-        } else {
-            self.status_banner.clone()
-        }
+        self.status_banner.text(lang).to_owned()
     }
 
     fn seed_demo_crash_findings_for_preview(&mut self) {
@@ -3396,18 +3454,31 @@ impl PcDetectiveApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            self.status_banner = tr_logical(
-                self.settings.language,
+            self.status_banner = StatusBanner::custom(
+                SeverityTone::Info,
                 "Monitoring continues while minimized; use tray icon to restore",
                 "تستمر المراقبة أثناء التصغير؛ استخدم أيقونة شريط المهام للاستعادة",
-            )
-            .into();
+            );
+        }
+
+        // Always keep update-checker polling and safe self-update exit active even while the
+        // window is minimized, and set `force_exit = true` so Minimize-to-Tray never blocks
+        // closing the app when a verified update is ready to install.
+        self.update_checker
+            .sync_safe_mode(self.settings.effective_safe_mode());
+        let update_poll_busy = self.update_checker.poll();
+        if self.update_checker.take_ready_to_exit_for_update() && !self.headless_test_mode {
+            self.force_exit = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         let intervals = self.settings.active_intervals();
         let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if is_minimized && self.settings.suspend_ui_when_minimized {
-            let wakeup = if self.game_detective.live_capture_handle.is_some() {
+            let wakeup = if self.game_detective.live_capture_handle.is_some()
+                || self.update_checker.is_updating()
+                || update_poll_busy
+            {
                 std::time::Duration::from_millis(250).min(intervals.ui_repaint_minimized)
             } else {
                 intervals.ui_repaint_minimized
@@ -3415,7 +3486,10 @@ impl PcDetectiveApp {
             ctx.request_repaint_after(wakeup);
             return;
         } else {
-            let repaint_dur = if self.game_detective.live_capture_handle.is_some() {
+            let repaint_dur = if self.game_detective.live_capture_handle.is_some()
+                || self.update_checker.is_updating()
+                || update_poll_busy
+            {
                 std::time::Duration::from_millis(250).min(intervals.ui_repaint_active)
             } else {
                 intervals.ui_repaint_active
@@ -3425,14 +3499,6 @@ impl PcDetectiveApp {
 
         if self.optimizer_ui.poll_async_jobs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
-        }
-        self.update_checker
-            .sync_safe_mode(self.settings.effective_safe_mode());
-        if self.update_checker.poll() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        }
-        if self.update_checker.take_ready_to_exit_for_update() && !self.headless_test_mode {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         let lang = self.settings.language;
@@ -3766,7 +3832,15 @@ impl PcDetectiveApp {
                             .rounding(egui::Rounding::same(8.0))
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .min_size(egui::vec2(158.0, 26.0));
-                            let upd_resp = ui.add(upd_btn);
+                            let upd_resp = ui.add(upd_btn).on_hover_text(rtl::tooltip_job(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Open Settings -> Software Updates",
+                                    "افتح الإعدادات ← تحديثات البرنامج",
+                                ),
+                            ));
                             update_pill_rect = Some(upd_resp.rect);
                             if upd_resp.clicked() {
                                 jump_to_settings = true;
@@ -3890,7 +3964,6 @@ impl PcDetectiveApp {
                 if let Some(next_lang) = switch_lang_clicked {
                     self.ephemeral_lang_override = false;
                     self.settings.language = next_lang;
-                    self.status_banner = self.localized_status_banner(next_lang);
                 }
 
                 self.top_bar_geometry = TopBarGeometrySnapshot {
@@ -4043,9 +4116,11 @@ impl PcDetectiveApp {
 
         // Automatically probe the protected worker / recovery boundary once on startup so Welcome
         // Guide, Settings, and Games & FPS accurately reflect readiness without visiting Optimizer first.
+        // Strictly skipped while Safe Mode is active so Safe Mode stays 100% passive.
         if !self.optimizer_ui.recovery_probe_requested_once
             && !self.optimizer_ui.disable_auto_scan_for_test
             && !self.headless_test_mode
+            && !self.settings.effective_safe_mode()
         {
             self.optimizer_ui.trigger_async_recovery_probe();
         }
@@ -4169,31 +4244,33 @@ impl PcDetectiveApp {
                 }
                 scroll_area.show(ui, |ui| {
                     // Global dismissible feedback banner for export/settings/action results across all screens
-                    let is_default_banner = self.status_banner == TextKey::ReadyBanner.en()
-                        || self.status_banner == TextKey::ReadyBanner.ar()
-                        || self.status_banner == TextKey::SafeModeBanner.en()
-                        || self.status_banner == TextKey::SafeModeBanner.ar();
+                    let is_default_banner = self.status_banner.is_default;
                     let on_report_center = self.active_area == AppArea::Detective
                         && self.active_tab == ScreenTab::ReportCenter;
                     if !is_default_banner && !on_report_center {
                         let live_msg = self.localized_status_banner(lang);
-                        let low_msg = live_msg.to_ascii_lowercase();
-                        let is_err = low_msg.contains("fail")
-                            || low_msg.contains("error")
-                            || low_msg.contains("blocked")
-                            || low_msg.contains("denied")
-                            || live_msg.contains("فشل")
-                            || live_msg.contains("تعذّر")
-                            || live_msg.contains("خطأ")
-                            || live_msg.contains("محظور");
-                        let (tone, border, txt_color) = if is_err {
-                            (SeverityTone::Critical, Palette::ACCENT_ROSE, Palette::ACCENT_ROSE)
-                        } else {
-                            (
-                                SeverityTone::Ok,
+                        let tone = self.status_banner.tone;
+                        let (border, txt_color, pill_lbl) = match tone {
+                            SeverityTone::Critical => (
+                                Palette::ACCENT_ROSE,
+                                Palette::ACCENT_ROSE,
+                                tr_logical(lang, "Error", "خطأ"),
+                            ),
+                            SeverityTone::Warn => (
+                                Palette::ACCENT_AMBER,
+                                Palette::ACCENT_AMBER,
+                                tr_logical(lang, "Notice", "تنبيه"),
+                            ),
+                            SeverityTone::Info | SeverityTone::Neutral => (
+                                Palette::ACCENT_CYAN,
+                                Palette::ACCENT_CYAN,
+                                tr_logical(lang, "Notice", "تنبيه"),
+                            ),
+                            SeverityTone::Ok => (
                                 Palette::ACCENT_EMERALD,
                                 Palette::ACCENT_EMERALD,
-                            )
+                                tr_logical(lang, "Status", "الحالة"),
+                            ),
                         };
                         let mut dismiss_banner = false;
                         card_frame()
@@ -4202,16 +4279,7 @@ impl PcDetectiveApp {
                             .show(ui, |ui| {
                                 rtl::card_scope(ui, lang, |ui| {
                                     rtl::row_wrapped(ui, lang, |ui| {
-                                        rtl::pill(
-                                            ui,
-                                            lang,
-                                            tone,
-                                            if is_err {
-                                                tr_logical(lang, "Notice", "تنبيه")
-                                            } else {
-                                                tr_logical(lang, "Status", "الحالة")
-                                            },
-                                        );
+                                        rtl::pill(ui, lang, tone, pill_lbl);
                                         rtl::label_colored(ui, lang, &live_msg, txt_color);
                                         if rtl::button_styled_with_min_width(
                                             ui,
@@ -4233,9 +4301,9 @@ impl PcDetectiveApp {
                             });
                         if dismiss_banner {
                             self.status_banner = if self.settings.effective_safe_mode() {
-                                TextKey::SafeModeBanner.logical(lang).to_owned()
+                                StatusBanner::default_safe_mode()
                             } else {
-                                TextKey::ReadyBanner.logical(lang).to_owned()
+                                StatusBanner::default_ready()
                             };
                         }
                         ui.add_space(6.0);
@@ -4608,27 +4676,21 @@ impl PcDetectiveApp {
                         if self.ephemeral_lang_override {
                             self.last_saved_settings = self.settings.clone();
                         } else if let Err(e) = self.settings.save_to_disk() {
-                            self.status_banner = format!(
-                                "{}: {e}",
-                                tr_logical(
-                                    lang,
-                                    "Settings persistence error",
-                                    "خطأ في حفظ الإعدادات"
-                                )
+                            self.status_banner = StatusBanner::custom(
+                                SeverityTone::Critical,
+                                format!("Settings persistence error: {e}"),
+                                format!("خطأ في حفظ الإعدادات: {e}"),
                             );
                         } else {
                             self.last_saved_settings = self.settings.clone();
                         }
                     }
                     Err(e) => {
-                        self.status_banner = format!(
-                            "{}: {e}",
-                            tr_logical(
-                                lang,
-                                "Collector busy; settings will retry",
-                                "الجامع مشغول؛ سيتم إعادة محاولة حفظ الإعدادات"
-                            )
-                        )
+                        self.status_banner = StatusBanner::custom(
+                            SeverityTone::Warn,
+                            format!("Collector busy; settings will retry: {e}"),
+                            format!("الجامع مشغول؛ سيتم إعادة محاولة حفظ الإعدادات: {e}"),
+                        );
                     }
                 }
             }
@@ -4761,12 +4823,11 @@ impl PcDetectiveApp {
         );
         if clicked_deep_scan {
             let _ = self.channels.cmd_tx.send(CollectorCommand::RunDeepScan);
-            self.status_banner = tr_logical(
-                lang,
+            self.status_banner = StatusBanner::custom(
+                SeverityTone::Info,
                 "Deep Scan requested in background thread",
                 "تم إرسال طلب الفحص العميق للعمل في الخلفية",
-            )
-            .into();
+            );
         }
         if clicked_games {
             self.active_tab = ScreenTab::GamePerformanceDetective;
@@ -5453,10 +5514,18 @@ impl PcDetectiveApp {
                             SeverityTone::Ok,
                             TextKey::CmdBlackBoxState.logical(lang),
                         );
-                        rtl::small(
-                            ui,
-                            lang,
-                            &format!(
+                        let overhead_line = if lang == Language::Arabic {
+                            format!(
+                                "{}: {}  •  {}: {}  •  معالج التطبيق {:.2}%  •  الذاكرة {:.0} MB",
+                                TextKey::FreezeSessionRecords.logical(lang),
+                                oh.blackbox_session_records,
+                                TextKey::FreezeCrashRecovery.logical(lang),
+                                self.recovered_blackbox.len(),
+                                oh.app_cpu_pct,
+                                oh.app_working_set_mb
+                            )
+                        } else {
+                            format!(
                                 "{}: {}  •  {}: {}  •  App CPU {:.2}%  •  RAM {:.0} MB",
                                 TextKey::FreezeSessionRecords.logical(lang),
                                 oh.blackbox_session_records,
@@ -5464,9 +5533,9 @@ impl PcDetectiveApp {
                                 self.recovered_blackbox.len(),
                                 oh.app_cpu_pct,
                                 oh.app_working_set_mb
-                            ),
-                            Palette::TEXT_MUTED,
-                        );
+                            )
+                        };
+                        rtl::small(ui, lang, &overhead_line, Palette::TEXT_MUTED);
                     });
                 });
             });
@@ -5862,13 +5931,57 @@ impl PcDetectiveApp {
         }
 
         ui.add_space(6.0);
+        let mut live_hidden = std::collections::BTreeSet::new();
+        if !self.live_show_cpu {
+            live_hidden.insert("live_cpu".to_owned());
+        }
+        if !self.live_show_ram {
+            live_hidden.insert("live_ram".to_owned());
+        }
+        if !self.live_show_gpu {
+            live_hidden.insert("live_gpu".to_owned());
+        }
+        if !self.live_show_disk {
+            live_hidden.insert("live_disk".to_owned());
+        }
+        rtl::interactive_chart_legend(
+            ui,
+            lang,
+            &[
+                (
+                    "live_cpu",
+                    TextKey::LiveSeriesCpu.logical(lang),
+                    Palette::ACCENT_CYAN,
+                ),
+                (
+                    "live_ram",
+                    TextKey::LiveSeriesRam.logical(lang),
+                    Palette::ACCENT_VIOLET,
+                ),
+                (
+                    "live_gpu",
+                    TextKey::LiveSeriesGpu.logical(lang),
+                    Palette::ACCENT_EMERALD,
+                ),
+                (
+                    "live_disk",
+                    TextKey::LiveSeriesDisk.logical(lang),
+                    Palette::ACCENT_AMBER,
+                ),
+            ],
+            &mut live_hidden,
+        );
+        self.live_show_cpu = !live_hidden.contains("live_cpu");
+        self.live_show_ram = !live_hidden.contains("live_ram");
+        self.live_show_gpu = !live_hidden.contains("live_gpu");
+        self.live_show_disk = !live_hidden.contains("live_disk");
+        ui.add_space(4.0);
 
         Plot::new("live_hardware_monitor_plot")
             .height(340.0)
             .include_y(0.0)
             .include_y(100.0)
             .x_axis_formatter(|mark, _range| format_local_timestamp(mark.value))
-            .legend(egui_plot::Legend::default())
             .show(ui, |plot_ui| {
                 for (g_start, g_end) in &recording_gaps {
                     let band = vec![
@@ -6849,11 +6962,46 @@ impl PcDetectiveApp {
                             Palette::TEXT_MUTED,
                         );
                     } else {
+                        let mut gpu_hidden = std::collections::BTreeSet::new();
+                        if !self.gpu_show_util {
+                            gpu_hidden.insert("gpu_util".to_owned());
+                        }
+                        if !self.gpu_show_temp {
+                            gpu_hidden.insert("gpu_temp".to_owned());
+                        }
+                        if !self.gpu_show_vram {
+                            gpu_hidden.insert("gpu_vram".to_owned());
+                        }
+                        rtl::interactive_chart_legend(
+                            ui,
+                            lang,
+                            &[
+                                (
+                                    "gpu_util",
+                                    tr_logical(lang, "GPU Core %", "نواة البطاقة %"),
+                                    Palette::ACCENT_EMERALD,
+                                ),
+                                (
+                                    "gpu_temp",
+                                    tr_logical(lang, "GPU Temp °C", "الحرارة °C"),
+                                    Palette::ACCENT_AMBER,
+                                ),
+                                (
+                                    "gpu_vram",
+                                    tr_logical(lang, "VRAM Used %", "VRAM %"),
+                                    Palette::ACCENT_VIOLET,
+                                ),
+                            ],
+                            &mut gpu_hidden,
+                        );
+                        self.gpu_show_util = !gpu_hidden.contains("gpu_util");
+                        self.gpu_show_temp = !gpu_hidden.contains("gpu_temp");
+                        self.gpu_show_vram = !gpu_hidden.contains("gpu_vram");
+                        ui.add_space(4.0);
                         Plot::new("gpu_history_plot")
                             .height(230.0)
                             .include_y(0.0)
                             .include_y(100.0)
-                            .legend(egui_plot::Legend::default())
                             .x_axis_formatter(|mark, _range| format_local_timestamp(mark.value))
                             .show(ui, |plot_ui| {
                                 if self.gpu_show_util {
@@ -7961,12 +8109,11 @@ impl PcDetectiveApp {
                 rtl::row_wrapped(ui, lang, |ui| {
                     if rtl::button(ui, lang, TextKey::BtnRunDeepScan.logical(lang)).clicked() {
                         let _ = self.channels.cmd_tx.send(CollectorCommand::RunDeepScan);
-                        self.status_banner = tr_logical(
-                            lang,
+                        self.status_banner = StatusBanner::custom(
+                            SeverityTone::Info,
                             "Deep Scan initiated in background...",
                             "بدأ الفحص العميق في الخلفية...",
-                        )
-                        .into();
+                        );
                     }
                     rtl::small(
                         ui,
@@ -8680,6 +8827,7 @@ impl PcDetectiveApp {
                         ("All", TextKey::LabelAll.logical(lang)),
                         ("System", tr_logical(lang, "System", "النظام")),
                         ("Application", tr_logical(lang, "Application", "التطبيقات")),
+                        ("Security", tr_logical(lang, "Security", "الأمان")),
                     ] {
                         let selected = self.event_channel_filter == ch;
                         if rtl::selectable(ui, lang, selected, lbl).clicked() {
@@ -10252,40 +10400,30 @@ impl PcDetectiveApp {
                 );
                 ui.add_space(6.0);
                 let live_banner = self.localized_status_banner(lang);
-                let low_b = live_banner.to_ascii_lowercase();
-                let banner_is_err = low_b.contains("fail")
-                    || low_b.contains("error")
-                    || low_b.contains("blocked")
-                    || low_b.contains("denied")
-                    || live_banner.contains("فشل")
-                    || live_banner.contains("تعذّر")
-                    || live_banner.contains("خطأ")
-                    || live_banner.contains("محظور");
+                let banner_tone = self.status_banner.tone;
+                let banner_pill_lbl = match banner_tone {
+                    SeverityTone::Critical => tr_logical(lang, "Error", "خطأ"),
+                    SeverityTone::Warn => tr_logical(lang, "Notice", "تنبيه"),
+                    SeverityTone::Info | SeverityTone::Neutral => {
+                        tr_logical(lang, "Notice", "تنبيه")
+                    }
+                    SeverityTone::Ok => tr_logical(lang, "Status", "الحالة"),
+                };
                 subcard_frame(false).show(ui, |ui| {
                     rtl::card_scope(ui, lang, |ui| {
                         rtl::row_wrapped(ui, lang, |ui| {
-                            rtl::pill(
-                                ui,
-                                lang,
-                                if banner_is_err {
-                                    SeverityTone::Critical
-                                } else {
-                                    SeverityTone::Ok
-                                },
-                                if banner_is_err {
-                                    tr_logical(lang, "Error", "خطأ")
-                                } else {
-                                    tr_logical(lang, "Status", "الحالة")
-                                },
-                            );
+                            rtl::pill(ui, lang, banner_tone, banner_pill_lbl);
                             rtl::label_colored(
                                 ui,
                                 lang,
                                 &live_banner,
-                                if banner_is_err {
-                                    Palette::ACCENT_ROSE
-                                } else {
-                                    Palette::ACCENT_EMERALD
+                                match banner_tone {
+                                    SeverityTone::Critical => Palette::ACCENT_ROSE,
+                                    SeverityTone::Warn => Palette::ACCENT_AMBER,
+                                    SeverityTone::Info | SeverityTone::Neutral => {
+                                        Palette::ACCENT_CYAN
+                                    }
+                                    SeverityTone::Ok => Palette::ACCENT_EMERALD,
                                 },
                             );
                         });
@@ -10446,16 +10584,17 @@ impl PcDetectiveApp {
                     self.settings.redact_pii_on_export,
                 ) {
                     Ok(_) => {
-                        self.status_banner = format!(
-                            "{}: {}",
-                            tr_logical(lang, "Saved JSON report", "تم حفظ تقرير JSON"),
-                            path.display()
+                        self.status_banner = StatusBanner::custom(
+                            SeverityTone::Ok,
+                            format!("Saved JSON report: {}", path.display()),
+                            format!("تم حفظ تقرير JSON: {}", path.display()),
                         );
                     }
                     Err(e) => {
-                        self.status_banner = format!(
-                            "{}: {e}",
-                            tr_logical(lang, "JSON export failed", "فشل تصدير JSON")
+                        self.status_banner = StatusBanner::custom(
+                            SeverityTone::Critical,
+                            format!("JSON export failed: {e}"),
+                            format!("فشل تصدير JSON: {e}"),
                         );
                     }
                 }
@@ -10474,16 +10613,17 @@ impl PcDetectiveApp {
                     self.game_detective.last_diagnosis.as_ref(),
                 ) {
                     Ok(()) => {
-                        self.status_banner = format!(
-                            "{}: {}",
-                            tr_logical(lang, "Saved HTML report", "تم حفظ تقرير HTML"),
-                            path.display()
+                        self.status_banner = StatusBanner::custom(
+                            SeverityTone::Ok,
+                            format!("Saved HTML report: {}", path.display()),
+                            format!("تم حفظ تقرير HTML: {}", path.display()),
                         );
                     }
                     Err(e) => {
-                        self.status_banner = format!(
-                            "{}: {e}",
-                            tr_logical(lang, "HTML export failed", "فشل تصدير HTML")
+                        self.status_banner = StatusBanner::custom(
+                            SeverityTone::Critical,
+                            format!("HTML export failed: {e}"),
+                            format!("فشل تصدير HTML: {e}"),
                         );
                     }
                 }
@@ -10494,16 +10634,17 @@ impl PcDetectiveApp {
             let vec_hist: Vec<TelemetryFrame> = self.history.iter().cloned().collect();
             match export_csv_telemetry(&path, &vec_hist) {
                 Ok(_) => {
-                    self.status_banner = format!(
-                        "{}: {}",
-                        tr_logical(lang, "Saved CSV telemetry", "تم حفظ قياسات CSV"),
-                        path.display()
+                    self.status_banner = StatusBanner::custom(
+                        SeverityTone::Ok,
+                        format!("Saved CSV telemetry: {}", path.display()),
+                        format!("تم حفظ قياسات CSV: {}", path.display()),
                     );
                 }
                 Err(e) => {
-                    self.status_banner = format!(
-                        "{}: {e}",
-                        tr_logical(lang, "CSV export failed", "فشل تصدير CSV")
+                    self.status_banner = StatusBanner::custom(
+                        SeverityTone::Critical,
+                        format!("CSV export failed: {e}"),
+                        format!("فشل تصدير CSV: {e}"),
                     );
                 }
             }
@@ -10511,14 +10652,16 @@ impl PcDetectiveApp {
         if trigger_open_folder {
             let dir = crate::settings::app_data_directory().join("reports");
             if self.settings.effective_safe_mode() {
-                self.status_banner = format!(
-                    "{}: {}",
-                    tr_logical(
-                        lang,
-                        "Safe Mode active (external explorer.exe launch disabled). Reports path",
-                        "الوضع الآمن مفعل (تم تعطيل فتح مجلد النظام خارجياً). مسار التقارير",
+                self.status_banner = StatusBanner::custom(
+                    SeverityTone::Warn,
+                    format!(
+                        "Safe Mode active (external explorer.exe launch disabled). Reports path: {}",
+                        dir.display()
                     ),
-                    dir.display()
+                    format!(
+                        "الوضع الآمن مفعل (تم تعطيل فتح مجلد النظام خارجياً). مسار التقارير: {}",
+                        dir.display()
+                    ),
                 );
             } else {
                 let _ = std::fs::create_dir_all(&dir);
@@ -10750,8 +10893,8 @@ impl PcDetectiveApp {
                             };
                             let disabled_tip = tr_logical(
                                 lang,
-                                "Install PC Detective X into Program Files to run one-time administrator setup.",
-                                "ثبّت PC Detective X في Program Files لتشغيل إعداد الصلاحيات.",
+                                "Install PC Detective into Program Files to run one-time administrator setup.",
+                                "ثبّت PC Detective في Program Files لتشغيل إعداد الصلاحيات.",
                             );
                             if rtl::button_styled_with_min_width(
                                 ui,
@@ -10842,6 +10985,15 @@ impl PcDetectiveApp {
         let busy = self.optimizer_ui.is_recovery_busy();
         let screen_rect = ctx.screen_rect();
 
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.settings.welcome_guide_completed = true;
+            self.welcome_guide_reopen_requested = false;
+            self.welcome_guide_restart_confirm_armed = false;
+            self.first_run_restart_modal_dismissed = true;
+            ctx.request_repaint();
+            return false;
+        }
+
         egui::Area::new(egui::Id::new("first_run_welcome_modal_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
@@ -10856,21 +11008,13 @@ impl PcDetectiveApp {
 
         let modal_w = (screen_rect.width() - 48.0).clamp(420.0, 680.0);
         let modal_max_h = (screen_rect.height() - 48.0).clamp(320.0, 900.0);
-        let needs_scroll = screen_rect.height() < 780.0;
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.settings.welcome_guide_completed = true;
-            self.welcome_guide_reopen_requested = false;
-            self.welcome_guide_restart_confirm_armed = false;
-            self.first_run_restart_modal_dismissed = true;
-            return false;
-        }
+        let steps_scroll_max_h = (modal_max_h - 220.0).clamp(160.0, 580.0);
         egui::Window::new("first_run_welcome_guide_window")
             .id(egui::Id::new("first_run_welcome_guide_window"))
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .movable(false)
-            .vscroll(needs_scroll)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(modal_w)
@@ -10918,6 +11062,12 @@ impl PcDetectiveApp {
                     ui.add_space(12.0);
 
                     let step_margin = egui::Margin::symmetric(15.0, 12.0);
+                    ScrollArea::vertical()
+                        .id_salt("first_run_welcome_steps_scroll")
+                        .auto_shrink([false, true])
+                        .max_height(steps_scroll_max_h)
+                        .show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
 
                     // Step 1: Automatic Background FPS & Idle Monitoring
                     subcard_frame(false)
@@ -11218,6 +11368,8 @@ impl PcDetectiveApp {
                                 }
                             });
                         });
+                            });
+                        });
 
                     ui.add_space(12.0);
                     rtl::row_wrapped(ui, lang, |ui| {
@@ -11287,6 +11439,12 @@ impl PcDetectiveApp {
 
         let safe_mode = self.settings.effective_safe_mode();
         let screen_rect = ctx.screen_rect();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.first_run_restart_modal_dismissed = true;
+            self.first_run_restart_confirm_armed = false;
+            ctx.request_repaint();
+            return;
+        }
         egui::Area::new(egui::Id::new("first_run_restart_modal_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
@@ -11300,6 +11458,7 @@ impl PcDetectiveApp {
             });
 
         let modal_w = (screen_rect.width() - 48.0).clamp(360.0, 560.0);
+        let modal_max_h = (screen_rect.height() - 48.0).clamp(240.0, 620.0);
         egui::Window::new("first_run_restart_modal_window")
             .id(egui::Id::new("first_run_restart_modal_window"))
             .title_bar(false)
@@ -11310,6 +11469,8 @@ impl PcDetectiveApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(modal_w)
             .max_width(modal_w)
+            .default_height(modal_max_h)
+            .max_height(modal_max_h)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(Palette::BG_CARD)
@@ -11318,7 +11479,12 @@ impl PcDetectiveApp {
                     .inner_margin(egui::Margin::same(18.0)),
             )
             .show(ctx, |ui| {
-                rtl::card_scope(ui, lang, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("first_run_restart_modal_scroll")
+                    .auto_shrink([false, true])
+                    .max_height((modal_max_h - 36.0).max(160.0))
+                    .show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
                     rtl::row_wrapped(ui, lang, |ui| {
                         rtl::subheading(
                             ui,
@@ -11504,7 +11670,8 @@ impl PcDetectiveApp {
                             self.first_run_restart_confirm_armed = false;
                         }
                     });
-                });
+                        });
+                    });
             });
     }
 
@@ -11701,7 +11868,9 @@ impl PcDetectiveApp {
                     });
                     ui.add_space(6.0);
 
-                    // Item 1: FPS Permission Status
+                    // Item 1: FPS Permission Status (with one-click Complete Setup / Games & FPS action)
+                    let worker_ok = self.optimizer_ui.is_worker_verified();
+                    let recovery_busy = self.optimizer_ui.is_recovery_busy();
                     let (fps_tone, fps_badge) = if readiness.fps_permission_active {
                         (SeverityTone::Ok, tr_logical(lang, "Active", "نشطة"))
                     } else if readiness.fps_restart_required {
@@ -11723,6 +11892,68 @@ impl PcDetectiveApp {
                             Palette::TEXT_PRIMARY,
                         );
                         rtl::pill(ui, lang, fps_tone, fps_badge);
+                        if !readiness.fps_permission_active && !readiness.fps_restart_required {
+                            if worker_ok && !safe_mode {
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    tr_logical(lang, "Complete Setup (UAC)", "إكمال الإعداد (UAC)"),
+                                    false,
+                                    !recovery_busy,
+                                    Some(tr_logical(
+                                        lang,
+                                        "Adds your Windows user to Performance Log Users (one-time UAC) so future game sessions record FPS silently.",
+                                        "يضيف حسابك إلى مجموعة Performance Log Users (بموافقة UAC لمرة واحدة) لتسجيل فريمات الألعاب تلقائياً مستقبلاً.",
+                                    )),
+                                    None,
+                                    Some(148.0),
+                                )
+                                .clicked()
+                                {
+                                    self.optimizer_ui.launch_setup_monitoring();
+                                }
+                            } else if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, "Open Games & FPS", "فتح الألعاب والفريمات"),
+                                false,
+                                true,
+                                None,
+                                None,
+                                Some(132.0),
+                            )
+                            .clicked()
+                            {
+                                self.active_area = AppArea::Detective;
+                                self.active_tab = ScreenTab::GamePerformanceDetective;
+                                self.game_detective.active_subpage =
+                                    crate::ui::screens_game::GameSubPage::LiveFpsMonitor;
+                            }
+                        } else if readiness.fps_restart_required
+                            && rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, "Open Games & FPS", "فتح الألعاب والفريمات"),
+                                false,
+                                true,
+                                Some(tr_logical(
+                                    lang,
+                                    "Restart Windows once to activate silent FPS capture, or start temporary capture in Games & FPS now.",
+                                    "أعد تشغيل ويندوز لمرة واحدة لتفعيل القياس الصامت، أو ابدأ قياساً مؤقتاً الآن من تبويب الألعاب والفريمات.",
+                                )),
+                                None,
+                                Some(132.0),
+                            )
+                            .clicked()
+                        {
+                            self.active_area = AppArea::Detective;
+                            self.active_tab = ScreenTab::GamePerformanceDetective;
+                            self.game_detective.active_subpage =
+                                crate::ui::screens_game::GameSubPage::LiveFpsMonitor;
+                        }
                     });
                     ui.add_space(4.0);
 
@@ -11901,16 +12132,15 @@ impl PcDetectiveApp {
                     };
                     rtl::strong(ui, lang, &current_line, Palette::TEXT_PRIMARY);
                     ui.add_space(3.0);
+                    let official_repo =
+                        crate::diagnostics::update_checker::DEFAULT_GITHUB_UPDATES_REPO;
                     let repo_line = if lang == Language::Arabic {
                         format!(
                             "المستودع المعتمد: {}",
-                            crate::ui::i18n::isolate_ltr(&format!(
-                                "github.com/{}",
-                                self.settings.github_updates_repo
-                            ))
+                            crate::ui::i18n::isolate_ltr(&format!("github.com/{official_repo}"))
                         )
                     } else {
-                        format!("Repository: github.com/{}", self.settings.github_updates_repo)
+                        format!("Repository: github.com/{official_repo}")
                     };
                     rtl::small(ui, lang, &repo_line, Palette::TEXT_MUTED);
                     ui.add_space(4.0);
@@ -11953,13 +12183,15 @@ impl PcDetectiveApp {
                         .available_release()
                         .is_some_and(|r| r.can_self_update());
                     let is_updating = self.update_checker.is_updating();
+                    let recovery_busy = self.optimizer_ui.is_recovery_busy();
                     let active_game_now = self
                         .game_detective
                         .active_session
                         .as_ref()
                         .is_some_and(|s| s.is_active)
                         || self.game_detective.smart_auto.detected_game.is_some()
-                        || self.game_detective.live_capture_handle.is_some();
+                        || self.game_detective.live_capture_handle.is_some()
+                        || self.optimizer_ui.benchmark.auto_idle_paused_for_gaming;
 
                     rtl::row_wrapped(ui, lang, |ui| {
                         if self.update_checker.has_update() {
@@ -11968,8 +12200,11 @@ impl PcDetectiveApp {
                             } else {
                                 tr_logical(lang, "Update", "تحديث")
                             };
-                            let upd_enabled =
-                                !safe_mode && !is_updating && !active_game_now && can_install_in_app;
+                            let upd_enabled = !safe_mode
+                                && !is_updating
+                                && !active_game_now
+                                && !recovery_busy
+                                && can_install_in_app;
                             let upd_disabled_reason = if safe_mode {
                                 tr_logical(
                                     lang,
@@ -11981,6 +12216,12 @@ impl PcDetectiveApp {
                                     lang,
                                     "Close active games before installing an update (Gaming Safety Gate active).",
                                     "أغلق الألعاب النشطة أولاً قبل تثبيت التحديث (بوابة أمان اللعب مفعّلة).",
+                                )
+                            } else if recovery_busy {
+                                tr_logical(
+                                    lang,
+                                    "Wait for the active Recovery or Optimizer operation to finish before updating.",
+                                    "انتظر انتهاء عملية الاسترداد أو التحسين النشطة قبل بدء التحديث.",
                                 )
                             } else if !can_install_in_app {
                                 tr_logical(
@@ -12008,11 +12249,13 @@ impl PcDetectiveApp {
                             )
                             .clicked()
                             {
-                                self.update_checker.start_self_update(
-                                    &self.settings.github_updates_repo,
+                                self.update_checker.start_self_update_with_options(
+                                    official_repo,
                                     safe_mode,
                                     self.headless_test_mode,
                                     active_game_now,
+                                    recovery_busy,
+                                    lang,
                                 );
                             }
                         }
@@ -13121,7 +13364,7 @@ impl PcDetectiveApp {
                     tr_logical(
                         lang,
                         "Reads real Intel CPU Package DTS registers (MSR 0x1A2 / 0x1B1) without HWiNFO64 using signed PawnIO v2.2.0 + IntelMSR.bin when explicitly approved (demand-start PcdxThermalBroker via one-time Setup UAC with zero repeated UAC, or isolated pcdx-sensor-helper). Never installs drivers silently and stays disabled in Safe Mode. Note: may conflict with strict kernel anti-cheat systems such as Riot Vanguard and FACEIT Anti-Cheat.",
-                        "يقرأ سجلّات حرارة حزمة Intel الحقيقية (MSR 0x1A2 / 0x1B1) بدون HWiNFO64 عبر PawnIO v2.2.0 وIntelMSR.bin الموقّعين بعد موافقتك الصريحة فقط (عبر الوسيط التلقائي PcdxThermalBroker عند الطلب بموافقة UAC لمرة واحدة في المثبّت وبدون UAC متكرر، أو عبر المساعد المعزول pcdx-sensor-helper). لا يثبّت أي تعريف بصمت ويتوقف تلقائياً في الوضع الآمن. ملاحظة: قد يتعارض مع مضادات الغش الصارمة على مستوى النواة مثل Riot Vanguard وFACEIT Anti-Cheat.",
+                        "يقرأ سجلّات حرارة حزمة Intel الحقيقية (MSR 0x1A2 / 0x1B1) بدون HWiNFO64 عبر PawnIO v2.2.0 و IntelMSR.bin الموقّعين بعد موافقتك الصريحة فقط (عبر الوسيط التلقائي PcdxThermalBroker عند الطلب بموافقة UAC لمرة واحدة في المثبّت وبدون UAC متكرر، أو عبر المساعد المعزول pcdx-sensor-helper). لا يثبّت أي تعريف بصمت ويتوقف تلقائياً في الوضع الآمن. ملاحظة: قد يتعارض مع مضادات الغش الصارمة على مستوى النواة مثل Riot Vanguard و FACEIT Anti-Cheat.",
                     ),
                     Palette::TEXT_SECONDARY,
                 );
@@ -13497,7 +13740,7 @@ impl PcDetectiveApp {
                         tr_logical(
                             lang,
                             "Thermal broker returned an implausible out-of-range temperature reading and disconnected safely. Click Recheck Native Sensor to verify PawnIO and IntelMSR.bin.",
-                            "أعاد الوسيط الحراري قراءة غير منطقية خارج النطاق وتم فصله بأمان. اضغط «إعادة فحص المستشعر الأصلي» للتحقق من PawnIO وIntelMSR.bin.",
+                            "أعاد الوسيط الحراري قراءة غير منطقية خارج النطاق وتم فصله بأمان. اضغط «إعادة فحص المستشعر الأصلي» للتحقق من PawnIO و IntelMSR.bin.",
                         )
                     }
                     NativeCpuSensorState::Error => tr_logical(
@@ -13915,29 +14158,24 @@ impl PcDetectiveApp {
                                         Ok(()) => {
                                             self.settings.start_with_windows = pending_enable;
                                             self.status_banner = if pending_enable {
-                                                tr_logical(
-                                                    lang,
+                                                StatusBanner::custom(
+                                                    SeverityTone::Ok,
                                                     "Confirmed: Added per-user HKCU Run startup entry.",
                                                     "تم التأكيد: أُضيفت قيمة التشغيل التلقائي ضمن HKCU Run.",
                                                 )
-                                                .into()
                                             } else {
-                                                tr_logical(
-                                                    lang,
+                                                StatusBanner::custom(
+                                                    SeverityTone::Ok,
                                                     "Confirmed: Removed per-user HKCU Run startup entry.",
                                                     "تم التأكيد: أُزيلت قيمة التشغيل التلقائي من HKCU Run.",
                                                 )
-                                                .into()
                                             };
                                         }
                                         Err(e) => {
-                                            self.status_banner = format!(
-                                                "{}: {e}",
-                                                tr_logical(
-                                                    lang,
-                                                    "Autostart change aborted",
-                                                    "تم إحباط تعديل التشغيل التلقائي",
-                                                )
+                                            self.status_banner = StatusBanner::custom(
+                                                SeverityTone::Critical,
+                                                format!("Autostart change aborted: {e}"),
+                                                format!("تم إحباط تعديل التشغيل التلقائي: {e}"),
                                             );
                                         }
                                     }
@@ -13945,12 +14183,11 @@ impl PcDetectiveApp {
                                 }
                                 if rtl::button(ui, lang, TextKey::BtnCancel.logical(lang)).clicked() {
                                     self.pending_autostart_confirm = None;
-                                    self.status_banner = tr_logical(
-                                        lang,
+                                    self.status_banner = StatusBanner::custom(
+                                        SeverityTone::Neutral,
                                         "Startup registry change cancelled by user.",
                                         "تم إلغاء تعديل سجل التشغيل التلقائي.",
-                                    )
-                                    .into();
+                                    );
                                 }
                             });
                         });
@@ -14024,19 +14261,15 @@ impl PcDetectiveApp {
                         self.status_banner =
                             match crate::windows::credentials::save_api_token(&self.api_key_editor)
                             {
-                                Ok(_) => tr_logical(
-                                    lang,
+                                Ok(_) => StatusBanner::custom(
+                                    SeverityTone::Ok,
                                     "API key stored in Windows Credential Manager",
                                     "تم حفظ مفتاح API في مدير اعتماد ويندوز",
-                                )
-                                .into(),
-                                Err(e) => format!(
-                                    "{}: {e}",
-                                    tr_logical(
-                                        lang,
-                                        "Credential Manager store failed",
-                                        "فشل حفظ المفتاح في مدير الاعتماد",
-                                    )
+                                ),
+                                Err(e) => StatusBanner::custom(
+                                    SeverityTone::Critical,
+                                    format!("Credential Manager store failed: {e}"),
+                                    format!("فشل حفظ المفتاح في مدير الاعتماد: {e}"),
                                 ),
                             };
                         self.api_key_editor.clear();

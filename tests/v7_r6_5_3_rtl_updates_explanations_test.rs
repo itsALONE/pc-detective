@@ -537,8 +537,8 @@ fn r653_github_update_checker_semver_security_safe_mode_and_settings_ui() {
             assert!(text.contains("Open GitHub Release Page"));
             assert!(text.contains("Auto-Check Updates on Startup"));
         } else {
-            assert!(text.contains("7.0.0-rc1 (R6.5.3)"));
-            assert!(text.contains("7.0.0-rc1 / R6.5.3"));
+            assert!(text.contains(&format!("{APP_RELEASE_VERSION} ({APP_BUILD_LABEL})")));
+            assert!(text.contains(&format!("{APP_RELEASE_VERSION} / {APP_BUILD_LABEL}")));
             assert!(text.contains("GitHub"));
             assert!(text.contains("v7.1.0"));
         }

@@ -2155,7 +2155,9 @@ pub fn evaluate_settled_idle_window(
         valid.push((ts, cpu, disk));
     }
     let last_ts = valid.last()?.0;
-    if now_ms.saturating_sub(last_ts) > 6_000 {
+    // Allow 12 seconds of staleness so 5-second Eco Mode ticks plus OS timer jitter never
+    // discard an otherwise healthy settled idle window.
+    if now_ms.saturating_sub(last_ts) > 12_000 {
         return None;
     }
     let trailing_cutoff = last_ts.saturating_sub(AUTO_IDLE_BUFFER_WINDOW_MS);
@@ -2212,6 +2214,29 @@ pub fn is_lighter_idle_state(
             }
         }
     }
+}
+
+/// Returns `true` when `before` and `after` idle snapshots were captured under materially
+/// different desktop app contexts (Clean Desktop vs open apps, or different major user apps)
+/// so the UI can flag RAM/process deltas honestly instead of attributing them purely to tweaks.
+pub fn has_open_apps_context_mismatch(
+    before: &SystemResourceSnapshot,
+    after: &SystemResourceSnapshot,
+) -> bool {
+    if before.clean_desktop != after.clean_desktop {
+        return true;
+    }
+    if before.clean_desktop && after.clean_desktop {
+        return false;
+    }
+    let normalized = |snap: &SystemResourceSnapshot| -> std::collections::BTreeSet<String> {
+        snap.open_user_apps
+            .iter()
+            .map(|a| a.name.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect()
+    };
+    normalized(before) != normalized(after)
 }
 
 /// Returns `true` when `current_boot_utc` is strictly later than `prior_boot_utc` by at least

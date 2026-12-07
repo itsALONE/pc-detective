@@ -1146,27 +1146,36 @@ impl FrameStatsSummary {
         let confirmed = self.confirmed_focused_stutter_count;
         let total = self.stutter_episode_count;
         let non_gp = total.saturating_sub(confirmed);
+        let ar_confirmed_only = |n: usize| -> String {
+            match n {
+                0 => "0 نوبات مؤكدة".to_owned(),
+                1 => "نوبة واحدة مؤكدة".to_owned(),
+                2 => "نوبتان مؤكدتان".to_owned(),
+                3..=10 => format!("{n} نوبات مؤكدة"),
+                _ => format!("{n} نوبة مؤكدة"),
+            }
+        };
         match (scope, non_gp, lang) {
             (AnalysisScope::FocusedGameplay, 0, Language::Arabic)
-            | (AnalysisScope::GameplayOnly, 0, Language::Arabic) => {
-                format!("{confirmed} نوبة مؤكدة")
-            }
+            | (AnalysisScope::GameplayOnly, 0, Language::Arabic) => ar_confirmed_only(confirmed),
             (AnalysisScope::FocusedGameplay, 0, Language::English)
             | (AnalysisScope::GameplayOnly, 0, Language::English) => {
                 format!("{confirmed} confirmed")
             }
             (AnalysisScope::FocusedGameplay, n, Language::Arabic)
             | (AnalysisScope::GameplayOnly, n, Language::Arabic) => {
-                format!("{confirmed} مؤكدة (+{n} تحول وتيرة / غير تقطيع)")
+                format!("{confirmed} مؤكدة (\u{2066}+{n}\u{2069} تحول وتيرة / غير تقطيع)")
             }
             (AnalysisScope::FocusedGameplay, n, Language::English)
             | (AnalysisScope::GameplayOnly, n, Language::English) => {
                 format!("{confirmed} confirmed (+{n} cadence shift)")
             }
-            (_, 0, Language::Arabic) => format!("{confirmed} نوبة مؤكدة"),
+            (_, 0, Language::Arabic) => ar_confirmed_only(confirmed),
             (_, 0, Language::English) => format!("{confirmed} confirmed"),
             (_, n, Language::Arabic) => {
-                format!("{confirmed} أثناء اللعب (+{n} خلفية/انتقال، الإجمالي {total})")
+                format!(
+                    "{confirmed} أثناء اللعب (\u{2066}+{n}\u{2069} خلفية/انتقال، الإجمالي {total})"
+                )
             }
             (_, n, Language::English) => {
                 format!("{confirmed} gameplay (+{n} bg/transition, {total} total)")
@@ -9069,6 +9078,7 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                         match n {
                             0 => format!("0 قفزات {kind}"),
                             1 => format!("قفزة {kind} واحدة"),
+                            2 if kind == "أمامية" => "قفزتان أماميتان".to_owned(),
                             2 => format!("قفزتا {kind}"),
                             3..=10 => format!("{n} قفزات {kind}"),
                             _ => format!("{n} قفزة {kind}"),
@@ -9076,7 +9086,7 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                     };
                     if non_gp_spikes > 0 {
                         format!(
-                            "انتظام الإطارات: {}، و {} فوق عتبة {:.1} ms ({} مستبعدة).",
+                            "انتظام الإطارات: {}، و{} فوق عتبة {:.1} ms ({} مستبعدة).",
                             ar_stutter_phrase(stutters),
                             ar_spike_phrase(fg_spikes_count, "أمامية"),
                             fs.effective_spike_threshold_ms,
@@ -9084,7 +9094,7 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                         )
                     } else {
                         format!(
-                            "انتظام الإطارات: {}، و {} فوق عتبة {:.1} ms.",
+                            "انتظام الإطارات: {}، و{} فوق عتبة {:.1} ms.",
                             ar_stutter_phrase(stutters),
                             ar_spike_phrase(fg_spikes_count, "إطار"),
                             fs.effective_spike_threshold_ms,
@@ -9419,7 +9429,7 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                             _ => format!("مع {stutters} نوبة تقطيع مؤكدة"),
                         };
                         format!(
-                            "{session_kind_ar} للعبة {game_lbl} حققت متوسط {:.1} FPS، مع 1% Low عند {low1} FPS، و {stutter_ar}.",
+                            "{session_kind_ar} للعبة {game_lbl} حققت متوسط {:.1} FPS، مع 1% Low عند {low1} FPS، {stutter_ar}.",
                             fs.avg_fps
                         )
                     },

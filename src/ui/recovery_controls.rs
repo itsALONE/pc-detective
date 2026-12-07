@@ -147,6 +147,7 @@ pub(super) struct Controls {
     tx: u64,
     preflight_seen: bool,
     operation_history: Vec<OperationHistoryEntry>,
+    pub(super) last_applied_batch_preview: Vec<(String, String)>,
 }
 
 impl Default for Controls {
@@ -173,6 +174,7 @@ impl Default for Controls {
             tx: 1,
             preflight_seen: false,
             operation_history: Vec::new(),
+            last_applied_batch_preview: Vec::new(),
         }
     }
 }
@@ -202,6 +204,7 @@ pub(crate) fn looks_like_raw_technical_output(text: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     [
         "s-1-5-21-",
+        "s-1-12-1-",
         "hresult",
         "0x800",
         "c:\\programdata\\",
@@ -222,6 +225,43 @@ pub(crate) fn looks_like_raw_technical_output(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+fn extract_structured_recovery_rows(raw: &str) -> Option<Vec<serde_json::Value>> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        trimmed
+    } else if let Some(pos) = trimmed.find(['{', '[']) {
+        &trimmed[pos..]
+    } else {
+        return None;
+    };
+    let parsed: serde_json::Value = serde_json::from_str(candidate).ok()?;
+    if let Some(arr) = parsed.as_array() {
+        return Some(arr.clone());
+    }
+    parsed.get("rows").and_then(|v| v.as_array()).cloned()
+}
+
+fn extract_partial_restored_ids(raw: &str) -> Vec<u64> {
+    let Some(rows) = extract_structured_recovery_rows(raw) else {
+        return Vec::new();
+    };
+    let mut ids = std::collections::BTreeSet::new();
+    for row in rows {
+        let Some(id) = row.get("tx_id").and_then(|v| v.as_u64()).filter(|&n| n > 0) else {
+            continue;
+        };
+        let rolled_back = row.get("final_state").and_then(|v| v.as_str()) == Some("RolledBack");
+        let no_conflict = row.get("conflict_resource").is_none_or(|v| v.is_null());
+        let no_adapter_err = row
+            .get("adapter_error_resource")
+            .is_none_or(|v| v.is_null());
+        if rolled_back && no_conflict && no_adapter_err {
+            ids.insert(id);
+        }
+    }
+    ids.into_iter().collect()
 }
 
 pub(crate) fn sanitize_user_facing_error(raw: &str) -> (String, String) {
@@ -271,10 +311,71 @@ pub(crate) fn sanitize_user_facing_error(raw: &str) -> (String, String) {
             "متوقف مؤقتاً أثناء تشغيل لعبة أو نظام مكافحة غش. أغلقه ثم أعد المحاولة.".into(),
         );
     }
+    // Classify structured Restore All / Batch Undo JSON rows BEFORE loose substring checks so
+    // `"conflict_resource": null` or `"TcpAckFrequency"` is NEVER misclassified!
+    if let Some(rows) = extract_structured_recovery_rows(raw) {
+        let has_real_conflict = rows
+            .iter()
+            .any(|r| r.get("conflict_resource").is_some_and(|v| !v.is_null()));
+        let has_adapter_error = rows.iter().any(|r| {
+            r.get("adapter_error_resource")
+                .is_some_and(|v| !v.is_null())
+                || r.get("adapter_error").is_some_and(|v| !v.is_null())
+        });
+        let restored_n = rows
+            .iter()
+            .filter(|r| {
+                r.get("final_state").and_then(|v| v.as_str()) == Some("RolledBack")
+                    && r.get("conflict_resource").is_none_or(|v| v.is_null())
+                    && r.get("adapter_error_resource").is_none_or(|v| v.is_null())
+            })
+            .count();
+        if has_real_conflict {
+            return (
+                if restored_n > 0 {
+                    format!(
+                        "Restored {restored_n} transaction(s), then stopped safely because another setting was modified outside PC Detective."
+                    )
+                } else {
+                    "A setting was changed outside PC Detective. Restoration stopped safely to avoid overwriting your changes."
+                        .into()
+                },
+                if restored_n > 0 {
+                    format!(
+                        "تمت استعادة {restored_n} معاملة، ثم توقّفت الاستعادة بأمان لأن إعداداً آخر تغيّر خارج PC Detective."
+                    )
+                } else {
+                    "تغيّر أحد الإعدادات خارج البرنامج. توقّفت الاستعادة بأمان لتجنّب الكتابة فوق تغييراتك."
+                        .into()
+                },
+            );
+        }
+        if has_adapter_error {
+            return (
+                if restored_n > 0 {
+                    format!(
+                        "Restored {restored_n} transaction(s), while Windows could not restore one or more remaining settings due to OS permissions or hardware constraints. Expand Technical Details for diagnostic info."
+                    )
+                } else {
+                    "Windows could not restore one or more settings due to OS permissions or hardware constraints. Expand Technical Details for diagnostic info."
+                        .into()
+                },
+                if restored_n > 0 {
+                    format!(
+                        "تمت استعادة {restored_n} معاملة، بينما تعذّر على ويندوز استعادة إعداد أو أكثر بسبب صلاحيات النظام أو قيود العتاد. افتح «التفاصيل التقنية» لمعلومات التشخيص."
+                    )
+                } else {
+                    "تعذّر على ويندوز استعادة إعداد أو أكثر بسبب صلاحيات النظام أو قيود العتاد. افتح «التفاصيل التقنية» لمعلومات التشخيص."
+                        .into()
+                },
+            );
+        }
+    }
     if lower.contains("1440")
         || lower.contains("cooldown")
         || lower.contains("already been created")
-        || lower.contains("frequency")
+        || lower.contains("systemrestorepointcreationfrequency")
+        || (lower.contains("restore point") && lower.contains("frequency"))
     {
         return (
             "Windows limits new restore points to once every 24 hours. Please try again later."
@@ -292,34 +393,6 @@ pub(crate) fn sanitize_user_facing_error(raw: &str) -> (String, String) {
             "حماية نظام ويندوز أو خدمة VSS غير متاحة على القرص C:. فعّل حماية النظام ثم أعد المحاولة."
                 .into(),
         );
-    }
-    // Classify structured Restore All JSON rows accurately BEFORE substring checks so an
-    // adapter/permission failure with `"conflict_resource": null` is never mislabeled as an
-    // external conflict!
-    if let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(raw.trim()) {
-        let has_real_conflict = rows
-            .iter()
-            .any(|r| r.get("conflict_resource").is_some_and(|v| !v.is_null()));
-        let has_adapter_error = rows.iter().any(|r| {
-            r.get("adapter_error_resource")
-                .is_some_and(|v| !v.is_null())
-        });
-        if has_real_conflict {
-            return (
-                "A setting was changed outside PC Detective. Restoration stopped safely to avoid overwriting your changes."
-                    .into(),
-                "تغيّر أحد الإعدادات خارج البرنامج. توقّفت الاستعادة بأمان لتجنّب الكتابة فوق تغييراتك."
-                    .into(),
-            );
-        }
-        if has_adapter_error {
-            return (
-                "Windows could not restore one or more settings due to OS permissions or hardware constraints. Other settings were restored — expand Technical Details for diagnostic info."
-                    .into(),
-                "تعذّر على ويندوز استعادة إعداد أو أكثر بسبب صلاحيات النظام أو قيود العتاد. تمت استعادة بقية الإعدادات — افتح «التفاصيل التقنية» لمعلومات التشخيص."
-                    .into(),
-            );
-        }
     }
     if lower.contains("conflict") || lower.contains("externally modified") {
         return (
@@ -489,7 +562,7 @@ fn parse_apply_outcome(raw: &str) -> Option<ApplyOutcomeSummary> {
 fn restored_ids(op: &str, raw: &str) -> Option<Vec<u64>> {
     let raw = raw.trim();
     if op == "all" {
-        let rows: Vec<serde_json::Value> = serde_json::from_str(raw).ok()?;
+        let rows = extract_structured_recovery_rows(raw)?;
         if rows.is_empty() {
             return None;
         }
@@ -1227,6 +1300,11 @@ impl Controls {
                     match result {
                         Ok(report) => {
                             self.restored_production_ids = report.restored_production_ids;
+                            if !self.restored_production_ids.is_empty()
+                                && matches!(report.op.as_str(), "last" | "all")
+                            {
+                                self.last_applied_batch_preview.clear();
+                            }
                             if let Some(ready) = report.canary_preflight {
                                 self.preflight_seen = ready;
                             }
@@ -1269,6 +1347,9 @@ impl Controls {
                             self.report_detail = Some(report.detail);
                         }
                         Err(e) => {
+                            if matches!(finished_op.as_deref(), Some("all" | "last")) {
+                                self.restored_production_ids = extract_partial_restored_ids(&e);
+                            }
                             let (en, ar) = sanitize_user_facing_error(&e);
                             if matches!(
                                 finished_op.as_deref(),
@@ -1606,7 +1687,8 @@ impl Controls {
                             .collapsible(false)
                             .resizable(false)
                             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                            .fixed_size(egui::vec2(460.0, 170.0))
+                            .default_width(500.0)
+                            .max_width(540.0)
                             .frame(
                                 egui::Frame::window(ui.style())
                                     .fill(Palette::BG_CARD)
@@ -1617,6 +1699,74 @@ impl Controls {
                             .show(ui.ctx(), |ui| {
                                 rtl::card_scope(ui, lang, |ui| {
                                     rtl::label_colored(ui, lang, prompt, Palette::TEXT_PRIMARY);
+                                    if op == "last" {
+                                        ui.add_space(8.0);
+                                        subcard_frame(false).show(ui, |ui| {
+                                            rtl::card_scope(ui, lang, |ui| {
+                                                rtl::strong(
+                                                    ui,
+                                                    lang,
+                                                    tr_logical(
+                                                        lang,
+                                                        "What Undo will restore:",
+                                                        "ما الذي سيعيده التراجع:",
+                                                    ),
+                                                    Palette::ACCENT_CYAN,
+                                                );
+                                                if !self.last_applied_batch_preview.is_empty() {
+                                                    if let Some(ref outcome) = self.last_apply_outcome {
+                                                        if let Some(tx_id) = outcome.tx_id {
+                                                            let meta = if lang == Language::Arabic {
+                                                                format!(
+                                                                    "أحدث دفعة مطبّقة في هذه الجلسة (المعاملة #{tx_id} • {} إعدادات):",
+                                                                    self.last_applied_batch_preview.len()
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "Latest batch applied this session (TX #{tx_id} • {} setting(s)):",
+                                                                    self.last_applied_batch_preview.len()
+                                                                )
+                                                            };
+                                                            rtl::small(ui, lang, &meta, Palette::TEXT_SECONDARY);
+                                                        }
+                                                    }
+                                                    for (en_lbl, ar_lbl) in self.last_applied_batch_preview.iter().take(6) {
+                                                        let item = if lang == Language::Arabic { ar_lbl } else { en_lbl };
+                                                        rtl::small(ui, lang, &format!("• {item}"), Palette::TEXT_PRIMARY);
+                                                    }
+                                                    if self.last_applied_batch_preview.len() > 6 {
+                                                        let extra = self.last_applied_batch_preview.len() - 6;
+                                                        let more = if lang == Language::Arabic {
+                                                            format!("• +{extra} إعدادات إضافية ضمن نفس الدفعة")
+                                                        } else {
+                                                            format!("• +{extra} more setting(s) in the same batch")
+                                                        };
+                                                        rtl::small(ui, lang, &more, Palette::TEXT_MUTED);
+                                                    }
+                                                } else if let Some(StructuredReportSummary::JournalStatus { active, .. }) =
+                                                    &self.structured
+                                                {
+                                                    let summary = if lang == Language::Arabic {
+                                                        format!("يوجد حالياً {active} معاملة نشطة في السجل المحمي — سيعيد التراجع كامل أحدث دفعة مطبّقة.")
+                                                    } else {
+                                                        format!("{active} active transaction(s) recorded in protected journal — Undo will revert the entire most recent batch.")
+                                                    };
+                                                    rtl::small(ui, lang, &summary, Palette::TEXT_SECONDARY);
+                                                } else {
+                                                    rtl::small(
+                                                        ui,
+                                                        lang,
+                                                        tr_logical(
+                                                            lang,
+                                                            "Reverts the entire most recent optimization batch recorded in protected Recovery storage (including split security/service steps sharing the same restore point).",
+                                                            "يعيد كامل أحدث دفعة تحسينات مسجّلة في مخزن الاسترداد المحمي (بما فيها الخطوات المقسّمة المشتركة في نفس نقطة الاستعادة).",
+                                                        ),
+                                                        Palette::TEXT_SECONDARY,
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    }
                                     ui.add_space(12.0);
                                     rtl::row_wrapped(ui, lang, |ui| {
                                         if rtl::button_styled_with_min_width(

@@ -1548,13 +1548,16 @@ pub fn tweak_card_can_toggle(def: &Definition, observed: &Observation, scan: &Sc
     if service_simulation::is_candidate(&def.id) {
         return ServiceModel::from_scan(def, scan).is_ok();
     }
-    if nic_simulation::is_candidate(&def.id) {
-        return NicPropertyModel::from_scan(def, scan).is_ok();
-    }
     if nic_property_spec(&def.id).is_some() {
-        return discovered_network_adapters(scan)
+        let driver_supported = discovered_network_adapters(scan)
             .iter()
             .any(|a| driver_nic_property_info(scan, &def.id, &a.guid_compact).is_some());
+        return driver_supported
+            || (nic_simulation::is_candidate(&def.id)
+                && NicPropertyModel::from_scan(def, scan).is_ok());
+    }
+    if nic_simulation::is_candidate(&def.id) {
+        return NicPropertyModel::from_scan(def, scan).is_ok();
     }
     if is_multi_state_tweak(&def.id) {
         if def.id == CPU_AC_MAXIMUM_RESOURCE {
@@ -2596,6 +2599,38 @@ impl OptimizerUiState {
             .map(|o| o.denied_ids.iter().cloned().collect())
             .unwrap_or_default();
         if apply_ok && !self.submitted_specs.is_empty() {
+            let preview_items: Vec<(String, String)> = self
+                .submitted_specs
+                .keys()
+                .filter(|id| !denied_set.contains(*id))
+                .map(|id| {
+                    let base = parse_tcp_interface_resource(id)
+                        .map(|(b, _, _)| b)
+                        .or_else(|| parse_nic_property_resource(id).map(|(b, _, _, _)| b))
+                        .unwrap_or(id.as_str());
+                    if id == "power.balanced" {
+                        (
+                            "Windows Power Plan -> Balanced".to_owned(),
+                            "خطة طاقة ويندوز ← متوازن".to_owned(),
+                        )
+                    } else if id == "power.performance" {
+                        (
+                            "Windows Power Plan -> High Performance".to_owned(),
+                            "خطة طاقة ويندوز ← أداء عالٍ".to_owned(),
+                        )
+                    } else if let Some(def) = self.catalog.get(base) {
+                        (
+                            plain_tweak_title(def, Language::English).to_owned(),
+                            plain_tweak_title(def, Language::Arabic).to_owned(),
+                        )
+                    } else {
+                        (id.clone(), id.clone())
+                    }
+                })
+                .collect();
+            if !preview_items.is_empty() {
+                self.live_recovery.last_applied_batch_preview = preview_items;
+            }
             self.clear_submitted_selections_immediately();
             for denied_id in &denied_set {
                 self.submitted_specs.remove(denied_id);
@@ -2920,6 +2955,10 @@ impl OptimizerUiState {
                 | REG_POWER_THROTTLING_OFF_RESOURCE
                 | REG_WIN32_PRIORITY_RESOURCE
                 | REG_ENABLE_PREFETCHER_RESOURCE
+                | REG_ALLOW_GAMEDVR_RESOURCE
+                | REG_ALLOW_TELEMETRY_RESOURCE
+                | REG_EXCLUDE_WU_DRIVERS_RESOURCE
+                | BACKGROUND_POLICY_RESOURCE
         ) {
             if let Some(def) = self.catalog.get(id) {
                 let obs = pcdx_optimizer::scan::observe(def, scan);
@@ -3236,10 +3275,11 @@ impl OptimizerUiState {
                 }
             }
         }
-        if let Some(ref selected_guid) = self.selected_nic_guid {
+        if let Some(ref selected_guid) = self.selected_nic_guid.clone() {
             let adapters = discovered_network_adapters(&scan);
             if !adapters.iter().any(|a| &a.guid_compact == selected_guid) {
-                self.selected_nic_guid = None;
+                self.select_network_adapter(None);
+                self.nic_explicitly_cleared = false;
             }
         }
         if self.selected_nic_guid.is_none() && !self.nic_explicitly_cleared {
@@ -3753,10 +3793,11 @@ pub fn render_optimizer_sidebar_for_view(
     if !compact {
         if let Some(ref ts) = state.scan_timestamp_utc {
             ui.add_space(4.0);
+            let local_ts = format_utc_rfc3339_as_local(ts);
             let msg = if lang == Language::Arabic {
-                format!("آخر فحص: {ts}")
+                format!("آخر فحص: {local_ts}")
             } else {
-                format!("Checked: {ts}")
+                format!("Checked: {local_ts}")
             };
             rtl::small(ui, lang, &msg, Palette::TEXT_MUTED);
         }
@@ -3771,6 +3812,22 @@ pub fn render_optimizer_sidebar_for_view(
             rtl::pill(ui, lang, SeverityTone::Info, &badge);
         }
     }
+}
+
+/// Formats an RFC-3339 UTC timestamp in the user's local timezone (`YYYY-MM-DD HH:MM:SS`),
+/// falling back safely to the raw trimmed string if parsing fails.
+pub fn format_utc_rfc3339_as_local(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "—".to_string();
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| trimmed.to_string())
 }
 
 /// Render the legacy Recovery sidebar (kept for `--area recovery` and headless test compatibility).
@@ -4099,8 +4156,8 @@ fn protected_lock_reason(def: &Definition, lang: Language) -> &'static str {
     {
         tr_logical(
             lang,
-            "Locked Group Policy setting — PC Detective X never overrides Windows Group Policy.",
-            "إعداد سياسة مجموعة مقفل — لا يتجاوز PC Detective X سياسات مجموعة ويندوز أبداً.",
+            "Locked Group Policy setting — PC Detective never overrides Windows Group Policy.",
+            "إعداد سياسة مجموعة مقفل — لا يتجاوز PC Detective سياسات مجموعة ويندوز أبداً.",
         )
     } else if id.contains("license") || id.contains("svcrestart") {
         tr_logical(
@@ -4760,8 +4817,8 @@ fn render_tweaks_subview(
                         lang,
                         tr_logical(
                             lang,
-                            "These services control Microsoft Defender Antivirus protection. Windows protects them with Tamper Protection — to change them, turn off Tamper Protection in Windows Security first. PC Detective X never bypasses Tamper Protection.",
-                            "تتحكم هذه الخدمات بحماية Microsoft Defender لمكافحة الفيروسات. يحميها ويندوز عبر «حماية العبث» — لتعديلها يلزم إيقاف حماية العبث أولاً من إعدادات أمن ويندوز. لا يقوم PC Detective X أبداً بتجاوز حماية العبث.",
+                            "These services control Microsoft Defender Antivirus protection. Windows protects them with Tamper Protection — to change them, turn off Tamper Protection in Windows Security first. PC Detective never bypasses Tamper Protection.",
+                            "تتحكم هذه الخدمات بحماية Microsoft Defender لمكافحة الفيروسات. يحميها ويندوز عبر «حماية العبث» — لتعديلها يلزم إيقاف حماية العبث أولاً من إعدادات أمن ويندوز. لا يقوم PC Detective أبداً بتجاوز حماية العبث.",
                         ),
                         Palette::TEXT_SECONDARY,
                     );
@@ -7070,8 +7127,8 @@ pub fn render_optimizer_apply_bar(
     } else if !worker_ok {
         Some(tr_logical(
             lang,
-            "Install PC Detective X in Program Files to enable UAC live changes.",
-            "ثبّت PC Detective X في Program Files لتفعيل التغييرات الفعلية عبر UAC.",
+            "Install PC Detective in Program Files to enable UAC live changes.",
+            "ثبّت PC Detective في Program Files لتفعيل التغييرات الفعلية عبر UAC.",
         ))
     } else if !recovery_ready {
         Some(tr_logical(
@@ -7086,12 +7143,9 @@ pub fn render_optimizer_apply_bar(
     let can_apply = disabled_reason.is_none();
 
     rtl::card_scope(ui, lang, |ui| {
-        let missed = live_staged_specs
-            .iter()
-            .filter(|(id, _)| state.readback_unconfirmed.contains(id))
-            .count();
+        let missed = state.readback_unconfirmed.len();
         if missed > 0 {
-            let explanation = tr_logical(lang,"Windows readback could not confirm these selections. They remain staged for review.","تعذّر تأكيد هذه الاختيارات بقراءة ويندوز. بقيت معلّقة للمراجعة.");
+            let explanation = tr_logical(lang,"Windows readback could not confirm these selections. Click Refresh System State to re-verify.","تعذّر تأكيد هذه الاختيارات بقراءة ويندوز. اضغط «تحديث حالة النظام» لإعادة التحقق.");
             rtl::small(
                 ui,
                 lang,
@@ -8432,12 +8486,12 @@ fn render_detective_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Lan
                     let practical_meaning = match f.kind {
                         FindingKind::CustomPowerPlanActive => tr_logical(
                             lang,
-                            "Your PC uses a custom power plan; PC Detective X preserves it unless you explicitly choose Balanced or High Performance.",
+                            "Your PC uses a custom power plan; PC Detective preserves it unless you explicitly choose Balanced or High Performance.",
                             "يستخدم جهازك خطة طاقة مخصصة؛ يحافظ عليها البرنامج إلا إذا اخترت تبديلها صراحةً.",
                         ),
                         FindingKind::PolicyControlled => tr_logical(
                             lang,
-                            "Windows Group Policy manages this setting, so PC Detective X keeps it read-only to avoid policy conflicts.",
+                            "Windows Group Policy manages this setting, so PC Detective keeps it read-only to avoid policy conflicts.",
                             "تتحكم سياسة المجموعة في ويندوز بهذا الإعداد، لذا يبقى للقراءة فقط لتفادي التعارض.",
                         ),
                         FindingKind::AccessDenied => tr_logical(

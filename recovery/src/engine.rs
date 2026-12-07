@@ -109,6 +109,22 @@ pub trait ResourceAdapter {
         observed == recorded
     }
 
+    /// Determines whether the live `observed` value has ALREADY converged to `original` so no
+    /// restore write is needed during rollback. Distinct from `values_equivalent_for_rollback`
+    /// (which authorizes rollback against OS runtime drift on `:keep`/`Manual` services): when an
+    /// apply step intentionally altered runtime state (e.g., `auto:stop` or `manual:stop` stopped
+    /// a running service), restore completion MUST require the service to be restarted (`Running`)
+    /// rather than skipping restore because `start_mode` already matches.
+    fn values_equivalent_for_restore_complete(
+        &self,
+        _id: &ResourceId,
+        observed: &Option<Value>,
+        original: &Option<Value>,
+        _desired: &Option<Value>,
+    ) -> bool {
+        observed == original
+    }
+
     /// Returns `true` ONLY when restoring `restored` during the current rollback pass causes
     /// Windows to synchronously mirror `target` back to its recorded original value (for example
     /// Windows BroadcastDVR coupling between `reg.appcaptureenabled` and `reg.gamedvr-enabled`).
@@ -1278,16 +1294,23 @@ impl RecoveryEngine {
                         &s.change.desired,
                         &s.original,
                     );
-                    let matches_original = adapter.values_equivalent_for_rollback(
+                    let allowed_original_for_resume = adapter.values_equivalent_for_rollback(
                         &s.change.id,
                         &value,
                         &s.original,
                         &s.original,
                     );
+                    let restore_already_complete = adapter.values_equivalent_for_restore_complete(
+                        &s.change.id,
+                        &value,
+                        &s.original,
+                        &s.change.desired,
+                    );
                     if matches_desired
-                        || ((phase != StepPhase::Applied || coupled_converged) && matches_original)
+                        || ((phase != StepPhase::Applied || coupled_converged)
+                            && (restore_already_complete || allowed_original_for_resume))
                     {
-                        !matches_original
+                        !restore_already_complete
                     } else {
                         return Err(Error::Conflict(s.change.id.clone()));
                     }

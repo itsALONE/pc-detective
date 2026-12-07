@@ -37,7 +37,14 @@ pub(super) fn dispatch(args: Vec<String>) -> Result<(), String> {
     let result = execute(request);
     let detail = match &result {
         Ok(s) => s.clone(),
-        Err(e) => format!("Recovery stopped / توقف الاسترداد\n{e}"),
+        Err(e) => {
+            let trimmed = e.trim_start();
+            if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                e.clone()
+            } else {
+                format!("Recovery stopped / توقف الاسترداد\n{e}")
+            }
+        }
     };
     output.write_truncated(&detail)?;
     println!("{detail}");
@@ -1016,13 +1023,13 @@ fn execute(args: &[String]) -> Result<String, String> {
         {
             let inspected = RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl)
                 .map_err(|e| e.to_string())?;
-            inspected.verify_journal().map_err(|e| e.to_string())?;
             if inspected.has_interrupted_transaction() {
                 return Err(
                     "An interrupted transaction must be recovered before applying new changes (use Restore All Settings first) / يجب استرداد معاملة متوقفة قبل تطبيق تغييرات جديدة (استخدم «استعادة جميع الإعدادات» أولاً)"
                         .into(),
                 );
             }
+            inspected.verify_journal().map_err(|e| e.to_string())?;
         }
         // Check hardware/active-operation safety gates (Spooler printer check & BitLocker active conversion)
         if selections
@@ -1286,8 +1293,26 @@ fn execute(args: &[String]) -> Result<String, String> {
             let rows = engine
                 .restore_reviewed_scope(&scope, &mut adapter)
                 .map_err(|e| e.to_string())?;
-            let report = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
-            if rows.iter().any(|r| r.has_failure()) {
+            let conflicts = rows
+                .iter()
+                .filter(|r| r.conflict_resource.is_some())
+                .count();
+            let adapter_errors = rows
+                .iter()
+                .filter(|r| r.adapter_error_resource.is_some())
+                .count();
+            let restored = rows.iter().filter(|r| !r.has_failure()).count();
+            let report = serde_json::to_string_pretty(&serde_json::json!({
+                "mode": "restore-all-v2",
+                "ok": conflicts == 0 && adapter_errors == 0,
+                "restored_count": restored,
+                "total_count": rows.len(),
+                "conflict_count": conflicts,
+                "adapter_error_count": adapter_errors,
+                "rows": rows,
+            }))
+            .map_err(|e| e.to_string())?;
+            if conflicts > 0 || adapter_errors > 0 {
                 Err(report)
             } else {
                 Ok(report)
@@ -1298,7 +1323,9 @@ fn execute(args: &[String]) -> Result<String, String> {
 }
 
 /// Rolls back the entire most recent apply batch (including mixed standard + sensitive split
-/// transactions that share the same unique `opt-<hex>` restore-point tag) in reverse order.
+/// transactions that share the same unique restore-point marker `PCDX-V7-opt-<hex>` or legacy
+/// `opt-<hex>` description) in reverse order. Reports partial progress in structured JSON if an
+/// older transaction in the batch fails so the caller never loses track of already-restored TXs.
 fn undo_last_optimization_batch(
     engine: &mut RecoveryEngine,
     adapter: &mut dyn ResourceAdapter,
@@ -1314,15 +1341,27 @@ fn undo_last_optimization_batch(
         return Err("no optimization transaction to undo".into());
     };
     let latest_meta = engine.metadata(latest_id).map_err(|e| e.to_string())?;
-    let batch_tag = latest_meta.restore_point.description.clone();
+    let batch_marker = latest_meta.restore_point.unique_marker.clone();
+    let batch_desc = latest_meta.restore_point.description.clone();
     let batch_sid = latest_meta.target_user_sid.clone();
+    let batch_seq = latest_meta.restore_point.sequence_number;
+    let group_by_marker =
+        batch_marker.starts_with("PCDX-V7-opt-") || batch_marker.starts_with("opt-");
+    let group_by_desc = batch_desc.starts_with("opt-");
     let mut batch_ids = vec![latest_id];
-    if batch_tag.starts_with("opt-") {
+    if group_by_marker || group_by_desc {
         for &older_id in active_desc.iter().skip(1) {
             let Ok(meta) = engine.metadata(older_id) else {
                 break;
             };
-            if meta.restore_point.description == batch_tag && meta.target_user_sid == batch_sid {
+            let same_batch = meta.target_user_sid == batch_sid
+                && meta.restore_point.sequence_number == batch_seq
+                && if group_by_marker {
+                    meta.restore_point.unique_marker == batch_marker
+                } else {
+                    meta.restore_point.description == batch_desc
+                };
+            if same_batch {
                 batch_ids.push(older_id);
             } else {
                 break;
@@ -1330,11 +1369,56 @@ fn undo_last_optimization_batch(
         }
     }
     let mut rolled_back = Vec::with_capacity(batch_ids.len());
+    let mut failed_rows = Vec::new();
     for tx_id in batch_ids {
-        engine
-            .rollback_transaction(tx_id, &[], adapter)
-            .map_err(|e| e.to_string())?;
-        rolled_back.push(tx_id);
+        match engine.rollback_transaction(tx_id, &[], adapter) {
+            Ok(()) => rolled_back.push(tx_id),
+            Err(err) => {
+                let (conflict_res, adapter_res, adapter_err) = match &err {
+                    pcdx_recovery::Error::Conflict(r) => (Some(r.as_str().to_owned()), None, None),
+                    pcdx_recovery::Error::Adapter {
+                        resource,
+                        operation,
+                        detail,
+                    } => (
+                        None,
+                        Some(resource.as_str().to_owned()),
+                        Some(format!("{operation}: {detail}")),
+                    ),
+                    other => (None, None, Some(other.to_string())),
+                };
+                failed_rows.push(serde_json::json!({
+                    "tx_id": tx_id,
+                    "final_state": format!("{:?}", engine.state(tx_id).unwrap_or(pcdx_recovery::TransactionState::RollingBack)),
+                    "conflict_resource": conflict_res,
+                    "adapter_error_resource": adapter_res,
+                    "adapter_error": adapter_err,
+                }));
+            }
+        }
+    }
+    if !failed_rows.is_empty() {
+        let mut all_rows: Vec<serde_json::Value> = rolled_back
+            .iter()
+            .map(|&tx_id| {
+                serde_json::json!({
+                    "tx_id": tx_id,
+                    "final_state": "RolledBack",
+                    "conflict_resource": serde_json::Value::Null,
+                    "adapter_error_resource": serde_json::Value::Null,
+                    "adapter_error": serde_json::Value::Null,
+                })
+            })
+            .collect();
+        all_rows.extend(failed_rows);
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "mode": "undo-last-batch",
+            "ok": false,
+            "rolled_back_tx_ids": rolled_back,
+            "rows": all_rows,
+        }))
+        .map_err(|e| e.to_string())?;
+        return Err(payload);
     }
     if rolled_back.len() == 1 {
         let tx = rolled_back[0];
@@ -1517,6 +1601,8 @@ fn plan_apply_changes_with_denied(
     let mut changes: Vec<Change> = Vec::new();
     let mut denied_items: Vec<AccessDeniedItem> = Vec::new();
     let mut seen_power = false;
+    // Plan `power.active-scheme` FIRST (before alphabetical `cpu.ac-maximum`) so `cpu.ac-maximum`
+    // compares against the TARGET power scheme's real pre-change value instead of the old active scheme.
     for (id, target) in selections {
         if id == POWER_PERFORMANCE_ID || id == POWER_BALANCED_ID {
             if target.as_bool() != Some(true) || seen_power {
@@ -1543,17 +1629,37 @@ fn plan_apply_changes_with_denied(
                 desired: Some(Value::Text(target_guid.to_owned())),
                 requires: vec![],
             });
+        }
+    }
+    for (id, target) in selections {
+        if id == POWER_PERFORMANCE_ID || id == POWER_BALANCED_ID {
             continue;
         }
 
         let rid = ResourceId::new(id).map_err(|e| e.to_string())?;
-        let current_val = match read_uncontrolled_resource(adapter, &rid, id) {
-            Ok(v) => v,
-            Err(e) if is_sensitive_security_tweak(id) && is_access_denied_error(&e) => {
-                denied_items.push(access_denied_record(id));
-                continue;
+        let current_val = if id == CPU_AC_MAXIMUM_RESOURCE && !changes.is_empty() {
+            match adapter.read_for_transaction_snapshot(&rid, &changes) {
+                AdapterRead::Observed {
+                    value,
+                    policy_controlled: false,
+                } => value,
+                AdapterRead::Observed {
+                    policy_controlled: true,
+                    ..
+                } => return Err(format!("Resource '{id}' is controlled by Group Policy")),
+                AdapterRead::Unsupported(m) => return Err(format!("Unsupported '{id}': {m}")),
+                AdapterRead::AccessDenied(m) => return Err(format!("ACCESS_DENIED: {id}: {m}")),
+                AdapterRead::Error(m) => return Err(m),
             }
-            Err(e) => return Err(e),
+        } else {
+            match read_uncontrolled_resource(adapter, &rid, id) {
+                Ok(v) => v,
+                Err(e) if is_sensitive_security_tweak(id) && is_access_denied_error(&e) => {
+                    denied_items.push(access_denied_record(id));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         };
 
         let desired_val: Option<Value> = if id == VISUAL_ANIMATION_RESOURCE

@@ -120,6 +120,18 @@ pub fn shape_arabic_logical(input: &str) -> String {
     shaped
 }
 
+fn is_inline_space(c: char) -> bool {
+    c == ' ' || c == '\u{00A0}'
+}
+
+fn is_signed_digit_start(chars: &[char], idx: usize) -> bool {
+    match chars.get(idx) {
+        Some(ch) if ch.is_ascii_digit() => true,
+        Some('+' | '-') => chars.get(idx + 1).is_some_and(|ch| ch.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 fn is_tech_start(chars: &[char], idx: usize) -> bool {
     let c = chars[idx];
     if c.is_ascii_alphanumeric() {
@@ -137,24 +149,25 @@ fn is_tech_start(chars: &[char], idx: usize) -> bool {
             return next.is_ascii_alphanumeric() || matches!(next, '.' | '\\' | '/');
         }
     }
-    // Keep numeric comparison operators (`<10%`, `< 10%`, `<=5ms`, `>= 0.85`, `>60`) inside the
-    // LTR isolate so Unicode BiDi mirroring never flips `<10%` into `>10%` in Arabic RTL prose.
+    // Keep numeric comparison operators (`<10%`, `< 10%`, `< -5%`, `<=5ms`, `>= 0.85`, `>60`)
+    // inside the LTR isolate so Unicode BiDi mirroring never flips `<10%` into `>10%` in Arabic
+    // RTL prose. Never treat the `>` of an ASCII arrow (`->`) as a greater-than operator.
     if matches!(c, '<' | '>' | '≤' | '≥') {
+        if c == '>' && idx > 0 && chars[idx - 1] == '-' {
+            return false;
+        }
         if let Some(&next) = chars.get(idx + 1) {
-            if next.is_ascii_digit() {
+            if is_signed_digit_start(chars, idx + 1) {
                 return true;
             }
-            if next == '=' {
-                if let Some(&after_eq) = chars.get(idx + 2) {
-                    if after_eq.is_ascii_digit()
-                        || (after_eq == ' '
-                            && chars.get(idx + 3).is_some_and(|ch| ch.is_ascii_digit()))
-                    {
-                        return true;
-                    }
-                }
+            if next == '='
+                && (is_signed_digit_start(chars, idx + 2)
+                    || (chars.get(idx + 2).is_some_and(|&ch| is_inline_space(ch))
+                        && is_signed_digit_start(chars, idx + 3)))
+            {
+                return true;
             }
-            if next == ' ' && chars.get(idx + 2).is_some_and(|ch| ch.is_ascii_digit()) {
+            if is_inline_space(next) && is_signed_digit_start(chars, idx + 2) {
                 return true;
             }
         }
@@ -240,14 +253,35 @@ pub fn auto_isolate_technical_tokens(input: &str) -> String {
                     end += 1;
                     continue;
                 }
-                // Bridge single space directly after a comparison operator (`< 10%`, `>= 0.85`).
-                if cur == ' '
+                // Bridge single space/NBSP directly after a comparison operator (`< 10%`, `<= -5%`, `>= 0.85`).
+                if is_inline_space(cur)
                     && end > start
                     && matches!(chars[end - 1], '<' | '>' | '=' | '≤' | '≥')
-                    && end + 1 < chars.len()
-                    && chars[end + 1].is_ascii_digit()
+                    && is_signed_digit_start(&chars, end + 1)
                 {
                     end += 1;
+                    continue;
+                }
+                // Bridge compact ASCII transition arrows (`3.0s->26.0s`) inside one LTR isolate.
+                if cur == '>'
+                    && end > start
+                    && chars[end - 1] == '-'
+                    && end + 1 < chars.len()
+                    && is_tech_start(&chars, end + 1)
+                {
+                    end += 1;
+                    continue;
+                }
+                // Bridge spaced ASCII transition arrows (`120 -> 45 FPS`, `3.0s -> 26.0s`)
+                // between two technical tokens so they never split or flip `->` into `<-`.
+                if is_inline_space(cur)
+                    && chars.get(end + 1) == Some(&'-')
+                    && chars.get(end + 2) == Some(&'>')
+                    && chars.get(end + 3).is_some_and(|&ch| is_inline_space(ch))
+                    && end + 4 < chars.len()
+                    && is_tech_start(&chars, end + 4)
+                {
+                    end += 4;
                     continue;
                 }
                 // Bridge en-dash numeric ranges (e.g., "2–5s", "10–20%", "60–120 FPS")
@@ -274,18 +308,18 @@ pub fn auto_isolate_technical_tokens(input: &str) -> String {
                 // Bridge " / " between two technical tokens (e.g. "327 / 1861 GB",
                 // "7.0.0-rc1 / R6.5.3", "10.4 / 31.8 GB") while leaving Arabic slash phrases
                 // like "الأدنى 18 / الأعلى 155" untouched so Arabic words flow naturally RTL.
-                if cur == ' '
+                if is_inline_space(cur)
                     && chars.get(end + 1) == Some(&'/')
-                    && chars.get(end + 2) == Some(&' ')
+                    && chars.get(end + 2).is_some_and(|&ch| is_inline_space(ch))
                     && end + 3 < chars.len()
                     && is_tech_start(&chars, end + 3)
                 {
                     end += 3;
                     continue;
                 }
-                // Bridge single space across multi-word technical expressions like
+                // Bridge single space or NBSP across multi-word technical expressions like
                 // "Kernel-Power Event ID 41", "45.5 °C", "1,500 MB", "RTX 4070 Ti".
-                if cur == ' ' && end + 1 < chars.len() && is_tech_start(&chars, end + 1) {
+                if is_inline_space(cur) && end + 1 < chars.len() && is_tech_start(&chars, end + 1) {
                     // Never bridge across trailing period of an ordinal prefix like "1. "
                     let prev_char = chars[end - 1];
                     if prev_char == '.'
@@ -314,8 +348,8 @@ pub fn auto_isolate_technical_tokens(input: &str) -> String {
                 end -= 1;
             }
 
-            // Trim trailing spaces if any
-            while end > start && chars[end - 1] == ' ' {
+            // Trim trailing inline spaces/NBSP if any
+            while end > start && is_inline_space(chars[end - 1]) {
                 end -= 1;
             }
 

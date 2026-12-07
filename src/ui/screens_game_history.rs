@@ -809,22 +809,42 @@ pub(crate) fn render_subpage_session_history(
     });
 
     // 2. Action Feedback or Corrupted Files Notice
+    let mut dismiss_banner = false;
     if let Some((ref msg, is_ok)) = state.history_action_banner {
         ui.add_space(6.0);
         subcard_frame(false).show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
-                rtl::label_colored(
-                    ui,
-                    lang,
-                    msg,
-                    if is_ok {
-                        Palette::ACCENT_EMERALD
-                    } else {
-                        Palette::ACCENT_ROSE
-                    },
-                );
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::label_colored(
+                        ui,
+                        lang,
+                        msg,
+                        if is_ok {
+                            Palette::ACCENT_EMERALD
+                        } else {
+                            Palette::ACCENT_ROSE
+                        },
+                    );
+                    if rtl::button_styled(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, "Dismiss", "إخفاء"),
+                        false,
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        dismiss_banner = true;
+                    }
+                });
             });
         });
+    }
+    if dismiss_banner {
+        state.history_action_banner = None;
     }
 
     let corrupt_list: Vec<_> = store.corrupted_notices().to_vec();
@@ -887,22 +907,55 @@ pub(crate) fn render_subpage_session_history(
         .cloned()
         .collect();
 
+    let total_store_count = store.list_summaries().len();
     if summaries.is_empty() {
-        rtl::empty_state(
-            ui,
-            lang,
-            SeverityTone::Neutral,
-            tr_logical(lang, "No Saved Game Sessions Yet", "لا توجد جلسات لعب محفوظة بعد"),
-            tr_logical(
+        if total_store_count > 0 {
+            subcard_frame(false).show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::empty_state(
+                        ui,
+                        lang,
+                        SeverityTone::Info,
+                        tr_logical(
+                            lang,
+                            "No Matching Sessions Found",
+                            "لا توجد جلسات مطابقة للتصفية",
+                        ),
+                        tr_logical(
+                            lang,
+                            "Your search text or Pinned filter hid all saved sessions. Clear the filter to view all sessions again.",
+                            "أخفت عبارة البحث أو تصفية الجلسات المثبّتة جميع الجلسات المحفوظة. امسح التصفية لإظهارها مجدداً.",
+                        ),
+                    );
+                    ui.add_space(6.0);
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Clear Filter", "مسح التصفية"),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        state.history_search_query.clear();
+                        state.history_filter_pinned_only = false;
+                    }
+                });
+            });
+        } else {
+            rtl::empty_state(
+                ui,
                 lang,
-                "Track a running game and capture FPS or hardware telemetry; sessions are saved locally when completed or stopped.",
-                "تتبع لعبة قيد التشغيل والتقط الفريمات أو قياسات العتاد؛ تُحفظ الجلسات محلياً عند الإيقاف أو انتهاء اللعب.",
-            ),
-        );
+                SeverityTone::Neutral,
+                tr_logical(lang, "No Saved Game Sessions Yet", "لا توجد جلسات لعب محفوظة بعد"),
+                tr_logical(
+                    lang,
+                    "Track a running game and capture FPS or hardware telemetry; sessions are saved locally when completed or stopped.",
+                    "تتبع لعبة قيد التشغيل والتقط الفريمات أو قياسات العتاد؛ تُحفظ الجلسات محلياً عند الإيقاف أو انتهاء اللعب.",
+                ),
+            );
+        }
         return;
     }
-
-    let total_store_count = store.list_summaries().len();
     let mut open_id: Option<String> = None;
     let mut toggle_pin: Option<(String, bool)> = None;
     let mut delete_confirmed_id: Option<String> = None;
@@ -1065,7 +1118,10 @@ pub(crate) fn render_subpage_session_history(
                             let stutter_txt = match (cadence_extra, lang) {
                                 (0, _) => format!("{}", s.stutter_count),
                                 (n, Language::Arabic) => {
-                                    format!("{} (+{n}\u{00A0}تحول\u{00A0}وتيرة)", s.stutter_count)
+                                    format!(
+                                        "{} (\u{2066}+{n}\u{2069}\u{00A0}تحول\u{00A0}وتيرة)",
+                                        s.stutter_count
+                                    )
                                 }
                                 (n, Language::English) => format!("{} (+{n} cadence)", s.stutter_count),
                             };
@@ -1096,7 +1152,9 @@ pub(crate) fn render_subpage_session_history(
                                     .telemetry_agg
                                     .gpu_util_avg_pct
                                     .map(|g| format!("GPU {g:.0}%"))
-                                    .unwrap_or_else(|| "GPU N/A".to_owned());
+                                    .unwrap_or_else(|| {
+                                        tr_logical(lang, "GPU N/A", "الرسوميات غير متاحة").to_owned()
+                                    });
                                 let gpu_t_txt = s
                                     .telemetry_agg
                                     .gpu_temp_max_c
@@ -1105,16 +1163,35 @@ pub(crate) fn render_subpage_session_history(
                                 let ram_txt = s
                                     .telemetry_agg
                                     .ram_used_peak_mb
-                                    .map(|r| format!("RAM peak {r}\u{00A0}MB"))
-                                    .unwrap_or_else(|| "RAM N/A".to_owned());
-                                let adv_line = format!(
-                                    "PID {} | {} | {}/{} frames (bg excl: {}) | {gpu_txt}{gpu_t_txt} | {ram_txt}",
-                                    s.pid,
-                                    s.primary_scope.label(lang),
-                                    s.focused_frame_count,
-                                    s.full_frame_count,
-                                    s.excluded_background_count
-                                );
+                                    .map(|r| {
+                                        if lang == Language::Arabic {
+                                            format!("ذروة الذاكرة {r}\u{00A0}MB")
+                                        } else {
+                                            format!("RAM peak {r} MB")
+                                        }
+                                    })
+                                    .unwrap_or_else(|| {
+                                        tr_logical(lang, "RAM N/A", "الذاكرة غير متاحة").to_owned()
+                                    });
+                                let adv_line = if lang == Language::Arabic {
+                                    format!(
+                                        "المعرف PID {} | {} | {}/{} إطار (استبعاد خلفية: {}) | {gpu_txt}{gpu_t_txt} | {ram_txt}",
+                                        s.pid,
+                                        s.primary_scope.label(lang),
+                                        s.focused_frame_count,
+                                        s.full_frame_count,
+                                        s.excluded_background_count
+                                    )
+                                } else {
+                                    format!(
+                                        "PID {} | {} | {}/{} frames (bg excl: {}) | {gpu_txt}{gpu_t_txt} | {ram_txt}",
+                                        s.pid,
+                                        s.primary_scope.label(lang),
+                                        s.focused_frame_count,
+                                        s.full_frame_count,
+                                        s.excluded_background_count
+                                    )
+                                };
                                 rtl::small(ui, lang, &adv_line, Palette::TEXT_MUTED);
                             }
 

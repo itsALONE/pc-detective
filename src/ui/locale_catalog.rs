@@ -509,8 +509,8 @@ define_catalog! {
     GameEndSegmentBtn => { en: "End Gameplay Segment", ar: "إنهاء مقطع اللعب" },
     GameResetSegmentBtn => { en: "Reset Segment", ar: "إعادة تعيين المقطع" },
     GameTransitionCooldownNote => {
-        en: "First 1.5s after segment start excluded automatically to eliminate alt-tab / transition jitter",
-        ar: "يُستبعد أول 1.5 ثانية تلقائياً بعد بدء المقطع لعزل تذبذب تبديل النوافذ والعودة للعبة"
+        en: "First 3.0s after segment start excluded automatically to eliminate alt-tab / transition jitter",
+        ar: "يُستبعد أول 3.0 ثانية تلقائياً بعد بدء المقطع لعزل تذبذب تبديل النوافذ والعودة للعبة"
     },
     GameForegroundFocusLabel => { en: "Foreground Focus", ar: "تركيز النافذة" },
     GameInFocus => { en: "Game Focused", ar: "اللعبة في المقدمة" },

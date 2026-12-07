@@ -4677,8 +4677,8 @@ fn render_tab15_status_strip(
                                         )),
                                         Some(tr_logical(
                                             lang,
-                                            "Requires PC Detective X installed in Program Files",
-                                            "يتطلب تثبيت PC Detective X داخل Program Files",
+                                            "Requires PC Detective installed in Program Files",
+                                            "يتطلب تثبيت PC Detective داخل Program Files",
                                         )),
                                         Some(180.0),
                                     )
@@ -6090,11 +6090,19 @@ fn render_subpage_gameplay_and_stutters(
                                     .unwrap_or_else(|| {
                                         tr_logical(lang, "active", "نشط").to_owned()
                                     });
-                                let note = format!(
-                                    "Segment t={:.1}s -> {end_str} (excl {excl} fr / {excl_s:.2}s){}",
-                                    seg.start_time_s,
-                                    if seg_waiting { " [waiting]" } else { "" }
-                                );
+                                let note = if lang == Language::Arabic {
+                                    let wait_ar = if seg_waiting { " [بانتظار الإطارات]" } else { "" };
+                                    format!(
+                                        "المقطع \u{2066}t={:.1}s -> {end_str}\u{2069} (استبعاد {excl} إطار / \u{2066}{excl_s:.2}s\u{2069}){wait_ar}",
+                                        seg.start_time_s,
+                                    )
+                                } else {
+                                    format!(
+                                        "Segment t={:.1}s -> {end_str} (excl {excl} fr / {excl_s:.2}s){}",
+                                        seg.start_time_s,
+                                        if seg_waiting { " [waiting]" } else { "" }
+                                    )
+                                };
                                 rtl::small(ui, lang, &note, Palette::ACCENT_CYAN);
                             }
                         });
@@ -7293,7 +7301,7 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                     if summary.isolated_spike_count > 0 {
                         if lang == Language::Arabic {
                             format!(
-                                "{} (+\u{2066}{}\u{2069} قفزة)",
+                                "{} (\u{2066}+{}\u{2069} قفزة)",
                                 summary.confirmed_anomaly_count, summary.isolated_spike_count
                             )
                         } else {
@@ -7679,7 +7687,7 @@ fn render_smart_stutter_explanation_card(
                     let peak_part = peak_ep
                         .map(|ep| {
                             format!(
-                                " | أشد نوبة عند t+{:.1}ث (ذروة {:.1} ms)",
+                                " | أشد نوبة عند \u{2066}t+{:.1}s\u{2069} (ذروة {:.1} ms)",
                                 ep.start_time_s, ep.peak_frame_time_ms
                             )
                         })
@@ -9383,11 +9391,17 @@ fn render_episode_detail_inspector(
 
             ui.add_space(4.0);
             let cols = responsive_cols(ui, 325.0, 3);
-            let before_title =
-                tr_logical(lang, "Before (-5s..-0.5s)", "قبل النوبة (-5ث..-0.5ث)");
+            let before_title = tr_logical(
+                lang,
+                "Before (-5s..-0.5s)",
+                "قبل النوبة (\u{2066}-5s..-0.5s\u{2069})",
+            );
             let during_title = tr_logical(lang, "During Episode", "أثناء النوبة");
-            let after_title =
-                tr_logical(lang, "After (+0.5s..+5s)", "بعد النوبة (+0.5ث..+5ث)");
+            let after_title = tr_logical(
+                lang,
+                "After (+0.5s..+5s)",
+                "بعد النوبة (\u{2066}+0.5s..+5s\u{2069})",
+            );
 
             if cols == 3 {
                 ui.columns(3, |c| {
@@ -10041,7 +10055,7 @@ pub(crate) fn render_plain_diagnostic_card(
                 if !view_mode.is_advanced() && diag.evidence.len() > max_items {
                     let more = diag.evidence.len() - max_items;
                     let more_txt = if lang == Language::Arabic {
-                        format!("+ {more} تفاصيل إضافية متاحة في العرض المتقدم")
+                        format!("\u{2066}+{more}\u{2069} تفاصيل إضافية متاحة في العرض المتقدم")
                     } else {
                         format!("+ {more} more evidence details available in Advanced View")
                     };
@@ -10315,24 +10329,18 @@ pub(crate) fn render_live_frame_plots(
         );
     }
 
-    let render_external_legend = |ui: &mut Ui, items: &[(Color32, &str)]| {
-        rtl::row_wrapped(ui, lang, |ui| {
-            for (color, lbl) in items {
-                let (dot_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.6, *color);
-                rtl::small(ui, lang, lbl, Palette::TEXT_SECONDARY);
-                ui.add_space(8.0);
-            }
-        });
-    };
-
     let fps_legend_label = if cfg.is_archived {
         tr_logical(lang, "Recorded FPS History", "سجل الإطارات المسجلة FPS")
     } else {
         tr_logical(lang, "Live FPS", "معدل الإطارات FPS")
     };
-    render_external_legend(ui, &[(Palette::ACCENT_CYAN, fps_legend_label)]);
+    let hidden_fps = rtl::interactive_chart_legend_mem(
+        ui,
+        lang,
+        ("game_live_fps_legend", cfg.plot_salt),
+        &[("fps", fps_legend_label, Palette::ACCENT_CYAN)],
+    );
+    ui.add_space(2.0);
 
     let fps_plot = Plot::new(egui::Id::new(("game_sync_live_fps_plot", cfg.plot_salt)))
         .height(110.0)
@@ -10357,19 +10365,21 @@ pub(crate) fn render_live_frame_plots(
             [min_x, 0.0],
             [max_x, fps_y_upper],
         ));
-        for (i, seg) in fps_segs.into_iter().enumerate() {
-            let mut line = Line::new(PlotPoints::new(seg))
-                .color(Palette::ACCENT_CYAN)
-                .width(1.6);
-            if i == 0 {
-                let series_name = if cfg.is_archived {
-                    tr(lang, "Recorded FPS History", "سجل الإطارات المسجلة FPS")
-                } else {
-                    tr(lang, "Live FPS", "معدل الإطارات FPS")
-                };
-                line = line.name(series_name);
+        if !hidden_fps.contains("fps") {
+            for (i, seg) in fps_segs.into_iter().enumerate() {
+                let mut line = Line::new(PlotPoints::new(seg))
+                    .color(Palette::ACCENT_CYAN)
+                    .width(1.6);
+                if i == 0 {
+                    let series_name = if cfg.is_archived {
+                        tr(lang, "Recorded FPS History", "سجل الإطارات المسجلة FPS")
+                    } else {
+                        tr(lang, "Live FPS", "معدل الإطارات FPS")
+                    };
+                    line = line.name(series_name);
+                }
+                plot_ui.line(line);
             }
-            plot_ui.line(line);
         }
         if anchor_ms.is_some() && !using_capture_fallback_range {
             draw_markers(plot_ui);
@@ -10377,23 +10387,29 @@ pub(crate) fn render_live_frame_plots(
     });
 
     ui.add_space(4.0);
-    render_external_legend(
+    let hidden_ft = rtl::interactive_chart_legend_mem(
         ui,
+        lang,
+        ("game_live_ft_legend", cfg.plot_salt),
         &[
             (
-                Palette::ACCENT_AMBER,
+                "ft",
                 tr_logical(lang, "Frame Time (ms)", "زمن الإطار (ms)"),
+                Palette::ACCENT_AMBER,
             ),
             (
-                Palette::ACCENT_ROSE.linear_multiply(0.75),
+                "thresh",
                 tr_logical(lang, "Spike Threshold (ms)", "عتبة القفزة (ms)"),
+                Palette::ACCENT_ROSE.linear_multiply(0.75),
             ),
             (
-                Palette::ACCENT_ROSE,
+                "spikes",
                 tr_logical(lang, "Stutter Spikes", "قفزات التقطيع"),
+                Palette::ACCENT_ROSE,
             ),
         ],
     );
+    ui.add_space(2.0);
     let ft_plot = Plot::new(egui::Id::new((
         "game_sync_live_frametime_plot",
         cfg.plot_salt,
@@ -10420,16 +10436,18 @@ pub(crate) fn render_live_frame_plots(
             [min_x, 0.0],
             [max_x, ft_y_upper],
         ));
-        for (i, seg) in ft_segs.into_iter().enumerate() {
-            let mut line = Line::new(PlotPoints::new(seg))
-                .color(Palette::ACCENT_AMBER)
-                .width(1.6);
-            if i == 0 {
-                line = line.name(tr(lang, "Frame Time (ms)", "زمن الإطار (ms)"));
+        if !hidden_ft.contains("ft") {
+            for (i, seg) in ft_segs.into_iter().enumerate() {
+                let mut line = Line::new(PlotPoints::new(seg))
+                    .color(Palette::ACCENT_AMBER)
+                    .width(1.6);
+                if i == 0 {
+                    line = line.name(tr(lang, "Frame Time (ms)", "زمن الإطار (ms)"));
+                }
+                plot_ui.line(line);
             }
-            plot_ui.line(line);
         }
-        if spike_thresh_ms > 0.0 {
+        if !hidden_ft.contains("thresh") && spike_thresh_ms > 0.0 {
             plot_ui.hline(
                 egui_plot::HLine::new(spike_thresh_ms)
                     .color(Palette::ACCENT_ROSE.linear_multiply(0.55))
@@ -10437,7 +10455,7 @@ pub(crate) fn render_live_frame_plots(
                     .name(tr(lang, "Spike Threshold (ms)", "عتبة القفزة (ms)")),
             );
         }
-        if !spike_points.is_empty() {
+        if !hidden_ft.contains("spikes") && !spike_points.is_empty() {
             plot_ui.points(
                 egui_plot::Points::new(PlotPoints::new(spike_points))
                     .color(Palette::ACCENT_ROSE)
@@ -10692,28 +10710,24 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                         })
                         .map(|p| p.cpu_pct as f64)
                 });
-                let render_hw_legend = |ui: &mut Ui, items: &[(Color32, &str)]| {
-                    rtl::row_wrapped(ui, lang, |ui| {
-                        for (color, lbl) in items {
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot_rect.center(), 3.6, *color);
-                            rtl::small(ui, lang, lbl, Palette::TEXT_SECONDARY);
-                            ui.add_space(8.0);
-                        }
-                    });
-                };
-
-                render_hw_legend(
+                let hidden_cpu = rtl::interactive_chart_legend_mem(
                     ui,
+                    lang,
+                    ("game_sync_cpu_legend", plot_salt),
                     &[
                         (
-                            Palette::ACCENT_CYAN,
+                            "sys_cpu",
                             tr_logical(lang, "System CPU %", "معالج النظام %"),
+                            Palette::ACCENT_CYAN,
                         ),
-                        (Palette::ACCENT_EMERALD, session.identity.name.as_str()),
+                        (
+                            "game_cpu",
+                            session.identity.name.as_str(),
+                            Palette::ACCENT_EMERALD,
+                        ),
                     ],
                 );
+                ui.add_space(2.0);
                 Plot::new(egui::Id::new(("game_sync_cpu_plot", plot_salt)))
                     .height(105.0)
                     .link_axis(link_id, true, false)
@@ -10733,23 +10747,27 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                             [min_x, 0.0],
                             [max_x, 100.0],
                         ));
-                        for (i, seg) in cpu_segs.into_iter().enumerate() {
-                            let mut line = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_CYAN)
-                                .width(2.0);
-                            if i == 0 {
-                                line = line.name(tr(lang, "System CPU %", "معالج النظام %"));
+                        if !hidden_cpu.contains("sys_cpu") {
+                            for (i, seg) in cpu_segs.into_iter().enumerate() {
+                                let mut line = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_CYAN)
+                                    .width(2.0);
+                                if i == 0 {
+                                    line = line.name(tr(lang, "System CPU %", "معالج النظام %"));
+                                }
+                                plot_ui.line(line);
                             }
-                            plot_ui.line(line);
                         }
-                        for (i, seg) in game_cpu_segs.into_iter().enumerate() {
-                            let mut line = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_EMERALD)
-                                .width(1.8);
-                            if i == 0 {
-                                line = line.name(&session.identity.name);
+                        if !hidden_cpu.contains("game_cpu") {
+                            for (i, seg) in game_cpu_segs.into_iter().enumerate() {
+                                let mut line = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_EMERALD)
+                                    .width(1.8);
+                                if i == 0 {
+                                    line = line.name(&session.identity.name);
+                                }
+                                plot_ui.line(line);
                             }
-                            plot_ui.line(line);
                         }
                         draw_markers(plot_ui);
                     });
@@ -10774,23 +10792,29 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                         .fold(100.0_f64, f64::max),
                     100.0,
                 );
-                render_hw_legend(
+                let hidden_gpu = rtl::interactive_chart_legend_mem(
                     ui,
+                    lang,
+                    ("game_sync_gpu_legend", plot_salt),
                     &[
                         (
-                            Palette::ACCENT_VIOLET,
+                            "gpu_util",
                             tr_logical(lang, "GPU %", "الرسوميات %"),
+                            Palette::ACCENT_VIOLET,
                         ),
                         (
-                            Palette::ACCENT_ROSE,
+                            "gpu_temp",
                             tr_logical(lang, "GPU Temp (°C)", "حرارة الرسوميات (°C)"),
+                            Palette::ACCENT_ROSE,
                         ),
                         (
-                            Palette::ACCENT_CYAN,
+                            "vram",
                             tr_logical(lang, "VRAM %", "ذاكرة الفيديو %"),
+                            Palette::ACCENT_CYAN,
                         ),
                     ],
                 );
+                ui.add_space(2.0);
                 Plot::new(egui::Id::new(("game_sync_gpu_plot", plot_salt)))
                     .height(105.0)
                     .link_axis(link_id, true, false)
@@ -10810,32 +10834,38 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                             [min_x, 0.0],
                             [max_x, gpu_max_y],
                         ));
-                        for (i, seg) in gpu_segs.into_iter().enumerate() {
-                            let mut l = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_VIOLET)
-                                .width(1.8);
-                            if i == 0 {
-                                l = l.name(tr(lang, "GPU %", "الرسوميات %"));
+                        if !hidden_gpu.contains("gpu_util") {
+                            for (i, seg) in gpu_segs.into_iter().enumerate() {
+                                let mut l = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_VIOLET)
+                                    .width(1.8);
+                                if i == 0 {
+                                    l = l.name(tr(lang, "GPU %", "الرسوميات %"));
+                                }
+                                plot_ui.line(l);
                             }
-                            plot_ui.line(l);
                         }
-                        for (i, seg) in gpu_temp_segs.into_iter().enumerate() {
-                            let mut l = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_ROSE)
-                                .width(1.4);
-                            if i == 0 {
-                                l = l.name(tr(lang, "GPU Temp (°C)", "حرارة الرسوميات (°C)"));
+                        if !hidden_gpu.contains("gpu_temp") {
+                            for (i, seg) in gpu_temp_segs.into_iter().enumerate() {
+                                let mut l = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_ROSE)
+                                    .width(1.4);
+                                if i == 0 {
+                                    l = l.name(tr(lang, "GPU Temp (°C)", "حرارة الرسوميات (°C)"));
+                                }
+                                plot_ui.line(l);
                             }
-                            plot_ui.line(l);
                         }
-                        for (i, seg) in vram_segs.into_iter().enumerate() {
-                            let mut l = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_CYAN)
-                                .width(1.5);
-                            if i == 0 {
-                                l = l.name(tr(lang, "VRAM %", "ذاكرة الفيديو %"));
+                        if !hidden_gpu.contains("vram") {
+                            for (i, seg) in vram_segs.into_iter().enumerate() {
+                                let mut l = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_CYAN)
+                                    .width(1.5);
+                                if i == 0 {
+                                    l = l.name(tr(lang, "VRAM %", "ذاكرة الفيديو %"));
+                                }
+                                plot_ui.line(l);
                             }
-                            plot_ui.line(l);
                         }
                         draw_markers(plot_ui);
                     });
@@ -10861,23 +10891,29 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                         })
                         .map(|p| (p.working_set_mb as f64 / tot) * 100.0)
                 });
-                render_hw_legend(
+                let hidden_mem = rtl::interactive_chart_legend_mem(
                     ui,
+                    lang,
+                    ("game_sync_mem_legend", plot_salt),
                     &[
                         (
-                            Palette::ACCENT_AMBER,
+                            "ram",
                             tr_logical(lang, "RAM %", "الذاكرة %"),
+                            Palette::ACCENT_AMBER,
                         ),
                         (
-                            Palette::ACCENT_ROSE,
+                            "commit",
                             tr_logical(lang, "Commit %", "الالتزام %"),
+                            Palette::ACCENT_ROSE,
                         ),
                         (
-                            Palette::ACCENT_EMERALD,
+                            "game_mem",
                             tr_logical(lang, "Game Mem %", "ذاكرة اللعبة %"),
+                            Palette::ACCENT_EMERALD,
                         ),
                     ],
                 );
+                ui.add_space(2.0);
                 Plot::new(egui::Id::new(("game_sync_mem_plot", plot_salt)))
                     .height(105.0)
                     .link_axis(link_id, true, false)
@@ -10897,32 +10933,38 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                             [min_x, 0.0],
                             [max_x, 100.0],
                         ));
-                        for (i, seg) in ram_segs.into_iter().enumerate() {
-                            let mut l = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_AMBER)
-                                .width(1.8);
-                            if i == 0 {
-                                l = l.name(tr(lang, "RAM %", "الذاكرة %"));
+                        if !hidden_mem.contains("ram") {
+                            for (i, seg) in ram_segs.into_iter().enumerate() {
+                                let mut l = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_AMBER)
+                                    .width(1.8);
+                                if i == 0 {
+                                    l = l.name(tr(lang, "RAM %", "الذاكرة %"));
+                                }
+                                plot_ui.line(l);
                             }
-                            plot_ui.line(l);
                         }
-                        for (i, seg) in commit_segs.into_iter().enumerate() {
-                            let mut l = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_ROSE)
-                                .width(1.4);
-                            if i == 0 {
-                                l = l.name(tr(lang, "Commit %", "الالتزام %"));
+                        if !hidden_mem.contains("commit") {
+                            for (i, seg) in commit_segs.into_iter().enumerate() {
+                                let mut l = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_ROSE)
+                                    .width(1.4);
+                                if i == 0 {
+                                    l = l.name(tr(lang, "Commit %", "الالتزام %"));
+                                }
+                                plot_ui.line(l);
                             }
-                            plot_ui.line(l);
                         }
-                        for (i, seg) in game_mem_segs.into_iter().enumerate() {
-                            let mut l = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_EMERALD)
-                                .width(1.6);
-                            if i == 0 {
-                                l = l.name(tr(lang, "Game Mem %", "ذاكرة اللعبة %"));
+                        if !hidden_mem.contains("game_mem") {
+                            for (i, seg) in game_mem_segs.into_iter().enumerate() {
+                                let mut l = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_EMERALD)
+                                    .width(1.6);
+                                if i == 0 {
+                                    l = l.name(tr(lang, "Game Mem %", "ذاكرة اللعبة %"));
+                                }
+                                plot_ui.line(l);
                             }
-                            plot_ui.line(l);
                         }
                         draw_markers(plot_ui);
                     });
@@ -10939,13 +10981,17 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                         .fold(0.0_f64, f64::max),
                     10.0,
                 );
-                render_hw_legend(
+                let hidden_disk = rtl::interactive_chart_legend_mem(
                     ui,
+                    lang,
+                    ("game_sync_disk_legend", plot_salt),
                     &[(
-                        Palette::ACCENT_EMERALD,
+                        "disk_io",
                         tr_logical(lang, "Process Disk I/O MB/s", "نشاط القرص للعمليات MB/s"),
+                        Palette::ACCENT_EMERALD,
                     )],
                 );
+                ui.add_space(2.0);
                 Plot::new(egui::Id::new(("game_sync_disk_plot", plot_salt)))
                     .height(95.0)
                     .link_axis(link_id, true, false)
@@ -10965,18 +11011,20 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                             [min_x, 0.0],
                             [max_x, disk_max_y],
                         ));
-                        for (i, seg) in disk_segs.into_iter().enumerate() {
-                            let mut l = Line::new(PlotPoints::new(seg))
-                                .color(Palette::ACCENT_EMERALD)
-                                .width(1.6);
-                            if i == 0 {
-                                l = l.name(tr(
-                                    lang,
-                                    "Process Disk I/O MB/s",
-                                    "نشاط القرص للعمليات MB/s",
-                                ));
+                        if !hidden_disk.contains("disk_io") {
+                            for (i, seg) in disk_segs.into_iter().enumerate() {
+                                let mut l = Line::new(PlotPoints::new(seg))
+                                    .color(Palette::ACCENT_EMERALD)
+                                    .width(1.6);
+                                if i == 0 {
+                                    l = l.name(tr(
+                                        lang,
+                                        "Process Disk I/O MB/s",
+                                        "نشاط القرص للعمليات MB/s",
+                                    ));
+                                }
+                                plot_ui.line(l);
                             }
-                            plot_ui.line(l);
                         }
                         draw_markers(plot_ui);
                     });
