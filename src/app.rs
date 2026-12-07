@@ -3498,8 +3498,8 @@ impl PcDetectiveApp {
                     }
 
                     ui.label(
-                        RichText::new("PC DETECTIVE X")
-                            .size(15.0)
+                        RichText::new("PC Detective")
+                            .size(15.5)
                             .color(Palette::ACCENT_CYAN)
                             .strong(),
                     );
@@ -3569,32 +3569,42 @@ impl PcDetectiveApp {
                         jump_to_settings = true;
                     }
 
-                    // Compact high-contrast update indicator badge directly beside Settings / الإعدادات
+                    // High-contrast crisp update indicator badge directly beside Settings / الإعدادات
                     if has_update {
-                        let badge_text = rtl::rich(lang, tr_logical(lang, "Update", "تحديث"))
-                            .size(11.0)
-                            .strong()
-                            .color(Color32::from_rgb(236, 253, 245));
-                        let badge_btn = egui::Button::new(badge_text)
-                            .fill(Color32::from_rgb(14, 72, 56))
-                            .stroke(egui::Stroke::new(1.2, Color32::from_rgb(52, 211, 153)))
-                            .rounding(egui::Rounding::same(10.0))
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .min_size(egui::vec2(52.0, 22.0));
-                        if ui
-                            .add(badge_btn)
-                            .on_hover_text(rtl::rich(
-                                lang,
-                                tr_logical(
-                                    lang,
-                                    "A newer release is available on GitHub — click to open Software Updates in Settings.",
-                                    "يتوفر إصدار أحدث على GitHub — اضغط لفتح قسم تحديثات التطبيق في الإعدادات.",
-                                ),
-                            ))
-                            .clicked()
-                        {
+                        ui.add_space(2.0);
+                        let clicked_badge = ui
+                            .scope(|ui| {
+                                ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+                                let badge_text =
+                                    rtl::rich(lang, tr_logical(lang, "Update", "تحديث"))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(240, 253, 248));
+                                let badge_btn = egui::Button::new(badge_text)
+                                    .fill(Color32::from_rgb(14, 78, 60))
+                                    .stroke(egui::Stroke::new(
+                                        1.3,
+                                        Color32::from_rgb(52, 211, 153),
+                                    ))
+                                    .rounding(egui::Rounding::same(11.0))
+                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                    .min_size(egui::vec2(64.0, 25.0));
+                                ui.add(badge_btn)
+                                    .on_hover_text(rtl::rich(
+                                        lang,
+                                        tr_logical(
+                                            lang,
+                                            "A newer release is available on GitHub — click to open Software Updates in Settings.",
+                                            "يتوفر إصدار أحدث على GitHub — اضغط لفتح قسم تحديثات التطبيق في الإعدادات.",
+                                        ),
+                                    ))
+                                    .clicked()
+                            })
+                            .inner;
+                        if clicked_badge {
                             jump_to_settings = true;
                         }
+                        ui.add_space(2.0);
                     }
 
                     ui.separator();
@@ -10743,8 +10753,8 @@ impl PcDetectiveApp {
                             lang,
                             tr_logical(
                                 lang,
-                                "Welcome to PC Detective X V7",
-                                "مرحباً بك في PC Detective X V7",
+                                "Welcome to PC Detective V7",
+                                "مرحباً بك في PC Detective V7",
                             ),
                             Palette::ACCENT_CYAN,
                         );
@@ -11720,7 +11730,12 @@ impl PcDetectiveApp {
                     ui.add_space(6.0);
 
                     let current_line = if lang == Language::Arabic {
-                        format!("الإصدار الحالي: {APP_RELEASE_VERSION} ({APP_BUILD_LABEL})")
+                        format!(
+                            "الإصدار الحالي: {}",
+                            crate::ui::i18n::isolate_ltr(&format!(
+                                "{APP_RELEASE_VERSION} ({APP_BUILD_LABEL})"
+                            ))
+                        )
                     } else {
                         format!("Current Version: {APP_RELEASE_VERSION} ({APP_BUILD_LABEL})")
                     };

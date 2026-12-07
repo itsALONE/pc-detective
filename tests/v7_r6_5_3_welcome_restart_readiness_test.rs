@@ -111,13 +111,13 @@ fn r653_first_run_welcome_guide_visibility_reopen_and_clean_first_run_store() {
             text = collect_rendered_text(&out);
         }
         if lang == Language::English {
-            assert!(text.contains("Welcome to PC Detective X V7"));
+            assert!(text.contains("Welcome to PC Detective V7"));
             assert!(text.contains("Automatic Background FPS & Idle Monitoring"));
             assert!(text.contains("Protected Recovery Setup (Prepare Recovery)"));
             assert!(text.contains("Smart Restart Guidance"));
             assert!(text.contains("Continue Using App Now"));
         } else {
-            assert!(text.contains("PC Detective X V7"));
+            assert!(text.contains("PC Detective V7"));
         }
 
         app.complete_welcome_guide_for_test();

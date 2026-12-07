@@ -1,14 +1,14 @@
-# PC Detective X V7
+# PC Detective (V7)
 
 **Safe, Transparent Windows Diagnostics, Live Game FPS Forensics & Reversible System Optimization**
 
-PC Detective X V7 is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining two integrated toolsets in a single lightweight DX12 application — with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
+PC Detective V7 (formerly packaged as *PC Detective X*) is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining two integrated toolsets in a single lightweight DX12 application — with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
 
 ---
 
-## Why PC Detective X?
+## Why PC Detective?
 
-Many Windows "optimizer" utilities apply opaque registry edits with no rollback path, disable critical security features silently, or invent misleading "FPS boost" claims. PC Detective X is engineered around three principles:
+Many Windows "optimizer" utilities apply opaque registry edits with no rollback path, disable critical security features silently, or invent misleading "FPS boost" claims. PC Detective is engineered around three principles:
 
 1. **Measure Honestly First (Detective):** Diagnose live CPU, GPU, RAM, storage SMART health, crashes/BSODs, Windows Event Logs, running applications, and real PresentMon frame times / `1% Low` / stutter episodes before touching any setting.
 2. **Optimize Safely & Reversibly (Optimizer):** Offer beginner-safe tweaks in `Simple View` (automatically hiding `High Risk` system toggles) and full granular control in `Advanced View` — every change saves a pre-change encrypted rollback snapshot and integrates with Windows System Restore.
@@ -34,13 +34,15 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
   - **Automatic Best Idle State Comparison (`System Resources`):** Passively records your lightest settled desktop idle state (`<10% CPU` for 30s, strictly paused while gaming) before tweaks and after reboot, highlighting key deltas (`Processes`, `RAM In Use`, `Running Services`) alongside open-app context.
   - **Gameplay FPS Comparison (`Gameplay FPS`):** Auto-selects the cleanest PresentMon baseline per game and compares `Avg FPS`, `1% Low`, `0.1% Low`, frame times, and stutters with A/A noise floor honesty.
   - **One-Click Shareable Summary:** Copy or export a clean Markdown Before & After summary (`Copy Benchmark Summary` / `Export Summary (.md)`) ready for GitHub, Reddit, or Discord.
-- **Full Bilingual UI:** Native English (LTR) and Arabic (RTL) layouts, shaped Arabic typography, mirrored tables/cards, and live language switching.
+- **Everyday Plain-Language Optimizer Guidance (145/145 Items):** Every service, startup mode (`Automatic`, `Auto (Delayed)`, `Manual`, `Disabled`), scheduled task, and tweak explains what it does, **When to keep ON** vs. **When safe to turn OFF**, and honest **Expected impact** in clear English and Arabic.
+- **Built-In Read-Only GitHub Update Notifications:** Optional non-blocking check against GitHub Releases (strictly read-only, paused in `Safe Mode`, zero auto-download/auto-install) with top-bar alerts and a `Settings -> Software Updates` card.
+- **Full Bilingual UI:** Native English (LTR) and Arabic (RTL) layouts, directional top bar with corner-isolated language switcher, shaped Arabic typography, mirrored tables/cards, and live language switching.
 
 ---
 
 ## Safety & Fail-Closed Recovery Architecture
 
-| Protection Layer | How PC Detective X Protects Your PC |
+| Protection Layer | How PC Detective Protects Your PC |
 |---|---|
 | **Zero Kernel Drivers** | Uses documented Windows user-mode APIs and official Intel PresentMon console binary (`SHA-256` pinned). Never installs unsigned drivers or persistent background services. |
 | **Privilege Separation** | Main GUI runs unprivileged. System changes execute through a hash-verified elevated worker (`pcdx-optimizer-worker.exe`) only on explicit user confirmation. |
@@ -63,10 +65,10 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3` SHA-256: `19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
+1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3` SHA-256: `D453E39FDCC8D977444DB1F5E1730BA0D96181294F8BA6E3B28B3875B97A40E3`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
 2. During setup (`Select Additional Tasks`), the option **"Enable automatic game FPS recording permission"** is checked by default (and can be unchecked freely):
    - Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.
-3. On first launch after setup, PC Detective X displays a one-time **Welcome & Quick Setup Guide** (always re-openable from `Settings -> Setup Readiness Checklist`) walking through automatic monitoring, `Prepare Recovery`, and smart restart guidance (with an explicit reminder to save open work and finish active downloads):
+3. On first launch after setup, PC Detective displays a one-time **Welcome & Quick Setup Guide** (always re-openable from `Settings -> Setup Readiness Checklist`) walking through automatic monitoring, `Prepare Recovery`, and smart restart guidance (with an explicit reminder to save open work and finish active downloads):
    - After a single normal Windows restart/sign-in, automatic FPS capture runs silently with zero UAC prompts.
    - Until you restart, you can continue using the app immediately and measure live FPS via **`Start Live FPS Now (No Restart)`** inside `Games & FPS`.
 
@@ -74,7 +76,7 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Building from Source
 
-PC Detective X V7 is organized as three Rust crates:
+PC Detective V7 is organized as three Rust crates:
 - Root crate (`Cargo.toml`): Main DX12 GUI (`pc-detective-x.exe`)
 - `optimizer/` (`pcdx-optimizer`): Read-only system scanner, hardware profile, tweak catalog & planner
 - `recovery/` (`pcdx-recovery`): Encrypted rollback journal, ACL hardening, `pcdx-optimizer-worker.exe`, `pcdx-recovery.exe`, and `pcdx-recovery-gui.exe`
@@ -94,7 +96,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl
 
 ## Honest Scope & Limitations
 
-- **No Magic FPS Claims:** Reducing idle background processes or RAM usage is measured and reported separately under `System Resources`; PC Detective X never claims that lowering background process counts guarantees higher in-game FPS.
+- **No Magic FPS Claims:** Reducing idle background processes or RAM usage is measured and reported separately under `System Resources`; PC Detective never claims that lowering background process counts guarantees higher in-game FPS.
 - **Hardware-Dependent Tweaks:** Network adapter settings, power plans, and GPU/display behaviors vary across drivers and silicon; always validate with Before & After measurements.
 - **No Defender / Anti-Cheat Bypass:** Protected OS components owned by `TrustedInstaller` or guarded by Tamper Protection are never bypassed or force-modified.
 - **Unsigned Release Candidate:** Pre-release RC builds (`7.0.0-rc1`) are not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (R6.5.2 / R6.5.3)](RELEASE_NOTES_R6_5_2.md).

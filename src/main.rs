@@ -50,7 +50,7 @@ fn show_non_blocking_startup_notice(title: &str, message: &str, auto_close_secs:
             ctx.request_repaint_after(Duration::from_millis(250));
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.add_space(6.0);
-                ui.heading("PC DETECTIVE X");
+                ui.heading("PC Detective");
                 ui.add_space(8.0);
                 ui.label(&self.message);
                 ui.add_space(12.0);
@@ -134,7 +134,7 @@ fn main() -> eframe::Result<()> {
 
     info!(
         safe_mode = cli_safe_mode,
-        "Initializing PC DETECTIVE X Native Rust Engine..."
+        "Initializing PC Detective Native Rust Engine..."
     );
 
     let data_dir = pc_detective_x::settings::app_data_directory();
@@ -145,7 +145,7 @@ fn main() -> eframe::Result<()> {
         );
         error!("{msg}");
         eprintln!("{msg}");
-        show_non_blocking_startup_notice("PC DETECTIVE X", &msg, 8);
+        show_non_blocking_startup_notice("PC Detective", &msg, 8);
         std::process::exit(2);
     }
     let db_path = data_dir.join("telemetry.redb");
@@ -180,7 +180,7 @@ fn main() -> eframe::Result<()> {
             // Most common cause: another PC DETECTIVE X instance owns the database.
             let is_locked = matches!(e, redb::Error::DatabaseAlreadyOpen);
             let msg = if is_locked {
-                "PC DETECTIVE X is already running (telemetry database lock held by an active instance). Switched to existing window when available."
+                "PC Detective is already running (telemetry database lock held by an active instance). Switched to existing window when available."
                     .to_string()
             } else {
                 format!(
@@ -195,12 +195,12 @@ fn main() -> eframe::Result<()> {
                 &msg,
             );
             let activated = if is_locked {
-                pcdx_win::bring_existing_window_to_front("PC DETECTIVE X")
+                pcdx_win::bring_existing_window_to_front("PC Detective")
             } else {
                 false
             };
             if !activated {
-                show_non_blocking_startup_notice("PC DETECTIVE X", &msg, 6);
+                show_non_blocking_startup_notice("PC Detective", &msg, 6);
             }
             std::process::exit(2);
         }
@@ -226,7 +226,7 @@ fn main() -> eframe::Result<()> {
 
         let native_options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_title("PC DETECTIVE X — Native Windows Hardware & Freeze Forensics")
+                .with_title("PC Detective — Windows Diagnostics, FPS Forensics & Safe Optimizer")
                 .with_inner_size(init_size)
                 .with_min_inner_size([1100.0, 680.0]),
             persist_window: false,
@@ -242,7 +242,7 @@ fn main() -> eframe::Result<()> {
         let app_started_flag = Arc::clone(&app_started);
 
         match eframe::run_native(
-            "PC DETECTIVE X",
+            "PC Detective",
             native_options,
             Box::new(move |cc| {
                 app_started_flag.store(true, Ordering::Release);
@@ -272,7 +272,7 @@ fn main() -> eframe::Result<()> {
             Err(err) => {
                 if app_started.load(Ordering::Acquire) {
                     let msg = format!(
-                        "PC DETECTIVE X exited with a graphics/runtime error after launch: {err}"
+                        "PC Detective exited with a graphics/runtime error after launch: {err}"
                     );
                     error!("{msg}");
                     pcdx_win::write_startup_diagnostic_log(&data_dir, "ERROR", &msg);
@@ -293,9 +293,6 @@ fn main() -> eframe::Result<()> {
     let fatal_msg = pcdx_win::graphics::format_graphics_init_failure_message(&failures, &data_dir);
     error!("{fatal_msg}");
     pcdx_win::write_startup_diagnostic_log(&data_dir, "ERROR", &fatal_msg);
-    pcdx_win::show_error_box(
-        "PC DETECTIVE X — Graphics Initialization Failed",
-        &fatal_msg,
-    );
+    pcdx_win::show_error_box("PC Detective — Graphics Initialization Failed", &fatal_msg);
     std::process::exit(1);
 }

@@ -267,12 +267,29 @@ fn r653_arabic_rtl_numeric_comparisons_and_ranges_never_reverse() {
         );
     }
 
-    // Technical slash pairs inside mixed Arabic prose stay LTR ("7.0.0-rc1 / R6.5.3", "327 / 1861 GB")
-    let ver_ar = "يتوفر إصدار جديد: v7.1.0 (الإصدار الحالي: 7.0.0-rc1 / R6.5.3).";
-    let ver_visual = rtl::visual_str(Language::Arabic, ver_ar);
+    // Version line & update summary in Arabic keep exact LTR token order without reversed parens/periods
+    let ver_ar = format!(
+        "يتوفر إصدار جديد: {} — الإصدار الحالي: {}",
+        pc_detective_x::ui::i18n::isolate_ltr("v7.1.0"),
+        pc_detective_x::ui::i18n::isolate_ltr("7.0.0-rc1 / R6.5.3")
+    );
+    let ver_visual = rtl::visual_str(Language::Arabic, &ver_ar);
     assert!(
-        ver_visual.contains("7.0.0-rc1 / R6.5.3"),
-        "Version slash pair must stay LTR in Arabic RTL: {ver_visual:?}"
+        ver_visual.contains("7.0.0-rc1 / R6.5.3") && ver_visual.contains("v7.1.0"),
+        "Version line must keep exact LTR tokens in Arabic RTL: {ver_visual:?}"
+    );
+    assert!(
+        !ver_visual.contains("(.") && !ver_visual.contains(".)"),
+        "Arabic update summary must never have reversed parenthesis+period artifacts: {ver_visual:?}"
+    );
+    let cur_ver_ar = format!(
+        "الإصدار الحالي: {}",
+        pc_detective_x::ui::i18n::isolate_ltr("7.0.0-rc1 (R6.5.3)")
+    );
+    let cur_ver_visual = rtl::visual_str(Language::Arabic, &cur_ver_ar);
+    assert!(
+        cur_ver_visual.contains("7.0.0-rc1 (R6.5.3)"),
+        "Arabic current version badge must preserve `7.0.0-rc1 (R6.5.3)` verbatim LTR: {cur_ver_visual:?}"
     );
     let frac_ar = "المساحة المتاحة: 327 / 1861 GB";
     let frac_visual = rtl::visual_str(Language::Arabic, frac_ar);
@@ -519,7 +536,8 @@ fn r653_github_update_checker_semver_security_safe_mode_and_settings_ui() {
             assert!(text.contains("Open GitHub Release Page"));
             assert!(text.contains("Auto-Check Updates on Startup"));
         } else {
-            assert!(text.contains(APP_RELEASE_VERSION));
+            assert!(text.contains("7.0.0-rc1 (R6.5.3)"));
+            assert!(text.contains("7.0.0-rc1 / R6.5.3"));
             assert!(text.contains("GitHub"));
             assert!(text.contains("v7.1.0"));
         }

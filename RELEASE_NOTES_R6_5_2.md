@@ -1,6 +1,6 @@
-# PC Detective X V7 — Release Notes (`R6.5.2` / `R6.5.3` · `7.0.0-rc1`)
+# PC Detective V7 — Release Notes (`R6.5.2` / `R6.5.3` · `7.0.0-rc1`)
 
-**Release Candidate:** `7.0.0-rc1` (`R6_5_3` First-Run Welcome Guide, Post-Apply Restart Prompt & Settings Readiness Checklist on top of `R6_5_2` End-User Polish & Friendly Names)  
+**Release Candidate:** `7.0.0-rc1` (`R6_5_3` Final Polish — `PC Detective` Display Branding, Corner-Isolated Top Bar Language Switcher, Everyday Optimizer Explanations, Built-In GitHub Update Checker, First-Run Welcome Guide, Post-Apply Restart Prompt & Settings Readiness Checklist on top of `R6_5_2`)  
 **Target Platform:** Windows 10 (1903+) & Windows 11 (64-bit / x64)  
 **Languages:** Full English (LTR) & Arabic (RTL)  
 **Architecture:** Native Rust + DirectX 12 GUI · **0 Kernel Drivers** · **0 Permanent Background Services** · **Fail-Closed Encrypted Recovery**
@@ -9,10 +9,13 @@
 
 ## What's New in `R6.5.2` & `R6.5.3`
 
-### 0. First-Time Welcome Guide, Post-Apply Restart Prompt & Setup Readiness Checklist (`R6.5.3`)
+### 0. Top-Bar Corner Language Switcher, Everyday Optimizer Explanations, Update Checker & Welcome Guide (`R6.5.3`)
+- **Clean `PC Detective` Display Branding & Directional Top Bar:** Primary navigation tabs (`Detective` / `Optimizer` / `Settings` on the leading left in EN LTR; `المحقق` / `المحسن` / `الإعدادات` on the leading right in AR RTL matching the Arabic sidebar), with the language switcher (`العربية (RTL)` / `English (LTR)`) visually isolated in the opposite corner and clear high-contrast update notifications. Internal binaries (`pc-detective-x.exe`), installer filename (`PCDetectiveX-7.0.0-rc1-Setup.exe`), and install/recovery paths remain 100% compatible.
+- **Everyday Explanations Across All 145 Optimizer Cards (EN + AR):** Clear plain-language summaries and `Details +` breakdowns explaining what each service, scheduled task, startup mode, or tweak does, **When to keep ON** vs. **When safe to turn OFF**, honest **Expected impact** (zero fabricated FPS promises), and a built-in **4-Mode Service Startup Guide** (`Automatic`, `Auto (Delayed)`, `Manual`, `Disabled`, and `Startup only` vs. `Also stop running service`).
+- **Built-In Read-Only GitHub Releases Update Checker:** Non-blocking update notifications in the top bar (next to `Settings` / `الإعدادات` and in the opposite corner) plus a **`Software Updates`** card inside `Settings` showing current version (`7.0.0-rc1 (R6.5.3)`), `Check for Updates`, `Auto-Check Updates on Startup`, and a verified `Open GitHub Release Page` link (`https://github.com/...` only; zero auto-download/auto-install; paused automatically in `Safe Mode`).
+- **Full Arabic RTL Typography & Metric Fidelity:** Fixed RTL numeric comparisons (`<10%`), numeric ranges (`2–5`), slash fractions (`327 / 1861 GB`, `7.0.0-rc1 / R6.5.3`), signed deltas (`-32 (-16.5%)`, `-1610 MB (-21.7%)`), FPS/unit pairs (`155.0 FPS`, `678 MB`), and LTR alignment for English release notes inside Arabic views.
 - **First-Time Welcome & Quick Setup Guide (EN LTR + AR RTL):** Beginner-friendly 3-step welcome modal shown once on first launch (and re-openable anytime from `Settings`) guiding automatic FPS & idle monitoring, Protected Recovery (`Prepare Recovery`), and smart restart advice (with explicit reminder to finish active downloads and save open work before restarting, plus immediate **Continue Using App Now**).
-- **Post-Apply Restart Prompt:** When `Apply Changes` modifies Windows settings requiring a reboot, a clear restart callout offers a guarded 5-second confirmed restart alongside **Continue Without Restart** (strictly disabled in `Safe Mode` / test mode).
-- **Settings Setup Readiness Checklist:** At-a-glance status inside `Settings` for **FPS Permission** (`Active` / `Restart Required` / `Needs Setup`), **Protected Recovery** (`Ready` / `Needs Setup`), and **Automatic Background Monitoring** (`Enabled` / `Paused`).
+- **Post-Apply Restart Prompt & Settings Setup Readiness Checklist:** Guarded 5-second confirmed restart callout when tweaks require reboot, plus at-a-glance Settings status for **FPS Permission**, **Protected Recovery**, and **Automatic Background Monitoring**.
 
 ### 1. Cleaner `Simple View` Experience & Beginner Safety
 - **Uncluttered Top Bar:** `Recovery` and `Safe Mode` are moved out of the primary `Simple View` top bar (`Recovery & Restore` remains one click away in the sidebar and Optimizer; `Safe Mode` remains accessible in `Advanced View` and `Settings`).
@@ -40,16 +43,16 @@
 
 | File | Size | SHA-256 |
 |---|---|---|
-| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3`) | `9,129,861` bytes (~8.71 MB) | `19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39` |
+| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.3`) | `9,175,468` bytes (~8.75 MB) | `D453E39FDCC8D977444DB1F5E1730BA0D96181294F8BA6E3B28B3875B97A40E3` |
 
 Verify in PowerShell before running:
 ```powershell
 (Get-FileHash .\PCDetectiveX-7.0.0-rc1-Setup.exe -Algorithm SHA256).Hash
-# Expected: 19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39
+# Expected: D453E39FDCC8D977444DB1F5E1730BA0D96181294F8BA6E3B28B3875B97A40E3
 ```
 
 Bundled cross-pinned release binaries inside the installer (also listed in `RELEASE_MANIFEST.json` & `SHA256SUMS.txt`):
-- `pc-detective-x.exe`: `AAD6D0F4CE83390E494804F8E3F233047159CC555EAC02F923A23A127514CFF8`
+- `pc-detective-x.exe`: `0389BF42C5DA68DEF485DF2751D0C36A4F4526291FB45F16F6C5F84AE874C7FB`
 - `pcdx-optimizer-worker.exe`: `5BA4F81F3A178EFD864095B8630BAD54327AF25907BDD83001B7CFF2C9EEAB34`
 - `pcdx-emergency-recovery.exe`: `7D90B9F3A4FF46221AD93CEDA8AD97EFA589E695F8DC48CEB5319336390C92FF`
 - `pcdx-optimizer.exe`: `AC26D23BC282244191FB46C4C251E65B24ADF08F9EC3727788F19EF0ECA22B3C`
@@ -63,15 +66,15 @@ Bundled cross-pinned release binaries inside the installer (also listed in `RELE
 > This `7.0.0-rc1` (`R6.5.3`) Release Candidate is **not yet signed with an EV/OV Authenticode code-signing certificate**. Because it is an unsigned executable, **Windows Defender SmartScreen ("Windows protected your PC") or your web browser may show an "Unrecognized app" warning** until EV/OV Authenticode signing and SmartScreen reputation are completed for General Availability (GA).
 >
 > - Always verify the exact `SHA-256` digest above before running the installer.
-> - PC Detective X installs **zero kernel drivers**, **zero permanent background services**, never disables Windows Defender Tamper Protection, and protects rollback snapshots under `C:\ProgramData\PCDetectiveX\Recovery` with locked `SYSTEM`/`Administrators` ACLs.
+> - PC Detective installs **zero kernel drivers**, **zero permanent background services**, never disables Windows Defender Tamper Protection, and protects rollback snapshots under `C:\ProgramData\PCDetectiveX\Recovery` with locked `SYSTEM`/`Administrators` ACLs.
 
 ---
 
-## Verification Summary (`R6.5.3` Build `e9448dc`)
+## Verification Summary (`R6.5.3` Final Release Candidate)
 
 - **Formatting & Lints:** `cargo fmt --check` (`0` diffs) & `cargo clippy --all-targets --locked --offline -- -D warnings` (`0` warnings across all 3 crates).
-- **Automated Tests:** **`469 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 370/0/2`, including `v7_r6_5_3_welcome_restart_readiness_test` & `v7_r6_5_2_end_user_polish_test`).
+- **Automated Tests:** **`473 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 374/0/2`, including `v7_r6_5_3_rtl_updates_explanations_test`, `v7_r6_5_3_welcome_restart_readiness_test`, & `v7_r6_5_2_end_user_polish_test`).
 - **Installer Security & ACL Simulation (`tests/v7_installer_acl_simulation.ps1`):** **`39/39 PASS`** (`S01..S42`).
 - **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`**.
-- **Visual Review (`EN LTR` + `AR RTL` DX12):** **`10/10` `R6.5.2` screenshots visually verified**.
+- **Visual Review (`EN LTR` + `AR RTL` DX12):** **`14/14` `R6.5.3` screenshots visually verified** (`r6_5_3_review_pack`, plus preserved `10/10` `r6_5_2_review_pack`).
 - **Remaining Pre-GA Gates:** Live clean-builder Host QA & disposable Win10/Win11 VM acceptance, live real-GPU ETW gameplay verification, and EV/OV Authenticode code signing.

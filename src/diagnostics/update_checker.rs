@@ -86,9 +86,10 @@ impl UpdateStatus {
                 Language::English => {
                     format!("You are up to date (latest GitHub release: {checked_tag}).")
                 }
-                Language::Arabic => {
-                    format!("لديك أحدث إصدار بالفعل (أحدث إصدار على GitHub: {checked_tag}).")
-                }
+                Language::Arabic => format!(
+                    "لديك أحدث إصدار بالفعل — أحدث إصدار على GitHub: {}",
+                    crate::ui::i18n::isolate_ltr(checked_tag)
+                ),
             },
             UpdateStatus::UpdateAvailable(info) => match lang {
                 Language::English => {
@@ -98,10 +99,11 @@ impl UpdateStatus {
                     )
                 }
                 Language::Arabic => {
-                    format!(
-                        "يتوفر إصدار جديد: {} (الإصدار الحالي: {} / {}).",
-                        info.tag_name, APP_RELEASE_VERSION, APP_BUILD_LABEL
-                    )
+                    let ver_new = crate::ui::i18n::isolate_ltr(&info.tag_name);
+                    let ver_cur = crate::ui::i18n::isolate_ltr(&format!(
+                        "{APP_RELEASE_VERSION} / {APP_BUILD_LABEL}"
+                    ));
+                    format!("يتوفر إصدار جديد: {ver_new} — الإصدار الحالي: {ver_cur}")
                 }
             },
             UpdateStatus::OfflineOrError { kind, .. } => match (kind, lang) {
@@ -538,7 +540,7 @@ impl UpdateCheckerController {
                     .unwrap_or_else(|| ("pc-detective-x".to_owned(), "pc-detective-x".to_owned()));
                 self.status = UpdateStatus::UpdateAvailable(ReleaseInfo {
                     tag_name: trimmed.to_owned(),
-                    release_name: format!("PC Detective X {trimmed}"),
+                    release_name: format!("PC Detective {trimmed}"),
                     html_url: format!("https://github.com/{owner}/{repo}/releases/tag/{trimmed}"),
                     published_at: Some("2026-12-07T08:00:00Z".to_owned()),
                     notes_summary: Some(
