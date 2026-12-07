@@ -127,6 +127,17 @@ fn is_tech_start(chars: &[char], idx: usize) -> bool {
             return next.is_ascii_alphanumeric() || matches!(next, '.' | '\\' | '/');
         }
     }
+    // Keep numeric comparison operators (`<10%`, `<=5ms`, `>=30s`, `>60`) inside the LTR isolate
+    // so Unicode BiDi mirroring never flips `<10%` into `>10%` in Arabic RTL prose.
+    if matches!(c, '<' | '>' | '≤' | '≥') {
+        if let Some(&next) = chars.get(idx + 1) {
+            if next.is_ascii_digit()
+                || (next == '=' && chars.get(idx + 2).is_some_and(|ch| ch.is_ascii_digit()))
+            {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -205,6 +216,17 @@ pub fn auto_isolate_technical_tokens(input: &str) -> String {
                     break;
                 }
                 if is_tech_body_char(cur) {
+                    end += 1;
+                    continue;
+                }
+                // Bridge en-dash numeric ranges (e.g., "2–5s", "10–20%", "60–120 FPS")
+                // so ranges never reverse to "5–2" inside Arabic RTL text.
+                if cur == '–'
+                    && end > start
+                    && chars[end - 1].is_ascii_digit()
+                    && end + 1 < chars.len()
+                    && chars[end + 1].is_ascii_digit()
+                {
                     end += 1;
                     continue;
                 }

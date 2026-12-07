@@ -1089,12 +1089,8 @@ fn render_simple_profile_tweak_card(
         ui.push_id(&d.id, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
-                rtl::small(
-                    ui,
-                    lang,
-                    crate::ui::screens_optimizer::plain_tweak_description(d, lang),
-                    Palette::TEXT_SECONDARY,
-                );
+                let desc = crate::ui::screens_optimizer::plain_tweak_description(d, lang);
+                rtl::small(ui, lang, &desc, Palette::TEXT_SECONDARY);
                 ui.add_space(4.0);
                 rtl::row_wrapped(ui, lang, |ui| {
                     for (v, en, ar) in [

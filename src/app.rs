@@ -254,6 +254,30 @@ pub enum HistTimeRange {
     All,
 }
 
+/// Captures rendered widget bounds inside `top_header_bar` for automated LTR/RTL layout tests.
+#[derive(Debug, Clone, Copy)]
+pub struct TopBarGeometrySnapshot {
+    pub panel_rect: egui::Rect,
+    pub nav_detective_rect: egui::Rect,
+    pub nav_optimizer_rect: egui::Rect,
+    pub nav_settings_rect: egui::Rect,
+    pub lang_switch_rect: egui::Rect,
+    pub update_pill_rect: Option<egui::Rect>,
+}
+
+impl Default for TopBarGeometrySnapshot {
+    fn default() -> Self {
+        Self {
+            panel_rect: egui::Rect::NOTHING,
+            nav_detective_rect: egui::Rect::NOTHING,
+            nav_optimizer_rect: egui::Rect::NOTHING,
+            nav_settings_rect: egui::Rect::NOTHING,
+            lang_switch_rect: egui::Rect::NOTHING,
+            update_pill_rect: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsFocusTarget {
     CpuTempSensor,
@@ -485,6 +509,8 @@ pub struct PcDetectiveApp {
     settings_highlight_target: Option<SettingsFocusTarget>,
     settings_highlight_until: Option<std::time::Instant>,
     auto_run_health_check_once: bool,
+    update_checker: crate::diagnostics::update_checker::UpdateCheckerController,
+    top_bar_geometry: TopBarGeometrySnapshot,
 }
 
 fn parse_cli_or_env_tab() -> Option<ScreenTab> {
@@ -699,9 +725,7 @@ impl PcDetectiveApp {
             }
         }
         if let Ok(exp_spec) = std::env::var("PCDX_OPTIMIZER_EXPAND_TWEAK") {
-            for id in exp_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                optimizer_ui.expanded_details.insert(id.to_owned());
-            }
+            optimizer_ui.expand_tweak_details_from_csv(&exp_spec);
         }
         if let Ok(group_raw) = std::env::var("PCDX_OPTIMIZER_GROUP") {
             if let Some(group) = OptimizerCategoryGroup::from_arg(&group_raw) {
@@ -925,7 +949,20 @@ impl PcDetectiveApp {
             settings_highlight_target,
             settings_highlight_until,
             auto_run_health_check_once,
+            update_checker: crate::diagnostics::update_checker::UpdateCheckerController::new(),
+            top_bar_geometry: TopBarGeometrySnapshot::default(),
         };
+        let suppress_update_net = std::env::var("PCDX_SCREENSHOT_BMP").is_ok()
+            || std::env::var("PCDX_DEMO_MODE").is_ok()
+            || std::env::var("PCDX_DEMO_TAB15").is_ok()
+            || std::env::var("PCDX_DEMO_AUTO_IDLE").is_ok();
+        app.update_checker.maybe_start_auto_check(
+            &app.settings.github_updates_repo,
+            app.settings.auto_check_updates,
+            app.settings.effective_safe_mode(),
+            app.headless_test_mode,
+            suppress_update_net,
+        );
         app.game_detective.etw_permission_state = etw_permission_state;
         if std::env::var("PCDX_DEMO_CRASHES")
             .ok()
@@ -1937,6 +1974,8 @@ impl PcDetectiveApp {
             settings_highlight_target: None,
             settings_highlight_until: None,
             auto_run_health_check_once: false,
+            update_checker: crate::diagnostics::update_checker::UpdateCheckerController::new(),
+            top_bar_geometry: TopBarGeometrySnapshot::default(),
         };
         (app, frame_tx, events_tx)
     }
@@ -2003,6 +2042,21 @@ impl PcDetectiveApp {
             self.optimizer_ui.is_live_recovery_ready(),
             &self.settings,
         )
+    }
+
+    pub fn set_update_status_for_test(
+        &mut self,
+        status: crate::diagnostics::update_checker::UpdateStatus,
+    ) {
+        self.update_checker.set_status_for_test(status);
+    }
+
+    pub fn update_status_for_test(&self) -> &crate::diagnostics::update_checker::UpdateStatus {
+        &self.update_checker.status
+    }
+
+    pub fn top_bar_geometry_for_test(&self) -> TopBarGeometrySnapshot {
+        self.top_bar_geometry
     }
 
     pub fn settings_highlight_target_for_test(&self) -> Option<SettingsFocusTarget> {
@@ -3353,22 +3407,75 @@ impl PcDetectiveApp {
         if self.optimizer_ui.poll_async_jobs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
+        if self.update_checker.poll() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
 
         let lang = self.settings.language;
 
         let adv_view = self.settings.view_mode.is_advanced();
 
-        // Top Bar: Sidebar Toggle, Brand, View Mode, Safe Mode, Language, & Advanced Controls
+        // Top Bar: Directional Primary Leading Nav (LEFT in EN LTR, RIGHT in AR RTL) +
+        // Opposite-Corner Isolated Language Switcher & Update Notification Pill
         let top_bar_frame = egui::Frame::side_top_panel(&ctx.style())
             .fill(Palette::BG_SIDEBAR)
             .stroke(egui::Stroke::new(1.0, Palette::BORDER_SUBTLE));
+        let is_ar = lang == Language::Arabic;
+        let leading_layout = if is_ar {
+            Layout::right_to_left(Align::Center)
+        } else {
+            Layout::left_to_right(Align::Center)
+        };
+        let opposite_corner_layout = if is_ar {
+            Layout::left_to_right(Align::Center)
+        } else {
+            Layout::right_to_left(Align::Center)
+        };
+        let available_update_tag = self
+            .update_checker
+            .available_release()
+            .map(|r| r.tag_name.clone());
+        let has_update = available_update_tag.is_some();
+        let smart_ind = if self.active_tab != ScreenTab::GamePerformanceDetective {
+            let top_now_ms = self
+                .history
+                .back()
+                .map(|f| f.timestamp_unix_ms)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+            self.game_detective
+                .smart_auto_indicators(&self.settings, lang, top_now_ms)
+        } else {
+            Vec::new()
+        };
+        let min_top_bar_h = if adv_view { 64.0 } else { 36.0 };
+
         egui::TopBottomPanel::top("top_header_bar")
             .frame(top_bar_frame)
+            .min_height(min_top_bar_h)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding = egui::vec2(6.0, 4.0);
-                ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+                let panel_rect = ui.max_rect();
+                let mut nav_detective_rect = egui::Rect::NOTHING;
+                let mut nav_optimizer_rect = egui::Rect::NOTHING;
+                let mut nav_settings_rect = egui::Rect::NOTHING;
+                let mut lang_switch_rect = egui::Rect::NOTHING;
+                let mut update_pill_rect: Option<egui::Rect> = None;
+
+                let mut corner_rendered_inline = false;
+                let mut smart_ind_rendered_inline = false;
+                let min_corner_width = if has_update { 285.0 } else { 132.0 };
+
+                let mut jump_to_settings = false;
+                let mut switch_lang_clicked: Option<Language> = None;
+
+                let row_h = ui.spacing().interact_size.y.max(28.0);
+                // Row 1: Primary Leading Navigation + View Mode on Leading Side | Corner-Isolated Language Switcher on Opposite Corner
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), row_h),
+                    leading_layout,
+                    |ui| {
                     let sidebar_tip = tr_logical(
                         lang,
                         "Collapse or expand the navigation sidebar",
@@ -3400,7 +3507,7 @@ impl PcDetectiveApp {
                     ui.separator();
                     let detective_selected = self.active_area == AppArea::Detective
                         && self.active_tab != ScreenTab::SettingsAndPerformance;
-                    if rtl::button_styled_with_min_width(
+                    let det_resp = rtl::button_styled_with_min_width(
                         ui,
                         lang,
                         ButtonVariant::Tab,
@@ -3409,10 +3516,10 @@ impl PcDetectiveApp {
                         true,
                         Some(AppArea::Detective.tooltip_logical(lang)),
                         None,
-                        Some(58.0),
-                    )
-                    .clicked()
-                    {
+                        Some(60.0),
+                    );
+                    nav_detective_rect = det_resp.rect;
+                    if det_resp.clicked() {
                         if self.active_area != AppArea::Detective {
                             self.optimizer_ui.release_transient_caches();
                         }
@@ -3424,7 +3531,7 @@ impl PcDetectiveApp {
 
                     let optimizer_selected =
                         matches!(self.active_area, AppArea::Optimizer | AppArea::Recovery);
-                    if rtl::button_styled_with_min_width(
+                    let opt_resp = rtl::button_styled_with_min_width(
                         ui,
                         lang,
                         ButtonVariant::Tab,
@@ -3433,16 +3540,16 @@ impl PcDetectiveApp {
                         true,
                         Some(AppArea::Optimizer.tooltip_logical(lang)),
                         None,
-                        Some(62.0),
-                    )
-                    .clicked()
-                    {
+                        Some(64.0),
+                    );
+                    nav_optimizer_rect = opt_resp.rect;
+                    if opt_resp.clicked() {
                         self.active_area = AppArea::Optimizer;
                     }
 
                     let settings_selected = self.active_area == AppArea::Detective
                         && self.active_tab == ScreenTab::SettingsAndPerformance;
-                    if rtl::button_styled_with_min_width(
+                    let set_resp = rtl::button_styled_with_min_width(
                         ui,
                         lang,
                         ButtonVariant::Tab,
@@ -3451,43 +3558,237 @@ impl PcDetectiveApp {
                         true,
                         Some(tr_logical(
                             lang,
-                            "Language, display density, sampling, and safety settings",
-                            "اللغة وكثافة العرض وإعدادات المراقبة والسلامة",
+                            "Language, software updates, display density, and safety settings",
+                            "اللغة وتحديثات التطبيق وكثافة العرض وإعدادات السلامة",
                         )),
                         None,
-                        Some(58.0),
-                    )
-                    .clicked()
-                    {
-                        if self.active_area != AppArea::Detective {
-                            self.optimizer_ui.release_transient_caches();
-                        }
-                        self.active_area = AppArea::Detective;
-                        self.active_tab = ScreenTab::SettingsAndPerformance;
+                        Some(60.0),
+                    );
+                    nav_settings_rect = set_resp.rect;
+                    if set_resp.clicked() {
+                        jump_to_settings = true;
                     }
 
-                    if self.active_tab != ScreenTab::GamePerformanceDetective {
-                        let top_now_ms = self
-                            .history
-                            .back()
-                            .map(|f| f.timestamp_unix_ms)
-                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-                        let smart_ind = self.game_detective.smart_auto_indicators(
-                            &self.settings,
+                    // Compact update indicator badge directly beside Settings / الإعدادات
+                    if has_update {
+                        let badge_text = rtl::rich(lang, tr_logical(lang, "Update", "تحديث"))
+                            .size(10.5)
+                            .strong()
+                            .color(Palette::ACCENT_EMERALD);
+                        let badge_btn = egui::Button::new(badge_text)
+                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 32))
+                            .stroke(egui::Stroke::new(1.0, Palette::ACCENT_EMERALD))
+                            .rounding(egui::Rounding::same(10.0));
+                        if ui
+                            .add(badge_btn)
+                            .on_hover_text(rtl::rich(
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "A newer release is available on GitHub — click to open Software Updates in Settings.",
+                                    "يتوفر إصدار أحدث على GitHub — اضغط لفتح قسم تحديثات التطبيق في الإعدادات.",
+                                ),
+                            ))
+                            .clicked()
+                        {
+                            jump_to_settings = true;
+                        }
+                    }
+
+                    ui.separator();
+                    for vm in [UiViewMode::Simple, UiViewMode::Advanced] {
+                        let vm_tip = match vm {
+                            UiViewMode::Simple => tr_logical(
+                                lang,
+                                "Clean everyday view focused on clear answers",
+                                "عرض مبسط يركّز على النتائج الواضحة دون تعقيد",
+                            ),
+                            UiViewMode::Advanced => tr_logical(
+                                lang,
+                                "Full technical telemetry, PIDs, paths, and sampling controls",
+                                "العرض المتقدم مع القياسات الفنية والمعرّفات وإعدادات المسح",
+                            ),
+                        };
+                        if rtl::button_styled_with_min_width(
+                            ui,
                             lang,
-                            top_now_ms,
-                        );
-                        if !smart_ind.is_empty() {
-                            ui.separator();
-                            for (tone, text) in smart_ind {
-                                rtl::pill(ui, lang, tone, text);
+                            ButtonVariant::Tab,
+                            vm.label(lang),
+                            self.settings.view_mode == vm,
+                            true,
+                            Some(vm_tip),
+                            None,
+                            Some(56.0),
+                        )
+                        .clicked()
+                        {
+                            self.settings.view_mode = vm;
+                            if vm == UiViewMode::Simple
+                                && !self.game_detective.active_subpage.is_simple_primary()
+                            {
+                                self.game_detective.active_subpage = GameSubPage::LiveFpsMonitor;
                             }
                         }
                     }
 
-                    if adv_view {
+                    if !adv_view
+                        && !smart_ind.is_empty()
+                        && ui.available_width() > min_corner_width + 320.0
+                    {
+                        smart_ind_rendered_inline = true;
+                        ui.separator();
+                        for (tone, text) in &smart_ind {
+                            rtl::pill(ui, lang, *tone, text);
+                        }
+                    }
+
+                    // Opposite-Corner Isolated Language Switcher + Optional Update Available Pill
+                    if ui.available_width() >= min_corner_width {
+                        corner_rendered_inline = true;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), row_h),
+                            opposite_corner_layout,
+                            |ui| {
+                            let (switch_lang, switch_label) = match lang {
+                                Language::English => (Language::Arabic, TextKey::SwitchToArabic.ar()),
+                                Language::Arabic => (Language::English, TextKey::SwitchToEnglish.en()),
+                            };
+                            let switch_tip = tr_logical(
+                                lang,
+                                "Switch interface language between English (LTR) and Arabic (RTL)",
+                                "تبديل لغة الواجهة بين العربية (RTL) والإنجليزية (LTR)",
+                            );
+                            let lang_btn = egui::Button::new(
+                                rtl::rich(switch_lang, switch_label)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(224, 246, 255)),
+                            )
+                            .fill(Color32::from_rgb(18, 33, 49))
+                            .stroke(egui::Stroke::new(1.2, Palette::ACCENT_CYAN))
+                            .rounding(egui::Rounding::same(8.0))
+                            .min_size(egui::vec2(114.0, 26.0));
+                            let lang_resp =
+                                ui.add(lang_btn).on_hover_text(rtl::rich(lang, switch_tip));
+                            lang_switch_rect = lang_resp.rect;
+                            if lang_resp.clicked() {
+                                switch_lang_clicked = Some(switch_lang);
+                            }
+
+                            if let Some(ref tag) = available_update_tag {
+                                ui.add_space(10.0);
+                                let upd_label = if is_ar {
+                                    format!("تحديث متاح: {tag}")
+                                } else {
+                                    format!("Update Available: {tag}")
+                                };
+                                let upd_btn = egui::Button::new(
+                                    rtl::rich(lang, &upd_label)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(Palette::ACCENT_EMERALD),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 28))
+                                .stroke(egui::Stroke::new(1.1, Palette::ACCENT_EMERALD))
+                                .rounding(egui::Rounding::same(8.0))
+                                .min_size(egui::vec2(138.0, 26.0));
+                                let upd_resp = ui.add(upd_btn).on_hover_text(rtl::rich(
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Click to view release details and open GitHub Releases in Settings.",
+                                        "اضغط لعرض تفاصيل الإصدار وفتح صفحة GitHub من الإعدادات.",
+                                    ),
+                                ));
+                                update_pill_rect = Some(upd_resp.rect);
+                                if upd_resp.clicked() {
+                                    jump_to_settings = true;
+                                }
+                            }
+                        });
+                    }
+                });
+
+                // Fallback opposite-corner row on ultra-narrow viewports so the language switcher never clips
+                if !corner_rendered_inline {
+                    ui.add_space(3.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), row_h),
+                        opposite_corner_layout,
+                        |ui| {
+                        let (switch_lang, switch_label) = match lang {
+                            Language::English => (Language::Arabic, TextKey::SwitchToArabic.ar()),
+                            Language::Arabic => (Language::English, TextKey::SwitchToEnglish.en()),
+                        };
+                        let switch_tip = tr_logical(
+                            lang,
+                            "Switch interface language between English (LTR) and Arabic (RTL)",
+                            "تبديل لغة الواجهة بين العربية (RTL) والإنجليزية (LTR)",
+                        );
+                        let lang_btn = egui::Button::new(
+                            rtl::rich(switch_lang, switch_label)
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::from_rgb(224, 246, 255)),
+                        )
+                        .fill(Color32::from_rgb(18, 33, 49))
+                        .stroke(egui::Stroke::new(1.2, Palette::ACCENT_CYAN))
+                        .rounding(egui::Rounding::same(8.0))
+                        .min_size(egui::vec2(114.0, 26.0));
+                        let lang_resp =
+                            ui.add(lang_btn).on_hover_text(rtl::rich(lang, switch_tip));
+                        lang_switch_rect = lang_resp.rect;
+                        if lang_resp.clicked() {
+                            switch_lang_clicked = Some(switch_lang);
+                        }
+                        if let Some(ref tag) = available_update_tag {
+                            ui.add_space(10.0);
+                            let upd_label = if is_ar {
+                                format!("تحديث متاح: {tag}")
+                            } else {
+                                format!("Update Available: {tag}")
+                            };
+                            let upd_btn = egui::Button::new(
+                                rtl::rich(lang, &upd_label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Palette::ACCENT_EMERALD),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 28))
+                            .stroke(egui::Stroke::new(1.1, Palette::ACCENT_EMERALD))
+                            .rounding(egui::Rounding::same(8.0))
+                            .min_size(egui::vec2(138.0, 26.0));
+                            let upd_resp = ui.add(upd_btn);
+                            update_pill_rect = Some(upd_resp.rect);
+                            if upd_resp.clicked() {
+                                jump_to_settings = true;
+                            }
+                        }
+                    });
+                }
+
+                // Row 2: Active Smart Auto status pills (when not inline on Row 1) and/or Advanced View controls.
+                // Kept on a dedicated strip below Row 1 so status/mode pills never crowd or blend into the corner language switcher.
+                let show_smart_row2 = !smart_ind.is_empty() && !smart_ind_rendered_inline;
+                if adv_view || show_smart_row2 {
+                    ui.add_space(3.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(24.0)),
+                        leading_layout,
+                        |ui| {
+                            if show_smart_row2 {
+                                for (tone, text) in &smart_ind {
+                                    rtl::pill(ui, lang, *tone, text);
+                                }
+                                if adv_view {
+                                    ui.separator();
+                                }
+                            }
+                            if !adv_view {
+                                return;
+                            }
+
                         if let Some(latest) = self.history.back() {
-                            ui.separator();
                             let oh = &latest.self_overhead;
                             let summary = if lang == Language::Arabic {
                                 format!(
@@ -3508,9 +3809,9 @@ impl PcDetectiveApp {
                                 )
                             };
                             rtl::small(ui, lang, &summary, Palette::ACCENT_EMERALD);
+                            ui.separator();
                         }
 
-                        ui.separator();
                         let safe_active = self.settings.effective_safe_mode();
                         let safe_label = if self.settings.runtime_safe_mode_override {
                             TextKey::SafeModeLocked.logical(lang)
@@ -3568,72 +3869,30 @@ impl PcDetectiveApp {
                                 self.settings.mode = mode;
                             }
                         }
-                    }
+                    });
+                }
 
-                    ui.separator();
-                    for vm in [UiViewMode::Simple, UiViewMode::Advanced] {
-                        let vm_tip = match vm {
-                            UiViewMode::Simple => tr_logical(
-                                lang,
-                                "Clean everyday view focused on clear answers",
-                                "عرض مبسط يركّز على النتائج الواضحة دون تعقيد",
-                            ),
-                            UiViewMode::Advanced => tr_logical(
-                                lang,
-                                "Full technical telemetry, PIDs, paths, and sampling controls",
-                                "العرض المتقدم مع القياسات الفنية والمعرّفات وإعدادات المسح",
-                            ),
-                        };
-                        if rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Tab,
-                            vm.label(lang),
-                            self.settings.view_mode == vm,
-                            true,
-                            Some(vm_tip),
-                            None,
-                            Some(54.0),
-                        )
-                        .clicked()
-                        {
-                            self.settings.view_mode = vm;
-                            if vm == UiViewMode::Simple
-                                && !self.game_detective.active_subpage.is_simple_primary()
-                            {
-                                self.game_detective.active_subpage = GameSubPage::LiveFpsMonitor;
-                            }
-                        }
+                if jump_to_settings {
+                    if self.active_area != AppArea::Detective {
+                        self.optimizer_ui.release_transient_caches();
                     }
+                    self.active_area = AppArea::Detective;
+                    self.active_tab = ScreenTab::SettingsAndPerformance;
+                }
+                if let Some(next_lang) = switch_lang_clicked {
+                    self.ephemeral_lang_override = false;
+                    self.settings.language = next_lang;
+                    self.status_banner = self.localized_status_banner(next_lang);
+                }
 
-                    ui.separator();
-                    let (switch_lang, switch_label) = match lang {
-                        Language::English => (Language::Arabic, TextKey::SwitchToArabic.ar()),
-                        Language::Arabic => (Language::English, TextKey::SwitchToEnglish.en()),
-                    };
-                    let switch_tip = tr_logical(
-                        lang,
-                        "Switch interface language between English and Arabic",
-                        "تبديل لغة الواجهة بين العربية والإنجليزية",
-                    );
-                    let lang_resp = rtl::button_styled_with_min_width(
-                        ui,
-                        switch_lang,
-                        ButtonVariant::Secondary,
-                        switch_label,
-                        false,
-                        true,
-                        None,
-                        None,
-                        Some(64.0),
-                    )
-                    .on_hover_text(rtl::rich(lang, switch_tip));
-                    if lang_resp.clicked() {
-                        self.ephemeral_lang_override = false;
-                        self.settings.language = switch_lang;
-                        self.status_banner = self.localized_status_banner(switch_lang);
-                    }
-                });
+                self.top_bar_geometry = TopBarGeometrySnapshot {
+                    panel_rect,
+                    nav_detective_rect,
+                    nav_optimizer_rect,
+                    nav_settings_rect,
+                    lang_switch_rect,
+                    update_pill_rect,
+                };
                 ui.add_space(4.0);
             });
 
@@ -10424,7 +10683,7 @@ impl PcDetectiveApp {
         };
         if !should_show_first_run_welcome_guide(
             self.settings.welcome_guide_completed,
-            self.welcome_guide_reopen_requested,
+            self.welcome_guide_reopen_requested || force_demo_welcome,
             suppressed,
         ) {
             return false;
@@ -11099,7 +11358,21 @@ impl PcDetectiveApp {
             ui.add_space(6.0);
         }
 
-        self.render_settings_readiness_checklist_card(ui, lang, safe_mode);
+        if ui.available_width() >= 1060.0 {
+            ui.columns(2, |cols| {
+                if lang == Language::Arabic {
+                    self.render_settings_readiness_checklist_card(&mut cols[1], lang, safe_mode);
+                    self.render_settings_updates_card(&mut cols[0], lang, safe_mode);
+                } else {
+                    self.render_settings_readiness_checklist_card(&mut cols[0], lang, safe_mode);
+                    self.render_settings_updates_card(&mut cols[1], lang, safe_mode);
+                }
+            });
+        } else {
+            self.render_settings_readiness_checklist_card(ui, lang, safe_mode);
+            ui.add_space(8.0);
+            self.render_settings_updates_card(ui, lang, safe_mode);
+        }
         ui.add_space(8.0);
 
         // =====================================================================
@@ -11367,6 +11640,237 @@ impl PcDetectiveApp {
                             self.settings.enable_automatic_session_recording();
                         }
                     });
+                });
+            });
+    }
+
+    /// Renders the built-in GitHub Releases Software Updates card inside `Settings`.
+    /// Read-only, non-blocking, strictly paused in Safe Mode, never auto-downloads or auto-installs.
+    fn render_settings_updates_card(&mut self, ui: &mut Ui, lang: Language, safe_mode: bool) {
+        use crate::diagnostics::update_checker::{
+            open_verified_release_url, UpdateStatus, APP_BUILD_LABEL, APP_RELEASE_VERSION,
+        };
+        let is_checking = self.update_checker.is_checking();
+        let (badge_tone, badge_label) = match &self.update_checker.status {
+            UpdateStatus::UpdateAvailable(rel) => (
+                SeverityTone::Ok,
+                if lang == Language::Arabic {
+                    format!("تحديث متاح: {}", rel.tag_name)
+                } else {
+                    format!("Update Available: {}", rel.tag_name)
+                },
+            ),
+            UpdateStatus::UpToDate { .. } => (
+                SeverityTone::Ok,
+                tr_logical(lang, "Up to Date", "محدّث").to_owned(),
+            ),
+            UpdateStatus::Checking => (
+                SeverityTone::Info,
+                tr_logical(lang, "Checking…", "جارٍ الفحص…").to_owned(),
+            ),
+            UpdateStatus::BlockedBySafeMode => (
+                SeverityTone::Warn,
+                tr_logical(lang, "Paused (Safe Mode)", "متوقف (الوضع الآمن)").to_owned(),
+            ),
+            UpdateStatus::OfflineOrError { .. } => (
+                SeverityTone::Neutral,
+                tr_logical(lang, "Offline / Unavailable", "غير متصل / غير متاح").to_owned(),
+            ),
+            UpdateStatus::Idle => (
+                SeverityTone::Neutral,
+                tr_logical(lang, "Not Checked", "لم يُفحص بعد").to_owned(),
+            ),
+        };
+        let border_color = if self.update_checker.has_update() {
+            Palette::ACCENT_EMERALD
+        } else {
+            Palette::BORDER_SUBTLE
+        };
+
+        card_frame()
+            .stroke(egui::Stroke::new(1.1, border_color))
+            .show(ui, |ui| {
+                rtl::card_scope(ui, lang, |ui| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::subheading(
+                            ui,
+                            lang,
+                            tr_logical(lang, "Software Updates", "تحديثات التطبيق"),
+                            if self.update_checker.has_update() {
+                                Palette::ACCENT_EMERALD
+                            } else {
+                                Palette::ACCENT_CYAN
+                            },
+                        );
+                        rtl::pill(ui, lang, badge_tone, &badge_label);
+                    });
+                    ui.add_space(6.0);
+
+                    let current_line = if lang == Language::Arabic {
+                        format!("الإصدار الحالي: {APP_RELEASE_VERSION} ({APP_BUILD_LABEL})")
+                    } else {
+                        format!("Current Version: {APP_RELEASE_VERSION} ({APP_BUILD_LABEL})")
+                    };
+                    rtl::strong(ui, lang, &current_line, Palette::TEXT_PRIMARY);
+                    ui.add_space(4.0);
+
+                    let status_summary = self.update_checker.status.summary_text(lang);
+                    rtl::small(
+                        ui,
+                        lang,
+                        &status_summary,
+                        if self.update_checker.has_update() {
+                            Palette::ACCENT_EMERALD
+                        } else {
+                            Palette::TEXT_SECONDARY
+                        },
+                    );
+                    if let Some(rel) = self.update_checker.available_release() {
+                        if let Some(ref notes) = rel.notes_summary {
+                            ui.add_space(3.0);
+                            let notes_lang = if crate::ui::i18n::contains_arabic(notes) {
+                                lang
+                            } else {
+                                Language::English
+                            };
+                            rtl::small(ui, notes_lang, notes, Palette::TEXT_MUTED);
+                        }
+                    }
+                    ui.add_space(8.0);
+
+                    let release_url_to_open = match &self.update_checker.status {
+                        UpdateStatus::UpdateAvailable(rel) => Some((rel.html_url.clone(), true)),
+                        UpdateStatus::UpToDate { release_url, .. } => {
+                            Some((release_url.clone(), false))
+                        }
+                        _ => None,
+                    };
+
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        let check_lbl = if is_checking {
+                            tr_logical(lang, "Checking…", "جارٍ الفحص…")
+                        } else {
+                            tr_logical(lang, "Check for Updates", "فحص التحديثات")
+                        };
+                        if rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            if self.update_checker.has_update() {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Primary
+                            },
+                            check_lbl,
+                            false,
+                            !safe_mode && !is_checking,
+                            Some(tr_logical(
+                                lang,
+                                "Read-only check against GitHub Releases (never auto-downloads or modifies Windows).",
+                                "فحص للقراءة فقط عبر GitHub Releases (لا ينزّل ولا يثبّت أي ملفات تلقائياً).",
+                            )),
+                            Some(tr_logical(
+                                lang,
+                                "Disabled while Safe Mode is active or a check is in progress.",
+                                "معطّل أثناء تفعيل الوضع الآمن أو أثناء جريان الفحص.",
+                            )),
+                            Some(142.0),
+                        )
+                        .clicked()
+                        {
+                            self.update_checker.trigger_check(
+                                &self.settings.github_updates_repo,
+                                safe_mode,
+                                self.headless_test_mode,
+                            );
+                        }
+
+                        if let Some((url_str, is_newer)) = release_url_to_open {
+                            let btn_lbl = if is_newer {
+                                tr_logical(
+                                    lang,
+                                    "Open GitHub Release Page",
+                                    "فتح صفحة الإصدار على GitHub",
+                                )
+                            } else {
+                                tr_logical(lang, "View GitHub Releases", "عرض إصدارات GitHub")
+                            };
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                if is_newer {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                btn_lbl,
+                                false,
+                                !safe_mode,
+                                Some(tr_logical(
+                                    lang,
+                                    "Opens the verified https://github.com release page in your default browser.",
+                                    "يفتح صفحة الإصدار الموثّقة على https://github.com في متصفحك الافتراضي.",
+                                )),
+                                Some(tr_logical(
+                                    lang,
+                                    "Blocked while Safe Mode is active.",
+                                    "محظور أثناء تفعيل الوضع الآمن.",
+                                )),
+                                Some(186.0),
+                            )
+                            .clicked()
+                            {
+                                match open_verified_release_url(
+                                    &url_str,
+                                    safe_mode,
+                                    self.headless_test_mode,
+                                    lang,
+                                ) {
+                                    Ok(()) => {
+                                        self.update_checker.open_link_feedback = Some((
+                                            tr_logical(
+                                                lang,
+                                                "Opened GitHub Release page in your browser.",
+                                                "تم فتح صفحة الإصدار على GitHub في المتصفح.",
+                                            )
+                                            .to_owned(),
+                                            true,
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        self.update_checker.open_link_feedback =
+                                            Some((err, false));
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    rtl::checkbox_enabled(
+                        ui,
+                        lang,
+                        !safe_mode,
+                        &mut self.settings.auto_check_updates,
+                        tr_logical(
+                            lang,
+                            "Auto-Check Updates on Startup (read-only GitHub Releases check; paused in Safe Mode)",
+                            "فحص التحديثات تلقائياً عند بدء التشغيل (قراءة فقط من GitHub؛ يتوقف في الوضع الآمن)",
+                        ),
+                    );
+
+                    if let Some((ref msg, ok)) = self.update_checker.open_link_feedback {
+                        ui.add_space(4.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            msg,
+                            if ok {
+                                Palette::ACCENT_EMERALD
+                            } else {
+                                Palette::ACCENT_AMBER
+                            },
+                        );
+                    }
                 });
             });
     }

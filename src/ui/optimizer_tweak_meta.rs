@@ -1111,3 +1111,1062 @@ pub fn plain_meta_for(id: &str) -> Option<TweakPlainMeta> {
         _ => return None,
     })
 }
+
+/// Unified plain-language everyday guidance shown on Optimizer cards and inside expanded `Details +`
+/// across all catalog items (services, startup modes, background helpers, scheduled tasks, and tweaks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EverydayTweakGuidance {
+    pub summary: String,
+    pub what_it_does: String,
+    pub keep_enabled_if: String,
+    pub safe_to_disable_if: String,
+    pub expected_impact: String,
+    pub restart_note: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StaticEverydayCopy {
+    summary_en: &'static str,
+    summary_ar: &'static str,
+    what_en: &'static str,
+    what_ar: &'static str,
+    keep_en: &'static str,
+    keep_ar: &'static str,
+    safe_en: &'static str,
+    safe_ar: &'static str,
+    impact_en: &'static str,
+    impact_ar: &'static str,
+}
+
+impl StaticEverydayCopy {
+    fn into_guidance(self, lang: Language, restart_note: String) -> EverydayTweakGuidance {
+        match lang {
+            Language::English => EverydayTweakGuidance {
+                summary: self.summary_en.to_owned(),
+                what_it_does: self.what_en.to_owned(),
+                keep_enabled_if: self.keep_en.to_owned(),
+                safe_to_disable_if: self.safe_en.to_owned(),
+                expected_impact: self.impact_en.to_owned(),
+                restart_note,
+            },
+            Language::Arabic => EverydayTweakGuidance {
+                summary: self.summary_ar.to_owned(),
+                what_it_does: self.what_ar.to_owned(),
+                keep_enabled_if: self.keep_ar.to_owned(),
+                safe_to_disable_if: self.safe_ar.to_owned(),
+                expected_impact: self.impact_ar.to_owned(),
+                restart_note,
+            },
+        }
+    }
+}
+
+fn format_restart_note_from_def(
+    def: &pcdx_optimizer::catalog::Definition,
+    lang: Language,
+) -> String {
+    if def.impact.restart {
+        match lang {
+            Language::English => "Requires a Windows restart to take full effect.".to_owned(),
+            Language::Arabic => "يتطلب إعادة تشغيل ويندوز ليسري المفعول بالكامل.".to_owned(),
+        }
+    } else if def.impact.sign_out {
+        match lang {
+            Language::English => {
+                "Requires signing out and back in to Windows to take full effect.".to_owned()
+            }
+            Language::Arabic => {
+                "يتطلب تسجيل الخروج ثم الدخول مجدداً إلى ويندوز ليسري المفعول بالكامل.".to_owned()
+            }
+        }
+    } else if def.impact.network {
+        match lang {
+            Language::English => {
+                "No reboot needed, but your network connection may reset briefly (2–5 seconds)."
+                    .to_owned()
+            }
+            Language::Arabic => {
+                "لا يتطلب إعادة تشغيل، لكن قد ينقطع اتصال الشبكة مؤقتاً لثوانٍ (2–5 ثوانٍ).".to_owned()
+            }
+        }
+    } else {
+        match lang {
+            Language::English => {
+                "No Windows restart required — applies right away or on next app/service use."
+                    .to_owned()
+            }
+            Language::Arabic => {
+                "لا يتطلب إعادة تشغيل ويندوز — يسري فوراً أو عند الاستخدام التالي.".to_owned()
+            }
+        }
+    }
+}
+
+/// Curated everyday explanations for key Windows services, background helpers, policies, and tweaks
+/// (covers services/policies without a `TweakPlainMeta` plus crisp Keep/Disable rules for top items).
+fn curated_everyday_copy(id: &str) -> Option<StaticEverydayCopy> {
+    Some(match id {
+        "gaming.mode" => StaticEverydayCopy {
+            summary_en: "Tells Windows to focus on your active game and pause distracting update prompts.",
+            summary_ar: "يجعل ويندوز يعطي الأولوية للعبة المفتوحة ويؤجّل إشعارات التحديث المزعجة أثناء اللعب.",
+            what_en: "Turns Windows Game Mode on or off so Windows avoids background driver updates and popup notifications while you are playing.",
+            what_ar: "يفعّل أو يوقف وضع الألعاب المدمج في ويندوز لمنع مقاطعات التحديثات والإشعارات أثناء اللعب.",
+            keep_en: "Recommended ON for almost all gaming PCs, especially Windows 10 and Windows 11.",
+            keep_ar: "يُفضّل إبقاؤه مفعّلاً لمعظم أجهزة الألعاب على ويندوز 10 وويندوز 11.",
+            safe_en: "Only turn OFF if an older capture, recording, or streaming app explicitly recommends disabling Game Mode.",
+            safe_ar: "لا توقفه إلا إذا كان برنامج بث أو تسجيل قديم يوصي صراحةً بتعطيل وضع الألعاب.",
+            impact_en: "Helps keep frame pacing steadier by preventing sudden update popups; does not magically boost raw GPU power.",
+            impact_ar: "يساعد على ثبات زمن الإطارات عبر منع مقاطعات الخلفية؛ ولا يرفع قدرات بطاقة الرسوميات بشكل مصطنع.",
+        },
+        "reg.gamedvr-enabled" => StaticEverydayCopy {
+            summary_en: "Controls Xbox Game Bar screen recording and clip capture while playing.",
+            summary_ar: "يتحكم في إمكانية تسجيل الشاشة وحفظ مقاطع اللعب عبر شريط Xbox.",
+            what_en: "Turns the built-in Xbox Game Bar video capture feature on or off for your Windows account.",
+            what_ar: "يفعّل أو يعطّل ميزة تسجيل الفيديو المدمجة في شريط ألعاب Xbox لحسابك الحالي.",
+            keep_en: "Keep enabled if you record clips or screenshots using Win+G / Xbox Game Bar.",
+            keep_ar: "أبقِه مفعّلاً إذا كنت تسجّل مقاطع اللعب عبر شريط Xbox أو اختصار Win+G.",
+            safe_en: "Safe to disable if you never record with Xbox Game Bar or use OBS, NVIDIA ShadowPlay, or AMD ReLive instead.",
+            safe_ar: "آمن للإيقاف إذا كنت لا تستخدم تسجيل شريط Xbox أو تعتمد على OBS أو NVIDIA ShadowPlay.",
+            impact_en: "Disabling removes extra capture overlay hooks that can occasionally add micro-stutter on some drivers; reversible anytime.",
+            impact_ar: "إيقافه يزيل طبقة خطافات التسجيل التي قد تسبب تقطّعاً طفيفاً مع بعض التعريفات، ويمكن استعادته بسهولة.",
+        },
+        "reg.appcaptureenabled" => StaticEverydayCopy {
+            summary_en: "Controls continuous background replay recording while you play games.",
+            summary_ar: "يتحكم في التسجيل المستمر في الخلفية لحفظ آخر اللحظات تلقائياً أثناء اللعب.",
+            what_en: "Keeps a rolling background video buffer running during games so Xbox Game Bar can save past moments on demand.",
+            what_ar: "يحتفظ بتسجيل فيديو مستمر في الخلفية أثناء اللعب حتى يتمكن شريط Xbox من حفظ اللقطات السابقة فوراً.",
+            keep_en: "Keep enabled only if you actively rely on Xbox Game Bar's 'Record what happened' instant replay.",
+            keep_ar: "أبقِه مفعّلاً فقط إذا كنت تستخدم ميزة الإعادة الفورية في شريط Xbox باستمرار.",
+            safe_en: "Safe to disable for most gamers — especially if you do not use Xbox background replay.",
+            safe_ar: "آمن للإيقاف لمعظم اللاعبين، خصوصاً إذا لم تكن تستخدم التسجيل المستمر في شريط Xbox.",
+            impact_en: "Turning it OFF stops continuous video encoder, RAM, and disk buffering overhead during gameplay.",
+            impact_ar: "إيقافه يوقف الاستهلاك المستمر لمشفّر الفيديو والذاكرة والقرص أثناء اللعب دون التأثير على الألعاب نفسها.",
+        },
+        "svc.appvclient" => StaticEverydayCopy {
+            summary_en: "Enterprise app-streaming helper used on corporate PCs — normally unused at home.",
+            summary_ar: "خدمة لبث التطبيقات الافتراضية في شبكات الشركات — نادراً ما تُستخدم على الأجهزة المنزلية.",
+            what_en: "Runs Microsoft Application Virtualization (App-V) packages streamed from a company IT server instead of normal local installs.",
+            what_ar: "تشغّل حزم التطبيقات الافتراضية (App-V) التي توفّرها خوادم الشركات بدلاً من تثبيت البرامج محلياً.",
+            keep_en: "Keep enabled only if your workplace or university IT department delivers virtualized App-V software to this PC.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كانت جهة عملك أو جامعتك توزع برامج افتراضية عبر App-V على هذا الجهاز.",
+            safe_en: "Safe to disable (or leave Manual) on personal and home gaming PCs that install regular apps and games.",
+            safe_ar: "آمنة للإيقاف (أو تركها يدوية) على الأجهزة الشخصية وأجهزة الألعاب المنزلية.",
+            impact_en: "Zero effect on normal games or desktop apps; slightly cleaner background service list.",
+            impact_ar: "لا تؤثر على الألعاب أو البرامج المعتادة، وتبقي قائمة خدمات الخلفية أنظف.",
+        },
+        "svc.ajrouter" => StaticEverydayCopy {
+            summary_en: "Legacy smart-home device helper (AllJoyn) that most modern PCs never use.",
+            summary_ar: "خدمة قديمة لربط بعض أجهزة المنزل الذكي (AllJoyn) ونادراً ما تحتاجها الأجهزة الحديثة.",
+            what_en: "Routes local network messages for older AllJoyn smart-home IoT devices.",
+            what_ar: "تمرّر رسائل الشبكة المحلية لبعض أجهزة المنزل الذكي القديمة الداعمة لبروتوكول AllJoyn.",
+            keep_en: "Keep enabled only if you use specific older smart-home IoT devices that require Windows AllJoyn routing.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كنت تربط أجهزة منزل ذكي قديمة تعتمد على AllJoyn.",
+            safe_en: "Safe to disable on standard home and gaming PCs (usually Manual/Stopped by default).",
+            safe_ar: "آمنة للإيقاف على الأجهزة المنزلية وأجهزة الألعاب المعتادة.",
+            impact_en: "No effect on games, Wi-Fi, Ethernet, or normal Windows features.",
+            impact_ar: "لا تؤثر على الألعاب أو الإنترنت أو مزايا ويندوز اليومية.",
+        },
+        "svc.bdesvc" => StaticEverydayCopy {
+            summary_en: "Handles Windows BitLocker drive encryption and unlocking encrypted drives.",
+            summary_ar: "تدير تشفير الأقراص عبر BitLocker وفك قفل الأقراص المشفّرة.",
+            what_en: "Supports encrypting drives, auto-unlocking BitLocker volumes, and backing up recovery keys.",
+            what_ar: "تتيح تشفير الأقراص وفك قفل وحدات BitLocker تلقائياً وإدارة مفاتيح الاسترداد.",
+            keep_en: "Keep enabled if BitLocker or Windows Device Encryption is turned ON for any internal or USB drive.",
+            keep_ar: "أبقِها مفعّلة إذا كان تشفير BitLocker أو تشفير الجهاز مفعّلاً على أي قرص داخلي أو خارجي.",
+            safe_en: "Safe to leave Manual or disable ONLY if BitLocker is completely OFF on all your drives and you never open encrypted USB sticks.",
+            safe_ar: "آمنة للإيقاف فقط إذا كان BitLocker معطّلاً على جميع أقراصك ولا تستخدم أقراص USB مشفّرة.",
+            impact_en: "Usually idle unless BitLocker is active; disabling will NOT increase FPS, so leave Manual when unsure.",
+            impact_ar: "تبقى خاملة عادةً ما لم يكن التشفير نشطاً؛ وتعطيلها لا يرفع الفريمات، لذا يُفضّل تركها يدوية عند الشك.",
+        },
+        "svc.bluetoothuserservice" | "svc.btagservice" | "svc.bthavctpsvc" | "svc.bthserv" => StaticEverydayCopy {
+            summary_en: "Core Windows Bluetooth helper for pairing controllers, headsets, mice, and audio controls.",
+            summary_ar: "خدمة بلوتوث أساسية في ويندوز للاقتران بسماعات الرأس وأيدي التحكم والماوس اللاسلكي.",
+            what_en: "Manages Bluetooth device pairing, wireless headsets/microphones, media play/pause buttons, and per-user Bluetooth connections.",
+            what_ar: "تدير إقران أجهزة بلوتوث وسماعات الرأس والميكروفونات اللاسلكية وأزرار التحكم بالوسائط لجلسة المستخدم.",
+            keep_en: "Keep enabled if you ever use Bluetooth headphones, speakers, Xbox/PlayStation controllers, mice, keyboards, or phone pairing.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تستخدم سماعات بلوتوث أو أيدي تحكم لاسلكية أو ماوس/لوحة مفاتيح عبر بلوتوث.",
+            safe_en: "Safe to disable ONLY on a desktop PC that has no Bluetooth devices at all (wired peripherals or 2.4 GHz USB dongles only).",
+            safe_ar: "آمنة للإيقاف فقط على الأجهزة المكتبية التي لا تستخدم أي جهاز بلوتوث نهائياً (أجهزة سلكية أو مستقبلات USB فقط).",
+            impact_en: "Disabling stops Bluetooth devices from connecting or playing audio; saves a few background handles on Bluetooth-free desktops.",
+            impact_ar: "إيقافها يمنع اتصال أجهزة بلوتوث أو عمل صوتها، بينما يوفّر قليلاً من خدمات الخلفية إذا لم تستخدم بلوتوث إطلاقاً.",
+        },
+        "svc.cscservice" => StaticEverydayCopy {
+            summary_en: "Keeps local offline copies of shared company network folders.",
+            summary_ar: "تحفظ نسخاً محلية من مجلدات الشبكة المشتركة في الشركات للعمل دون اتصال.",
+            what_en: "Caches files from corporate SMB network shares so employees can edit them while disconnected from the office network.",
+            what_ar: "تخزّن ملفات مجلدات الشبكة المؤسسية محلياً ليتمكن الموظفون من فتحها أثناء انقطاع الاتصال بشبكة العمل.",
+            keep_en: "Keep enabled if you use Windows 'Always available offline' on shared work or NAS folders.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تستخدم ميزة «متاح دائماً دون اتصال» على مجلدات شبكة العمل أو NAS.",
+            safe_en: "Safe to disable on personal home and gaming PCs that do not sync offline network folders.",
+            safe_ar: "آمنة للإيقاف على الأجهزة المنزلية وأجهزة الألعاب التي لا تزامن ملفات شبكة دون اتصال.",
+            impact_en: "Prevents background offline-file sync checks; normal local files and games are unaffected.",
+            impact_ar: "تمنع فحوصات المزامنة الخلفية؛ ولا تؤثر إطلاقاً على ملفاتك المحلية أو ألعابك.",
+        },
+        "svc.diagtrack" => StaticEverydayCopy {
+            summary_en: "Sends Windows usage diagnostics and telemetry reports to Microsoft in the background.",
+            summary_ar: "تجمع وترسل تقارير تشخيص واستخدام ويندوز إلى مايكروسوفت في الخلفية.",
+            what_en: "Runs the Connected User Experiences and Telemetry background service that collects Windows diagnostic data.",
+            what_ar: "تشغّل خدمة جمع بيانات التشخيص والتجربة المتصلة في ويندوز وإرسالها دورياً في الخلفية.",
+            keep_en: "Keep enabled if you are enrolled in Windows Insider preview builds or submit diagnostics through Feedback Hub.",
+            keep_ar: "أبقِها مفعّلة إذا كنت مشتركاً في إصدارات Windows Insider أو ترسل تقارير عبر مركز الملاحظات.",
+            safe_en: "Safe to disable for privacy-focused users and standard Windows 10/11 gaming PCs.",
+            safe_ar: "آمنة للإيقاف لمحبي الخصوصية وأجهزة الألعاب العادية على ويندوز 10 وويندوز 11.",
+            impact_en: "Reduces periodic background telemetry activity, open handles, and diagnostic uploads; games and apps run normally.",
+            impact_ar: "تقلل نشاط التتبع والعمليات الخلفية والرفع الدوري للبيانات، دون أي تأثير سلبي على الألعاب أو التطبيقات.",
+        },
+        "svc.dialogblockingservice" | "svc.mskeyboardfilter" | "svc.shpamsvc" => StaticEverydayCopy {
+            summary_en: "Specialized kiosk and shared-PC management helper — unused on personal PCs.",
+            summary_ar: "خدمة مخصصة لأجهزة العرض العامة والأكشاك والحواسيب المشتركة — غير مستخدمة في الأجهزة الشخصية.",
+            what_en: "Supports locked-down public kiosk displays, custom shortcut blocking, or multi-user school/office shared PCs.",
+            what_ar: "تدعم أجهزة الأكشاك العامة وحجب اختصارات لوحة المفاتيح أو إدارة أجهزة المدارس والمكاتب المشتركة.",
+            keep_en: "Keep enabled only on managed corporate kiosks or IT-administered shared public terminals.",
+            keep_ar: "أبقِها مفعّلة فقط على أجهزة الأكشاك العامة أو الحواسيب المشتركة الخاضعة لإدارة تقنية المعلومات.",
+            safe_en: "Safe to disable (or leave Manual) on any personal desktop or laptop.",
+            safe_ar: "آمنة للإيقاف (أو تركها يدوية) على أي جهاز شخصي أو محمول.",
+            impact_en: "Zero impact on games, productivity apps, or everyday Windows use.",
+            impact_ar: "لا يوجد أي تأثير على الألعاب أو البرامج أو الاستخدام اليومي لويندوز.",
+        },
+        "svc.dmwappushservice" => StaticEverydayCopy {
+            summary_en: "Routes remote mobile-device-management (MDM) push messages for company PCs.",
+            summary_ar: "تمرّر رسائل إدارة الأجهزة عن بُعد (MDM) المستخدمة في أجهزة الشركات.",
+            what_en: "Receives wireless/device management push notifications used by enterprise MDM tools and some Windows telemetry routes.",
+            what_ar: "تستقبل رسائل الدفع الخاصة بأدوات إدارة أجهزة الشركات (MDM) وبعض مسارات التشخيص.",
+            keep_en: "Keep enabled if your PC is enrolled in Microsoft Intune or a workplace/school MDM policy.",
+            keep_ar: "أبقِها مفعّلة إذا كان جهازك مسجّلاً في Intune أو نظام إدارة أجهزة تابع للعمل أو المدرسة.",
+            safe_en: "Safe to disable on unmanaged personal home and gaming PCs.",
+            safe_ar: "آمنة للإيقاف على الأجهزة الشخصية غير المرتبطة بإدارة مؤسسية.",
+            impact_en: "Slightly trims background messaging overhead with zero effect on games or personal apps.",
+            impact_ar: "تقلل قليلاً من نشاط الخلفية دون أي تأثير على الألعاب أو التطبيقات الشخصية.",
+        },
+        "svc.dps" | "svc.wdiservicehost" | "svc.wdisystemhost" => StaticEverydayCopy {
+            summary_en: "Powers Windows built-in troubleshooters for network, audio, and system issues.",
+            summary_ar: "تشغّل أدوات استكشاف الأخطاء وإصلاحها المدمجة في ويندوز (الشبكة والصوت والأعطال).",
+            what_en: "Detects common Windows component faults and runs built-in automated troubleshooting diagnostics.",
+            what_ar: "تكتشف أعطال مكونات ويندوز الشائعة وتشغّل معالجات الإصلاح التلقائية المدمجة في النظام.",
+            keep_en: "Keep enabled if you like using Windows Network/Audio Troubleshooters or diagnosing crashes.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تستخدم أداة «استكشاف أخطاء الشبكة أو الصوت وإصلاحها» في ويندوز.",
+            safe_en: "Safe to set Manual or disable only if you troubleshoot manually and never use built-in Windows Troubleshooters.",
+            safe_ar: "آمنة للضبط اليدوي أو الإيقاف فقط إذا كنت لا تستخدم معالجات الإصلاح المدمجة في ويندوز.",
+            impact_en: "Very low resource usage normally; disabling stops Windows automated troubleshooters from running.",
+            impact_ar: "استهلاكها للموارد خفيف جداً عادةً، وتعطيلها يوقف عمل أدوات الإصلاح التلقائي في ويندوز.",
+        },
+        "svc.dusmsvc" => StaticEverydayCopy {
+            summary_en: "Tracks how much Wi-Fi and Ethernet data each app uses in Windows Settings.",
+            summary_ar: "تحسب كمية استهلاك الإنترنت لكل تطبيق داخل إعدادات الشبكة في ويندوز.",
+            what_en: "Counts per-app network traffic for the Data Usage page in Windows Settings and metered connection limits.",
+            what_ar: "تسجّل حجم البيانات المستهلكة لكل تطبيق لعرضها في صفحة «استخدام البيانات» وإدارة الاتصالات المحدودة.",
+            keep_en: "Keep enabled if you monitor monthly data caps, use a metered hotspot, or view per-app Data Usage in Settings.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تراقب باقة إنترنت محدودة أو تتابع استهلاك التطبيقات للبيانات في الإعدادات.",
+            safe_en: "Safe to disable if you have unlimited home internet and never check Windows Data Usage charts.",
+            safe_ar: "آمنة للإيقاف إذا كان لديك إنترنت منزلي غير محدود ولا تتابع إحصاءات استهلاك البيانات.",
+            impact_en: "Stops continuous per-app traffic accounting; your internet speed and games continue normally.",
+            impact_ar: "توقف عدّاد استهلاك البيانات في الخلفية دون التأثير على سرعة الإنترنت أو الألعاب.",
+        },
+        "svc.fax" => StaticEverydayCopy {
+            summary_en: "Legacy Windows Fax service for sending and receiving phone-line faxes.",
+            summary_ar: "خدمة الفاكس القديمة في ويندوز لإرسال واستقبال الفاكس عبر خط الهاتف.",
+            what_en: "Lets Windows send and receive fax documents through a fax modem or shared fax server.",
+            what_ar: "تتيح إرسال واستقبال مستندات الفاكس عبر مودم فاكس أو خادم فاكس مشترك.",
+            keep_en: "Keep enabled only if you actually send or receive faxes from this PC.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كنت ترسل أو تستقبل رسائل فاكس فعلياً من هذا الجهاز.",
+            safe_en: "Safe to disable on virtually every modern home and gaming PC.",
+            safe_ar: "آمنة تماماً للإيقاف على الغالبية العظمى من الأجهزة الحديثة.",
+            impact_en: "Zero impact on games, printers, or normal apps.",
+            impact_ar: "لا تؤثر مطلقاً على الألعاب أو الطابعات أو التطبيقات اليومية.",
+        },
+        "svc.lanmanserver" => StaticEverydayCopy {
+            summary_en: "Allows other PCs on your home/office network to access folders or printers shared from this PC.",
+            summary_ar: "تسمح للأجهزة الأخرى على شبكتك بالوصول إلى المجلدات والطابعات المشتركة من هذا الجهاز.",
+            what_en: "Runs the Windows SMB File & Printer Sharing server so other computers can open folders you share.",
+            what_ar: "تشغّل خادم مشاركة الملفات والطابعات (SMB) ليتمكن الآخرون على شبكتك المحلية من فتح مجلداتك المشتركة.",
+            keep_en: "Keep enabled if you share folders/printers over LAN, use local network backups, or access this PC via \\\\PC-Name.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تشارك مجلدات أو طابعات على الشبكة المحلية أو تنقل ملفات بين أجهزتك عبر الشبكة.",
+            safe_en: "Safe to disable only on a standalone PC that never shares files or printers with other devices (higher-impact service).",
+            safe_ar: "آمنة للإيقاف فقط على جهاز مستقل لا يشارك أي ملفات أو طابعات على الشبكة المحلية (خدمة عالية التأثير).",
+            impact_en: "Higher impact: disabling blocks incoming LAN file/printer sharing and some local admin tools; keep enabled if unsure.",
+            impact_ar: "تأثير مرتفع: تعطيلها يوقف مشاركة الملفات والطابعات الواردة وبعض أدوات النظام؛ أبقِها مفعّلة عند الشك.",
+        },
+        "svc.mapsbroker" => StaticEverydayCopy {
+            summary_en: "Updates downloaded offline Windows Maps in the background.",
+            summary_ar: "تحدّث خرائط ويندوز المحفوظة للاستخدام دون اتصال في الخلفية.",
+            what_en: "Checks and refreshes offline map packages stored by the built-in Windows Maps app.",
+            what_ar: "تفحص وتحدّث حزم الخرائط المحمّلة في تطبيق «خرائط ويندوز» للعمل بدون إنترنت.",
+            keep_en: "Keep enabled only if you use the built-in Windows Maps app offline.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كنت تستخدم تطبيق خرائط ويندوز دون اتصال.",
+            safe_en: "Safe to disable if you use Google Maps/web maps in your browser or never open Windows Maps.",
+            safe_ar: "آمنة للإيقاف إذا كنت تستخدم خرائط المتصفح ولا تعتمد على تطبيق خرائط ويندوز.",
+            impact_en: "Removes an unused background updater with zero effect on games or browser maps.",
+            impact_ar: "تزيل خدمة تحديث خلفية غير مستخدمة دون أي تأثير على الألعاب أو خرائط المتصفح.",
+        },
+        "svc.netlogon" => StaticEverydayCopy {
+            summary_en: "Authenticates company Active Directory domain logins — unused on personal home PCs.",
+            summary_ar: "تتحقق من تسجيل الدخول إلى نطاق الشركات (Active Directory) — غير مستخدمة في الأجهزة المنزلية.",
+            what_en: "Maintains secure sign-in communication between a work computer and a corporate domain controller.",
+            what_ar: "تحافظ على قناة المصادقة الآمنة بين جهاز العمل وخادم النطاق المؤسسي (Domain Controller).",
+            keep_en: "Keep enabled if this PC is joined to a company or university Active Directory domain.",
+            keep_ar: "أبقِها مفعّلة إذا كان الجهاز منضماً إلى نطاق شركة أو جامعة (Active Directory).",
+            safe_en: "Safe to leave Manual or disable on personal home PCs (Microsoft/local accounts do not use Netlogon).",
+            safe_ar: "آمنة للترك يدوياً أو الإيقاف على الأجهزة المنزلية الشخصية التي تستخدم حساباً محلياً أو حساب مايكروسوفت.",
+            impact_en: "No effect on personal logins, Wi-Fi, or games; never disable on a domain-joined work laptop.",
+            impact_ar: "لا تؤثر على تسجيل الدخول الشخصي أو الألعاب؛ لكن لا توقفها أبداً على جهاز عمل مرتبط بنطاق.",
+        },
+        "svc.nettcpportsharing" => StaticEverydayCopy {
+            summary_en: "Developer/enterprise .NET helper for sharing TCP ports between WCF services.",
+            summary_ar: "خدمة مخصصة لمطوري .NET لمشاركة منافذ الشبكة بين تطبيقات WCF.",
+            what_en: "Allows multiple legacy .NET WCF background services to listen on the same TCP port.",
+            what_ar: "تسمح لعدة خدمات .NET WCF قديمة بالاستماع على منفذ TCP واحد.",
+            keep_en: "Keep enabled only if you develop or run enterprise .NET WCF server apps that explicitly need port sharing.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كنت تشغّل تطبيقات خوادم .NET WCF تحتاج لمشاركة المنافذ.",
+            safe_en: "Safe to disable on personal gaming and everyday PCs (often disabled by default).",
+            safe_ar: "آمنة للإيقاف على الأجهزة الشخصية وأجهزة الألعاب (وغالباً تكون معطّلة افتراضياً).",
+            impact_en: "No effect on games, browsers, or regular desktop software.",
+            impact_ar: "لا تؤثر على الألعاب أو المتصفحات أو البرامج المعتادة.",
+        },
+        "svc.nvdisplay-containerlocalsystem" => StaticEverydayCopy {
+            summary_en: "Runs NVIDIA Control Panel, G-SYNC, display scaling, and GPU tray controls.",
+            summary_ar: "تشغّل لوحة تحكم NVIDIA ومزايا G-SYNC وإعدادات الشاشة وبطاقة الرسوميات.",
+            what_en: "Powers the NVIDIA Control Panel UI and display driver helper features on PCs with NVIDIA graphics cards.",
+            what_ar: "تدير واجهة لوحة تحكم إنفيديا وميزات العرض والرسوميات على الأجهزة المزوّدة ببطاقة NVIDIA.",
+            keep_en: "Strongly recommended to KEEP ENABLED on every NVIDIA PC so NVIDIA Control Panel and display settings keep working.",
+            keep_ar: "يُوصى بشدة بإبقائها مفعّلة على جميع أجهزة NVIDIA لضمان عمل لوحة التحكم وإعدادات الشاشة.",
+            safe_en: "Generally do NOT disable while using an NVIDIA GPU — disabling breaks NVIDIA Control Panel.",
+            safe_ar: "لا يُنصح بإيقافها عند استخدام بطاقة NVIDIA، لأن تعطيلها يوقف فتح لوحة تحكم إنفيديا.",
+            impact_en: "Higher impact: disabling does not improve gaming FPS and can break NVIDIA Control Panel access.",
+            impact_ar: "تأثير مرتفع: إيقافها لا يرفع الأداء ويمنع فتح لوحة تحكم NVIDIA، لذا الأفضل بقاؤها مفعّلة.",
+        },
+        "svc.pcasvc" => StaticEverydayCopy {
+            summary_en: "Detects older programs that fail to run and helps apply Windows compatibility fixes.",
+            summary_ar: "تكتشف مشاكل البرامج والألعاب القديمة وتساعد ويندوز على تشغيلها بوضع التوافق.",
+            what_en: "Monitors program launches for known compatibility bugs and offers automatic Windows compatibility adjustments.",
+            what_ar: "تراقب تشغيل التطبيقات لاكتشاف مشكلات التوافق المعروفة واقتراح حلول التوافق تلقائياً.",
+            keep_en: "Keep enabled if you run older games, legacy utilities, or installers that sometimes need compatibility mode.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تشغّل ألعاباً أو برامج قديمة قد تحتاج إلى وضع التوافق في ويندوز.",
+            safe_en: "Safe to set Manual or disable only if you run modern apps/games and prefer handling compatibility manually.",
+            safe_ar: "آمنة للضبط اليدوي أو الإيقاف فقط إذا كنت تستخدم برامج وألعاباً حديثة ولا تعتمد على مساعد التوافق.",
+            impact_en: "Minimal overhead in normal use; disabling simply stops automatic compatibility prompts.",
+            impact_ar: "استهلاكها بسيط جداً عادةً؛ وتعطيلها يوقف فقط رسائل التوافق التلقائية للبرامج القديمة.",
+        },
+        "svc.rasman" | "svc.remoteaccess" => StaticEverydayCopy {
+            summary_en: "Manages Windows VPN connections, dial-up profiles, and network routing.",
+            summary_ar: "تدير اتصالات VPN المدمجة في ويندوز والطلب الهاتفي وتوجيه الشبكة.",
+            what_en: "Establishes and maintains built-in Windows VPN tunnels and remote network routing connections.",
+            what_ar: "تنشئ وتحافظ على اتصالات VPN المدمجة في ويندوز واتصالات التوجيه والوصول عن بُعد.",
+            keep_en: "Keep enabled if you use any VPN app or Windows built-in VPN for work, privacy, or gaming.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تستخدم أي برنامج VPN أو إعدادات VPN المدمجة في ويندوز.",
+            safe_en: "Safe to leave Manual (or disable RemoteAccess) only if you never use VPNs or Windows routing.",
+            safe_ar: "آمنة للترك يدوياً فقط إذا كنت لا تستخدم VPN نهائياً (لا توقف RasMan إذا كنت تستخدم أي VPN).",
+            impact_en: "Disabling RasMan breaks most Windows VPN clients; keeping it Manual uses virtually zero resources when idle.",
+            impact_ar: "إيقاف RasMan يعطّل معظم برامج VPN؛ بينما تركها «يدوي» لا يستهلك موارد تُذكر عند عدم استخدام VPN.",
+        },
+        "svc.remoteregistry" => StaticEverydayCopy {
+            summary_en: "Lets another computer on the network edit this PC's Windows Registry remotely.",
+            summary_ar: "تسمح لحاسوب آخر على الشبكة بتعديل سجل النظام (Registry) في جهازك عن بُعد.",
+            what_en: "Allows remote IT administrators to read or modify the Windows Registry over a corporate network.",
+            what_ar: "تتيح لمسؤولي الشبكات في الشركات قراءة أو تعديل سجل النظام عن بُعد عبر الشبكة المحلية.",
+            keep_en: "Keep enabled only if your company IT department explicitly requires Remote Registry access.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كانت إدارة تقنية المعلومات في عملك تطلب الوصول عن بُعد لسجل النظام.",
+            safe_en: "Safe and good for security to keep Disabled on personal home and gaming PCs.",
+            safe_ar: "آمنة ومفيدة للأمان عند إبقائها معطّلة على الأجهزة الشخصية والمنزلية.",
+            impact_en: "Improves security posture slightly by closing an unused remote admin surface; zero effect on apps or games.",
+            impact_ar: "تعزّز الأمان بإغلاق منفذ إدارة عن بُعد غير مستخدم، دون أي تأثير على التطبيقات أو الألعاب.",
+        },
+        "svc.retaildemo" => StaticEverydayCopy {
+            summary_en: "Store-display demo mode used only on computers sitting on retail shop shelves.",
+            summary_ar: "وضع العرض الترويجي المخصص فقط للأجهزة المعروضة داخل متاجر الإلكترونيات.",
+            what_en: "Controls automated demo loops and resets on store showcase PCs.",
+            what_ar: "تتحكم في عروض العرض التلقائية وإعادة الضبط للأجهزة المعروضة للبيع في المتاجر.",
+            keep_en: "Never needed on a regular home, work, or gaming PC.",
+            keep_ar: "لا يحتاجها أي جهاز منزلي أو جهاز ألعاب أو عمل معتاد.",
+            safe_en: "Completely safe to disable on all personal PCs.",
+            safe_ar: "آمنة تماماً للإيقاف على جميع الأجهزة الشخصية.",
+            impact_en: "Zero impact on games, Windows updates, or desktop apps.",
+            impact_ar: "لا يوجد أي تأثير على الألعاب أو التحديثات أو البرامج.",
+        },
+        "svc.spooler" => StaticEverydayCopy {
+            summary_en: "Manages printing queues for physical printers and 'Print to PDF'.",
+            summary_ar: "تدير قائمة انتظار الطباعة للطابعات الفعلية وميزة «الطباعة إلى PDF».",
+            what_en: "Queues documents sent to physical printers as well as virtual printers like Microsoft Print to PDF.",
+            what_ar: "تنظّم إرسال المستندات إلى الطابعات الفعلية وكذلك الطابعات الافتراضية مثل حفظ الملفات كـ PDF.",
+            keep_en: "Keep enabled if you print documents, use a network/USB printer, or use 'Microsoft Print to PDF'.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تطبع مستندات على طابعة فعلية أو تستخدم ميزة «Print to PDF».",
+            safe_en: "Safe to disable only on a gaming-only PC where you never print and never use Print to PDF.",
+            safe_ar: "آمنة للإيقاف فقط على جهاز ألعاب لا تستخدم فيه أي طابعة ولا ميزة الطباعة إلى PDF.",
+            impact_en: "Frees one always-running background service and slightly reduces attack surface; re-enable anytime you need to print.",
+            impact_ar: "توقف خدمة خلفية دائمة وتقلل سطح الهجوم قليلاً، ويمكن إعادة تفعيلها فوراً عند الحاجة للطباعة.",
+        },
+        "svc.ssdpsrv" => StaticEverydayCopy {
+            summary_en: "Discovers smart TVs, routers, cast targets, and media devices on your local network.",
+            summary_ar: "تكتشف التلفازات الذكية وأجهزة البث والطابعات وأجهزة الشبكة المحلية تلقائياً.",
+            what_en: "Listens for UPnP/SSDP announcements so Windows can automatically spot local media players, smart TVs, and routers.",
+            what_ar: "تستقبل إشعارات UPnP/SSDP حتى يتمكن ويندوز من اكتشاف أجهزة الوسائط والراوتر والتلفازات على شبكتك.",
+            keep_en: "Keep enabled if you cast media to TVs, discover local printers/NAS boxes, or use UPnP network devices.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تبث المحتوى إلى التلفاز أو تكتشف أجهزة الشبكة والطابعات تلقائياً.",
+            safe_en: "Safe to set Manual or disable if you do not use local network auto-discovery or casting.",
+            safe_ar: "آمنة للضبط اليدوي أو الإيقاف إذا كنت لا تعتمد على الاكتشاف التلقائي لأجهزة الشبكة المحلية.",
+            impact_en: "Slightly trims local network broadcast chatter; does not change online game ping or bandwidth.",
+            impact_ar: "تقلل قليلاً من رسائل الاكتشاف داخل الشبكة المحلية دون تغيير في سرعة الإنترنت أو البينغ.",
+        },
+        "svc.ssh-agent" => StaticEverydayCopy {
+            summary_en: "Holds SSH private keys in memory for developers connecting to Git or Linux servers.",
+            summary_ar: "تحفظ مفاتيح SSH في الذاكرة للمطورين عند الاتصال بخوادم Git أو Linux.",
+            what_en: "Runs the Windows OpenSSH Authentication Agent so you don't have to re-type SSH key passphrases repeatedly.",
+            what_ar: "تشغّل وكيل مصادقة OpenSSH لتسهيل الاتصال بخوادم التطوير وGit دون إعادة إدخال كلمة مرور المفتاح كل مرة.",
+            keep_en: "Keep enabled if you are a developer using SSH keys with Git, GitHub, VS Code Remote, or Linux servers.",
+            keep_ar: "أبقِها مفعّلة إذا كنت مطوّراً تستخدم مفاتيح SSH مع Git أو GitHub أو الخوادم البعيدة.",
+            safe_en: "Safe to disable if you never use SSH command-line tools.",
+            safe_ar: "آمنة للإيقاف إذا كنت لا تستخدم أدوات SSH أو خوادم التطوير.",
+            impact_en: "Usually disabled by default; zero impact on games or everyday desktop apps.",
+            impact_ar: "تكون معطّلة افتراضياً عادةً، ولا تؤثر على الألعاب أو الاستخدام اليومي.",
+        },
+        "svc.sysmain" => StaticEverydayCopy {
+            summary_en: "Preloads frequently used apps into unused RAM in the background (formerly Superfetch).",
+            summary_ar: "تحمّل البرامج الأكثر استخداماً مسبقاً في الذاكرة الفارغة في الخلفية (سابقاً Superfetch).",
+            what_en: "Learns which desktop apps you open often and reads parts of them into spare RAM before you click them.",
+            what_ar: "تتعلّم البرامج التي تفتحها باستمرار وتقرأ أجزاءً منها في الذاكرة الفارغة مسبقاً لتسريع فتحها لاحقاً.",
+            keep_en: "Keep enabled if you use a mechanical hard drive (HDD) or want common office apps to cold-start slightly faster.",
+            keep_ar: "أبقِها مفعّلة إذا كان نظامك يعمل على قرص صلب ميكانيكي (HDD) أو تفضّل تسريع فتح البرامج اليومية قليلاً.",
+            safe_en: "Safe to disable on fast NVMe/SSD gaming PCs — especially if you notice background disk activity bursts.",
+            safe_ar: "آمنة للإيقاف على أجهزة الألعاب المزوّدة بأقراص SSD/NVMe سريعة، خاصةً إذا لاحظت نشاط قرص مفاجئاً في الخلفية.",
+            impact_en: "Can reduce background disk read bursts and RAM churn on SSDs; games themselves load directly from SSD and stay unaffected.",
+            impact_ar: "قد تقلل ذروات قراءة القرص الخلفية على أقراص SSD؛ بينما تستمر الألعاب بالعمل بشكل طبيعي تماماً.",
+        },
+        "svc.tabletinputservice" => StaticEverydayCopy {
+            summary_en: "Powers the on-screen touch keyboard, handwriting panel, and pen input.",
+            summary_ar: "تشغّل لوحة المفاتيح اللمسية على الشاشة والكتابة اليدوية بالقلم.",
+            what_en: "Supports touchscreens, stylus pens, emoji/handwriting input panels, and the Windows touch keyboard.",
+            what_ar: "تدعم شاشات اللمس وأقلام الرسم والكتابة اليدوية ولوحة المفاتيح اللمسية على الشاشة.",
+            keep_en: "Keep enabled if you use a touchscreen laptop, 2-in-1 tablet, drawing pen, or Windows emoji/touch keyboard.",
+            keep_ar: "أبقِها مفعّلة إذا كان لديك شاشة لمس أو جهاز لوحي أو قلم رسم أو تستخدم لوحة اللمس.",
+            safe_en: "Safe to set Manual or disable on desktop PCs with a regular physical keyboard and mouse only.",
+            safe_ar: "آمنة للضبط اليدوي أو الإيقاف على الأجهزة المكتبية التي تستخدم لوحة مفاتيح وماوس عاديين فقط.",
+            impact_en: "Saves a small background process on non-touch desktops; zero impact on regular physical keyboards.",
+            impact_ar: "توفّر عملية خلفية بسيطة على الأجهزة دون شاشة لمس، ولا تؤثر على لوحة المفاتيح العادية.",
+        },
+        "svc.tapisrv" => StaticEverydayCopy {
+            summary_en: "Legacy phone-line telephony helper for dial-up modems and office phone software.",
+            summary_ar: "خدمة اتصالات هاتفية قديمة لمودمات الخط الأرضي وبرامج الهاتف المكتبية.",
+            what_en: "Provides Windows Telephony API (TAPI) support for dial-up modems and certain legacy VoIP/phone apps.",
+            what_ar: "توفّر واجهة الاتصال الهاتفي القديمة (TAPI) لمودمات الهاتف الأرضي وبعض برامج الاتصال القديمة.",
+            keep_en: "Keep enabled only if you use a dial-up modem, phone-line fax, or specialized office telephony software.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كنت تستخدم مودم هاتف أرضي أو برامج اتصالات مكتبية قديمة.",
+            safe_en: "Safe to leave Manual or disable on modern broadband/Wi-Fi home PCs (does not affect Discord, Zoom, or Teams).",
+            safe_ar: "آمنة للترك يدوياً أو الإيقاف على الأجهزة الحديثة (لا تؤثر إطلاقاً على Discord أو Zoom أو Teams).",
+            impact_en: "Zero effect on modern voice chat apps, games, or broadband internet.",
+            impact_ar: "لا تؤثر على برامج المحادثة الصوتية الحديثة أو الألعاب أو الإنترنت.",
+        },
+        "svc.termservice" | "svc.sessionenv" | "svc.umrdpservice" => StaticEverydayCopy {
+            summary_en: "Allows incoming Remote Desktop (RDP) connections to control this PC from another device.",
+            summary_ar: "تسمح بالاتصال بجهازك والتحكم به عن بُعد عبر ميزة «سطح المكتب البعيد» (RDP).",
+            what_en: "Handles incoming Remote Desktop sessions, session configuration, and remote printer/drive redirection.",
+            what_ar: "تدير جلسات سطح المكتب البعيد الواردة وإعداداتها وإعادة توجيه الطابعات والأقراص خلالها.",
+            keep_en: "Keep enabled if you connect into this PC using Microsoft Remote Desktop (RDP).",
+            keep_ar: "أبقِها مفعّلة إذا كنت تتصل بهذا الجهاز عن بُعد عبر ميزة سطح المكتب البعيد (Remote Desktop).",
+            safe_en: "Safe to disable if you never accept incoming Remote Desktop connections (connecting OUT to other PCs still works).",
+            safe_ar: "آمنة للإيقاف إذا لم تكن تسمح بالاتصال الوارد إلى جهازك عبر سطح المكتب البعيد.",
+            impact_en: "Higher impact on remote-access setups: disabling blocks incoming RDP logins; safe on local-only gaming desktops.",
+            impact_ar: "تأثير مرتفع لمستخدمي الوصول عن بُعد: تعطيلها يوقف جلسات RDP الواردة فقط، وآمن للأجهزة المحلية.",
+        },
+        "svc.trkwks" => StaticEverydayCopy {
+            summary_en: "Tracks moved files to repair broken desktop shortcuts across NTFS drives.",
+            summary_ar: "تتبع الملفات المنقولة لإصلاح الاختصارات المعطوبة على أقراص NTFS تلقائياً.",
+            what_en: "Runs the Distributed Link Tracking Client to keep Windows shortcuts pointing to files even if they get moved.",
+            what_ar: "تحدّث اختصارات ويندوز تلقائياً لتظل تشير إلى الملفات حتى بعد نقلها داخل أقراص NTFS.",
+            keep_en: "Keep enabled if you rely on Windows automatically fixing shortcuts when you reorganize folders.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تعتمد على إصلاح الاختصارات تلقائياً عند نقل ملفاتك بين المجلدات.",
+            safe_en: "Safe to disable on gaming desktops where you manage your own folders and shortcuts.",
+            safe_ar: "آمنة للإيقاف على أجهزة الألعاب التي تنظم ملفاتها واختصاراتها بنفسك.",
+            impact_en: "Removes one minor always-on background service; broken shortcuts simply stay broken instead of auto-healing.",
+            impact_ar: "توقف خدمة خلفية بسيطة؛ والفرق الوحيد أن الاختصارات لا تُصلَح تلقائياً عند نقل الملف الأصلي.",
+        },
+        "svc.tzautoupdate" => StaticEverydayCopy {
+            summary_en: "Automatically changes your Windows clock time zone when you travel.",
+            summary_ar: "تغيّر المنطقة الزمنية لساعة ويندوز تلقائياً عند السفر بين الدول.",
+            what_en: "Updates the Windows time zone using location services when your PC moves to a different region.",
+            what_ar: "تحدّث المنطقة الزمنية للنظام تلقائياً اعتماداً على الموقع الجغرافي عند انتقال الجهاز.",
+            keep_en: "Keep enabled on a travel laptop if you want Windows to switch time zones automatically.",
+            keep_ar: "أبقِها مفعّلة على الحواسيب المحمولة أثناء السفر لتحديث التوقيت تلقائياً.",
+            safe_en: "Safe to disable on a stationary desktop PC that stays in one time zone (your regular clock sync still works).",
+            safe_ar: "آمنة للإيقاف على الأجهزة المكتبية الثابتة في منطقة زمنية واحدة (تبقى مزامنة الساعة العادية تعمل).",
+            impact_en: "No effect on clock accuracy or games; simply stops automatic location-based time-zone switches.",
+            impact_ar: "لا تؤثر على دقة الساعة أو الألعاب؛ فقط توقف تغيير المنطقة الزمنية التلقائي حسب الموقع.",
+        },
+        "svc.uevagentservice" => StaticEverydayCopy {
+            summary_en: "Enterprise roaming-profile helper that syncs work settings across company PCs.",
+            summary_ar: "خدمة مؤسسية لمزامنة إعدادات الموظف عبر حواسيب الشركة — غير مستخدمة في المنزل.",
+            what_en: "Syncs desktop and app preferences across corporate Windows Enterprise computers (User Experience Virtualization).",
+            what_ar: "تزامن تفضيلات سطح المكتب والتطبيقات بين أجهزة ويندوز المؤسسية في بيئات الشركات.",
+            keep_en: "Keep enabled only on corporate Enterprise PCs configured with UE-V roaming profiles.",
+            keep_ar: "أبقِها مفعّلة فقط على أجهزة الشركات المهيأة بمزامنة UE-V.",
+            safe_en: "Safe to disable on personal home and gaming PCs.",
+            safe_ar: "آمنة للإيقاف على الأجهزة المنزلية والشخصية.",
+            impact_en: "Zero effect on personal settings, cloud saves, or games.",
+            impact_ar: "لا تؤثر إطلاقاً على إعداداتك الشخصية أو حفظ الألعاب السحابي.",
+        },
+        "svc.uhssvc" => StaticEverydayCopy {
+            summary_en: "Helps keep Windows Update components healthy and able to install security patches.",
+            summary_ar: "تحافظ على سلامة مكونات تحديثات ويندوز وقدرتها على تثبيت التحديثات الأمنية.",
+            what_en: "Runs the Microsoft Update Health Service to repair Windows Update components when updates stall.",
+            what_ar: "تفحص وتصلح مكونات تحديثات ويندوز في الخلفية لضمان استمرار وصول التحديثات الأمنية.",
+            keep_en: "Recommended to KEEP ENABLED (or Manual) so Windows security updates stay reliable.",
+            keep_ar: "يُفضّل إبقاؤها مفعّلة (أو يدوية) لضمان استمرار تحديثات أمان ويندوز دون مشاكل.",
+            safe_en: "Only disable temporarily if you are deliberately managing Windows Update manually and understand the trade-off.",
+            safe_ar: "لا توقفها إلا إذا كنت تدير تحديثات ويندوز يدوياً وتتفهم أثر ذلك على التحديثات الأمنية.",
+            impact_en: "Low background footprint; disabling does not improve gaming FPS and can delay security updates.",
+            impact_ar: "استهلاكها منخفض جداً؛ وإيقافها لا يزيد الفريمات وقد يسبب تعثّر التحديثات الأمنية.",
+        },
+        "svc.wdnissvc" | "svc.windefend" => StaticEverydayCopy {
+            summary_en: "Core Microsoft Defender Antivirus real-time malware and network protection (Protected).",
+            summary_ar: "الحماية الأساسية في Microsoft Defender ضد الفيروسات وتهديدات الشبكة (محمية).",
+            what_en: "Monitors files and network traffic in real time to block malware, ransomware, and malicious downloads.",
+            what_ar: "تفحص الملفات وحركة الشبكة لحظياً لحماية جهازك من الفيروسات وبرامج الفدية والتنزيلات الضارة.",
+            keep_en: "Strongly recommended to KEEP ENABLED unless another trusted antivirus suite manages protection.",
+            keep_ar: "يُوصى بشدة بإبقائها مفعّلة دائماً ما لم يكن لديك برنامج مكافحة فيروسات موثوق بديل.",
+            safe_en: "Protected by Windows Tamper Protection — manage directly inside Windows Security if ever needed.",
+            safe_ar: "محمية بواسطة «حماية العبث» في ويندوز — تُدار مباشرة من إعدادات «أمن ويندوز» عند الضرورة فقط.",
+            impact_en: "Critical security protection; PC Detective X keeps it strictly protected and never silently weakens Defender.",
+            impact_ar: "حماية أمنية أساسية؛ يحافظ PC Detective X عليها محمية ولا يضعفها في الخلفية أبداً.",
+        },
+        "svc.wersvc" => StaticEverydayCopy {
+            summary_en: "Collects Windows crash dumps and optionally sends error reports to Microsoft.",
+            summary_ar: "تجمع سجلات أعطال البرامج وترسل تقارير الأخطاء إلى مايكروسوفت عند حدوث تعطل.",
+            what_en: "Generates crash reports and minidumps when Windows apps crash so problems can be diagnosed.",
+            what_ar: "تنشئ تقارير الأعطال وملفات التشخيص عند توقف أي برنامج بشكل مفاجئ لتسهيل معرفة السبب.",
+            keep_en: "Keep enabled (or Manual) if you want Windows to log app crash reports for troubleshooting.",
+            keep_ar: "أبقِها مفعّلة (أو يدوية) إذا كنت ترغب في تسجيل تقارير أعطال البرامج والألعاب لتشخيصها لاحقاً.",
+            safe_en: "Safe to disable if you prefer not to upload error reports to Microsoft and do not need WER crash dumps.",
+            safe_ar: "آمنة للإيقاف إذا كنت لا تريد إرسال تقارير الأخطاء ولا تحتاج إلى تقارير WER.",
+            impact_en: "Only wakes up when a program crashes; disabling slightly improves privacy with no steady FPS change.",
+            impact_ar: "لا تعمل إلا عند تعطل برنامج؛ وتعطيلها يعزز الخصوصية قليلاً دون تغيير مباشر في الفريمات.",
+        },
+        "svc.wisvc" => StaticEverydayCopy {
+            summary_en: "Manages Windows Insider preview-build enrollment — unused on regular Windows releases.",
+            summary_ar: "تدير الاشتراك في النسخ التجريبية (Windows Insider) — غير مستخدمة في النسخ المستقرة.",
+            what_en: "Connects your PC to Microsoft's Windows Insider program to receive beta Windows builds.",
+            what_ar: "تربط جهازك ببرنامج النسخ التجريبية من ويندوز لتلقي التحديثات الاختبارية المبكرة.",
+            keep_en: "Keep enabled only if you intentionally test beta Windows Insider builds.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كنت مشتركاً عمداً في النسخ التجريبية لنظام ويندوز.",
+            safe_en: "Safe to disable on standard stable Windows 10 and Windows 11 installations.",
+            safe_ar: "آمنة للإيقاف على جميع نسخ ويندوز 10 وويندوز 11 المستقرة العادية.",
+            impact_en: "Zero effect on regular Windows updates, games, or apps.",
+            impact_ar: "لا تؤثر على تحديثات ويندوز العادية أو الألعاب أو البرامج.",
+        },
+        "svc.wlansvc" => StaticEverydayCopy {
+            summary_en: "Runs all Wi-Fi networking on this PC (Required if you use Wi-Fi).",
+            summary_ar: "تشغّل جميع اتصالات الواي فاي (Wi-Fi) على الجهاز (أساسية إذا كنت تستخدم واي فاي).",
+            what_en: "Discovers, connects to, and maintains wireless Wi-Fi networks.",
+            what_ar: "تكتشف شبكات الواي فاي وتتصل بها وتحافظ على استقرار الاتصال اللاسلكي.",
+            keep_en: "MUST stay enabled on laptops and any desktop that uses Wi-Fi or wireless hotspot.",
+            keep_ar: "يجب إبقاؤها مفعّلة على الأجهزة المحمولة وأي جهاز مكتبي يعتمد على الواي فاي.",
+            safe_en: "Safe to disable ONLY on a wired Ethernet-only desktop that never uses Wi-Fi.",
+            safe_ar: "آمنة للإيقاف فقط على جهاز مكتبي متصل بكابل إيثرنت دائماً ولا يستخدم الواي فاي نهائياً.",
+            impact_en: "Higher impact: disabling immediately turns off Wi-Fi; wired Ethernet stays unaffected.",
+            impact_ar: "تأثير مرتفع: تعطيلها يوقف الواي فاي فوراً، بينما يستمر اتصال كابل الإيثرنت بشكل طبيعي.",
+        },
+        "svc.wmpnetworksvc" => StaticEverydayCopy {
+            summary_en: "Shares your Windows Media Player library with older DLNA devices on the network.",
+            summary_ar: "تشارك مكتبة Windows Media Player مع الأجهزة القديمة على الشبكة المحلية.",
+            what_en: "Streams music, photos, and videos from Windows Media Player to local UPnP/DLNA devices.",
+            what_ar: "تبث الصوتيات والصور والفيديو من مشغّل وسائط ويندوز إلى أجهزة DLNA المحلية.",
+            keep_en: "Keep enabled only if you stream media from Windows Media Player to a smart TV or console.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كنت تبث الوسائط من Windows Media Player إلى تلفاز أو جهاز آخر.",
+            safe_en: "Safe to disable on most home and gaming PCs.",
+            safe_ar: "آمنة للإيقاف على معظم الأجهزة المنزلية وأجهزة الألعاب.",
+            impact_en: "Stops an unnecessary media-sharing daemon; normal audio and video playback still works.",
+            impact_ar: "توقف خدمة مشاركة غير لازمة بينما يعمل تشغيل الفيديو والصوت محلياً بشكل طبيعي.",
+        },
+        "svc.wpnuserservice" => StaticEverydayCopy {
+            summary_en: "Delivers Windows desktop toast notifications and Action Center alerts.",
+            summary_ar: "تعرض إشعارات سطح المكتب وتنبيهات مركز الإشعارات في ويندوز.",
+            what_en: "Handles pop-up notifications from Windows, email apps, chat apps, and system alerts for your user session.",
+            what_ar: "تتولى عرض الإشعارات المنبثقة من ويندوز وتطبيقات البريد والمحادثة وتنبيهات النظام لحسابك.",
+            keep_en: "Keep enabled if you want desktop toast notifications from Windows, Outlook, Teams, or Store apps.",
+            keep_ar: "أبقِها مفعّلة إذا كنت ترغب في ظهور إشعارات سطح المكتب من ويندوز والتطبيقات.",
+            safe_en: "Safe to disable only if you never want Windows toast notifications (Focus Assist / Do Not Disturb is usually gentler).",
+            safe_ar: "آمنة للإيقاف فقط إذا كنت لا تريد أي إشعارات من ويندوز نهائياً (غالباً يكفي وضع عدم الإزعاج).",
+            impact_en: "Disabling hides all Windows Action Center popups; use Windows Do Not Disturb if you only want silence while gaming.",
+            impact_ar: "إيقافها يخفي جميع إشعارات مركز التنبيهات؛ وإذا أردت الهدوء أثناء اللعب فقط فوضع عدم الإزعاج خيار ألطف.",
+        },
+        "svc.wsearch" => StaticEverydayCopy {
+            summary_en: "Indexes your files and emails in the background so Windows Search finds them faster.",
+            summary_ar: "تفهرس ملفاتك ورسائلك في الخلفية لتسريع نتائج البحث في ويندوز ومستكشف الملفات.",
+            what_en: "Scans folders and builds a searchable index for Start Menu, File Explorer, and Outlook search.",
+            what_ar: "تمسح المجلدات وتبني فهرساً جاهزاً لتسريع البحث في قائمة ابدأ ومستكشف الملفات وOutlook.",
+            keep_en: "Keep enabled if you frequently search inside File Explorer, Start Menu files, or Microsoft Outlook.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تبحث كثيراً عن الملفات داخل مستكشف الملفات أو قائمة ابدأ أو Outlook.",
+            safe_en: "Safe to disable if you rarely use Windows file search and want to eliminate background indexing disk spikes.",
+            safe_ar: "آمنة للإيقاف إذا نادراً ما تستخدم بحث ويندوز وترغب في إيقاف نشاط الفهرسة الخلفي على القرص.",
+            impact_en: "Stops periodic background disk/CPU indexing spikes; file search still works but takes longer to scan folders.",
+            impact_ar: "توقف ذروات القراءة والكتابة الناتجة عن الفهرسة الخلفية؛ ويبقى البحث ممكناً لكنه يصبح أبطأ.",
+        },
+        "svc.wwansvc" => StaticEverydayCopy {
+            summary_en: "Manages built-in 4G/5G SIM cellular broadband modems (mostly business laptops).",
+            summary_ar: "تدير شرائح الاتصال الخلوي المدمجة 4G/5G في بعض الحواسيب المحمولة.",
+            what_en: "Connects laptops equipped with an internal LTE/5G cellular modem and SIM/eSIM card.",
+            what_ar: "تشغّل مودم البيانات الخلوية المدمج بشريحة SIM/eSIM للاتصال بشبكات الجوال.",
+            keep_en: "Keep enabled only if your laptop has an active SIM/eSIM 4G or 5G cellular connection.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كان جهازك المحمول يستخدم شريحة اتصال خلوي 4G أو 5G فعلياً.",
+            safe_en: "Safe to disable on desktops and laptops that connect via Wi-Fi or Ethernet only.",
+            safe_ar: "آمنة للإيقاف على الأجهزة المكتبية والمحمولة التي تعتمد على الواي فاي أو الكابل فقط.",
+            impact_en: "Zero effect on Wi-Fi, Ethernet, phone tethering over Wi-Fi, or games.",
+            impact_ar: "لا تؤثر على الواي فاي أو الإيثرنت أو نقطة اتصال الهاتف أو الألعاب.",
+        },
+        "svc.xblauthmanager" | "svc.xblgamesave" | "svc.xboxgipsvc" | "svc.xboxnetapisvc" => StaticEverydayCopy {
+            summary_en: "Xbox Live & Game Pass helper (sign-in, cloud saves, Xbox controllers, multiplayer).",
+            summary_ar: "خدمات Xbox وGame Pass (تسجيل الدخول، الحفظ السحابي، أيدي تحكم Xbox، اللعب الجماعي).",
+            what_en: "Powers Xbox account sign-in, Game Pass cloud saves, Xbox controller accessories, and Xbox Live multiplayer networking.",
+            what_ar: "تشغّل تسجيل دخول حساب Xbox وحفظ ألعاب Game Pass السحابي وملحقات أيدي التحكم واللعب الجماعي.",
+            keep_en: "Keep enabled (Manual is great!) if you play any Xbox App, PC Game Pass, Minecraft, Forza, Halo, or Microsoft Store games.",
+            keep_ar: "أبقِها مفعّلة (أو في وضع يدوي) إذا كنت تلعب ألعاب Game Pass أو متجر مايكروسوفت أو Minecraft أو Forza أو Halo.",
+            safe_en: "Safe to disable ONLY if you never use Xbox App, PC Game Pass, Microsoft Store games, or Xbox controllers.",
+            safe_ar: "آمنة للإيقاف فقط إذا كنت لا تستخدم تطبيق Xbox أو Game Pass أو ألعاب متجر مايكروسوفت نهائياً.",
+            impact_en: "Usually stays Manual/Stopped until an Xbox game starts — disabling breaks Xbox sign-in/cloud saves with little benefit.",
+            impact_ar: "تكون عادةً متوقفة في الوضع اليدوي ولا تعمل إلا عند فتح لعبة Xbox؛ وتعطيلها يوقف تسجيل الدخول والحفظ السحابي.",
+        },
+        "svc.wmiregistrationservice" | "svc.intel-r-platform-license-manager-service" | "svc.jhi-service" => StaticEverydayCopy {
+            summary_en: "Hardware vendor helper installed with motherboard/chipset or Intel platform drivers.",
+            summary_ar: "خدمة مساعدة من الشركة المصنّعة للعتاد تُثبّت مع تعريفات اللوحة الأم أو منصة Intel.",
+            what_en: "Registers vendor hardware sensors, platform licensing, or trusted Intel chipset services for vendor utilities.",
+            what_ar: "تدير تسجيل مكونات العتاد أو تراخيص المنصة أو خدمات شرائح Intel المخصصة لأدوات الشركة المصنّعة.",
+            keep_en: "Keep enabled if you use official vendor utilities (such as Intel/OEM motherboard tools or DRM/platform apps).",
+            keep_ar: "أبقِها مفعّلة إذا كنت تعتمد على أدوات الشركة المصنّعة الرسمية للوحة الأم أو تطبيقات منصة Intel.",
+            safe_en: "Safe to set Manual (safer than Disabled) if you do not use vendor companion software.",
+            safe_ar: "يُفضّل ضبطها على «يدوي» بدلاً من التعطيل الكامل إذا لم تكن تستخدم برامج الشركة المصنّعة.",
+            impact_en: "Very low impact; disabling rarely boosts FPS and may disable vendor utility readouts.",
+            impact_ar: "تأثيرها محدود جداً؛ وتعطيلها نادراً ما يغيّر الأداء وقد يوقف بعض أدوات المورّد.",
+        },
+        "svc.codexsandboxservice-openai-codex" => StaticEverydayCopy {
+            summary_en: "Optional developer sandbox isolation service installed by OpenAI Codex tooling.",
+            summary_ar: "خدمة عزل اختيارية للمطورين تُثبّت مع أداة OpenAI Codex.",
+            what_en: "Provides OS-level sandbox isolation when running OpenAI Codex developer tools on Windows.",
+            what_ar: "توفّر بيئة عزل آمنة على مستوى النظام عند تشغيل أدوات التطوير الخاصة بـ OpenAI Codex.",
+            keep_en: "Keep enabled (or Manual) if you use OpenAI Codex CLI or desktop tooling on this PC.",
+            keep_ar: "أبقِها مفعّلة (أو يدوية) إذا كنت تستخدم أدوات OpenAI Codex على هذا الجهاز.",
+            safe_en: "Safe to set Manual or disable if you no longer use OpenAI Codex.",
+            safe_ar: "آمنة للضبط اليدوي أو الإيقاف إذا لم تعد تستخدم أداة OpenAI Codex.",
+            impact_en: "Idle unless Codex is running; zero impact on games.",
+            impact_ar: "تبقى خاملة ما لم تكن الأداة قيد التشغيل؛ ولا تؤثر على الألعاب.",
+        },
+        "reg.allowgamedvr" => StaticEverydayCopy {
+            summary_en: "System-wide Windows policy controlling whether Xbox Game Bar recording is allowed.",
+            summary_ar: "سياسة على مستوى النظام تتحكم في السماح بتسجيل الألعاب عبر شريط Xbox أو منعه.",
+            what_en: "Sets the machine-wide Windows policy that allows or blocks Game DVR recording across all user accounts.",
+            what_ar: "تضبط سياسة ويندوز الشاملة للسماح بتسجيل Game DVR أو منعه لجميع مستخدمي الجهاز.",
+            keep_en: "Keep Default/Enabled if you use Xbox Game Bar clips or want Windows to manage recording per user.",
+            keep_ar: "أبقِها افتراضية أو مفعّلة إذا كنت تستخدم تسجيل شريط Xbox أو تفضّل التحكم من إعدادات المستخدم.",
+            safe_en: "Safe to disable if you want Game DVR completely blocked system-wide across all accounts.",
+            safe_ar: "آمنة للإيقاف إذا كنت تريد إغلاق تسجيل Game DVR بالكامل على مستوى الجهاز.",
+            impact_en: "Prevents Windows Game Bar recording hooks from activating; reversible anytime with Recovery.",
+            impact_ar: "تمنع تشغيل خطافات تسجيل شريط Xbox على مستوى النظام، ويمكن التراجع عنها بالكامل عبر الاسترداد.",
+        },
+        "reg.allowtelemetry" => StaticEverydayCopy {
+            summary_en: "Controls how much diagnostic usage data Windows sends to Microsoft.",
+            summary_ar: "تتحكم في مستوى بيانات التشخيص والاستخدام التي يرسلها ويندوز إلى مايكروسوفت.",
+            what_en: "Sets the Windows diagnostic data collection level (Default, Security, Basic, Enhanced, or Full).",
+            what_ar: "تحدّد مستوى جمع بيانات التشخيص في ويندوز (افتراضي، الأمان، أساسي، محسّن، أو كامل).",
+            keep_en: "Keep Default or Basic if you use Windows Insider builds or want standard Windows troubleshooting diagnostics.",
+            keep_ar: "أبقِها افتراضية أو أساسية إذا كنت تستخدم نسخ Insider أو تقارير تشخيص ويندوز المعتادة.",
+            safe_en: "Safe to lower to Basic (1) or Security (0) for better privacy on personal gaming PCs.",
+            safe_ar: "آمنة للخفض إلى «أساسي» أو «الأمان» لتقليل البيانات المرسلة وتعزيز الخصوصية.",
+            impact_en: "Reduces background diagnostic uploads and enhances privacy; regular games and apps are unaffected.",
+            impact_ar: "تقلل إرسال بيانات التشخيص في الخلفية وتعزز الخصوصية دون أي تأثير على الألعاب أو التطبيقات.",
+        },
+        "reg.excludewudriversinqualityupdate" => StaticEverydayCopy {
+            summary_en: "Stops Windows Update from silently overwriting your GPU, audio, or chipset drivers.",
+            summary_ar: "تمنع تحديثات ويندوز من استبدال تعريفات كرت الشاشة أو الصوت تلقائياً دون إذنك.",
+            what_en: "Tells Windows Update to still deliver Windows security patches while skipping automatic third-party hardware driver replacements.",
+            what_ar: "تُبقي تحديثات أمان ويندوز شغالة بشكل طبيعي، لكنها تمنع استبدال تعريفات العتاد تلقائياً أثناء التحديثات.",
+            keep_en: "Keep Default/OFF if you prefer Windows Update to manage all hardware drivers automatically.",
+            keep_ar: "أبقِ المنع غير مفعّل (افتراضي) إذا كنت تفضّل أن يتولى ويندوز تحديث جميع التعريفات تلقائياً.",
+            safe_en: "Helpful to enable (exclude drivers) if you install official NVIDIA/AMD/Intel drivers manually and want to prevent driver rollbacks.",
+            safe_ar: "مفيد تفعيله إذا كنت تثبّت تعريفات NVIDIA أو AMD أو Intel بنفسك وتريد منع ويندوز من استبدالها.",
+            impact_en: "Prevents surprise GPU driver downgrades during gaming weeks; you simply update GPU/chipset drivers yourself when needed.",
+            impact_ar: "يمنع مفاجآت استبدال تعريف كرت الشاشة بإصدار أقدم، وستتولى تحديث تعريفاتك يدوياً وقتما تشاء.",
+        },
+        "background.policy" => StaticEverydayCopy {
+            summary_en: "Controls whether Microsoft Store (UWP) apps are allowed to keep running in the background.",
+            summary_ar: "تتحكم في السماح لتطبيقات متجر مايكروسوفت بالعمل في الخلفية عند إغلاقها.",
+            what_en: "Sets Windows policy for Store apps (Mail, Weather, Photos, Xbox companion helpers) running silently in the background.",
+            what_ar: "تضبط سياسة ويندوز لعمل تطبيقات المتجر (مثل الطقس والصور والبريد) في الخلفية دون فتحها.",
+            keep_en: "Keep Default/User if you rely on Microsoft Store apps syncing mail, calendar, or live widgets in the background.",
+            keep_ar: "أبقِها افتراضية إذا كنت تعتمد على مزامنة تطبيقات المتجر مثل البريد والتنبيهات في الخلفية.",
+            safe_en: "Safe to set to Deny if you rarely use Store apps and want fewer idle background wakeups.",
+            safe_ar: "آمنة للضبط على «منع» إذا نادراً ما تستخدم تطبيقات المتجر وتريد تقليل نشاط الخلفية.",
+            impact_en: "Reduces idle RAM/CPU wakeups from unused Store apps; standard Win32 games and apps (Steam, browsers, Discord) are unaffected.",
+            impact_ar: "تقلل نشاط تطبيقات المتجر غير المستخدمة في الخلفية؛ ولا تؤثر على الألعاب العادية أو Steam أو المتصفحات.",
+        },
+        "features.xps" => StaticEverydayCopy {
+            summary_en: "Legacy Microsoft XPS virtual printer — almost everyone uses PDF instead today.",
+            summary_ar: "طابعة XPS الافتراضية القديمة — أغلب المستخدمين يعتمدون على PDF بدلاً منها اليوم.",
+            what_en: "Installs or removes the optional Windows 'Microsoft XPS Document Writer' virtual printer.",
+            what_ar: "تثبّت أو تزيل الطابعة الافتراضية القديمة لإنشاء ملفات XPS.",
+            keep_en: "Keep enabled only if specific office software requires saving documents in .xps format.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كان لديك برنامج مكتبي محدد يطلب الحفظ بصيغة XPS.",
+            safe_en: "Safe to disable on home and gaming PCs (Print to PDF stays intact).",
+            safe_ar: "آمنة للإيقاف على الأجهزة المنزلية وأجهزة الألعاب (تبقى ميزة الطباعة إلى PDF تعمل).",
+            impact_en: "Keeps your printer list cleaner; requires a Windows restart when changed and has zero effect on gaming FPS.",
+            impact_ar: "تجعل قائمة الطابعات أنظف وتتطلب إعادة تشغيل عند التغيير، دون تأثير على الفريمات.",
+        },
+        "gpu.preference" => StaticEverydayCopy {
+            summary_en: "Shows which apps are assigned to your high-performance GPU vs integrated graphics (Read-only).",
+            summary_ar: "تعرض البرامج والألعاب المخصصة للعمل على كرت الشاشة القوي أو المدمج (للقراءة فقط).",
+            what_en: "Reads Windows per-app Graphics Preferences so you can verify your games use your dedicated GPU.",
+            what_ar: "تقرأ تفضيلات الرسوم لكل تطبيق في ويندوز لتتأكد من تشغيل ألعابك على بطاقة الرسوميات المنفصلة.",
+            keep_en: "Informational check — edit individual games inside Windows Settings -> System -> Display -> Graphics.",
+            keep_ar: "فحص معلوماتي فقط — لتخصيص لعبة معينة استخدم إعدادات ويندوز -> الشاشة -> الرسوميات.",
+            safe_en: "Read-only diagnostic card; PC Detective X does not alter per-app GPU rules automatically.",
+            safe_ar: "بطاقة للقراءة فقط ولا تعدّل إعدادات الرسوميات تلقائياً.",
+            impact_en: "Ensuring games target your dedicated GPU prevents accidental slowdowns on dual-GPU laptops.",
+            impact_ar: "التأكد من استخدام كرت الشاشة المنفصل يمنع هبوط الأداء على الأجهزة ذات بطاقتي رسوميات.",
+        },
+        "memory.pagefile" => StaticEverydayCopy {
+            summary_en: "Shows whether Windows automatically manages virtual memory (Page File) to prevent crashes.",
+            summary_ar: "تعرض ما إذا كان ويندوز يدير الذاكرة الافتراضية (Page File) تلقائياً لمنع توقف الألعاب.",
+            what_en: "Checks if Windows automatic pagefile sizing is active (needed even on 32 GB+ RAM systems for crash dumps and large games).",
+            what_ar: "تتحقق من تفعيل الإدارة التلقائية لملف الترحيل الضروري لاستقرار الألعاب الكبيرة وسجلات الأعطال حتى مع 32 GB RAM.",
+            keep_en: "Strongly recommended to KEEP AUTOMATIC so heavy games and apps never crash from out-of-commit errors.",
+            keep_ar: "يُوصى بشدة بإبقاء الإدارة التلقائية مفعّلة لمنع إغلاق الألعاب الثقيلة فجأة بسبب نفاد الذاكرة الافتراضية.",
+            safe_en: "Read-only safety check — disabling the Windows pagefile is unsafe and never recommended.",
+            safe_ar: "بطاقة فحص للقراءة فقط — تعطيل ملف الترحيل غير آمن ولا يُنصح به أبداً.",
+            impact_en: "Keeping automatic pagefile ON protects game stability without slowing down RAM when memory is plentiful.",
+            impact_ar: "إبقاء الإدارة التلقائية يحمي استقرار الألعاب ولا يبطّئ الذاكرة عندما تكون الرام كافية.",
+        },
+        "network.rss" => StaticEverydayCopy {
+            summary_en: "Spreads incoming network packet processing across multiple CPU cores (Read-only).",
+            summary_ar: "توزّع معالجة حزم الشبكة الواردة على عدة أنوية في المعالج لمنع الاختناق (للقراءة فقط).",
+            what_en: "Checks Receive-Side Scaling (RSS) on your network adapter so high-speed downloads don't overload a single CPU core.",
+            what_ar: "تفحص ميزة RSS على محوّل الشبكة حتى لا يضغط التنزيل السريع أو اللعب أونلاين على نواة معالج واحدة.",
+            keep_en: "Recommended ON on all modern multi-core CPUs and gigabit/multi-gigabit connections.",
+            keep_ar: "يُفضّل بقاؤها مفعّلة على جميع المعالجات متعددة الأنوية والاتصالات السريعة.",
+            safe_en: "Read-only diagnostic check — do not disable RSS on gaming PCs.",
+            safe_ar: "فحص للقراءة فقط — لا يُنصح بتعطيل RSS على أجهزة الألعاب.",
+            impact_en: "Helps keep CPU core 0 free from network bottlenecks during fast downloads and online multiplayer.",
+            impact_ar: "تمنع اختناق النواة الأولى للمعالج أثناء التحميل السريع أو اللعب عبر الإنترنت.",
+        },
+        "storage.trim" => StaticEverydayCopy {
+            summary_en: "Checks that SSD TRIM is active to keep your SSD fast and healthy over time (Read-only).",
+            summary_ar: "تتحقق من تفعيل أمر TRIM للحفاظ على سرعة وعمر قرص SSD على المدى الطويل (للقراءة فقط).",
+            what_en: "Verifies Windows NTFS TRIM notifications are enabled so SSDs can cleanly recycle deleted storage blocks.",
+            what_ar: "تتأكد من تفعيل إشعارات TRIM حتى ينظف قرص SSD الكتل المحذوفة تلقائياً ويحافظ على سرعته.",
+            keep_en: "MUST stay enabled on every SSD and NVMe drive for write speed and drive longevity.",
+            keep_ar: "يجب أن تبقى مفعّلة دائماً على جميع أقراص SSD وNVMe للحفاظ على الأداء وعمر القرص.",
+            safe_en: "Read-only diagnostic check — never disable SSD TRIM.",
+            safe_ar: "فحص للقراءة فقط — لا تعطّل أمر TRIM أبداً على أقراص SSD.",
+            impact_en: "Prevents gradual SSD write slowdowns and keeps game loading/patching responsive.",
+            impact_ar: "تمنع بطء الكتابة التدريجي على SSD وتحافظ على سرعة تحميل وتحديث الألعاب.",
+        },
+        "power.balanced" | "power.performance" => StaticEverydayCopy {
+            summary_en: "Switches Windows power behavior between cooler/quieter Balanced and responsive High Performance.",
+            summary_ar: "تبدّل خطة طاقة ويندوز بين «متوازن» الهادئ والموفر و«أداء عالٍ» الأسرع استجابةً.",
+            what_en: "Selects the active Windows power plan controlling CPU clock ramp-up speed, idle power draw, and fan acoustics.",
+            what_ar: "تختار خطة الطاقة النشطة في ويندوز للتحكم بسرعة استجابة تردد المعالج والحرارة وصوت المراوح.",
+            keep_en: "Use Balanced for laptops, quiet desktops, and modern Ryzen/Intel CPUs with great boost behavior; use High Performance for desktop responsiveness testing.",
+            keep_ar: "استخدم «متوازن» للأجهزة المحمولة والهدوء وتوفير الطاقة، و«أداء عالٍ» لتقليل تأخر استجابة المعالج على الأجهزة المكتبية.",
+            safe_en: "Switching between Balanced and High Performance is completely safe and reversible in one click.",
+            safe_ar: "التبديل بين الخطتين آمن تماماً ويمكن عكسه بنقرة واحدة في أي وقت.",
+            impact_en: "High Performance reduces CPU frequency ramp delay at the cost of higher idle watts/heat; Balanced saves power and keeps temps cooler.",
+            impact_ar: "خطة الأداء العالي تقلل تأخر رفع تردد المعالج مقابل حرارة وطاقة أعلى في الخمول، بينما «متوازن» يحافظ على برودة وهدوء الجهاز.",
+        },
+        _ => return None,
+    })
+}
+
+fn task_everyday_guidance(
+    def: &pcdx_optimizer::catalog::Definition,
+    lang: Language,
+    restart_note: String,
+) -> EverydayTweakGuidance {
+    let id = def.id.as_str();
+    let copy = if id.contains("consolidator")
+        || id.contains("usbceip")
+        || id.contains("sqm-tasks")
+        || id.contains("microsoft-compatibility-appraiser")
+        || id.contains("marebackup")
+        || id.contains("programdataupdater")
+        || id.contains("startupapptask")
+        || id.contains("dmclient")
+    {
+        StaticEverydayCopy {
+            summary_en: "Scheduled Windows telemetry, compatibility, or feedback check that runs in the background.",
+            summary_ar: "مهمة مجدولة في ويندوز لجمع بيانات التشخيص أو فحص التوافق أو رسائل الملاحظات في الخلفية.",
+            what_en: "Periodically scans installed apps, USB usage, or compatibility telemetry and reports summaries to Microsoft.",
+            what_ar: "تفحص التطبيقات المثبّتة أو إحصاءات الاستخدام أو التوافق دورياً في الخلفية وترسل ملخصات لمايكروسوفت.",
+            keep_en: "Keep enabled if you want Windows Upgrade Readiness reports or Feedback Hub diagnostic prompts.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تستخدم تقارير جاهزية ترقية ويندوز أو إشعارات مركز الملاحظات.",
+            safe_en: "Safe to disable on home and gaming PCs to reduce occasional background CPU/disk spikes and telemetry.",
+            safe_ar: "آمنة للإيقاف على الأجهزة المنزلية وأجهزة الألعاب لتقليل نشاط المعالج والقرص المفاجئ في الخلفية.",
+            impact_en: "Stops intermittent background maintenance/telemetry bursts; games, Steam, and desktop apps are completely unaffected.",
+            impact_ar: "توقف ذروات الفحص الخلفي وجمع البيانات الدورية دون أي تأثير على الألعاب أو التطبيقات.",
+        }
+    } else if id.contains("maps") {
+        StaticEverydayCopy {
+            summary_en: "Scheduled Windows Maps background task for offline map alerts and downloads.",
+            summary_ar: "مهمة مجدولة لتطبيق خرائط ويندوز لتحديث الخرائط المحفوظة وعرض تنبيهاتها.",
+            what_en: "Checks for updates to downloaded offline maps or displays Windows Maps notifications.",
+            what_ar: "تفحص تحديثات الخرائط المحفوظة دون اتصال أو تعرض إشعارات تطبيق خرائط ويندوز.",
+            keep_en: "Keep enabled only if you rely on the built-in Windows Maps app offline.",
+            keep_ar: "أبقِها مفعّلة فقط إذا كنت تستخدم تطبيق خرائط ويندوز دون اتصال.",
+            safe_en: "Safe to disable if you use browser maps (Google Maps, etc.) or never open Windows Maps.",
+            safe_ar: "آمنة للإيقاف إذا كنت تستخدم الخرائط عبر المتصفح ولا تحتاج لتطبيق خرائط ويندوز.",
+            impact_en: "Removes an unused scheduled background job with zero impact on games or Windows stability.",
+            impact_ar: "تزيل مهمة مجدولة غير مستخدمة دون أي تأثير على الألعاب أو استقرار النظام.",
+        }
+    } else if id.contains("synchronization") {
+        StaticEverydayCopy {
+            summary_en: "Syncs corporate offline network folders automatically in the background or at sign-in.",
+            summary_ar: "تزامن مجلدات الشبكة المؤسسية دون اتصال تلقائياً في الخلفية أو عند تسجيل الدخول.",
+            what_en: "Keeps local offline copies of shared company SMB folders synchronized with a work file server.",
+            what_ar: "تحافظ على تطابق النسخ المحلية من مجلدات الشبكة المشتركة مع خادم ملفات العمل.",
+            keep_en: "Keep enabled if you use Windows Offline Files with a work/office file server.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تستخدم ميزة «الملفات دون اتصال» مع خادم ملفات العمل.",
+            safe_en: "Safe to disable on home and gaming PCs without offline corporate network drives.",
+            safe_ar: "آمنة للإيقاف على الأجهزة المنزلية وأجهزة الألعاب التي لا تستخدم مجلدات شبكة دون اتصال.",
+            impact_en: "Eliminates unused background sync triggers; local folders and cloud apps (OneDrive/Google Drive) work normally.",
+            impact_ar: "توقف فحوصات المزامنة غير المستخدمة ولا تؤثر على ملفاتك المحلية أو OneDrive.",
+        }
+    } else if id.contains("update")
+        || id.contains("reboot-")
+        || id.contains("schedule-")
+        || id.contains("performremediation")
+        || id.contains("wakeupand")
+    {
+        StaticEverydayCopy {
+            summary_en: "Controls scheduled Windows Update or Microsoft Store maintenance, wakeups, or reboots.",
+            summary_ar: "تتحكم في جدولة تحديثات ويندوز أو متجر مايكروسوفت أو إيقاظ الجهاز وإعادة تشغيله للتحديث.",
+            what_en: "Schedules background update scans, update repairs, or automatic restarts for Windows and Store apps.",
+            what_ar: "تجدول فحوصات التحديث أو إصلاح مكونات التحديث أو إعادة التشغيل التلقائية لتحديثات ويندوز والمتجر.",
+            keep_en: "Keep enabled if you want Windows and Store apps to stay patched automatically without manual checks.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تريد بقاء ويندوز وتطبيقات المتجر محدّثة تلقائياً دون متابعة يدوية.",
+            safe_en: "Only disable wake/reboot tasks if you prefer checking and restarting for Windows updates manually (keep security patching in mind).",
+            safe_ar: "لا توقفها إلا إذا كنت تفضّل فحص التحديثات وإعادة التشغيل يدوياً بنفسك مع الحرص على التحديثات الأمنية.",
+            impact_en: "Prevents unexpected wake-from-sleep or update prompts, but you must check Windows Update manually to stay secure.",
+            impact_ar: "تمنع الإيقاظ المفاجئ أو إعادة التشغيل التلقائية، لكنها تتطلب منك فحص التحديثات الأمنية يدوياً.",
+        }
+    } else if id.contains("workplace")
+        || id.contains("automatic-device-join")
+        || id.contains("device-sync")
+        || id.contains("recovery-check")
+        || id.contains("detecthardwarechange")
+        || id.contains("remediatehardwarechange")
+        || id.contains("retry")
+        || id.contains("runonreboot")
+        || id.contains("ad-rms")
+        || id.contains("account-cleanup")
+        || id.contains("property-definition-sync")
+    {
+        StaticEverydayCopy {
+            summary_en: "Enterprise IT / workplace device provisioning task — rarely needed on personal home PCs.",
+            summary_ar: "مهمة مخصصة لأجهزة الشركات والمدارس (تجهيز ومزامنة المؤسسة) — نادراً ما تلزم في الأجهزة المنزلية.",
+            what_en: "Handles corporate Autopilot, Workplace Join, shared-PC cleanup, or enterprise rights templates.",
+            what_ar: "تدير تسجيل أجهزة الشركات (Workplace Join/Autopilot) أو قوالب صلاحيات المؤسسة في الخلفية.",
+            keep_en: "Keep enabled if this PC is connected to a work or school Microsoft 365 / Entra ID / Intune account.",
+            keep_ar: "أبقِها مفعّلة إذا كان جهازك مرتبطاً بحساب عمل أو جامعة (Microsoft 365 / Intune).",
+            safe_en: "Safe to disable on personal home and gaming PCs that are not managed by an organization.",
+            safe_ar: "آمنة للإيقاف على الأجهزة الشخصية والمنزلية غير المرتبطة بأي مؤسسة.",
+            impact_en: "Reduces unnecessary scheduled background tasks with zero impact on personal apps or games.",
+            impact_ar: "تقلل المهام المجدولة غير الضرورية في الخلفية دون أي تأثير على البرامج أو الألعاب.",
+        }
+    } else if id.contains("license")
+        || id.contains("svcrestarttask")
+        || id.contains("policyconverter")
+        || id.contains("verifiedpublisher")
+    {
+        StaticEverydayCopy {
+            summary_en: "Windows software licensing, Store entitlement, or publisher certificate check.",
+            summary_ar: "مهمة للتحقق من تراخيص ويندوز وتطبيقات المتجر أو شهادات ناشري البرامج.",
+            what_en: "Verifies Windows activation, Microsoft Store app licenses, or trusted software publisher policies.",
+            what_ar: "تتحقق من تنشيط ويندوز أو تراخيص تطبيقات المتجر أو شهادات الناشرين المعتمدين.",
+            keep_en: "Recommended to KEEP ENABLED so Windows activation, Game Pass, and Microsoft Store apps never hit license errors.",
+            keep_ar: "يُوصى بإبقائها مفعّلة لضمان عدم ظهور أخطاء تنشيط ويندوز أو تراخيص Game Pass وتطبيقات المتجر.",
+            safe_en: "Generally best left enabled — disabling offers no gaming benefit and can break Store/Xbox licenses.",
+            safe_ar: "الأفضل بقاؤها مفعّلة دائماً — تعطيلها لا يضيف أداءً وقد يسبب مشاكل في تراخيص الألعاب والمتجر.",
+            impact_en: "Runs very infrequently with negligible resource use; keeping it enabled avoids license headaches.",
+            impact_ar: "تعمل على فترات متباعدة جداً وبأثر شبه معدوم، وإبقاؤها يمنع مشاكل التراخيص.",
+        }
+    } else if id.contains("diskdiagnostic")
+        || id.contains("proxy")
+        || id.contains("memorydiagnostic")
+        || id.contains("analyzesystem")
+        || id.contains("winsat")
+        || id.contains("queuereporting")
+    {
+        StaticEverydayCopy {
+            summary_en: "Periodic Windows health, disk, memory, power, or crash-report maintenance task.",
+            summary_ar: "مهمة صيانة دورية في ويندوز لفحص صحة القرص أو الذاكرة أو الطاقة أو تقارير الأعطال.",
+            what_en: "Runs scheduled Windows hardware self-checks, performance ratings, or queued crash-report uploads during idle time.",
+            what_ar: "تشغّل فحوصات دورية لصحة العتاد أو تقييم الأداء أو إرسال تقارير الأعطال المؤجلة أثناء خمول الجهاز.",
+            keep_en: "Keep enabled if you want Windows to warn you automatically about SMART disk faults or upload crash diagnostics.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تريد تنبيهات ويندوز التلقائية عند أعطال القرص أو إرسال تقارير الأخطاء.",
+            safe_en: "Safe to disable if you already monitor disk/RAM health yourself (e.g., with PC Detective X) and want fewer idle maintenance runs.",
+            safe_ar: "آمنة للإيقاف إذا كنت تراقب صحة القرص والذاكرة بنفسك عبر PC Detective X وترغب في تقليل مهام الصيانة الخلفية.",
+            impact_en: "Reduces occasional idle background scans; runs only during maintenance windows so live gaming FPS is unaffected.",
+            impact_ar: "تقلل فحوصات الخلفية الدورية أثناء الخمول ولا تؤثر على استقرار الألعاب.",
+        }
+    } else if id.contains("familysafety") {
+        StaticEverydayCopy {
+            summary_en: "Monitors Microsoft Family Safety screen-time limits and parental controls.",
+            summary_ar: "تراقب إعدادات «أمان العائلة» وحدود وقت الاستخدام والرقابة الأبوية.",
+            what_en: "Applies Microsoft Family Safety web filters, screen-time schedules, and activity reports.",
+            what_ar: "تطبّق قيود وقت الشاشة وتصفية المحتوى وتقارير النشاط لحسابات الأطفال والعائلة.",
+            keep_en: "Keep enabled if you use Microsoft Family Safety parental controls on this PC.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تستخدم ميزة الرقابة الأبوية وأمان العائلة من مايكروسوفت.",
+            safe_en: "Safe to disable on adult personal PCs that do not use Microsoft Family Safety.",
+            safe_ar: "آمنة للإيقاف على الأجهزة الشخصية التي لا تستخدم ميزة أمان العائلة.",
+            impact_en: "Eliminates an unused parental-control monitor; zero effect on games or apps.",
+            impact_ar: "توقف خدمة رقابة غير مستخدمة دون أي تأثير على الألعاب أو التطبيقات.",
+        }
+    } else if id.contains("hybriddrive") || id.contains("storage-tiers") {
+        StaticEverydayCopy {
+            summary_en: "Optimizes hybrid SSD+HDD caches or multi-tier Windows Storage Spaces.",
+            summary_ar: "تحسّن ذاكرة الأقراص الهجينة (SSD+HDD) أو طبقات التخزين المتعددة في ويندوز.",
+            what_en: "Rebalances cached blocks on hybrid drives or multi-tier Windows Storage Spaces arrays.",
+            what_ar: "توازن البيانات المخزنة مؤقتاً في الأقراص الهجينة أو مصفوفات التخزين متعددة الطبقات.",
+            keep_en: "Keep enabled if you use a hybrid SSHD drive or tiered Windows Storage Spaces.",
+            keep_ar: "أبقِها مفعّلة إذا كان لديك قرص هجين أو مصفوفة تخزين Windows Storage Spaces.",
+            safe_en: "Safe to disable on standard single NVMe/SSD PCs that do not use Storage Spaces.",
+            safe_ar: "آمنة للإيقاف على الأجهزة المزوّدة بأقراص SSD/NVMe عادية بدون Storage Spaces.",
+            impact_en: "Usually skips quickly when no tiered storage exists; disabling simply keeps Task Scheduler cleaner.",
+            impact_ar: "تتجاوز التشغيل سريعاً عند عدم وجود تخزين هجين، وتعطيلها يبقي المهام المجدولة أنظف.",
+        }
+    } else {
+        StaticEverydayCopy {
+            summary_en: "Scheduled Windows background maintenance task that runs automatically on triggers.",
+            summary_ar: "مهمة صيانة مجدولة في ويندوز تعمل تلقائياً في الخلفية عند تحقق شروطها.",
+            what_en: "Runs an automated Windows maintenance step in the background when triggered by sign-in, idle time, or system schedules.",
+            what_ar: "تنفّذ خطوة صيانة تلقائية في ويندوز بالخلفية عند تسجيل الدخول أو الخمول أو حسب الجدول الزمني.",
+            keep_en: "Keep enabled if you rely on the associated Windows feature staying automatically maintained.",
+            keep_ar: "أبقِها مفعّلة إذا كنت تعتمد على بقاء هذه الميزة في ويندوز محدّثة وتُصان تلقائياً.",
+            safe_en: "Safe to disable only if you do not use this feature and want fewer scheduled background wakeups.",
+            safe_ar: "آمنة للإيقاف فقط إذا كنت لا تستخدم هذه الميزة وترغب في تقليل المهام المجدولة في الخلفية.",
+            impact_en: "Low routine impact; disabling stops this scheduled job without affecting normal games and desktop apps.",
+            impact_ar: "تأثيرها اليومي خفيف؛ وتعطيلها يوقف هذه المهمة المجدولة دون التأثير على الألعاب أو التطبيقات المعتادة.",
+        }
+    };
+    copy.into_guidance(lang, restart_note)
+}
+
+/// Returns clear, everyday bilingual guidance for EVERY Optimizer catalog entry (all 145 items),
+/// combining curated plain copy, `TweakPlainMeta`, and domain-aware fallbacks so users always see:
+/// - What the option does in simple terms
+/// - When to keep it enabled vs. when it is safe to disable
+/// - Honest expected impact on games, apps, and Windows (never fabricated FPS promises).
+pub fn everyday_tweak_guidance(
+    def: &pcdx_optimizer::catalog::Definition,
+    lang: Language,
+) -> EverydayTweakGuidance {
+    let restart_note = plain_meta_for(&def.id)
+        .map(|m| m.restart(lang).to_owned())
+        .unwrap_or_else(|| format_restart_note_from_def(def, lang));
+
+    if let Some(curated) = curated_everyday_copy(&def.id) {
+        return curated.into_guidance(lang, restart_note);
+    }
+
+    if let Some(meta) = plain_meta_for(&def.id) {
+        let (keep_enabled_if, safe_to_disable_if) = match lang {
+            Language::English => {
+                let stops = meta.stops_working_en;
+                let keep = if stops.starts_with("None") || stops.starts_with("No features") {
+                    format!(
+                        "Keep enabled/default if you prefer standard Windows behavior ({})",
+                        meta.disadvantage_en
+                    )
+                } else {
+                    format!("Keep enabled if you rely on: {stops}")
+                };
+                let safe = format!(
+                    "Safe to adjust or disable if you do not need those features and want: {}",
+                    meta.benefit_en
+                );
+                (keep, safe)
+            }
+            Language::Arabic => {
+                let stops = meta.stops_working_ar;
+                let keep = if stops.starts_with("لا تتوقف") {
+                    format!(
+                        "أبقِه بالوضع الافتراضي إذا كنت تفضّل سلوك ويندوز المعتاد ({})",
+                        meta.disadvantage_ar
+                    )
+                } else {
+                    format!("أبقِه مفعّلاً إذا كنت تعتمد على: {stops}")
+                };
+                let safe = format!(
+                    "آمن للتعديل أو الإيقاف إذا لم تكن بحاجة لهذه الميزات وترغب في: {}",
+                    meta.benefit_ar
+                );
+                (keep, safe)
+            }
+        };
+        let expected_impact = match lang {
+            Language::English => format!("{} Trade-off: {}", meta.benefit_en, meta.disadvantage_en),
+            Language::Arabic => format!("{} ملاحظة: {}", meta.benefit_ar, meta.disadvantage_ar),
+        };
+        return EverydayTweakGuidance {
+            summary: meta.short(lang).to_owned(),
+            what_it_does: meta.what(lang).to_owned(),
+            keep_enabled_if,
+            safe_to_disable_if,
+            expected_impact,
+            restart_note,
+        };
+    }
+
+    if def.source == pcdx_optimizer::catalog::Source::Task {
+        return task_everyday_guidance(def, lang, restart_note);
+    }
+
+    // Domain-aware everyday fallback for any remaining catalog entry (ensures 100% coverage).
+    let (name, expl, rec) = match lang {
+        Language::English => (
+            def.name.en.as_str(),
+            def.explanation.en.as_str(),
+            def.recommendation.en.as_str(),
+        ),
+        Language::Arabic => (
+            def.name.ar.as_str(),
+            def.explanation.ar.as_str(),
+            def.recommendation.ar.as_str(),
+        ),
+    };
+    match lang {
+        Language::English => EverydayTweakGuidance {
+            summary: format!("Controls {name} behavior in Windows."),
+            what_it_does: expl.to_owned(),
+            keep_enabled_if: format!(
+                "Keep enabled if you actively use {name} or prefer default Windows behavior."
+            ),
+            safe_to_disable_if: format!(
+                "Safe to disable only if you never use {name}. {rec}"
+            ),
+            expected_impact:
+                "Helps keep background activity cleaner when unused; reversible anytime via Recovery."
+                    .to_owned(),
+            restart_note,
+        },
+        Language::Arabic => EverydayTweakGuidance {
+            summary: format!("يتحكم في سلوك «{name}» داخل نظام ويندوز."),
+            what_it_does: expl.to_owned(),
+            keep_enabled_if: format!(
+                "أبقِه مفعّلاً إذا كنت تستخدم «{name}» أو تفضّل سلوك ويندوز الافتراضي."
+            ),
+            safe_to_disable_if: format!(
+                "آمن للإيقاف فقط إذا كنت لا تستخدم «{name}». {rec}"
+            ),
+            expected_impact:
+                "يساعد على تقليل النشاط غير الضروري في الخلفية عند عدم الحاجة؛ ويمكن التراجع عنه في أي وقت عبر الاسترداد."
+                    .to_owned(),
+            restart_note,
+        },
+    }
+}
+
+/// Concise everyday explanation of the 4 Windows service startup modes and `Startup only` vs `Also stop`.
+pub fn service_startup_modes_guide(lang: Language) -> &'static str {
+    match lang {
+        Language::English => {
+            "Modes: Automatic = starts with Windows | Auto (Delayed) = starts shortly after boot | Manual = runs only when an app needs it (safest balance) | Disabled = blocked from starting. 'Startup only' changes future boots safely; 'Also stop' stops the service immediately on Apply."
+        }
+        Language::Arabic => {
+            "شرح الأوضاع: تلقائي = يعمل مع إقلاع ويندوز | تلقائي (مؤجل) = يعمل بعد استقرار الإقلاع | يدوي = يعمل فقط عند حاجة تطبيق إليه (الخيار الأوسط الأكثر أماناً) | معطّل = يُمنع تشغيله. «بدء التشغيل فقط» يطبّق بأمان عند الإقلاع القادم، بينما «إيقاف الخدمة فوراً» يوقفها لحظة التطبيق."
+        }
+    }
+}

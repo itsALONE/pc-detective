@@ -208,6 +208,12 @@ pub struct AppSettings {
     /// V7 Last UTC timestamp when elevated `Prepare Recovery` / `setup-monitoring` verified Recovery Ready.
     #[serde(default)]
     pub last_verified_recovery_ready_utc: Option<String>,
+    /// V7 Read-only non-blocking GitHub Releases update check on startup (strictly blocked in Safe Mode).
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    /// V7 GitHub `owner/repo` slug queried by the read-only Releases update checker.
+    #[serde(default = "default_github_updates_repo")]
+    pub github_updates_repo: String,
     /// Ephemeral override from `--safe-mode` / `PCDX_SAFE_MODE` CLI/env; never persisted into settings.json.
     #[serde(skip)]
     pub runtime_safe_mode_override: bool,
@@ -265,6 +271,14 @@ fn default_focus_transition_cooldown_s() -> f64 {
     3.0
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
+fn default_github_updates_repo() -> String {
+    String::from(crate::diagnostics::update_checker::DEFAULT_GITHUB_UPDATES_REPO)
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -307,6 +321,8 @@ impl Default for AppSettings {
             welcome_guide_completed: false,
             monitoring_setup_completed: false,
             last_verified_recovery_ready_utc: None,
+            auto_check_updates: default_auto_check_updates(),
+            github_updates_repo: default_github_updates_repo(),
             runtime_safe_mode_override: false,
         }
     }

@@ -72,6 +72,9 @@ use std::{
 
 #[path = "optimizer_tweak_meta.rs"]
 mod optimizer_tweak_meta;
+pub use optimizer_tweak_meta::{
+    everyday_tweak_guidance, service_startup_modes_guide, EverydayTweakGuidance,
+};
 #[path = "recovery_controls.rs"]
 mod recovery_controls;
 pub use recovery_controls::{format_uac_launch_error, ApplyOutcomeSummary, RecoveryUiState};
@@ -2445,6 +2448,12 @@ impl OptimizerUiState {
         self.live_recovery.advanced_open = true;
     }
 
+    pub fn expand_tweak_details_from_csv(&mut self, ids_csv: &str) {
+        for id in ids_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            self.expanded_details.insert(id.to_owned());
+        }
+    }
+
     pub fn is_live_recovery_ready(&self) -> bool {
         self.live_recovery
             .is_recovery_ready(self.host_recovery_status.as_ref())
@@ -3858,14 +3867,8 @@ pub(crate) fn readable_power_plan_name(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-pub(super) fn plain_tweak_description(def: &Definition, lang: Language) -> &str {
-    if let Some(meta) = optimizer_tweak_meta::plain_meta_for(&def.id) {
-        return meta.short(lang);
-    }
-    match lang {
-        Language::English => &def.explanation.en,
-        Language::Arabic => &def.explanation.ar,
-    }
+pub(super) fn plain_tweak_description(def: &Definition, lang: Language) -> String {
+    optimizer_tweak_meta::everyday_tweak_guidance(def, lang).summary
 }
 
 pub(super) fn tweak_card_frame(pending: bool) -> egui::Frame {
@@ -5423,6 +5426,7 @@ fn render_unified_power_plan_card(
                         ui,
                         lang,
                         &meta,
+                        None,
                         &current_plan_label,
                         pending_str.as_deref(),
                         None,
@@ -5433,16 +5437,20 @@ fn render_unified_power_plan_card(
                             .as_ref()
                             .map(|p| p.active().to_owned())
                             .unwrap_or_else(|| "unknown".into());
-                        rtl::small(
-                            ui,
-                            lang,
-                            &format!(
+                        let tech_line = if lang == Language::Arabic {
+                            format!(
+                                "تفاصيل تقنية • المورد: power.active-scheme | الخطة النشطة: {active_guid} | متوازن: {} | أداء عالٍ: {}",
+                                power_scheme::BALANCED,
+                                power_scheme::PERFORMANCE
+                            )
+                        } else {
+                            format!(
                                 "Technical: power.active-scheme | Active GUID: {active_guid} | Balanced: {} | High Performance: {}",
                                 power_scheme::BALANCED,
                                 power_scheme::PERFORMANCE
-                            ),
-                            Palette::TEXT_MUTED,
-                        );
+                            )
+                        };
+                        rtl::small(ui, lang, &tech_line, Palette::TEXT_MUTED);
                     }
                 }
             });
@@ -6058,16 +6066,9 @@ fn render_multi_state_tweak_card(
                     }
                 });
 
-                let short_desc = if let Some(m) = plain_meta {
-                    m.short(lang)
-                } else {
-                    match lang {
-                        Language::English => def.explanation.en.as_str(),
-                        Language::Arabic => def.explanation.ar.as_str(),
-                    }
-                };
+                let guidance = optimizer_tweak_meta::everyday_tweak_guidance(def, lang);
                 ui.add_space(3.0);
-                rtl::small(ui, lang, short_desc, Palette::TEXT_MUTED);
+                rtl::small(ui, lang, &guidance.summary, Palette::TEXT_MUTED);
 
                 ui.add_space(2.0);
                 let cur_line = if lang == Language::Arabic {
@@ -6188,6 +6189,16 @@ fn render_multi_state_tweak_card(
                             ui,
                             lang,
                             &m,
+                            Some(&guidance),
+                            &current_label,
+                            pending_text.as_deref(),
+                            unavailable_reason.as_deref(),
+                        );
+                    } else {
+                        render_everyday_guidance_details(
+                            ui,
+                            lang,
+                            &guidance,
                             &current_label,
                             pending_text.as_deref(),
                             unavailable_reason.as_deref(),
@@ -6198,15 +6209,18 @@ fn render_multi_state_tweak_card(
                         ui.separator();
                         ui.add_space(4.0);
                         let rk_dbg = resource_key.as_deref().unwrap_or(id);
-                        rtl::small(
-                            ui,
-                            lang,
-                            &format!(
+                        let tech_line = if lang == Language::Arabic {
+                            format!(
+                                "تفاصيل تقنية • المعرّف: {} | المورد: {} | الهدف: {} | الاسترداد: {}",
+                                def.id, rk_dbg, def.target, def.recovery
+                            )
+                        } else {
+                            format!(
                                 "Technical • ID: {} | Resource: {} | Target: {} | Recovery: {}",
                                 def.id, rk_dbg, def.target, def.recovery
-                            ),
-                            Palette::TEXT_MUTED,
-                        );
+                            )
+                        };
+                        rtl::small(ui, lang, &tech_line, Palette::TEXT_MUTED);
                     }
                 }
             });
@@ -6341,10 +6355,10 @@ fn render_single_tweak_card(
                     }
                 });
 
-                // Concise 1-line description (plain language!)
-                let short_desc = plain_tweak_description(def, lang);
+                // Concise 1-line everyday description (plain language across all 145 items!)
+                let guidance = optimizer_tweak_meta::everyday_tweak_guidance(def, lang);
                 ui.add_space(3.0);
-                rtl::small(ui, lang, short_desc, Palette::TEXT_MUTED);
+                rtl::small(ui, lang, &guidance.summary, Palette::TEXT_MUTED);
 
                 // Service startup + live running status line, or unavailable reason
                 if let Some(ref reason) = unavailable_reason {
@@ -6562,6 +6576,13 @@ fn render_single_tweak_card(
                                     }
                                 });
                             }
+                            ui.add_space(4.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                optimizer_tweak_meta::service_startup_modes_guide(lang),
+                                Palette::TEXT_MUTED,
+                            );
                             ui.add_space(6.0);
                         }
                     }
@@ -6597,58 +6618,20 @@ fn render_single_tweak_card(
                             ui,
                             lang,
                             &m,
+                            Some(&guidance),
                             &current_state_label,
                             pending_text.as_deref(),
                             unavailable_reason.as_deref(),
                         );
                     } else {
-                        let explanation = match lang {
-                            Language::English => def.explanation.en.as_str(),
-                            Language::Arabic => def.explanation.ar.as_str(),
-                        };
-                        let recommendation = match lang {
-                            Language::English => def.recommendation.en.as_str(),
-                            Language::Arabic => def.recommendation.ar.as_str(),
-                        };
-                        render_detail_row(
+                        render_everyday_guidance_details(
                             ui,
                             lang,
-                            tr_logical(lang, "What it does", "وظيفة الإعداد"),
-                            explanation,
-                            Palette::TEXT_SECONDARY,
-                        );
-                        render_detail_row(
-                            ui,
-                            lang,
-                            tr_logical(lang, "Current state", "الحالة الحالية"),
+                            &guidance,
                             &current_state_label,
-                            Palette::TEXT_PRIMARY,
+                            pending_text.as_deref(),
+                            unavailable_reason.as_deref(),
                         );
-                        if let Some(ref p) = pending_text {
-                            render_detail_row(
-                                ui,
-                                lang,
-                                tr_logical(lang, "Pending change", "التغيير المعلّق"),
-                                p,
-                                Palette::ACCENT_PURPLE_SOFT,
-                            );
-                        }
-                        render_detail_row(
-                            ui,
-                            lang,
-                            tr_logical(lang, "Guidance", "التوصية"),
-                            recommendation,
-                            Palette::TEXT_SECONDARY,
-                        );
-                        if let Some(ref why) = unavailable_reason {
-                            render_detail_row(
-                                ui,
-                                lang,
-                                tr_logical(lang, "Availability", "التوفر"),
-                                why,
-                                Palette::ACCENT_AMBER,
-                            );
-                        }
                     }
 
                     if adv_view {
@@ -6659,25 +6642,31 @@ fn render_single_tweak_card(
                         let s_ref = scan_opt.unwrap_or(&empty);
                         let raw_obs = tweak_card_observed_label(def, &card.observed, s_ref, lang);
                         let (sup_lbl, _) = execution_support_badge(&def.id, def.class, lang);
-                        rtl::small(
-                            ui,
-                            lang,
-                            &format!(
+                        let tech_line = if lang == Language::Arabic {
+                            format!(
+                                "تفاصيل تقنية • المعرّف: {} | الدعم: {sup_lbl} | الهدف: {} | المرصود: {} | الاسترداد: {}",
+                                def.id, def.target, raw_obs, def.recovery
+                            )
+                        } else {
+                            format!(
                                 "Technical • ID: {} | Support: {sup_lbl} | Target: {} | Observed: {} | Recovery: {}",
                                 def.id, def.target, raw_obs, def.recovery
-                            ),
-                            Palette::TEXT_MUTED,
-                        );
+                            )
+                        };
+                        rtl::small(ui, lang, &tech_line, Palette::TEXT_MUTED);
                         if let Some(ref note) = card.documented_default {
-                            rtl::small(
-                                ui,
-                                lang,
-                                &format!(
+                            let def_line = if lang == Language::Arabic {
+                                format!(
+                                    "القيمة الافتراضية الموثّقة: {} ({}) — {}",
+                                    note.value, note.scope, note.source
+                                )
+                            } else {
+                                format!(
                                     "Documented Default: {} ({}) — {}",
                                     note.value, note.scope, note.source
-                                ),
-                                Palette::TEXT_MUTED,
-                            );
+                                )
+                            };
+                            rtl::small(ui, lang, &def_line, Palette::TEXT_MUTED);
                         }
                     }
                 }
@@ -6691,10 +6680,10 @@ fn render_detail_row(ui: &mut Ui, lang: Language, label: &str, value: &str, valu
     ui.add_space(2.0);
 }
 
-fn render_plain_meta_details(
+fn render_everyday_guidance_details(
     ui: &mut Ui,
     lang: Language,
-    meta: &optimizer_tweak_meta::TweakPlainMeta,
+    guidance: &optimizer_tweak_meta::EverydayTweakGuidance,
     current_state: &str,
     pending_state: Option<&str>,
     unavailable_reason: Option<&str>,
@@ -6702,8 +6691,33 @@ fn render_plain_meta_details(
     render_detail_row(
         ui,
         lang,
-        tr_logical(lang, "What it does", "وظيفة الإعداد"),
-        meta.what(lang),
+        tr_logical(lang, "What it does", "وظيفة الإعداد ببساطة"),
+        &guidance.what_it_does,
+        Palette::TEXT_SECONDARY,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "When to keep ON", "متى تُبقيه مفعّلاً"),
+        &guidance.keep_enabled_if,
+        Palette::ACCENT_CYAN,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "When safe to turn OFF", "متى يكون إيقافه آمناً"),
+        &guidance.safe_to_disable_if,
+        Palette::ACCENT_EMERALD,
+    );
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(
+            lang,
+            "Expected impact",
+            "التأثير المتوقع على الألعاب والنظام",
+        ),
+        &guidance.expected_impact,
         Palette::TEXT_SECONDARY,
     );
     render_detail_row(
@@ -6725,17 +6739,101 @@ fn render_plain_meta_details(
     render_detail_row(
         ui,
         lang,
-        tr_logical(lang, "Gaming & system benefit", "الفائدة المحتملة"),
-        meta.benefit(lang),
-        Palette::ACCENT_EMERALD,
+        tr_logical(lang, "Restart / sign-out", "إعادة التشغيل / تسجيل الخروج"),
+        &guidance.restart_note,
+        Palette::TEXT_MUTED,
     );
+    if let Some(why) = unavailable_reason {
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(lang, "Availability", "التوفر"),
+            why,
+            Palette::ACCENT_AMBER,
+        );
+    }
+}
+
+fn render_plain_meta_details(
+    ui: &mut Ui,
+    lang: Language,
+    meta: &optimizer_tweak_meta::TweakPlainMeta,
+    guidance_opt: Option<&optimizer_tweak_meta::EverydayTweakGuidance>,
+    current_state: &str,
+    pending_state: Option<&str>,
+    unavailable_reason: Option<&str>,
+) {
     render_detail_row(
         ui,
         lang,
-        tr_logical(lang, "Trade-offs", "السلبيات المحتملة"),
-        meta.disadvantage(lang),
+        tr_logical(lang, "What it does", "وظيفة الإعداد ببساطة"),
+        guidance_opt
+            .map(|g| g.what_it_does.as_str())
+            .unwrap_or_else(|| meta.what(lang)),
         Palette::TEXT_SECONDARY,
     );
+    if let Some(g) = guidance_opt {
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(lang, "When to keep ON", "متى تُبقيه مفعّلاً"),
+            &g.keep_enabled_if,
+            Palette::ACCENT_CYAN,
+        );
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(lang, "When safe to turn OFF", "متى يكون إيقافه آمناً"),
+            &g.safe_to_disable_if,
+            Palette::ACCENT_EMERALD,
+        );
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(
+                lang,
+                "Expected impact",
+                "التأثير المتوقع على الألعاب والنظام",
+            ),
+            &g.expected_impact,
+            Palette::TEXT_SECONDARY,
+        );
+    } else {
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(
+                lang,
+                "Expected impact",
+                "التأثير المتوقع على الألعاب والنظام",
+            ),
+            meta.benefit(lang),
+            Palette::ACCENT_EMERALD,
+        );
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(lang, "Trade-offs", "السلبيات المحتملة"),
+            meta.disadvantage(lang),
+            Palette::TEXT_SECONDARY,
+        );
+    }
+    render_detail_row(
+        ui,
+        lang,
+        tr_logical(lang, "Current state", "الحالة الحالية"),
+        current_state,
+        Palette::TEXT_PRIMARY,
+    );
+    if let Some(pending) = pending_state {
+        render_detail_row(
+            ui,
+            lang,
+            tr_logical(lang, "Pending change", "التغيير المعلّق"),
+            pending,
+            Palette::ACCENT_PURPLE_SOFT,
+        );
+    }
     render_detail_row(
         ui,
         lang,

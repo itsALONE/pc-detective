@@ -4,6 +4,7 @@ pub mod game_perf;
 pub mod memory_pressure;
 pub mod stutter;
 pub mod stutter_evidence;
+pub mod update_checker;
 pub mod v7_benchmark;
 pub mod v7_health_check;
 use crate::collectors::TelemetryFrame;
