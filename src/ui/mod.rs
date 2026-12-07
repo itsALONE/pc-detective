@@ -60,16 +60,16 @@ impl AppArea {
                 "تشخيص العتاد والأعطال وسجل الأحداث وأداء الألعاب (15 شاشة)"
             }
             (AppArea::Optimizer, Language::English) => {
-                "Read-only catalog, Smart Hardware Detection, Tweak Detective & Dry Run (simulation only)"
+                "Safe Windows tweaks, Gaming Profiles, Before & After benchmarks, Health Check & protected rollback"
             }
             (AppArea::Optimizer, Language::Arabic) => {
-                "فهرس التحسينات وكشف العتاد ومحقق التعديلات والمعاينة الجافة (محاكاة فقط)"
+                "تحسينات ويندوز الآمنة وملفات الألعاب ومقارنة الأداء قبل وبعد وفحص السلامة مع الاسترداد المحمي"
             }
             (AppArea::Recovery, Language::English) => {
-                "Recovery availability, simulated transaction rollback, and emergency recovery guide"
+                "Protected recovery status, verified transaction rollback, and emergency recovery tools"
             }
             (AppArea::Recovery, Language::Arabic) => {
-                "حالة الاسترداد وسجل المعاملات المحاكى ودليل الاسترداد الطارئ"
+                "حالة الاسترداد المحمي والتراجع الموثّق عن المعاملات وأدوات الاسترداد الطارئ"
             }
         }
     }

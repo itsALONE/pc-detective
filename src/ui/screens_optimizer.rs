@@ -294,7 +294,7 @@ impl OptimizerCategoryGroup {
             (Self::CpuPower, Language::English) => "CPU & Power",
             (Self::CpuPower, Language::Arabic) => "المعالج والطاقة",
             (Self::GpuNvidia, Language::English) => "GPU & NVIDIA",
-            (Self::GpuNvidia, Language::Arabic) => "الرسوميات وNVIDIA",
+            (Self::GpuNvidia, Language::Arabic) => "الرسوميات و NVIDIA",
             (Self::Memory, Language::English) => "Memory",
             (Self::Memory, Language::Arabic) => "الذاكرة",
             (Self::Storage, Language::English) => "Storage",
@@ -1551,6 +1551,18 @@ pub fn tweak_card_can_toggle(def: &Definition, observed: &Observation, scan: &Sc
     if nic_simulation::is_candidate(&def.id) {
         return NicPropertyModel::from_scan(def, scan).is_ok();
     }
+    if nic_property_spec(&def.id).is_some() {
+        return discovered_network_adapters(scan)
+            .iter()
+            .any(|a| driver_nic_property_info(scan, &def.id, &a.guid_compact).is_some());
+    }
+    if is_multi_state_tweak(&def.id) {
+        if def.id == CPU_AC_MAXIMUM_RESOURCE {
+            return observed.status == Status::Known
+                && parse_cpu_ac_max_from_obs(observed).is_some();
+        }
+        return observed.status == Status::Known && !observed.rows.is_empty();
+    }
     if optional_feature::is_candidate(&def.id) {
         return OptionalFeatureModel::from_scan(def, scan).is_ok();
     }
@@ -2256,6 +2268,12 @@ impl SimulatedRecoverySandbox {
             if let Some(id) = &o.conflict_resource {
                 self.recovery_errors
                     .insert(o.tx_id, format!("Conflict / تعارض: {}", id.as_str()));
+            } else if let Some(id) = &o.adapter_error_resource {
+                let detail = o.adapter_error.as_deref().unwrap_or("adapter error");
+                self.recovery_errors.insert(
+                    o.tx_id,
+                    format!("Adapter / محول ({detail}): {}", id.as_str()),
+                );
             }
         }
         if let Some(conflict) = outcomes.iter().find(|o| o.conflict_resource.is_some()) {
@@ -2267,6 +2285,18 @@ impl SimulatedRecoverySandbox {
             return Err(format!(
                 "Transaction #{}: recovery conflict / تعارض في الاسترداد: {res}",
                 conflict.tx_id
+            ));
+        }
+        if let Some(failed) = outcomes.iter().find(|o| o.adapter_error_resource.is_some()) {
+            let res = failed
+                .adapter_error_resource
+                .as_ref()
+                .map(ResourceId::as_str)
+                .unwrap_or("unknown");
+            let detail = failed.adapter_error.as_deref().unwrap_or("adapter error");
+            return Err(format!(
+                "Transaction #{}: adapter restore error ({detail}) / تعذر الاستعادة: {res}",
+                failed.tx_id
             ));
         }
         self.selected_restore_resources.clear();
@@ -2333,6 +2363,8 @@ pub struct OptimizerUiState {
     pub host_headless_test_mode: bool,
     confirm_apply_live: bool,
     pub pending_high_risk: Option<PendingHighRiskPrompt>,
+    pending_high_risk_queue: Vec<PendingHighRiskPrompt>,
+    open_confirm_after_high_risk: bool,
     pub selections: Selection,
     /// Typed non-boolean & explicit-mode selections (4-mode services with Startup-Only vs Stop,
     /// multi-state HKLM/CPU settings, and explicit per-adapter `tcp.*.<32hex>` / `nic.*.<32hex>`).
@@ -2413,6 +2445,8 @@ impl OptimizerUiState {
             host_headless_test_mode: false,
             confirm_apply_live: false,
             pending_high_risk: None,
+            pending_high_risk_queue: Vec::new(),
+            open_confirm_after_high_risk: false,
             selections: Selection::new(),
             typed_selections: BTreeMap::new(),
             selected_nic_guid: None,
@@ -2556,8 +2590,16 @@ impl OptimizerUiState {
             self.post_apply_restart_confirm_armed = false;
             self.post_apply_restart_feedback = None;
         }
+        let denied_set: BTreeSet<String> = self
+            .live_recovery
+            .last_apply_outcome()
+            .map(|o| o.denied_ids.iter().cloned().collect())
+            .unwrap_or_default();
         if apply_ok && !self.submitted_specs.is_empty() {
             self.clear_submitted_selections_immediately();
+            for denied_id in &denied_set {
+                self.submitted_specs.remove(denied_id);
+            }
         }
         if self.disable_auto_scan_for_test {
             return;
@@ -2568,27 +2610,54 @@ impl OptimizerUiState {
         self.trigger_async_recovery_probe();
     }
 
+    fn is_submitted_spec_verified_by_scan(&self, id: &str, submitted: &str) -> bool {
+        let Some(scan) = self.scan.as_ref() else {
+            return false;
+        };
+        if self.is_typed_selection_noop(id, submitted) {
+            return true;
+        }
+        if matches!(id, "power.balanced" | "power.performance") && submitted == "1" {
+            let target_guid = if id == "power.balanced" {
+                power_scheme::BALANCED
+            } else {
+                power_scheme::PERFORMANCE
+            };
+            return PowerSchemes::from_scan(scan)
+                .is_ok_and(|p| p.active().eq_ignore_ascii_case(target_guid));
+        }
+        if matches!(submitted, "0" | "1") {
+            let want_on = submitted == "1";
+            if let Some(def) = self.catalog.get(id) {
+                let obs = pcdx_optimizer::scan::observe(def, scan);
+                if let Some(cur) = verified_explicit_bool(def, &obs, scan) {
+                    return cur == want_on;
+                }
+            }
+        }
+        false
+    }
+
     fn reconcile_submitted_specs(&mut self) {
         if !std::mem::take(&mut self.reconcile_on_readback) {
             return;
         }
-        let pending: BTreeMap<_, _> = self
-            .effective_live_pending_spec_entries()
-            .into_iter()
-            .collect();
         let can_retry = std::mem::take(&mut self.retry_readback_once);
         self.readback_unconfirmed.clear();
         for (id, submitted) in std::mem::take(&mut self.submitted_specs) {
+            let has_staged_typed = self.typed_selections.contains_key(&id);
+            let has_staged_bool = self.selections.contains_key(&id);
             let typed_match = self.typed_selections.get(&id) == Some(&submitted);
-            let bool_match = !self.typed_selections.contains_key(&id)
+            let bool_match = !has_staged_typed
                 && self
                     .selections
                     .get(&id)
                     .is_some_and(|v| (if *v { "1" } else { "0" }) == submitted);
-            if !typed_match && !bool_match {
+            // Preserve newer user edits staged after the previous Apply submit.
+            if (has_staged_typed || has_staged_bool) && !typed_match && !bool_match {
                 continue;
             }
-            if pending.contains_key(&id) {
+            if !self.is_submitted_spec_verified_by_scan(&id, &submitted) {
                 if can_retry {
                     self.submitted_specs.insert(id, submitted);
                 } else {
@@ -2596,7 +2665,7 @@ impl OptimizerUiState {
                 }
             } else if typed_match {
                 self.typed_selections.remove(&id);
-            } else {
+            } else if bool_match {
                 self.selections.remove(&id);
             }
         }
@@ -2723,9 +2792,42 @@ impl OptimizerUiState {
                 toggles.insert(id.clone(), entry.desired);
             }
         }
-        self.selections = toggles;
-        self.typed_selections = typed;
-        self.confirm_apply_live = !self.effective_live_pending_spec_entries().is_empty();
+        let mut high_risk_prompts: Vec<PendingHighRiskPrompt> = Vec::new();
+        let mut safe_toggles = Selection::new();
+        let mut safe_typed = BTreeMap::new();
+        for (id, desired) in toggles {
+            if is_high_risk_warning_tweak(&id) {
+                high_risk_prompts.push(PendingHighRiskPrompt {
+                    id,
+                    action: PendingHighRiskKind::Bool(desired),
+                });
+            } else {
+                safe_toggles.insert(id, desired);
+            }
+        }
+        for (id, spec) in typed {
+            if is_high_risk_warning_tweak(&id) {
+                high_risk_prompts.push(PendingHighRiskPrompt {
+                    id,
+                    action: PendingHighRiskKind::Typed(spec),
+                });
+            } else {
+                safe_typed.insert(id, spec);
+            }
+        }
+        self.selections = safe_toggles;
+        self.typed_selections = safe_typed;
+        self.pending_high_risk = None;
+        self.pending_high_risk_queue.clear();
+        self.open_confirm_after_high_risk = false;
+        if let Some(first_hr) = high_risk_prompts.first().cloned() {
+            self.pending_high_risk = Some(first_hr);
+            self.pending_high_risk_queue = high_risk_prompts.into_iter().skip(1).collect();
+            self.open_confirm_after_high_risk = true;
+            self.confirm_apply_live = false;
+        } else {
+            self.confirm_apply_live = !self.effective_live_pending_spec_entries().is_empty();
+        }
         self.sub_view = OptimizerSubView::Tweaks;
         Ok(())
     }
@@ -2857,10 +2959,23 @@ impl OptimizerUiState {
         false
     }
 
-    /// Selects or clears the target network adapter GUID.
+    /// Selects or clears the target network adapter GUID, pruning stale per-adapter staged
+    /// TCP/NIC changes that belonged to a previously selected adapter.
     pub fn select_network_adapter(&mut self, guid_opt: Option<&str>) {
         self.confirm_apply_live = false;
-        self.selected_nic_guid = guid_opt.and_then(normalize_guid_compact);
+        let next_guid = guid_opt.and_then(normalize_guid_compact);
+        if self.selected_nic_guid != next_guid {
+            self.typed_selections.retain(|id, _| {
+                if let Some((_, _, braced)) = parse_tcp_interface_resource(id) {
+                    return next_guid.as_deref() == normalize_guid_compact(&braced).as_deref();
+                }
+                if let Some((_, _, _, braced)) = parse_nic_property_resource(id) {
+                    return next_guid.as_deref() == normalize_guid_compact(&braced).as_deref();
+                }
+                true
+            });
+        }
+        self.selected_nic_guid = next_guid;
         self.nic_explicitly_cleared = self.selected_nic_guid.is_none();
     }
 
@@ -3521,85 +3636,87 @@ pub fn render_optimizer_sidebar_for_view(
         OptimizerSubView::Review => "DR",
     };
 
-    if !compact {
-        rtl::small(
-            ui,
-            lang,
-            tr_logical(lang, "OPTIMIZER", "المحسّن"),
-            Palette::ACCENT_PURPLE_SOFT,
-        );
-        ui.add_space(4.0);
-    }
-
-    for view in OptimizerSubView::PRIMARY {
-        let active = state.sub_view == view;
-        let label = if compact {
-            icon_code(view)
-        } else {
-            view.label_logical(lang)
-        };
-        let tip = compact.then(|| view.label_logical(lang));
-        if rtl::button_styled_with_min_width(
-            ui,
-            lang,
-            ButtonVariant::Navigation,
-            label,
-            active,
-            true,
-            tip,
-            None,
-            Some(btn_w),
-        )
-        .clicked()
-        {
-            state.sub_view = view;
+    rtl::card_scope(ui, lang, |ui| {
+        if !compact {
+            rtl::small(
+                ui,
+                lang,
+                tr_logical(lang, "OPTIMIZER", "المحسّن"),
+                Palette::ACCENT_PURPLE_SOFT,
+            );
+            ui.add_space(4.0);
         }
-    }
 
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-    if !compact {
-        rtl::small(
-            ui,
-            lang,
-            if mode.is_advanced() {
-                tr_logical(lang, "ADVANCED TOOLS", "الأدوات المتقدمة")
+        for view in OptimizerSubView::PRIMARY {
+            let active = state.sub_view == view;
+            let label = if compact {
+                icon_code(view)
             } else {
-                tr_logical(lang, "SYSTEM", "النظام")
-            },
-            Palette::TEXT_MUTED,
-        );
-        ui.add_space(2.0);
-    }
+                view.label_logical(lang)
+            };
+            let tip = compact.then(|| view.label_logical(lang));
+            if rtl::button_styled_with_min_width(
+                ui,
+                lang,
+                ButtonVariant::Navigation,
+                label,
+                active,
+                true,
+                tip,
+                None,
+                Some(btn_w),
+            )
+            .clicked()
+            {
+                state.sub_view = view;
+            }
+        }
 
-    for view in OptimizerSubView::ADVANCED_TOOLS {
-        if !view.visible_in(mode) {
-            continue;
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        if !compact {
+            rtl::small(
+                ui,
+                lang,
+                if mode.is_advanced() {
+                    tr_logical(lang, "ADVANCED TOOLS", "الأدوات المتقدمة")
+                } else {
+                    tr_logical(lang, "SYSTEM", "النظام")
+                },
+                Palette::TEXT_MUTED,
+            );
+            ui.add_space(2.0);
         }
-        let active = state.sub_view == view;
-        let label = if compact {
-            icon_code(view)
-        } else {
-            view.label_logical(lang)
-        };
-        let tip = compact.then(|| view.label_logical(lang));
-        if rtl::button_styled_with_min_width(
-            ui,
-            lang,
-            ButtonVariant::Navigation,
-            label,
-            active,
-            true,
-            tip,
-            None,
-            Some(btn_w),
-        )
-        .clicked()
-        {
-            state.sub_view = view;
+
+        for view in OptimizerSubView::ADVANCED_TOOLS {
+            if !view.visible_in(mode) {
+                continue;
+            }
+            let active = state.sub_view == view;
+            let label = if compact {
+                icon_code(view)
+            } else {
+                view.label_logical(lang)
+            };
+            let tip = compact.then(|| view.label_logical(lang));
+            if rtl::button_styled_with_min_width(
+                ui,
+                lang,
+                ButtonVariant::Navigation,
+                label,
+                active,
+                true,
+                tip,
+                None,
+                Some(btn_w),
+            )
+            .clicked()
+            {
+                state.sub_view = view;
+            }
         }
-    }
+    });
 
     ui.add_space(10.0);
     ui.separator();
@@ -4327,6 +4444,16 @@ pub fn matches_tweak_search(def: &Definition, raw_query: &str) -> bool {
         haystack.push(' ');
         haystack.push_str(aliases);
     }
+    let guide_en = optimizer_tweak_meta::everyday_tweak_guidance(def, Language::English);
+    let guide_ar = optimizer_tweak_meta::everyday_tweak_guidance(def, Language::Arabic);
+    haystack.push(' ');
+    haystack.push_str(&guide_en.what_it_does);
+    haystack.push(' ');
+    haystack.push_str(&guide_en.expected_impact);
+    haystack.push(' ');
+    haystack.push_str(&guide_ar.what_it_does);
+    haystack.push(' ');
+    haystack.push_str(&guide_ar.expected_impact);
     let hay_lower = haystack.to_lowercase();
     q.split_whitespace().all(|tok| hay_lower.contains(tok))
 }
@@ -4377,11 +4504,19 @@ pub fn should_prompt_post_apply_restart(
     apply_ok && applied_count > 0 && any_applied_requires_restart && !dismissed
 }
 
-/// Returns `true` if any staged catalog ID requires a Windows restart (`def.impact.restart`).
+/// Returns `true` if any staged catalog ID (including per-adapter `tcp.*.<guid>` and
+/// `nic.*.<guid>` specs) requires a Windows restart (`def.impact.restart`).
 pub fn any_staged_spec_requires_restart(catalog: &Catalog, staged_ids: &[String]) -> bool {
-    staged_ids
-        .iter()
-        .any(|id| catalog.get(id).is_some_and(|def| def.impact.restart))
+    staged_ids.iter().any(|id| {
+        let base_id = if let Some((base, _, _)) = parse_tcp_interface_resource(id) {
+            base
+        } else if let Some((base, _, _, _)) = parse_nic_property_resource(id) {
+            base
+        } else {
+            id.as_str()
+        };
+        catalog.get(base_id).is_some_and(|def| def.impact.restart)
+    })
 }
 
 /// Returns `true` for tweaks marked `High Risk` (BitLocker/disk encryption, sensitive security/update/policy
@@ -4450,8 +4585,8 @@ fn render_tweaks_subview(
                         if adv_view {
                             tr_logical(
                                 lang,
-                                "Search tweaks by name, service, task, or ID…",
-                                "ابحث في التحسينات بالاسم أو الخدمة أو المهمة أو المعرّف…",
+                                "Search tweaks, services, or IDs…",
+                                "ابحث بالاسم أو الخدمة أو المعرّف…",
                             )
                         } else {
                             tr_logical(
@@ -4461,8 +4596,9 @@ fn render_tweaks_subview(
                             )
                         },
                     );
+                    let search_w = ui.available_width().clamp(240.0, 320.0);
                     ui.add_sized(
-                        [260.0, 28.0],
+                        [search_w, 28.0],
                         TextEdit::singleline(&mut state.search_query).hint_text(hint),
                     );
                     if !state.search_query.is_empty()
@@ -4691,6 +4827,9 @@ fn render_tweaks_subview(
     let viewing_security_group = state.group_filter == OptimizerCategoryGroup::SecurityProtection;
     if state.category_filter.is_none() {
         rows.retain(|c| state.group_filter.matches_definition(c.definition));
+    }
+    if !adv_view && state.group_filter == OptimizerCategoryGroup::SecurityProtection {
+        state.group_filter = OptimizerCategoryGroup::All;
     }
     if show_real_only && !viewing_defender_group {
         rows.retain(|c| has_production_adapter(&c.definition.id));
@@ -7678,7 +7817,7 @@ fn render_high_risk_warning_modal(
                 lang,
                 tr_logical(
                     lang,
-                    "Safety guarantee: Staging does not modify Windows immediately. When you click Apply Changes, PC Detective X requires Administrator approval (UAC), creates a fresh Windows restore point, and saves an encrypted Recovery rollback snapshot. OS-hardened items may still be blocked by Windows (Access Denied).",
+                    "Safety guarantee: Staging does not modify Windows immediately. When you click Apply Changes, PC Detective requires Administrator approval (UAC), creates a fresh Windows restore point, and saves an encrypted Recovery rollback snapshot. OS-hardened items may still be blocked by Windows (Access Denied).",
                     "ضمان الأمان: التجهيز لا يعدّل ويندوز فوراً. عند الضغط على «تطبيق التغييرات» سيطلب البرنامج تفويض المسؤول (UAC) وينشئ نقطة استعادة جديدة ويحفظ لقطة استرداد مشفّرة. قد تبقى بعض العناصر المحصّنة في ويندوز محظورة من قِبل النظام (تم رفض الوصول).",
                 ),
                 Palette::ACCENT_EMERALD,
@@ -7730,9 +7869,23 @@ fn render_high_risk_warning_modal(
                 state.typed_selections.insert(prompt.id, spec);
             }
         }
-        state.pending_high_risk = None;
+        if !state.pending_high_risk_queue.is_empty() {
+            state.pending_high_risk = Some(state.pending_high_risk_queue.remove(0));
+        } else {
+            state.pending_high_risk = None;
+            if std::mem::take(&mut state.open_confirm_after_high_risk) {
+                state.confirm_apply_live = !state.effective_live_pending_spec_entries().is_empty();
+            }
+        }
     } else if cancel_modal {
-        state.pending_high_risk = None;
+        if !state.pending_high_risk_queue.is_empty() {
+            state.pending_high_risk = Some(state.pending_high_risk_queue.remove(0));
+        } else {
+            state.pending_high_risk = None;
+            if std::mem::take(&mut state.open_confirm_after_high_risk) {
+                state.confirm_apply_live = !state.effective_live_pending_spec_entries().is_empty();
+            }
+        }
     }
 }
 

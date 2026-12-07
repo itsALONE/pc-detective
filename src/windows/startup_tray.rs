@@ -27,14 +27,14 @@ pub fn create_tray() -> Result<SystemTray, String> {
     }
     let icon = Icon::from_rgba(pixels, 16, 16).map_err(|e| e.to_string())?;
     let menu = Menu::new();
-    let show = MenuItem::new("Show PC Detective X", true, None);
-    let quit = MenuItem::new("Exit PC Detective X", true, None);
+    let show = MenuItem::new("Show PC Detective", true, None);
+    let quit = MenuItem::new("Exit PC Detective", true, None);
     menu.append_items(&[&show, &quit])
         .map_err(|e| e.to_string())?;
     let tray = TrayIconBuilder::new()
         .with_icon(icon)
         .with_menu(Box::new(menu))
-        .with_tooltip("PC Detective X — local monitoring")
+        .with_tooltip("PC Detective — local monitoring")
         .build()
         .map_err(|e| e.to_string())?;
     Ok(SystemTray {

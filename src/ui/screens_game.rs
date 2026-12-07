@@ -5376,19 +5376,19 @@ fn render_subpage_live_fps_monitor(
                     if view_mode.is_advanced() {
                         ui.add_space(4.0);
                         let h = &active_sum.histogram;
+                        let metrics_ltr = crate::ui::i18n::isolate_ltr(&format!(
+                            "<8ms={} | 8-16.7ms={} | 16.7-33.3ms={} | 33.3-50ms={} | >50ms={} ({})",
+                            h.under_8_ms,
+                            h.ms_8_to_16_7,
+                            h.ms_16_7_to_33_3,
+                            h.ms_33_3_to_50,
+                            h.over_50_ms,
+                            source_name
+                        ));
                         rtl::small(
                             ui,
                             lang,
-                            &format!(
-                                "{}: <8ms={} | 8-16.7ms={} | 16.7-33.3ms={} | 33.3-50ms={} | >50ms={} ({})",
-                                TextKey::GameDistTitle.logical(lang),
-                                h.under_8_ms,
-                                h.ms_8_to_16_7,
-                                h.ms_16_7_to_33_3,
-                                h.ms_33_3_to_50,
-                                h.over_50_ms,
-                                source_name
-                            ),
+                            &format!("{}: {}", TextKey::GameDistTitle.logical(lang), metrics_ltr),
                             Palette::TEXT_MUTED,
                         );
                     }
@@ -10315,6 +10315,25 @@ pub(crate) fn render_live_frame_plots(
         );
     }
 
+    let render_external_legend = |ui: &mut Ui, items: &[(Color32, &str)]| {
+        rtl::row_wrapped(ui, lang, |ui| {
+            for (color, lbl) in items {
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 3.6, *color);
+                rtl::small(ui, lang, lbl, Palette::TEXT_SECONDARY);
+                ui.add_space(8.0);
+            }
+        });
+    };
+
+    let fps_legend_label = if cfg.is_archived {
+        tr_logical(lang, "Recorded FPS History", "سجل الإطارات المسجلة FPS")
+    } else {
+        tr_logical(lang, "Live FPS", "معدل الإطارات FPS")
+    };
+    render_external_legend(ui, &[(Palette::ACCENT_CYAN, fps_legend_label)]);
+
     let fps_plot = Plot::new(egui::Id::new(("game_sync_live_fps_plot", cfg.plot_salt)))
         .height(110.0)
         .link_axis(active_link_id, true, false)
@@ -10327,8 +10346,7 @@ pub(crate) fn render_live_frame_plots(
         .include_x(max_x)
         .include_y(0.0)
         .include_y(fps_y_upper)
-        .y_axis_formatter(y_nonneg_fmt)
-        .legend(egui_plot::Legend::default());
+        .y_axis_formatter(y_nonneg_fmt);
     let fps_plot = if anchor_ms.is_some() {
         fps_plot.x_axis_formatter(x_fmt_unix)
     } else {
@@ -10359,6 +10377,23 @@ pub(crate) fn render_live_frame_plots(
     });
 
     ui.add_space(4.0);
+    render_external_legend(
+        ui,
+        &[
+            (
+                Palette::ACCENT_AMBER,
+                tr_logical(lang, "Frame Time (ms)", "زمن الإطار (ms)"),
+            ),
+            (
+                Palette::ACCENT_ROSE.linear_multiply(0.75),
+                tr_logical(lang, "Spike Threshold (ms)", "عتبة القفزة (ms)"),
+            ),
+            (
+                Palette::ACCENT_ROSE,
+                tr_logical(lang, "Stutter Spikes", "قفزات التقطيع"),
+            ),
+        ],
+    );
     let ft_plot = Plot::new(egui::Id::new((
         "game_sync_live_frametime_plot",
         cfg.plot_salt,
@@ -10374,8 +10409,7 @@ pub(crate) fn render_live_frame_plots(
     .include_x(max_x)
     .include_y(0.0)
     .include_y(ft_y_upper)
-    .y_axis_formatter(y_nonneg_fmt)
-    .legend(egui_plot::Legend::default());
+    .y_axis_formatter(y_nonneg_fmt);
     let ft_plot = if anchor_ms.is_some() {
         ft_plot.x_axis_formatter(x_fmt_unix)
     } else {
@@ -10658,6 +10692,28 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                         })
                         .map(|p| p.cpu_pct as f64)
                 });
+                let render_hw_legend = |ui: &mut Ui, items: &[(Color32, &str)]| {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        for (color, lbl) in items {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.6, *color);
+                            rtl::small(ui, lang, lbl, Palette::TEXT_SECONDARY);
+                            ui.add_space(8.0);
+                        }
+                    });
+                };
+
+                render_hw_legend(
+                    ui,
+                    &[
+                        (
+                            Palette::ACCENT_CYAN,
+                            tr_logical(lang, "System CPU %", "معالج النظام %"),
+                        ),
+                        (Palette::ACCENT_EMERALD, session.identity.name.as_str()),
+                    ],
+                );
                 Plot::new(egui::Id::new(("game_sync_cpu_plot", plot_salt)))
                     .height(105.0)
                     .link_axis(link_id, true, false)
@@ -10672,7 +10728,6 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                     .include_x(max_x)
                     .include_y(0.0)
                     .include_y(100.0)
-                    .legend(egui_plot::Legend::default())
                     .show(ui, |plot_ui| {
                         plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
                             [min_x, 0.0],
@@ -10719,6 +10774,23 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                         .fold(100.0_f64, f64::max),
                     100.0,
                 );
+                render_hw_legend(
+                    ui,
+                    &[
+                        (
+                            Palette::ACCENT_VIOLET,
+                            tr_logical(lang, "GPU %", "الرسوميات %"),
+                        ),
+                        (
+                            Palette::ACCENT_ROSE,
+                            tr_logical(lang, "GPU Temp (°C)", "حرارة الرسوميات (°C)"),
+                        ),
+                        (
+                            Palette::ACCENT_CYAN,
+                            tr_logical(lang, "VRAM %", "ذاكرة الفيديو %"),
+                        ),
+                    ],
+                );
                 Plot::new(egui::Id::new(("game_sync_gpu_plot", plot_salt)))
                     .height(105.0)
                     .link_axis(link_id, true, false)
@@ -10733,7 +10805,6 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                     .include_x(max_x)
                     .include_y(0.0)
                     .include_y(gpu_max_y)
-                    .legend(egui_plot::Legend::default())
                     .show(ui, |plot_ui| {
                         plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
                             [min_x, 0.0],
@@ -10790,6 +10861,23 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                         })
                         .map(|p| (p.working_set_mb as f64 / tot) * 100.0)
                 });
+                render_hw_legend(
+                    ui,
+                    &[
+                        (
+                            Palette::ACCENT_AMBER,
+                            tr_logical(lang, "RAM %", "الذاكرة %"),
+                        ),
+                        (
+                            Palette::ACCENT_ROSE,
+                            tr_logical(lang, "Commit %", "الالتزام %"),
+                        ),
+                        (
+                            Palette::ACCENT_EMERALD,
+                            tr_logical(lang, "Game Mem %", "ذاكرة اللعبة %"),
+                        ),
+                    ],
+                );
                 Plot::new(egui::Id::new(("game_sync_mem_plot", plot_salt)))
                     .height(105.0)
                     .link_axis(link_id, true, false)
@@ -10804,7 +10892,6 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                     .include_x(max_x)
                     .include_y(0.0)
                     .include_y(100.0)
-                    .legend(egui_plot::Legend::default())
                     .show(ui, |plot_ui| {
                         plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
                             [min_x, 0.0],
@@ -10852,6 +10939,13 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                         .fold(0.0_f64, f64::max),
                     10.0,
                 );
+                render_hw_legend(
+                    ui,
+                    &[(
+                        Palette::ACCENT_EMERALD,
+                        tr_logical(lang, "Process Disk I/O MB/s", "نشاط القرص للعمليات MB/s"),
+                    )],
+                );
                 Plot::new(egui::Id::new(("game_sync_disk_plot", plot_salt)))
                     .height(95.0)
                     .link_axis(link_id, true, false)
@@ -10866,7 +10960,6 @@ pub(crate) fn render_hardware_only_session_charts_with_frames(
                     .include_x(max_x)
                     .include_y(0.0)
                     .include_y(disk_max_y)
-                    .legend(egui_plot::Legend::default())
                     .show(ui, |plot_ui| {
                         plot_ui.set_plot_bounds(egui_plot::PlotBounds::from_min_max(
                             [min_x, 0.0],

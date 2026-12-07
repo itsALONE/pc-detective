@@ -640,6 +640,12 @@ impl AppSettings {
         if self.network_ping_target.trim().is_empty() {
             self.network_ping_target = default_network_ping_target();
         }
+        let repo_trimmed = self.github_updates_repo.trim();
+        if repo_trimmed.is_empty()
+            || repo_trimmed.eq_ignore_ascii_case("pc-detective-x/pc-detective-x")
+        {
+            self.github_updates_repo = default_github_updates_repo();
+        }
         self.retention_hours = self.effective_retention_hours();
         self.game_session_retention_hours = self.effective_game_session_retention_hours();
         self.game_session_max_storage_mib = self.effective_game_session_max_storage_mib();
@@ -877,6 +883,42 @@ impl AppSettings {
                 &mut recovered.hwinfo_cpu_temp_enabled,
                 &mut bad_keys,
             );
+            decode_map_field(
+                &map,
+                "first_launch_setup_dismissed",
+                &mut recovered.first_launch_setup_dismissed,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
+                "welcome_guide_completed",
+                &mut recovered.welcome_guide_completed,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
+                "monitoring_setup_completed",
+                &mut recovered.monitoring_setup_completed,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
+                "last_verified_recovery_ready_utc",
+                &mut recovered.last_verified_recovery_ready_utc,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
+                "auto_check_updates",
+                &mut recovered.auto_check_updates,
+                &mut bad_keys,
+            );
+            decode_map_field(
+                &map,
+                "github_updates_repo",
+                &mut recovered.github_updates_repo,
+                &mut bad_keys,
+            );
             recovered.sanitize_bounds();
             let (warn_en, warn_ar) = if bad_keys.is_empty() {
                 (None, None)
@@ -936,6 +978,26 @@ impl AppSettings {
         }
         if let Some(b) = extract_raw_bool(clean, "hwinfo_cpu_temp_enabled") {
             recovered.hwinfo_cpu_temp_enabled = b;
+        }
+        if let Some(b) = extract_raw_bool(clean, "first_launch_setup_dismissed") {
+            recovered.first_launch_setup_dismissed = b;
+        }
+        if let Some(b) = extract_raw_bool(clean, "welcome_guide_completed") {
+            recovered.welcome_guide_completed = b;
+        }
+        if let Some(b) = extract_raw_bool(clean, "monitoring_setup_completed") {
+            recovered.monitoring_setup_completed = b;
+        }
+        if let Some(s) = extract_raw_string(clean, "last_verified_recovery_ready_utc") {
+            if !s.trim().is_empty() {
+                recovered.last_verified_recovery_ready_utc = Some(s);
+            }
+        }
+        if let Some(b) = extract_raw_bool(clean, "auto_check_updates") {
+            recovered.auto_check_updates = b;
+        }
+        if let Some(s) = extract_raw_string(clean, "github_updates_repo") {
+            recovered.github_updates_repo = s;
         }
         if let Some(s) = extract_raw_string(clean, "presentmon_exe_path") {
             recovered.presentmon_exe_path = s;

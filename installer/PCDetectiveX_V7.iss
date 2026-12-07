@@ -38,7 +38,7 @@
 #endif
 
 #define MyAppName "PC Detective X"
-#define MyAppDisplayName "PC DETECTIVE X V7"
+#define MyAppDisplayName "PC Detective"
 #ifndef MyAppVersion
   #define MyAppVersion "7.0.0-rc1"
 #endif
@@ -289,13 +289,13 @@ end;
 
 function IsBlockedGameOrAntiCheatName(const LowerName: string): Boolean;
 begin
+  { Distinguish active game/anti-cheat sessions (`vgc.exe`, `valorant`, `league of legends.exe`)
+    from always-on idle tray helper (`vgtray.exe`) so Vanguard users can install/update when not gaming. }
   Result :=
     (Pos('rob run', LowerName) > 0) or (Pos('robrun', LowerName) = 1) or
     (Pos('rob_run', LowerName) = 1) or (Pos('rob-run', LowerName) = 1) or
     (Pos('easyanticheat', LowerName) > 0) or
     (Pos('vgc.exe', LowerName) > 0) or
-    (Pos('vgtray.exe', LowerName) > 0) or
-    (Pos('vanguard', LowerName) > 0) or
     (Pos('faceit', LowerName) > 0) or
     (Pos('beservice', LowerName) > 0) or
     (Pos('bedaisy', LowerName) > 0) or
@@ -308,6 +308,7 @@ begin
     (Pos('xhunter1', LowerName) > 0) or
     (LowerName = 'cs2.exe') or
     (Pos('valorant', LowerName) > 0) or
+    (LowerName = 'league of legends.exe') or
     (LowerName = 'overwatch.exe') or
     (LowerName = 'cod.exe') or
     (LowerName = 'r5apex.exe') or
@@ -358,10 +359,11 @@ begin
     Exit;
   end;
   try
+    { Check active session-bound anti-cheat kernel drivers (boot-start `vgk` stays loaded even
+      when no Riot game is running; active Riot gameplay is gated above via `vgc.exe`/`valorant`/`league of legends.exe`). }
     Result :=
       IsKernelDriverRunning(hScm, 'EasyAntiCheat_EOSSys') or
       IsKernelDriverRunning(hScm, 'EasyAntiCheat') or
-      IsKernelDriverRunning(hScm, 'vgk') or
       IsKernelDriverRunning(hScm, 'BEDaisy') or
       IsKernelDriverRunning(hScm, 'FACEIT') or
       IsKernelDriverRunning(hScm, 'Randgrid') or

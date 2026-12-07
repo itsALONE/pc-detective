@@ -437,9 +437,13 @@ fn recovery_engine_emergency_recovers_older_tx_when_newer_tx_has_adapter_failure
         .expect("emergency recovery should continue across independent transactions");
     assert_eq!(outcomes.len(), 2);
     assert_eq!(outcomes[0].tx_id, 2);
-    assert_eq!(outcomes[0].conflict_resource.as_ref(), Some(&power_id));
+    assert_eq!(outcomes[0].conflict_resource, None);
+    assert_eq!(outcomes[0].adapter_error_resource.as_ref(), Some(&power_id));
+    assert!(outcomes[0].has_failure());
     assert_eq!(outcomes[1].tx_id, 1);
     assert_eq!(outcomes[1].conflict_resource, None);
+    assert_eq!(outcomes[1].adapter_error_resource, None);
+    assert!(!outcomes[1].has_failure());
     assert_eq!(engine.state(1).unwrap(), TransactionState::RolledBack);
     assert_eq!(adapter.values.get(&anim_id), Some(&Some(Value::Bool(true))));
 
@@ -883,9 +887,13 @@ fn recovery_engine_emergency_continues_when_newer_tx_fails_restore_verify() {
         .expect("verify failure on TX #2 must not abort recovery of independent TX #1");
     assert_eq!(outcomes.len(), 2);
     assert_eq!(outcomes[0].tx_id, 2);
-    assert_eq!(outcomes[0].conflict_resource.as_ref(), Some(&power_id));
+    assert_eq!(outcomes[0].conflict_resource, None);
+    assert_eq!(outcomes[0].adapter_error_resource.as_ref(), Some(&power_id));
+    assert!(outcomes[0].has_failure());
     assert_eq!(outcomes[1].tx_id, 1);
     assert_eq!(outcomes[1].conflict_resource, None);
+    assert_eq!(outcomes[1].adapter_error_resource, None);
+    assert!(!outcomes[1].has_failure());
     assert_eq!(engine.state(1).unwrap(), TransactionState::RolledBack);
     assert_eq!(adapter.values.get(&anim_id), Some(&Some(Value::Bool(true))));
 

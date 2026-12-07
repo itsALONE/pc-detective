@@ -9055,16 +9055,41 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                         stutters, fg_spikes_count, fs.effective_spike_threshold_ms
                     )
                 },
-                if non_gp_spikes > 0 {
-                    format!(
-                        "انتظام الإطارات: {} نوبة تقطيع لعب مؤكدة، و{} قفزة أمامية فوق عتبة {:.1} ms ({} قفزة خلفية/انتقال مستبعدة).",
-                        stutters, fg_spikes_count, fs.effective_spike_threshold_ms, non_gp_spikes
-                    )
-                } else {
-                    format!(
-                        "انتظام الإطارات: {} نوبة تقطيع لعب مؤكدة، و{} قفزة إطار فوق عتبة {:.1} ms.",
-                        stutters, fg_spikes_count, fs.effective_spike_threshold_ms
-                    )
+                {
+                    let ar_stutter_phrase = |n: usize| -> String {
+                        match n {
+                            0 => "0 نوبات تقطيع لعب مؤكدة".to_owned(),
+                            1 => "نوبة تقطيع لعب واحدة مؤكدة".to_owned(),
+                            2 => "نوبتا تقطيع لعب مؤكدتان".to_owned(),
+                            3..=10 => format!("{n} نوبات تقطيع لعب مؤكدة"),
+                            _ => format!("{n} نوبة تقطيع لعب مؤكدة"),
+                        }
+                    };
+                    let ar_spike_phrase = |n: usize, kind: &str| -> String {
+                        match n {
+                            0 => format!("0 قفزات {kind}"),
+                            1 => format!("قفزة {kind} واحدة"),
+                            2 => format!("قفزتا {kind}"),
+                            3..=10 => format!("{n} قفزات {kind}"),
+                            _ => format!("{n} قفزة {kind}"),
+                        }
+                    };
+                    if non_gp_spikes > 0 {
+                        format!(
+                            "انتظام الإطارات: {}، و {} فوق عتبة {:.1} ms ({} مستبعدة).",
+                            ar_stutter_phrase(stutters),
+                            ar_spike_phrase(fg_spikes_count, "أمامية"),
+                            fs.effective_spike_threshold_ms,
+                            ar_spike_phrase(non_gp_spikes, "خلفية/انتقال"),
+                        )
+                    } else {
+                        format!(
+                            "انتظام الإطارات: {}، و {} فوق عتبة {:.1} ms.",
+                            ar_stutter_phrase(stutters),
+                            ar_spike_phrase(fg_spikes_count, "إطار"),
+                            fs.effective_spike_threshold_ms,
+                        )
+                    }
                 },
             );
 
@@ -9385,10 +9410,19 @@ pub fn build_plain_game_diagnosis(input: &GameDiagnosticInput<'_>) -> PlainLangu
                         "{session_kind_en} for {game_lbl} averaged {:.1} FPS, with 1% Low at {low1} FPS and {stutters} confirmed stutter(s).",
                         fs.avg_fps
                     ),
-                    format!(
-                        "{session_kind_ar} للعبة {game_lbl} حققت متوسط {:.1} FPS، مع 1% Low عند {low1} FPS و{stutters} نوبة تقطيع مؤكدة.",
-                        fs.avg_fps
-                    ),
+                    {
+                        let stutter_ar = match stutters {
+                            0 => "دون أي نوبات تقطيع مؤكدة".to_owned(),
+                            1 => "مع نوبة تقطيع واحدة مؤكدة".to_owned(),
+                            2 => "مع نوبتي تقطيع مؤكدتين".to_owned(),
+                            3..=10 => format!("مع {stutters} نوبات تقطيع مؤكدة"),
+                            _ => format!("مع {stutters} نوبة تقطيع مؤكدة"),
+                        };
+                        format!(
+                            "{session_kind_ar} للعبة {game_lbl} حققت متوسط {:.1} FPS، مع 1% Low عند {low1} FPS، و {stutter_ar}.",
+                            fs.avg_fps
+                        )
+                    },
                     if fps_is_degraded {
                         "Concerning pacing: Frame times dipped noticeably during active gameplay even if average FPS looked acceptable.".into()
                     } else if stutters == 0 {

@@ -1011,11 +1011,18 @@ fn execute(args: &[String]) -> Result<String, String> {
             );
         }
         let dpapi = WindowsDpapiProvider::with_explicit_vm_or_production_opt_in();
-        // Verify journal integrity read-only BEFORE creating restore point or touching settings
+        // Verify journal integrity and absence of interrupted transactions read-only BEFORE
+        // creating a Windows System Restore point (preserves Windows' 24-hour RP frequency quota).
         {
             let inspected = RecoveryEngine::inspect_with_keystore(&dir, &dpapi, &acl)
                 .map_err(|e| e.to_string())?;
             inspected.verify_journal().map_err(|e| e.to_string())?;
+            if inspected.has_interrupted_transaction() {
+                return Err(
+                    "An interrupted transaction must be recovered before applying new changes (use Restore All Settings first) / يجب استرداد معاملة متوقفة قبل تطبيق تغييرات جديدة (استخدم «استعادة جميع الإعدادات» أولاً)"
+                        .into(),
+                );
+            }
         }
         // Check hardware/active-operation safety gates (Spooler printer check & BitLocker active conversion)
         if selections
@@ -1262,10 +1269,7 @@ fn execute(args: &[String]) -> Result<String, String> {
 
     #[cfg(windows)]
     match op.as_str() {
-        "last" => engine
-            .undo_last_optimization(&mut adapter)
-            .map(|tx| format!("Rolled back transaction #{tx} / تم التراجع عن المعاملة #{tx}"))
-            .map_err(|e| e.to_string()),
+        "last" => undo_last_optimization_batch(&mut engine, &mut adapter),
         "selected" => {
             let id = tx.parse::<u64>().map_err(|e| e.to_string())?;
             engine
@@ -1283,13 +1287,69 @@ fn execute(args: &[String]) -> Result<String, String> {
                 .restore_reviewed_scope(&scope, &mut adapter)
                 .map_err(|e| e.to_string())?;
             let report = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
-            if rows.iter().any(|r| r.conflict_resource.is_some()) {
+            if rows.iter().any(|r| r.has_failure()) {
                 Err(report)
             } else {
                 Ok(report)
             }
         }
         _ => unreachable!(),
+    }
+}
+
+/// Rolls back the entire most recent apply batch (including mixed standard + sensitive split
+/// transactions that share the same unique `opt-<hex>` restore-point tag) in reverse order.
+fn undo_last_optimization_batch(
+    engine: &mut RecoveryEngine,
+    adapter: &mut dyn ResourceAdapter,
+) -> Result<String, String> {
+    let active_desc: Vec<u64> = engine
+        .transactions()
+        .into_iter()
+        .rev()
+        .filter(|(_, st)| *st != pcdx_recovery::TransactionState::RolledBack)
+        .map(|(id, _)| id)
+        .collect();
+    let Some(&latest_id) = active_desc.first() else {
+        return Err("no optimization transaction to undo".into());
+    };
+    let latest_meta = engine.metadata(latest_id).map_err(|e| e.to_string())?;
+    let batch_tag = latest_meta.restore_point.description.clone();
+    let batch_sid = latest_meta.target_user_sid.clone();
+    let mut batch_ids = vec![latest_id];
+    if batch_tag.starts_with("opt-") {
+        for &older_id in active_desc.iter().skip(1) {
+            let Ok(meta) = engine.metadata(older_id) else {
+                break;
+            };
+            if meta.restore_point.description == batch_tag && meta.target_user_sid == batch_sid {
+                batch_ids.push(older_id);
+            } else {
+                break;
+            }
+        }
+    }
+    let mut rolled_back = Vec::with_capacity(batch_ids.len());
+    for tx_id in batch_ids {
+        engine
+            .rollback_transaction(tx_id, &[], adapter)
+            .map_err(|e| e.to_string())?;
+        rolled_back.push(tx_id);
+    }
+    if rolled_back.len() == 1 {
+        let tx = rolled_back[0];
+        Ok(format!(
+            "Rolled back transaction #{tx} / تم التراجع عن المعاملة #{tx}"
+        ))
+    } else {
+        let list = rolled_back
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(format!(
+            "Rolled back last batch ({list}) / تم التراجع عن الدفعة الأخيرة ({list})"
+        ))
     }
 }
 

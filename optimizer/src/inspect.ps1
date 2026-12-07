@@ -214,9 +214,44 @@ Probe 'startup.pcdx.detail' {
     }
 }
 Probe 'cpu-limit' {
-    $raw = & "$env:SystemRoot\System32\powercfg.exe" /query SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX
-    if ($LASTEXITCODE) {throw 'power query failed'}
-    foreach ($line in $raw) { if ($line -match 'Current AC Power Setting Index:\s*(0x[0-9a-f]+)') {Row 'AC percent' ([Convert]::ToInt32($matches[1],16))} }
+    # Locale-independent Win32 powrprof.dll query (works identically on Arabic, English, and all Windows UI languages).
+    if (-not ('PcdxPowerQuery' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PcdxPowerQuery {
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerGetActiveScheme(IntPtr UserRootPowerKey, out IntPtr ActivePolicyGuid);
+    [DllImport("powrprof.dll")]
+    private static extern uint PowerReadACValueIndex(IntPtr RootPowerKey, ref Guid SchemeGuid, ref Guid SubGroupOfPowerSettingsGuid, ref Guid PowerSettingGuid, out uint AcValueIndex);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    public static int ReadActiveCpuMaxAcPercent() {
+        IntPtr schemePtr = IntPtr.Zero;
+        uint rc = PowerGetActiveScheme(IntPtr.Zero, out schemePtr);
+        if (rc != 0 || schemePtr == IntPtr.Zero) {
+            throw new InvalidOperationException("PowerGetActiveScheme failed: " + rc);
+        }
+        try {
+            Guid scheme = (Guid)Marshal.PtrToStructure(schemePtr, typeof(Guid));
+            Guid subProc = new Guid("54533251-82be-4824-96c1-47b60b740d00");
+            Guid maxProc = new Guid("bc5038f7-23e0-4960-96da-33abaf5935ec");
+            uint val = 0;
+            uint rc2 = PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref subProc, ref maxProc, out val);
+            if (rc2 != 0) {
+                throw new InvalidOperationException("PowerReadACValueIndex failed: " + rc2);
+            }
+            return (int)val;
+        } finally {
+            LocalFree(schemePtr);
+        }
+    }
+}
+'@
+    }
+    $pct = [PcdxPowerQuery]::ReadActiveCpuMaxAcPercent()
+    Row 'AC percent' "$pct"
 }
 Probe 'gpu-prefs' { $key=Get-Item 'HKCU:\Software\Microsoft\DirectX\UserGpuPreferences'; Row 'configured entries' $key.GetValueNames().Count }
 Probe 'pagefile' { $v=(Get-CimInstance Win32_ComputerSystem).AutomaticManagedPagefile; Row 'automatic' "$v" $v }

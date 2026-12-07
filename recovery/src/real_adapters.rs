@@ -394,6 +394,23 @@ pub fn is_any_production_service(id: &str) -> bool {
     service_name_for_resource(id).is_some() || dynamic_service_prefix_for_resource(id).is_some()
 }
 
+/// Maps a dynamic per-user service prefix (`BluetoothUserService_`, `WpnUserService_`) to its
+/// persistent SCM template service name (`BluetoothUserService`, `WpnUserService`).
+pub fn dynamic_service_template_for_prefix(prefix: &str) -> Option<&'static str> {
+    match prefix {
+        "BluetoothUserService_" => Some("BluetoothUserService"),
+        "WpnUserService_" => Some("WpnUserService"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `service_name` is one of the allowlisted per-user SCM template services
+/// (without an ephemeral `_<hex>` session LUID suffix).
+pub fn is_per_user_template_service(service_name: &str) -> bool {
+    service_name.eq_ignore_ascii_case("BluetoothUserService")
+        || service_name.eq_ignore_ascii_case("WpnUserService")
+}
+
 /// Maps a dynamically discovered per-user service instance (`BluetoothUserService_<hex>` or
 /// `WpnUserService_<hex>`) to its Microsoft SCM template service (`BluetoothUserService` /
 /// `WpnUserService`). Windows SCM forbids `ChangeServiceConfigW` on per-user instances
@@ -1099,6 +1116,11 @@ pub trait RealTweakBackend {
     fn read_cpu_ac_max_percent(&self) -> Result<u32, String> {
         Err("CPU AC maximum processor state unavailable".into())
     }
+    /// Reads `PROCTHROTTLEMAX` AC percentage for a specific power scheme GUID (`None` = active scheme).
+    fn read_cpu_ac_max_percent_for_scheme(&self, scheme_guid: Option<&str>) -> Result<u32, String> {
+        let _ = scheme_guid;
+        self.read_cpu_ac_max_percent()
+    }
     fn write_cpu_ac_max_percent(&mut self, percent: u32) -> Result<(), String> {
         let _ = percent;
         Err("CPU AC maximum processor state write unavailable".into())
@@ -1293,20 +1315,32 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
             };
         }
         if let Some(prefix) = dynamic_service_prefix_for_resource(key) {
-            let instance = match self.backend.resolve_dynamic_service(prefix) {
+            let target_name = match self.backend.resolve_dynamic_service(prefix) {
                 Ok(inst) if is_valid_dynamic_service_instance(prefix, &inst) => inst,
                 Ok(bad) => {
                     return AdapterRead::Error(format!(
                         "Resolved service '{bad}' failed strict dynamic instance validation for '{prefix}'"
                     ));
                 }
-                Err(e) => return AdapterRead::Error(e),
+                Err(resolve_err) => {
+                    // When a per-user service is disabled and the user signs out/reboots, Windows
+                    // stops spawning `<Base>_<LUID>` instances — and on multi-session PCs multiple
+                    // `_<LUID>` instances exist simultaneously. Falling back to the SCM template
+                    // (`BluetoothUserService` / `WpnUserService`) preserves authoritative startup
+                    // configuration across sessions and reboots without locking out rollback.
+                    if let Some(template) = dynamic_service_template_for_prefix(prefix) {
+                        template.to_owned()
+                    } else {
+                        return AdapterRead::Error(resolve_err);
+                    }
+                }
             };
-            return match self.backend.read_service(&instance) {
+            return match self.backend.read_service(&target_name) {
                 Ok(snap) => AdapterRead::Observed {
-                    value: Some(Value::Text(snap.with_instance(&instance))),
+                    value: Some(Value::Text(snap.with_instance(&target_name))),
                     policy_controlled: false,
                 },
+                Err(e) if is_access_denied_error(&e) => AdapterRead::AccessDenied(e),
                 Err(e) => AdapterRead::Error(e),
             };
         }
@@ -1531,32 +1565,72 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                     "Dynamic service '{key}' requires a structured snapshot"
                 ));
             };
-            let (instance, snap) = if let Some(parsed) = ServiceSnapshot::parse_with_instance(raw) {
-                parsed
-            } else {
-                let resolved = self.backend.resolve_dynamic_service(prefix)?;
-                let parsed = ServiceSnapshot::parse(raw)
-                    .ok_or_else(|| format!("Invalid service snapshot '{raw}' for '{key}'"))?;
-                (resolved, parsed)
-            };
-            if !is_valid_dynamic_service_instance(prefix, &instance) {
+            let template = dynamic_service_template_for_prefix(prefix);
+            let (stored_instance, snap) =
+                if let Some(parsed) = ServiceSnapshot::parse_with_instance(raw) {
+                    parsed
+                } else {
+                    let resolved = self
+                        .backend
+                        .resolve_dynamic_service(prefix)
+                        .or_else(|e| template.map(str::to_owned).ok_or(e))?;
+                    let parsed = ServiceSnapshot::parse(raw)
+                        .ok_or_else(|| format!("Invalid service snapshot '{raw}' for '{key}'"))?;
+                    (resolved, parsed)
+                };
+            let valid_stored = is_valid_dynamic_service_instance(prefix, &stored_instance)
+                || template.is_some_and(|t| stored_instance.eq_ignore_ascii_case(t));
+            if !valid_stored {
                 return Err(format!(
-                    "Refusing invalid dynamic service instance '{instance}' for '{prefix}' / تم رفض اسم الخدمة الديناميكية غير الصالح"
+                    "Refusing invalid dynamic service instance '{stored_instance}' for '{prefix}' / تم رفض اسم الخدمة الديناميكية غير الصالح"
                 ));
             }
-            if snap.runtime == ServiceRuntimeState::Stopped {
-                let current = self.backend.read_service(&instance)?;
+            // Always re-resolve the live per-user instance at apply/restore time because Windows
+            // rotates the `_<LUID>` suffix across sign-outs and stops spawning instances while
+            // disabled. If no single live instance exists (disabled after reboot or multi-session),
+            // apply/restore startup config safely on the persistent SCM template service.
+            let target_service = match self.backend.resolve_dynamic_service(prefix) {
+                Ok(live_inst) if is_valid_dynamic_service_instance(prefix, &live_inst) => live_inst,
+                Ok(bad) => {
+                    return Err(format!(
+                        "Refusing invalid live dynamic service instance '{bad}' for '{prefix}'"
+                    ));
+                }
+                Err(resolve_err) => {
+                    if let Some(tmpl) = template {
+                        // On multi-session PCs, refuse an ambiguous immediate runtime stop, while
+                        // allowing startup-mode updates & template restoration cleanly.
+                        if resolve_err.contains("Multiple")
+                            && snap.runtime == ServiceRuntimeState::Stopped
+                            && !stored_instance.eq_ignore_ascii_case(tmpl)
+                        {
+                            return Err(format!(
+                                "{resolve_err}; choose Startup-Only mode to update the template safely / توجد عدة جلسات نشطة؛ استخدم وضع «بدء التشغيل فقط»"
+                            ));
+                        }
+                        tmpl.to_owned()
+                    } else {
+                        return Err(resolve_err);
+                    }
+                }
+            };
+            if !is_per_user_template_service(&target_service)
+                && snap.runtime == ServiceRuntimeState::Stopped
+            {
+                let current = self.backend.read_service(&target_service)?;
                 if current.runtime == ServiceRuntimeState::Running {
-                    let active_deps = self.backend.list_active_dependent_services(&instance)?;
+                    let active_deps = self
+                        .backend
+                        .list_active_dependent_services(&target_service)?;
                     if !active_deps.is_empty() {
                         return Err(format!(
-                            "Cannot stop '{instance}' while dependent service(s) are running ({}) / لا يمكن إيقاف '{instance}' أثناء تشغيل خدمات تعتمد عليها",
+                            "Cannot stop '{target_service}' while dependent service(s) are running ({}) / لا يمكن إيقاف '{target_service}' أثناء تشغيل خدمات تعتمد عليها",
                             active_deps.join(", ")
                         ));
                     }
                 }
             }
-            return self.backend.write_service(&instance, snap);
+            return self.backend.write_service(&target_service, snap);
         }
         if let Some(task_path) = task_path_for_resource(key) {
             let Some(Value::Bool(enabled)) = desired else {
@@ -1656,6 +1730,45 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 };
             }
         }
+        if dynamic_service_prefix_for_resource(key).is_some() {
+            return match self.read(id) {
+                AdapterRead::Observed {
+                    value: Some(Value::Text(obs_raw)),
+                    policy_controlled: false,
+                } => {
+                    let Some(Value::Text(exp_raw)) = expected else {
+                        return Ok(false);
+                    };
+                    let Some((obs_inst, obs_snap)) = ServiceSnapshot::parse_with_instance(&obs_raw)
+                    else {
+                        return Ok(false);
+                    };
+                    let Some(exp_snap) = ServiceSnapshot::parse(exp_raw) else {
+                        return Ok(false);
+                    };
+                    let startup_ok = obs_snap.start_mode == exp_snap.start_mode
+                        && (obs_snap.start_mode != ServiceStartMode::Auto
+                            || obs_snap.delayed_auto == exp_snap.delayed_auto);
+                    if !startup_ok {
+                        return Ok(false);
+                    }
+                    // Template services cannot be directly started/stopped; Windows applies runtime
+                    // spawning on logon from the restored template StartType.
+                    if is_per_user_template_service(&obs_inst) {
+                        return Ok(true);
+                    }
+                    Ok(obs_snap.runtime == exp_snap.runtime)
+                }
+                AdapterRead::Observed {
+                    policy_controlled: true,
+                    ..
+                } => Ok(false),
+                AdapterRead::Observed { .. } => Ok(false),
+                AdapterRead::Unsupported(m)
+                | AdapterRead::AccessDenied(m)
+                | AdapterRead::Error(m) => Err(m),
+            };
+        }
         match self.read(id) {
             AdapterRead::Observed {
                 value,
@@ -1669,6 +1782,104 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 Err(m)
             }
         }
+    }
+
+    fn read_for_transaction_snapshot(
+        &self,
+        id: &ResourceId,
+        transaction_changes: &[crate::Change],
+    ) -> AdapterRead {
+        if id.as_str() == CPU_AC_MAXIMUM_RESOURCE {
+            if let Some(target_guid) = transaction_changes
+                .iter()
+                .find(|c| c.id.as_str() == POWER_ACTIVE_SCHEME_RESOURCE)
+                .and_then(|c| match &c.desired {
+                    Some(Value::Text(g)) => Some(g.as_str()),
+                    _ => None,
+                })
+            {
+                return match self
+                    .backend
+                    .read_cpu_ac_max_percent_for_scheme(Some(target_guid))
+                {
+                    Ok(pct) => AdapterRead::Observed {
+                        value: Some(Value::Integer(i64::from(pct))),
+                        policy_controlled: false,
+                    },
+                    Err(e) => AdapterRead::Error(e),
+                };
+            }
+        }
+        self.read(id)
+    }
+
+    fn values_equivalent_for_rollback(
+        &self,
+        id: &ResourceId,
+        observed: &Option<Value>,
+        recorded: &Option<Value>,
+        original: &Option<Value>,
+    ) -> bool {
+        if observed == recorded {
+            return true;
+        }
+        let key = id.as_str();
+        if service_name_for_resource(key).is_some() {
+            let (Some(Value::Text(obs_raw)), Some(Value::Text(rec_raw))) = (observed, recorded)
+            else {
+                return false;
+            };
+            let (Some(obs), Some(rec)) = (
+                ServiceSnapshot::parse(obs_raw),
+                ServiceSnapshot::parse(rec_raw),
+            ) else {
+                return false;
+            };
+            if obs.start_mode != rec.start_mode {
+                return false;
+            }
+            if obs.start_mode == ServiceStartMode::Auto && obs.delayed_auto != rec.delayed_auto {
+                return false;
+            }
+            if obs.runtime == rec.runtime {
+                return true;
+            }
+            // Allow OS-managed runtime transitions (e.g. after reboot or on-demand start/stop)
+            // for `Manual` services and for Startup-Only (`:keep`) changes where runtime was
+            // intentionally left untouched while startup mode changed.
+            if rec.start_mode == ServiceStartMode::Manual {
+                return true;
+            }
+            if rec.start_mode == ServiceStartMode::Disabled
+                && rec.runtime == ServiceRuntimeState::Running
+                && obs.runtime == ServiceRuntimeState::Stopped
+            {
+                return true;
+            }
+            let orig_runtime_kept = match original {
+                Some(Value::Text(orig_raw)) => {
+                    ServiceSnapshot::parse(orig_raw).is_some_and(|o| o.runtime == rec.runtime)
+                }
+                _ => false,
+            };
+            return orig_runtime_kept;
+        }
+        if dynamic_service_prefix_for_resource(key).is_some() {
+            let (Some(Value::Text(obs_raw)), Some(Value::Text(rec_raw))) = (observed, recorded)
+            else {
+                return false;
+            };
+            let (Some(obs), Some(rec)) = (
+                ServiceSnapshot::parse(obs_raw),
+                ServiceSnapshot::parse(rec_raw),
+            ) else {
+                return false;
+            };
+            return obs.start_mode == rec.start_mode
+                && (obs.start_mode != ServiceStartMode::Auto
+                    || obs.delayed_auto == rec.delayed_auto);
+        }
+        false
     }
 
     fn is_coupled_rollback_peer(&self, restored: &ResourceId, target: &ResourceId) -> bool {
@@ -1912,6 +2123,77 @@ pub mod win32 {
         lp_service_name: *mut u16,
         lp_display_name: *mut u16,
         service_status_process: ServiceStatusProcess,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinGuid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    const GUID_PROCESSOR_SETTINGS_SUBGROUP: WinGuid = WinGuid {
+        data1: 0x5453_3251,
+        data2: 0x82be,
+        data3: 0x4824,
+        data4: [0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00],
+    };
+
+    const GUID_PROCESSOR_THROTTLE_MAXIMUM: WinGuid = WinGuid {
+        data1: 0xbc50_38f7,
+        data2: 0x23e0,
+        data3: 0x4960,
+        data4: [0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec],
+    };
+
+    fn parse_win_guid(guid: &str) -> Option<WinGuid> {
+        let trimmed = guid.trim().trim_start_matches('{').trim_end_matches('}');
+        let parts: Vec<&str> = trimmed.split('-').collect();
+        if parts.len() != 5
+            || parts[0].len() != 8
+            || parts[1].len() != 4
+            || parts[2].len() != 4
+            || parts[3].len() != 4
+            || parts[4].len() != 12
+        {
+            return None;
+        }
+        let data1 = u32::from_str_radix(parts[0], 16).ok()?;
+        let data2 = u16::from_str_radix(parts[1], 16).ok()?;
+        let data3 = u16::from_str_radix(parts[2], 16).ok()?;
+        let tail = format!("{}{}", parts[3], parts[4]);
+        let mut data4 = [0u8; 8];
+        for (i, slot) in data4.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&tail[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(WinGuid {
+            data1,
+            data2,
+            data3,
+            data4,
+        })
+    }
+
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn PowerGetActiveScheme(
+            user_root_power_key: isize,
+            active_policy_guid: *mut *mut WinGuid,
+        ) -> u32;
+        fn PowerReadACValueIndex(
+            root_power_key: isize,
+            scheme_guid: *const WinGuid,
+            sub_group_of_power_settings_guid: *const WinGuid,
+            power_setting_guid: *const WinGuid,
+            ac_value_index: *mut u32,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "user32")]
@@ -2682,23 +2964,43 @@ pub mod win32 {
         }
 
         fn read_cpu_ac_max_percent(&self) -> Result<u32, String> {
-            let exe = system32_exe("powercfg.exe")?;
-            let out = Command::new(exe)
-                .args([
-                    "/query",
-                    "SCHEME_CURRENT",
-                    "SUB_PROCESSOR",
-                    "PROCTHROTTLEMAX",
-                ])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
-                .map_err(|e| format!("powercfg /query PROCTHROTTLEMAX failed: {e}"))?;
-            if !out.status.success() {
-                return Err("powercfg /query PROCTHROTTLEMAX returned non-zero status".into());
+            self.read_cpu_ac_max_percent_for_scheme(None)
+        }
+
+        fn read_cpu_ac_max_percent_for_scheme(
+            &self,
+            scheme_guid: Option<&str>,
+        ) -> Result<u32, String> {
+            let target_guid = if let Some(raw) = scheme_guid {
+                parse_win_guid(raw).ok_or_else(|| format!("Invalid power scheme GUID '{raw}'"))?
+            } else {
+                let mut active_ptr: *mut WinGuid = std::ptr::null_mut();
+                let rc = unsafe { PowerGetActiveScheme(0, &mut active_ptr) };
+                if rc != 0 || active_ptr.is_null() {
+                    return Err(format!("PowerGetActiveScheme failed: {rc}"));
+                }
+                let guid = unsafe { *active_ptr };
+                unsafe {
+                    LocalFree(active_ptr.cast::<c_void>());
+                }
+                guid
+            };
+            let mut ac_value: u32 = 0;
+            let rc = unsafe {
+                PowerReadACValueIndex(
+                    0,
+                    &target_guid,
+                    &GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    &GUID_PROCESSOR_THROTTLE_MAXIMUM,
+                    &mut ac_value,
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "PowerReadACValueIndex(PROCTHROTTLEMAX) failed: {rc}"
+                ));
             }
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            parse_powercfg_ac_index_hex(&stdout)
-                .ok_or_else(|| "Unable to parse AC PROCTHROTTLEMAX index".into())
+            Ok(ac_value)
         }
 
         fn write_cpu_ac_max_percent(&mut self, percent: u32) -> Result<(), String> {
@@ -2872,6 +3174,14 @@ pub mod win32 {
                 && delayed_ok != 0
                 && delayed_info.f_delayed_autostart != 0;
 
+            if is_per_user_template_service(service_name) {
+                return Ok(ServiceSnapshot {
+                    start_mode,
+                    delayed_auto,
+                    runtime: ServiceRuntimeState::Stopped,
+                });
+            }
+
             let runtime_name_w = wide_z(service_name);
             let runtime_svc =
                 unsafe { OpenServiceW(scm, runtime_name_w.as_ptr(), SERVICE_QUERY_STATUS) };
@@ -2917,31 +3227,54 @@ pub mod win32 {
             }
             let _scm_guard = ScHandle(scm);
 
-            // Least-privilege handle acquisition:
-            // 1. Inspect runtime state on the target/instance handle first so if a live stop is
-            //    requested on a service whose ACL forbids Administrators from restarting it
-            //    (e.g., WdiServiceHost/WdiSystemHost lack SERVICE_START for BA), we fail closed
-            //    BEFORE mutating startup config so rollback is always guaranteed!
+            let template_only = is_per_user_template_service(service_name);
             let runtime_name_w = wide_z(service_name);
-            let status_svc =
-                unsafe { OpenServiceW(scm, runtime_name_w.as_ptr(), SERVICE_QUERY_STATUS) };
-            if status_svc == 0 {
-                return Err(format!(
-                    "OpenServiceW('{service_name}', status) failed: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            let _status_guard = ScHandle(status_svc);
-            let cur_state = query_service_runtime(status_svc)?;
-
-            let need_stop =
-                target.runtime == ServiceRuntimeState::Stopped && cur_state != SERVICE_STOPPED;
-            let need_start =
-                target.runtime == ServiceRuntimeState::Running && cur_state != SERVICE_RUNNING;
+            let (need_stop, need_start) = if template_only {
+                (false, false)
+            } else {
+                // Least-privilege handle acquisition:
+                // 1. Inspect runtime state on the target/instance handle first so if a live stop is
+                //    requested on a service whose ACL forbids Administrators from stopping or
+                //    restarting it (e.g., WdiServiceHost/WdiSystemHost lack SERVICE_START for BA),
+                //    we fail closed BEFORE mutating startup config so rollback is always guaranteed!
+                let status_svc =
+                    unsafe { OpenServiceW(scm, runtime_name_w.as_ptr(), SERVICE_QUERY_STATUS) };
+                if status_svc == 0 {
+                    return Err(format!(
+                        "OpenServiceW('{service_name}', status) failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let _status_guard = ScHandle(status_svc);
+                let cur_state = query_service_runtime(status_svc)?;
+                (
+                    target.runtime == ServiceRuntimeState::Stopped && cur_state != SERVICE_STOPPED,
+                    target.runtime == ServiceRuntimeState::Running && cur_state != SERVICE_RUNNING,
+                )
+            };
 
             if need_stop {
-                // Verify we also have SERVICE_START permission before stopping a running service
-                // so exact rollback can reliably restart it later.
+                // Verify we have BOTH SERVICE_STOP and SERVICE_START permission before touching
+                // startup config so we never leave a service half-mutated or un-restartable.
+                let stop_probe = unsafe {
+                    OpenServiceW(
+                        scm,
+                        runtime_name_w.as_ptr(),
+                        SERVICE_STOP | SERVICE_QUERY_STATUS,
+                    )
+                };
+                if stop_probe == 0 {
+                    let err = std::io::Error::last_os_error();
+                    let prefix = if err.raw_os_error() == Some(5) {
+                        "ACCESS_DENIED: "
+                    } else {
+                        ""
+                    };
+                    return Err(format!(
+                        "{prefix}OpenServiceW('{service_name}', stop_probe) failed: {err}"
+                    ));
+                }
+                let _stop_probe_guard = ScHandle(stop_probe);
                 let start_probe =
                     unsafe { OpenServiceW(scm, runtime_name_w.as_ptr(), SERVICE_START) };
                 if start_probe == 0 {
@@ -2975,6 +3308,47 @@ pub mod win32 {
                 ));
             }
             let _cfg_guard = ScHandle(cfg_svc);
+
+            // Capture previous startup config so any subsequent failure (DelayedAutoStart, stop,
+            // start, or timeout) cleanly reverts StartType instead of leaving a half-applied state
+            // that would wedge the recovery journal.
+            let prev_cfg = self.read_service(config_name).ok();
+            let revert_startup = |cfg_handle: isize, prev: Option<ServiceSnapshot>| {
+                if let Some(old) = prev {
+                    let old_start = match old.start_mode {
+                        ServiceStartMode::Auto => SERVICE_AUTO_START,
+                        ServiceStartMode::Manual => SERVICE_DEMAND_START,
+                        ServiceStartMode::Disabled => SERVICE_DISABLED,
+                    };
+                    let _ = unsafe {
+                        ChangeServiceConfigW(
+                            cfg_handle,
+                            SERVICE_NO_CHANGE,
+                            old_start,
+                            SERVICE_NO_CHANGE,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                        )
+                    };
+                    if old.start_mode == ServiceStartMode::Auto {
+                        let old_info = ServiceDelayedAutoStartInfo {
+                            f_delayed_autostart: i32::from(old.delayed_auto),
+                        };
+                        let _ = unsafe {
+                            ChangeServiceConfig2W(
+                                cfg_handle,
+                                SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                                (&old_info as *const ServiceDelayedAutoStartInfo).cast::<c_void>(),
+                            )
+                        };
+                    }
+                }
+            };
 
             let desired_start = match target.start_mode {
                 ServiceStartMode::Auto => SERVICE_AUTO_START,
@@ -3012,13 +3386,21 @@ pub mod win32 {
                 let info = ServiceDelayedAutoStartInfo {
                     f_delayed_autostart: i32::from(target.delayed_auto),
                 };
-                let _ = unsafe {
+                let ok2 = unsafe {
                     ChangeServiceConfig2W(
                         cfg_svc,
                         SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
                         (&info as *const ServiceDelayedAutoStartInfo).cast::<c_void>(),
                     )
                 };
+                if ok2 == 0 {
+                    let err = std::io::Error::last_os_error();
+                    revert_startup(cfg_svc, prev_cfg);
+                    return Err(format!(
+                        "ChangeServiceConfig2W('{config_name}', delayed_auto={}) failed: {err}",
+                        target.delayed_auto
+                    ));
+                }
             }
 
             // 3. Apply runtime transition ONLY when needed, requesting only SERVICE_STOP or SERVICE_START.
@@ -3031,9 +3413,10 @@ pub mod win32 {
                     )
                 };
                 if stop_svc == 0 {
+                    let err = std::io::Error::last_os_error();
+                    revert_startup(cfg_svc, prev_cfg);
                     return Err(format!(
-                        "OpenServiceW('{service_name}', stop) failed: {}",
-                        std::io::Error::last_os_error()
+                        "OpenServiceW('{service_name}', stop) failed: {err}"
                     ));
                 }
                 let _stop_guard = ScHandle(stop_svc);
@@ -3050,6 +3433,7 @@ pub mod win32 {
                 if ok == 0 {
                     let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
                     if code != ERROR_SERVICE_NOT_ACTIVE {
+                        revert_startup(cfg_svc, prev_cfg);
                         return Err(format!(
                             "ControlService(STOP, '{service_name}') failed: {code}"
                         ));
@@ -3057,15 +3441,27 @@ pub mod win32 {
                 }
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline {
-                    if query_service_runtime(stop_svc)? == SERVICE_STOPPED {
-                        break;
+                    match query_service_runtime(stop_svc) {
+                        Ok(SERVICE_STOPPED) => break,
+                        Ok(_) => std::thread::sleep(Duration::from_millis(150)),
+                        Err(e) => {
+                            revert_startup(cfg_svc, prev_cfg);
+                            return Err(e);
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(150));
                 }
-                if query_service_runtime(stop_svc)? != SERVICE_STOPPED {
-                    return Err(format!(
-                        "Timed out waiting for service '{service_name}' to stop"
-                    ));
+                match query_service_runtime(stop_svc) {
+                    Ok(SERVICE_STOPPED) => {}
+                    Ok(_) => {
+                        revert_startup(cfg_svc, prev_cfg);
+                        return Err(format!(
+                            "Timed out waiting for service '{service_name}' to stop"
+                        ));
+                    }
+                    Err(e) => {
+                        revert_startup(cfg_svc, prev_cfg);
+                        return Err(e);
+                    }
                 }
             } else if need_start {
                 let start_svc = unsafe {
@@ -3076,9 +3472,10 @@ pub mod win32 {
                     )
                 };
                 if start_svc == 0 {
+                    let err = std::io::Error::last_os_error();
+                    revert_startup(cfg_svc, prev_cfg);
                     return Err(format!(
-                        "OpenServiceW('{service_name}', start) failed: {}",
-                        std::io::Error::last_os_error()
+                        "OpenServiceW('{service_name}', start) failed: {err}"
                     ));
                 }
                 let _start_guard = ScHandle(start_svc);
@@ -3086,20 +3483,33 @@ pub mod win32 {
                 if ok == 0 {
                     let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
                     if code != ERROR_SERVICE_ALREADY_RUNNING {
+                        revert_startup(cfg_svc, prev_cfg);
                         return Err(format!("StartServiceW('{service_name}') failed: {code}"));
                     }
                 }
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while Instant::now() < deadline {
-                    if query_service_runtime(start_svc)? == SERVICE_RUNNING {
-                        break;
+                    match query_service_runtime(start_svc) {
+                        Ok(SERVICE_RUNNING) => break,
+                        Ok(_) => std::thread::sleep(Duration::from_millis(150)),
+                        Err(e) => {
+                            revert_startup(cfg_svc, prev_cfg);
+                            return Err(e);
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(150));
                 }
-                if query_service_runtime(start_svc)? != SERVICE_RUNNING {
-                    return Err(format!(
-                        "Timed out waiting for service '{service_name}' to start"
-                    ));
+                match query_service_runtime(start_svc) {
+                    Ok(SERVICE_RUNNING) => {}
+                    Ok(_) => {
+                        revert_startup(cfg_svc, prev_cfg);
+                        return Err(format!(
+                            "Timed out waiting for service '{service_name}' to start"
+                        ));
+                    }
+                    Err(e) => {
+                        revert_startup(cfg_svc, prev_cfg);
+                        return Err(e);
+                    }
                 }
             }
             Ok(())
@@ -3481,6 +3891,7 @@ mod tests {
         hklm_keys: BTreeSet<String>,
         hklm_dwords: BTreeMap<(String, String), Option<u32>>,
         cpu_ac_max: u32,
+        cpu_ac_max_by_scheme: BTreeMap<String, u32>,
         policies: BTreeSet<(String, String)>,
         strings: BTreeMap<(String, String), Option<String>>,
         active_power: String,
@@ -3543,6 +3954,7 @@ mod tests {
                 hklm_keys: BTreeSet::new(),
                 hklm_dwords: BTreeMap::new(),
                 cpu_ac_max: 100,
+                cpu_ac_max_by_scheme: BTreeMap::new(),
                 policies: BTreeSet::new(),
                 strings: BTreeMap::new(),
                 active_power: "11111111-2222-3333-4444-555555555555".into(),
@@ -3697,10 +4109,24 @@ mod tests {
             Ok(())
         }
         fn read_cpu_ac_max_percent(&self) -> Result<u32, String> {
-            Ok(self.cpu_ac_max)
+            self.read_cpu_ac_max_percent_for_scheme(None)
+        }
+        fn read_cpu_ac_max_percent_for_scheme(
+            &self,
+            scheme_guid: Option<&str>,
+        ) -> Result<u32, String> {
+            let key = scheme_guid
+                .unwrap_or(&self.active_power)
+                .to_ascii_lowercase();
+            Ok(*self
+                .cpu_ac_max_by_scheme
+                .get(&key)
+                .unwrap_or(&self.cpu_ac_max))
         }
         fn write_cpu_ac_max_percent(&mut self, percent: u32) -> Result<(), String> {
             self.cpu_ac_max = percent;
+            self.cpu_ac_max_by_scheme
+                .insert(self.active_power.to_ascii_lowercase(), percent);
             Ok(())
         }
         fn read_active_power_scheme(&self) -> Result<String, String> {

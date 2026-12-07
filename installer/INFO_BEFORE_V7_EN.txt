@@ -1,4 +1,4 @@
-PC DETECTIVE X V7
+PC Detective V7
 
 Close games and anti-cheat software before installation or repair. Setup asks for administrator approval to install the app in Program Files.
 

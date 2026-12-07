@@ -514,22 +514,35 @@ impl Clock for SystemClock {
 /// WinBuiltinPerfLoggingUsersSid (S-1-5-32-559).
 pub const PERF_LOGGING_USERS_SID_TYPE: u32 = 58;
 
-/// Validates standard interactive Windows user SID (`S-1-5-21-<a1>-<a2>-<a3>-<rid>`, RID == 500 or RID >= 1000).
+/// Validates standard interactive Windows user SIDs:
+/// - Local / Active Directory user SID (`S-1-5-21-<a1>-<a2>-<a3>-<rid>`, RID == 500 or RID >= 1000)
+/// - Microsoft Entra ID (Azure AD) user SID (`S-1-12-1-<a1>-<a2>-<a3>-<a4>`)
+///
 /// Explicitly rejects `SYSTEM` (`S-1-5-18`), `LocalService`, `NetworkService`, `Everyone`,
 /// `Built-in Guest` (`501`), and malformed strings.
 pub fn is_valid_interactive_user_sid(sid: &str) -> bool {
-    let Some(rest) = sid.strip_prefix("S-1-5-21-") else {
-        return false;
-    };
-    let parts: Vec<&str> = rest.split('-').collect();
-    if parts.len() != 4 {
-        return false;
+    if let Some(rest) = sid.strip_prefix("S-1-5-21-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() != 4 {
+            return false;
+        }
+        let Some(nums) = parts
+            .iter()
+            .map(|p| p.parse::<u32>().ok())
+            .collect::<Option<Vec<u32>>>()
+        else {
+            return false;
+        };
+        return nums[3] == 500 || nums[3] >= 1000;
     }
-    let parsed: Option<Vec<u32>> = parts.iter().map(|p| p.parse::<u32>().ok()).collect();
-    let Some(nums) = parsed else {
-        return false;
-    };
-    nums[3] == 500 || nums[3] >= 1000
+    if let Some(rest) = sid.strip_prefix("S-1-12-1-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if parts.len() != 4 {
+            return false;
+        }
+        return parts.iter().all(|p| p.parse::<u32>().is_ok());
+    }
+    false
 }
 
 fn is_hex(s: &str) -> bool {

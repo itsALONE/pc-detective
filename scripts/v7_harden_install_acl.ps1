@@ -224,7 +224,8 @@ function Test-ValidInteractiveUserSid {
     if ([string]::IsNullOrWhiteSpace($SidValue)) {
         return $false
     }
-    return ($SidValue -match '^S-1-5-21-\d+-\d+-\d+-(500|[1-9]\d{3,})$')
+    # Accept both standard Local/AD SIDs (S-1-5-21-...-RID>=1000 or 500) and Microsoft Entra ID (Azure AD) SIDs (S-1-12-1-...)
+    return ($SidValue -match '^(S-1-5-21-\d+-\d+-\d+-(500|[1-9]\d{3,})|S-1-12-1-\d+-\d+-\d+-\d+)$')
 }
 
 function Resolve-LocalizedPerfLogUsersGroupName {

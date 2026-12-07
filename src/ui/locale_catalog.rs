@@ -47,7 +47,7 @@ macro_rules! define_catalog {
 
 define_catalog! {
     // Global App Header & Modes
-    AppTitle => { en: "PC DETECTIVE X", ar: "PC DETECTIVE X" },
+    AppTitle => { en: "PC Detective", ar: "PC Detective" },
     AppSubtitle => { en: "Windows Diagnostics & Crash Forensics Workstation", ar: "محطة تشخيص نظام ويندوز وتحليل الأعطال والأداء" },
     ModeEcoShort => { en: "ECO", ar: "اقتصادي" },
     ModeBalancedShort => { en: "BALANCED", ar: "متوازن" },
@@ -213,7 +213,7 @@ define_catalog! {
     StorageStatusUnavailable => { en: "SMART Status Unavailable", ar: "حالة SMART غير متاحة" },
     StorageEmpty => { en: "No storage drives reported yet.", ar: "لم تصل قراءات الأقراص بعد." },
     StorageTechNote => {
-        en: "Technical Note: Standard Windows IOCTL (IOCTL_STORAGE_PREDICT_FAILURE) exposes firmware SMART failure prediction and temperature when controller permissions allow. Extended vendor wear counters require proprietary pass-through drivers; PC Detective X never fabricates drive wear percentages.",
+        en: "Technical Note: Standard Windows IOCTL (IOCTL_STORAGE_PREDICT_FAILURE) exposes firmware SMART failure prediction and temperature when controller permissions allow. Extended vendor wear counters require proprietary pass-through drivers; PC Detective never fabricates drive wear percentages.",
         ar: "ملاحظة فنية: يعتمد البرنامج على استعلامات ويندوز القياسية للقراءة فقط (IOCTL_STORAGE_PREDICT_FAILURE) لفحص الحرارة والتنبؤ بالأعطال متى سمحت وحدة التحكم، ولا يخترع نسب تآكل وهمية."
     },
 
@@ -389,7 +389,7 @@ define_catalog! {
         ar: "التصغير إلى شريط المهام عند إغلاق النافذة لاستمرار المراقبة (معطل في الوضع الآمن)"
     },
     SettingsAutostart => {
-        en: "Start PC Detective X with Windows (HKCU Run entry — requires confirmation)",
+        en: "Start PC Detective with Windows (HKCU Run entry — requires confirmation)",
         ar: "تشغيل البرنامج مع بدء ويندوز (يكتب في سجل HKCU Run فقط بعد تأكيدك الصريح)"
     },
     SettingsConfirmRegistryBtn => { en: "Confirm Registry Change", ar: "تأكيد تعديل سجل النظام" },
@@ -413,7 +413,7 @@ define_catalog! {
     },
     SettingsSaveToken => { en: "Save Token Securely", ar: "حفظ المفتاح بأمان" },
     SettingsSelfOverheadHeading => { en: "Measured Application Self-Overhead (Task Manager Parity)", ar: "قياس الاستهلاك الذاتي للبرنامج (مطابق لمدير المهام)" },
-    SettingsExitApp => { en: "Exit PC Detective X Completely", ar: "إغلاق PC DETECTIVE X بالكامل" },
+    SettingsExitApp => { en: "Exit PC Detective Completely", ar: "إغلاق PC Detective بالكامل" },
 
     // Screen 15: Game Performance & Crash Detective
     GameHeading => { en: "Game Performance & Crash Detective — Session, Frametime & Fault Forensics", ar: "محقق أداء الألعاب والانهيارات — تتبع الجلسة والإطارات والأعطال" },
@@ -435,7 +435,7 @@ define_catalog! {
         ar: "بيانات معدل الإطارات (FPS) غير متاحة — الالتقاط غير مفعل"
     },
     GameFpsUnavailableDetail => {
-        en: "PC Detective X never derives FPS from CPU/GPU load and never injects into games, installs ETW/drivers, or interferes with anti-cheat. To analyze real frametimes, opt in under Settings (outside Safe Mode) and load a user-captured PresentMon CSV file.",
+        en: "PC Detective never derives FPS from CPU/GPU load and never injects into games, installs ETW/drivers, or interferes with anti-cheat. To analyze real frametimes, opt in under Settings (outside Safe Mode) and load a user-captured PresentMon CSV file.",
         ar: "لا يستنتج البرنامج معدل FPS من حمل المعالج أو كرت الشاشة ولا يحقن أي ملفات داخل الألعاب أو يثبت تعريفات أو يتعارض مع أنظمة مكافحة الغش. لتحليل توقيت الإطارات الفعلي، فعّل خيار استيراد PresentMon CSV في الإعدادات وحمّل ملفك."
     },
     GameCsvPathLabel => { en: "PresentMon CSV File Path:", ar: "مسار ملف PresentMon CSV:" },

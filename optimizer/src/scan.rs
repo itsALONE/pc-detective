@@ -107,24 +107,62 @@ pub fn observe(d: &Definition, s: &Scan) -> Observation {
     if raw.status != Status::Known {
         return Observation::empty(raw.status);
     }
-    let mut rows: Vec<_> = raw
-        .rows
-        .iter()
-        .filter(|r| match d.source {
-            Source::Service => match d.target.strip_suffix("_*") {
-                Some(base) => r.key.rsplit_once('_').is_some_and(|(name, suffix)| {
-                    name.eq_ignore_ascii_case(base)
-                        && !suffix.is_empty()
-                        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-                }),
-                None => r.key.eq_ignore_ascii_case(&d.target),
-            },
-            Source::Task => task_matches(&d.target, &r.key),
-            Source::Adapter => r.key.eq_ignore_ascii_case(&d.target),
-            _ => true,
-        })
-        .cloned()
-        .collect();
+    let mut rows: Vec<_> = match d.source {
+        Source::Service => match d.target.strip_suffix("_*") {
+            Some(base) => {
+                let instances: Vec<_> = raw
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        r.key.rsplit_once('_').is_some_and(|(name, suffix)| {
+                            name.eq_ignore_ascii_case(base)
+                                && !suffix.is_empty()
+                                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                // Prefer the exact single active per-user instance when present.
+                // When 0 instances exist (disabled & rebooted) or >1 instances exist (multi-session
+                // host), use the persistent SCM template row (`BluetoothUserService` / `WpnUserService`)
+                // so the card remains controllable and never arbitrarily picks a random session row.
+                if instances.len() == 1 {
+                    instances
+                } else {
+                    let template_rows: Vec<_> = raw
+                        .rows
+                        .iter()
+                        .filter(|r| r.key.eq_ignore_ascii_case(base))
+                        .cloned()
+                        .collect();
+                    if !template_rows.is_empty() {
+                        template_rows
+                    } else {
+                        instances
+                    }
+                }
+            }
+            None => raw
+                .rows
+                .iter()
+                .filter(|r| r.key.eq_ignore_ascii_case(&d.target))
+                .cloned()
+                .collect(),
+        },
+        Source::Task => raw
+            .rows
+            .iter()
+            .filter(|r| task_matches(&d.target, &r.key))
+            .cloned()
+            .collect(),
+        Source::Adapter => raw
+            .rows
+            .iter()
+            .filter(|r| r.key.eq_ignore_ascii_case(&d.target))
+            .cloned()
+            .collect(),
+        _ => raw.rows.clone(),
+    };
     rows.sort();
     if rows.is_empty() {
         return Observation::empty(Status::Unavailable);

@@ -158,7 +158,7 @@ pub fn known_friendly_name_for_exe(exe_filename: &str) -> Option<&'static str> {
         "hwinfo64.exe" => "HWiNFO64",
         "msiafterburner.exe" => "MSI Afterburner",
         "rtss.exe" => "RivaTuner Statistics Server",
-        "pc-detective-x.exe" => "PC Detective X",
+        "pc-detective-x.exe" => "PC Detective",
         // Popular games (including Unreal/proprietary shipping binaries)
         "discovery.exe" | "discovery-d.exe" => "THE FINALS",
         "cod.exe" => "Call of Duty",

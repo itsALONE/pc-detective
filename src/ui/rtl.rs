@@ -130,6 +130,45 @@ pub fn wrapped_job(
     job
 }
 
+fn horizontal_label_job_if_needed(
+    ui: &Ui,
+    lang: Language,
+    logical: &str,
+    font_id: FontId,
+    color: Color32,
+) -> Option<egui::text::LayoutJob> {
+    if lang != Language::Arabic || !ui.layout().main_wrap() {
+        return None;
+    }
+    let single_w = ui.fonts(|f| {
+        logical
+            .chars()
+            .map(|ch| f.glyph_width(&font_id, ch))
+            .sum::<f32>()
+    });
+    let avail = ui.available_width();
+    if single_w > avail.max(80.0) {
+        Some(wrapped_job(
+            ui,
+            lang,
+            logical,
+            font_id,
+            color,
+            avail.max(120.0),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Builds a properly RTL-wrapped `LayoutJob` for multi-line tooltips so Arabic tooltips flow
+/// top-to-bottom in natural reading order instead of wrapping a pre-reversed string upside-down.
+pub fn tooltip_job(ui: &Ui, lang: Language, logical: &str) -> egui::text::LayoutJob {
+    let font_id = TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    wrapped_job(ui, lang, logical, font_id, color, 280.0)
+}
+
 pub fn heading(ui: &mut Ui, lang: Language, logical: &str) -> Response {
     heading_colored(ui, lang, logical, Palette::TEXT_PRIMARY)
 }
@@ -137,6 +176,9 @@ pub fn heading(ui: &mut Ui, lang: Language, logical: &str) -> Response {
 pub fn heading_colored(ui: &mut Ui, lang: Language, logical: &str, color: Color32) -> Response {
     let font_id = TextStyle::Heading.resolve(ui.style());
     if ui.layout().is_horizontal() {
+        if let Some(job) = horizontal_label_job_if_needed(ui, lang, logical, font_id, color) {
+            return ui.label(job);
+        }
         ui.label(
             RichText::new(visual_str(lang, logical))
                 .heading()
@@ -152,6 +194,10 @@ pub fn subheading(ui: &mut Ui, lang: Language, logical: &str, color: Color32) ->
     let mut font_id = TextStyle::Body.resolve(ui.style());
     font_id.size = (font_id.size * 1.15).max(15.0);
     if ui.layout().is_horizontal() {
+        if let Some(job) = horizontal_label_job_if_needed(ui, lang, logical, font_id.clone(), color)
+        {
+            return ui.label(job);
+        }
         ui.label(
             RichText::new(visual_str(lang, logical))
                 .size(font_id.size)
@@ -169,10 +215,13 @@ pub fn label(ui: &mut Ui, lang: Language, logical: &str) -> Response {
 }
 
 pub fn label_colored(ui: &mut Ui, lang: Language, logical: &str, color: Color32) -> Response {
+    let font_id = TextStyle::Body.resolve(ui.style());
     if ui.layout().is_horizontal() {
+        if let Some(job) = horizontal_label_job_if_needed(ui, lang, logical, font_id, color) {
+            return ui.label(job);
+        }
         ui.label(RichText::new(visual_str(lang, logical)).color(color))
     } else {
-        let font_id = TextStyle::Body.resolve(ui.style());
         let job = wrapped_job(ui, lang, logical, font_id, color, ui.available_width());
         ui.label(job)
     }
@@ -183,15 +232,18 @@ pub fn inline(ui: &mut Ui, lang: Language, logical: &str, color: Color32) -> Res
 }
 
 pub fn strong(ui: &mut Ui, lang: Language, logical: &str, color: Color32) -> Response {
+    let mut font_id = TextStyle::Body.resolve(ui.style());
+    font_id.size += 0.5;
     if ui.layout().is_horizontal() {
+        if let Some(job) = horizontal_label_job_if_needed(ui, lang, logical, font_id, color) {
+            return ui.label(job);
+        }
         ui.label(
             RichText::new(visual_str(lang, logical))
                 .strong()
                 .color(color),
         )
     } else {
-        let mut font_id = TextStyle::Body.resolve(ui.style());
-        font_id.size += 0.5;
         let job = wrapped_job(ui, lang, logical, font_id, color, ui.available_width());
         ui.label(job)
     }
@@ -206,14 +258,17 @@ pub fn strong_inline(ui: &mut Ui, lang: Language, logical: &str, color: Color32)
 }
 
 pub fn small(ui: &mut Ui, lang: Language, logical: &str, color: Color32) -> Response {
+    let font_id = TextStyle::Small.resolve(ui.style());
     if ui.layout().is_horizontal() {
+        if let Some(job) = horizontal_label_job_if_needed(ui, lang, logical, font_id, color) {
+            return ui.label(job);
+        }
         ui.label(
             RichText::new(visual_str(lang, logical))
                 .small()
                 .color(color),
         )
     } else {
-        let font_id = TextStyle::Small.resolve(ui.style());
         let job = wrapped_job(ui, lang, logical, font_id, color, ui.available_width());
         ui.label(job)
     }
@@ -389,10 +444,10 @@ pub fn button_styled_with_min_width(
     }
     if enabled {
         if let Some(tip) = tooltip {
-            resp = resp.on_hover_text(rich(lang, tip));
+            resp = resp.on_hover_text(tooltip_job(ui, lang, tip));
         }
     } else if let Some(reason) = disabled_reason {
-        resp = resp.on_disabled_hover_text(rich(lang, reason));
+        resp = resp.on_disabled_hover_text(tooltip_job(ui, lang, reason));
     }
     resp
 }
@@ -568,10 +623,10 @@ pub fn toggle_switch(
 
     if enabled {
         if let Some(tip) = tooltip {
-            resp = resp.on_hover_text(rich(lang, tip));
+            resp = resp.on_hover_text(tooltip_job(ui, lang, tip));
         }
     } else if let Some(reason) = disabled_reason {
-        resp = resp.on_disabled_hover_text(rich(lang, reason));
+        resp = resp.on_disabled_hover_text(tooltip_job(ui, lang, reason));
     }
 
     (toggled, resp)

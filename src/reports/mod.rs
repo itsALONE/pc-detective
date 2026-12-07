@@ -196,11 +196,11 @@ pub fn export_html_report_localized(
     };
 
     let mut html = format!(
-        "<!doctype html><html {html_attr}><head><meta charset='utf-8'><title>PC Detective X Report</title>\
+        "<!doctype html><html {html_attr}><head><meta charset='utf-8'><title>PC Detective Report</title>\
         <style>body{{background:#0a101d;color:#e2e8f0;font-family:Segoe UI,Tahoma,Arial,sans-serif;max-width:1100px;margin:40px auto;line-height:1.7}}\
         section{{background:#152037;padding:18px;border-radius:10px;margin:12px 0}}table{{border-collapse:collapse;width:100%}}\
         td,th{{border-bottom:1px solid #39465b;text-align:{text_align};padding:8px}}.ltr{{direction:ltr;unicode-bidi:isolate;display:inline-block}}</style></head>\
-        <body><h1><span class='ltr'>PC DETECTIVE X</span></h1><p>{}</p>",
+        <body><h1><span class='ltr'>PC Detective</span></h1><p>{}</p>",
         escaped(subtitle)
     );
 
@@ -550,9 +550,9 @@ pub fn export_game_performance_report_scoped(
     };
     let align = if is_ar { "right" } else { "left" };
     let title = if is_ar {
-        "تقرير أداء الألعاب وتحليل الإطارات والتقطيع — PC DETECTIVE X"
+        "تقرير أداء الألعاب وتحليل الإطارات والتقطيع — PC Detective"
     } else {
-        "PC DETECTIVE X — Game Performance & Stutter Forensics Report"
+        "PC Detective — Game Performance & Stutter Forensics Report"
     };
     let mut html = format!(
         "<!doctype html><html {html_attr}><head><meta charset='utf-8'><title>{}</title>\

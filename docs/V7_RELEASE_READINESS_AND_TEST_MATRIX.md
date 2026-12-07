@@ -1,7 +1,7 @@
-# PC DETECTIVE X V7 (`R6_5_3`) — Release Readiness, Test Matrix & Release-Blocker Audit
+# PC Detective V7 (`R6_5_3` · Audit Remediation `P1–P4`) — Release Readiness, Test Matrix & Release-Blocker Audit
 
-> **HONEST RELEASE STATUS: GO FOR CONTROLLED MANUAL PHYSICAL LIVE FPS TESTING (`e9448dc`) / NO-GO FOR PUBLIC GA.**  
-> All `R6_5_3` First-Time Welcome & Quick Setup Guide, Post-Apply Restart Prompt, Settings Setup Readiness Checklist, and GitHub Release Notes (`3833cd8` -> `e9448dc` on `feat/v7-comprehensive-optimizer`, building on `R6_5_2` `ec17e61`) passed consolidated validation: `cargo fmt --check` (`0` diffs), `cargo clippy --all-targets -- -D warnings` (`0` warnings), full 3-crate Release tests (**`469 passed, 0 failed, 3 ignored`**), `v7_release_qa.ps1 -Mode Safe` (`PASS`, `d2d55fbd...`), `tests/v7_installer_acl_simulation.ps1` (**`39/39 PASS`**), and Inno Setup `6.7.3` installer compilation (`19518A408D86CBC2152969216771B5EC24D5B416FAE615E0C81B5D5687D25D39`). **Public GA remains `NO-GO`** pending clean-builder Host QA + disposable Win10/Win11 VM acceptance (`NOT RUN / BLOCKED` on this physical host to protect existing user/recovery data), real-GPU live instant & zero-UAC ETW gameplay verification (`PENDING`), and EV/OV Authenticode code signing (`BLOCKED`).
+> **HONEST RELEASE STATUS: GO FOR CONTROLLED MANUAL PHYSICAL LIVE TESTING & GITHUB RC PUBLISHING (`itsALONE/pc-detective`) / NO-GO FOR PUBLIC GA.**  
+> All `P1–P4` Audit Remediation fixes (Services `:keep`/`Manual` rollback, per-user SCM templates, atomic `write_service`, Win32 `powrprof.dll` locale-independent power/CPU probing, multi-state `Simple View` visibility, Entra ID SIDs, Auto-Best-Idle jitter tolerance, `itsALONE/pc-detective` GitHub Releases + verified CNG SHA-256 In-App Self-Update, Arabic RTL/BiDi & external chart legends, `PC Detective` display branding, and sanitized manifests) are implemented and verified alongside `R6_5_3` (`615dfa6` -> current `feat/v7-comprehensive-optimizer`). **Public GA remains `NO-GO`** pending clean-builder Host QA + disposable Win10/Win11 VM acceptance (`NOT RUN / BLOCKED` on this physical host to protect existing user/recovery data), real-GPU live instant & zero-UAC ETW gameplay verification (`PENDING`), and EV/OV Authenticode code signing (`BLOCKED`).
 
 ---
 
@@ -9,7 +9,8 @@
 
 | Field | Current `R6_5_0` Target Value |
 |---|---|
-| **Product Name** | PC DETECTIVE X V7 (`R6_5_0` Production UX Overhaul) |
+| **Product Name** | PC Detective V7 (`R6_5_3` + Audit Remediation `P1–P4`) |
+| **GitHub Repository** | `https://github.com/itsALONE/pc-detective` |
 | **Installer Release Version** | `7.0.0-rc1` (`VersionInfoVersion = 7.0.0.1`) |
 | **Active Git Branch** | `feat/v7-comprehensive-optimizer` (local only; ZERO remote pushes) |
 | **Latest Production Code Commit** | `e9448dc` (`R6_5_3` First-Run Welcome Guide, Post-Apply Restart Prompt, Settings Readiness Checklist, `RELEASE_NOTES_R6_5_2.md` & clean-checkout script hardening on top of `3833cd8`, `ec17e61`, `48c8fa8`, `003f74b`; prior verified `R6_4_6` preserved at `15f59e4`) |

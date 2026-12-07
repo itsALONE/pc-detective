@@ -452,7 +452,7 @@ fn r652_shareable_benchmark_summary_handles_full_partial_and_missing_baselines()
         ..Default::default()
     };
     let empty_en = format_shareable_benchmark_summary(&empty_input, Language::English);
-    assert!(empty_en.contains("PC Detective X V7"));
+    assert!(empty_en.contains("PC Detective V7"));
     assert!(empty_en.contains("Not captured"));
     assert!(empty_en.contains("No Before or After system resource baselines captured yet"));
     assert!(empty_en.contains("No Before vs. After gameplay FPS comparison selected yet"));

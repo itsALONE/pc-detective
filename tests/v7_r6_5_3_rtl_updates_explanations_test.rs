@@ -60,10 +60,11 @@ fn r653_top_bar_leading_nav_and_opposite_corner_language_switcher_ltr_and_rtl() 
 
     let update_release = ReleaseInfo {
         tag_name: "v7.1.0".into(),
-        release_name: "PC Detective X v7.1.0".into(),
-        html_url: "https://github.com/pc-detective-x/pc-detective-x/releases/tag/v7.1.0".into(),
+        release_name: "PC Detective v7.1.0".into(),
+        html_url: "https://github.com/itsALONE/pc-detective/releases/tag/v7.1.0".into(),
         published_at: Some("2026-12-07T08:00:00Z".into()),
         notes_summary: Some("Release polish".into()),
+        ..Default::default()
     };
 
     // 1. English (LTR): Primary tabs start on LEFT, Language switcher anchored at FAR RIGHT corner

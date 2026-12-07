@@ -82,6 +82,7 @@ pub struct ApplyOutcomeSummary {
     pub failed_count: usize,
     pub tx_id: Option<u64>,
     pub restore_point_sequence: Option<u64>,
+    pub denied_ids: Vec<String>,
     pub summary_en: String,
     pub summary_ar: String,
 }
@@ -227,9 +228,9 @@ pub(crate) fn sanitize_user_facing_error(raw: &str) -> (String, String) {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("elevated_separate_admin") {
         return (
-            "PC DETECTIVE X is running under a different administrator account. Relaunch normally under your Windows account to inspect and apply optimizations safely."
+            "PC Detective is running under a different administrator account. Relaunch normally under your Windows account to inspect and apply optimizations safely."
                 .into(),
-            "يعمل PC DETECTIVE X بحساب مسؤول مختلف. أعد تشغيله بشكل طبيعي بحساب ويندوز الخاص بك لفحص التحسينات وتطبيقها بأمان."
+            "يعمل PC Detective بحساب مسؤول مختلف. أعد تشغيله بشكل طبيعي بحساب ويندوز الخاص بك لفحص التحسينات وتطبيقها بأمان."
                 .into(),
         );
     }
@@ -237,9 +238,9 @@ pub(crate) fn sanitize_user_facing_error(raw: &str) -> (String, String) {
         || lower.contains("standard-user inspection required")
     {
         return (
-            "System inspection requires standard user desktop context. Launch PC DETECTIVE X normally (without Run as Administrator)."
+            "System inspection requires standard user desktop context. Launch PC Detective normally (without Run as Administrator)."
                 .into(),
-            "يتطلب فحص إعدادات النظام التشغيل في سياق المستخدم القياسي. شغّل PC DETECTIVE X بشكل طبيعي دون «تشغيل كمسؤول»."
+            "يتطلب فحص إعدادات النظام التشغيل في سياق المستخدم القياسي. شغّل PC Detective بشكل طبيعي دون «تشغيل كمسؤول»."
                 .into(),
         );
     }
@@ -292,9 +293,37 @@ pub(crate) fn sanitize_user_facing_error(raw: &str) -> (String, String) {
                 .into(),
         );
     }
+    // Classify structured Restore All JSON rows accurately BEFORE substring checks so an
+    // adapter/permission failure with `"conflict_resource": null` is never mislabeled as an
+    // external conflict!
+    if let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(raw.trim()) {
+        let has_real_conflict = rows
+            .iter()
+            .any(|r| r.get("conflict_resource").is_some_and(|v| !v.is_null()));
+        let has_adapter_error = rows.iter().any(|r| {
+            r.get("adapter_error_resource")
+                .is_some_and(|v| !v.is_null())
+        });
+        if has_real_conflict {
+            return (
+                "A setting was changed outside PC Detective. Restoration stopped safely to avoid overwriting your changes."
+                    .into(),
+                "تغيّر أحد الإعدادات خارج البرنامج. توقّفت الاستعادة بأمان لتجنّب الكتابة فوق تغييراتك."
+                    .into(),
+            );
+        }
+        if has_adapter_error {
+            return (
+                "Windows could not restore one or more settings due to OS permissions or hardware constraints. Other settings were restored — expand Technical Details for diagnostic info."
+                    .into(),
+                "تعذّر على ويندوز استعادة إعداد أو أكثر بسبب صلاحيات النظام أو قيود العتاد. تمت استعادة بقية الإعدادات — افتح «التفاصيل التقنية» لمعلومات التشخيص."
+                    .into(),
+            );
+        }
+    }
     if lower.contains("conflict") || lower.contains("externally modified") {
         return (
-            "A setting was changed outside PC Detective X. Restoration stopped safely to avoid overwriting your changes."
+            "A setting was changed outside PC Detective. Restoration stopped safely to avoid overwriting your changes."
                 .into(),
             "تغيّر أحد الإعدادات خارج البرنامج. توقّفت الاستعادة بأمان لتجنّب الكتابة فوق تغييراتك."
                 .into(),
@@ -451,6 +480,7 @@ fn parse_apply_outcome(raw: &str) -> Option<ApplyOutcomeSummary> {
         failed_count: failed,
         tx_id,
         restore_point_sequence: rp_seq,
+        denied_ids,
         summary_en,
         summary_ar,
     })
@@ -466,9 +496,13 @@ fn restored_ids(op: &str, raw: &str) -> Option<Vec<u64>> {
         let mut ids = std::collections::BTreeSet::new();
         for row in rows {
             let id = row.get("tx_id")?.as_u64()?;
+            let has_adapter_err = row
+                .get("adapter_error_resource")
+                .is_some_and(|v| !v.is_null());
             if id == 0
                 || row.get("final_state")?.as_str()? != "RolledBack"
                 || !row.get("conflict_resource")?.is_null()
+                || has_adapter_err
                 || !ids.insert(id)
             {
                 return None;
@@ -477,6 +511,28 @@ fn restored_ids(op: &str, raw: &str) -> Option<Vec<u64>> {
         return Some(ids.into_iter().collect());
     }
     let (english, arabic) = raw.split_once(" / ")?;
+    if op == "last" {
+        if let (Some(en_list), Some(ar_list)) = (
+            english
+                .strip_prefix("Rolled back last batch (")
+                .and_then(|s| s.strip_suffix(')')),
+            arabic
+                .strip_prefix("تم التراجع عن الدفعة الأخيرة (")
+                .and_then(|s| s.strip_suffix(')')),
+        ) {
+            if en_list != ar_list || en_list.is_empty() {
+                return None;
+            }
+            let mut ids = std::collections::BTreeSet::new();
+            for token in en_list.split(',').map(str::trim) {
+                let id: u64 = token.strip_prefix('#')?.parse().ok()?;
+                if id == 0 || !ids.insert(id) {
+                    return None;
+                }
+            }
+            return (!ids.is_empty()).then(|| ids.into_iter().collect());
+        }
+    }
     let (number, suffix) = match op {
         "last" => (
             english.strip_prefix("Rolled back transaction #")?,
@@ -1041,8 +1097,8 @@ impl Controls {
                 RecoveryUiState::Failed,
                 tr_logical(
                     lang,
-                    "Protected recovery helper failed verification. Reinstall or repair PC Detective X Setup before applying tweaks.",
-                    "فشل التحقق الأمني لأداة الاسترداد المحمية. أعد تشغيل مثبّت PC Detective X (إصلاح) قبل تطبيق التحسينات.",
+                    "Protected recovery helper failed verification. Reinstall or repair PC Detective Setup before applying tweaks.",
+                    "فشل التحقق الأمني لأداة الاسترداد المحمية. أعد تشغيل مثبّت PC Detective (إصلاح) قبل تطبيق التحسينات.",
                 )
                 .to_owned(),
             ),
@@ -1050,8 +1106,8 @@ impl Controls {
                 RecoveryUiState::Unavailable,
                 tr_logical(
                     lang,
-                    "Running outside Program Files — install PC Detective X to enable live tweaks and protected recovery.",
-                    "التشغيل من خارج Program Files — ثبّت PC Detective X لتفعيل الاسترداد المحمي والتطبيق الفعلي.",
+                    "Running outside Program Files — install PC Detective to enable live tweaks and protected recovery.",
+                    "التشغيل من خارج Program Files — ثبّت PC Detective لتفعيل الاسترداد المحمي والتطبيق الفعلي.",
                 )
                 .to_owned(),
             ),
@@ -1220,6 +1276,18 @@ impl Controls {
                             ) {
                                 self.prepared_in_session = false;
                             }
+                            should_refresh = matches!(
+                                finished_op.as_deref(),
+                                Some(
+                                    "prepare"
+                                        | "setup-monitoring"
+                                        | "apply"
+                                        | "last"
+                                        | "selected"
+                                        | "all"
+                                        | "point"
+                                )
+                            );
                             if finished_op.as_deref() == Some("apply") {
                                 self.last_apply_outcome = Some(ApplyOutcomeSummary {
                                     ok: false,
@@ -1229,6 +1297,7 @@ impl Controls {
                                     failed_count: 1,
                                     tx_id: None,
                                     restore_point_sequence: None,
+                                    denied_ids: Vec::new(),
                                     summary_en: en.clone(),
                                     summary_ar: ar.clone(),
                                 });
@@ -1357,8 +1426,8 @@ impl Controls {
                         ui.add_enabled_ui(!busy && self.confirm.is_none(), |ui| {
                             let prepare_disabled_reason = tr_logical(
                                 lang,
-                                "Install PC Detective X into Program Files to enable protected recovery.",
-                                "ثبّت PC Detective X في Program Files لتفعيل الاسترداد المحمي.",
+                                "Install PC Detective into Program Files to enable protected recovery.",
+                                "ثبّت PC Detective في Program Files لتفعيل الاسترداد المحمي.",
                             );
                             // Show Prepare Recovery prominently ONLY when preparation is still needed.
                             // Once verified Ready, Re-verify Recovery lives cleanly inside Advanced.
@@ -1407,8 +1476,8 @@ impl Controls {
                                 self.worker_verified(),
                                 Some(tr_logical(
                                     lang,
-                                    "Restores only the original Windows settings recorded by PC Detective X (not a Windows reset).",
-                                    "يعيد فقط إعدادات ويندوز الأصلية التي سجّلها PC Detective X (وليس إعادة ضبط المصنع لويندوز).",
+                                    "Restores only the original Windows settings recorded by PC Detective (not a Windows reset).",
+                                    "يعيد فقط إعدادات ويندوز الأصلية التي سجّلها PC Detective (وليس إعادة ضبط المصنع لويندوز).",
                                 )),
                                 Some(prepare_disabled_reason),
                                 Some(146.0),
@@ -1506,13 +1575,13 @@ impl Controls {
                         let prompt = match op {
                             "last" => tr_logical(
                                 lang,
-                                "Undo only the most recent PC Detective X optimization transaction and restore its exact original Windows values? Administrator approval (UAC) is required.",
-                                "هل تريد التراجع عن أحدث معاملة تحسين لـ PC Detective X فقط واستعادة قيم ويندوز الأصلية بدقة؟ يتطلب ذلك تفويض المسؤول (UAC).",
+                                "Undo only the most recent PC Detective optimization transaction and restore its exact original Windows values? Administrator approval (UAC) is required.",
+                                "هل تريد التراجع عن أحدث معاملة تحسين لـ PC Detective فقط واستعادة قيم ويندوز الأصلية بدقة؟ يتطلب ذلك تفويض المسؤول (UAC).",
                             ),
                             "all" => tr_logical(
                                 lang,
-                                "Restore all original Windows settings recorded by PC Detective X? This restores only settings changed by PC Detective X — it is NOT a Windows factory reset, and any external settings you changed manually are protected.",
-                                "هل تريد استعادة جميع إعدادات ويندوز الأصلية التي سجّلها PC Detective X؟ هذه العملية تعيد فقط التعديلات المسجلة عبر البرنامج — وليست إعادة ضبط مصنع لويندوز، مع حماية التغييرات اليدوية الخارجية.",
+                                "Restore all original Windows settings recorded by PC Detective? This restores only settings changed by PC Detective — it is NOT a Windows factory reset, and any external settings you changed manually are protected.",
+                                "هل تريد استعادة جميع إعدادات ويندوز الأصلية التي سجّلها PC Detective؟ هذه العملية تعيد فقط التعديلات المسجلة عبر البرنامج — وليست إعادة ضبط مصنع لويندوز، مع حماية التغييرات اليدوية الخارجية.",
                             ),
                             "selected" => tr_logical(
                                 lang,

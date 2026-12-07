@@ -82,6 +82,33 @@ pub trait ResourceAdapter {
         }
     }
 
+    /// Optional hook allowing an adapter to read the pre-change baseline of `id` in the
+    /// context of earlier peer steps in the same transaction (for example reading
+    /// `cpu.ac-maximum` directly from the target power scheme GUID when `power.active-scheme`
+    /// is also being switched in the same transaction).
+    fn read_for_transaction_snapshot(
+        &self,
+        id: &ResourceId,
+        _transaction_changes: &[Change],
+    ) -> AdapterRead {
+        self.read(id)
+    }
+
+    /// Compares an observed live value against a recorded (`desired` or `original`) snapshot
+    /// during rollback preflight and execution. Defaults to exact equality; adapters may
+    /// override for resources with OS-managed ephemeral fields (such as Windows service
+    /// runtime state after reboot on Startup-Only `:keep` or `Manual` services, or per-user
+    /// service LUID suffixes) while still strictly rejecting external configuration drift.
+    fn values_equivalent_for_rollback(
+        &self,
+        _id: &ResourceId,
+        observed: &Option<Value>,
+        recorded: &Option<Value>,
+        _original: &Option<Value>,
+    ) -> bool {
+        observed == recorded
+    }
+
     /// Returns `true` ONLY when restoring `restored` during the current rollback pass causes
     /// Windows to synchronously mirror `target` back to its recorded original value (for example
     /// Windows BroadcastDVR coupling between `reg.appcaptureenabled` and `reg.gamedvr-enabled`).
@@ -668,6 +695,16 @@ pub struct EmergencyRecoveryOutcome {
     pub tx_id: u64,
     pub final_state: String,
     pub conflict_resource: Option<ResourceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_error_resource: Option<ResourceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_error: Option<String>,
+}
+
+impl EmergencyRecoveryOutcome {
+    pub fn has_failure(&self) -> bool {
+        self.conflict_resource.is_some() || self.adapter_error_resource.is_some()
+    }
 }
 
 /// Authenticated Phase 3/3B recovery engine backed by Windows CNG HMAC-SHA256 chained logs,
@@ -994,6 +1031,23 @@ impl RecoveryEngine {
         self.history.iter().map(|(&id, t)| (id, t.state)).collect()
     }
 
+    /// Returns `true` if any transaction in the journal was interrupted (`Prepared`, `Applying`,
+    /// or has unfinished `Ready`/`Intent`/`UndoIntent` steps) and must be recovered before new
+    /// applies create a Windows System Restore point.
+    pub fn has_interrupted_transaction(&self) -> bool {
+        self.history.values().any(|t| {
+            matches!(
+                t.state,
+                TransactionState::Prepared | TransactionState::Applying
+            ) || t.steps.iter().any(|s| {
+                matches!(
+                    s,
+                    StepPhase::Ready | StepPhase::Intent | StepPhase::UndoIntent
+                )
+            })
+        })
+    }
+
     /// Execute an authorized batch using a verified restore point and live `ResourceAdapter`.
     /// Fails closed on unverified restore point, snapshot read failure, policy-controlled target,
     /// interrupted prior transaction, or post-write verification failure.
@@ -1016,24 +1070,14 @@ impl RecoveryEngine {
         if target_user_sid.is_empty() {
             return Err(Error::Invalid("missing target user SID"));
         }
-        if self.history.values().any(|t| {
-            matches!(
-                t.state,
-                TransactionState::Prepared | TransactionState::Applying
-            ) || t.steps.iter().any(|s| {
-                matches!(
-                    s,
-                    StepPhase::Ready | StepPhase::Intent | StepPhase::UndoIntent
-                )
-            })
-        }) {
+        if self.has_interrupted_transaction() {
             return Err(Error::Invalid("recover interrupted transaction first"));
         }
 
         // Capture exact original states before journaling or writing anything.
         let mut snapshots = Vec::with_capacity(changes.len());
         for c in &changes {
-            match adapter.read(&c.id) {
+            match adapter.read_for_transaction_snapshot(&c.id, &changes) {
                 AdapterRead::Observed {
                     value,
                     policy_controlled: false,
@@ -1169,9 +1213,24 @@ impl RecoveryEngine {
                         policy_controlled: false,
                     } => {
                         let allowed = match phase {
-                            StepPhase::Applied => value == s.change.desired,
+                            StepPhase::Applied => adapter.values_equivalent_for_rollback(
+                                &s.change.id,
+                                &value,
+                                &s.change.desired,
+                                &s.original,
+                            ),
                             StepPhase::Intent | StepPhase::UndoIntent => {
-                                value == s.original || value == s.change.desired
+                                adapter.values_equivalent_for_rollback(
+                                    &s.change.id,
+                                    &value,
+                                    &s.original,
+                                    &s.original,
+                                ) || adapter.values_equivalent_for_rollback(
+                                    &s.change.id,
+                                    &value,
+                                    &s.change.desired,
+                                    &s.original,
+                                )
                             }
                             StepPhase::Ready | StepPhase::Undone => true,
                         };
@@ -1212,11 +1271,26 @@ impl RecoveryEngine {
                 AdapterRead::Observed {
                     value,
                     policy_controlled: false,
-                } if value == s.change.desired
-                    || ((phase != StepPhase::Applied || coupled_converged)
-                        && value == s.original) =>
-                {
-                    value != s.original
+                } => {
+                    let matches_desired = adapter.values_equivalent_for_rollback(
+                        &s.change.id,
+                        &value,
+                        &s.change.desired,
+                        &s.original,
+                    );
+                    let matches_original = adapter.values_equivalent_for_rollback(
+                        &s.change.id,
+                        &value,
+                        &s.original,
+                        &s.original,
+                    );
+                    if matches_desired
+                        || ((phase != StepPhase::Applied || coupled_converged) && matches_original)
+                    {
+                        !matches_original
+                    } else {
+                        return Err(Error::Conflict(s.change.id.clone()));
+                    }
                 }
                 AdapterRead::Error(detail)
                 | AdapterRead::AccessDenied(detail)
@@ -1294,18 +1368,24 @@ impl RecoveryEngine {
                     tx_id,
                     final_state: format!("{:?}", self.state(tx_id)?),
                     conflict_resource: None,
+                    adapter_error_resource: None,
+                    adapter_error: None,
                 }),
                 Err(Error::Conflict(rid)) => outcomes.push(EmergencyRecoveryOutcome {
                     tx_id,
                     final_state: format!("{:?}", self.state(tx_id)?),
                     conflict_resource: Some(rid),
+                    adapter_error_resource: None,
+                    adapter_error: None,
                 }),
                 Err(Error::Adapter {
                     resource, detail, ..
                 }) if !self.poisoned => outcomes.push(EmergencyRecoveryOutcome {
                     tx_id,
                     final_state: format!("{:?} ({detail})", self.state(tx_id)?),
-                    conflict_resource: Some(resource),
+                    conflict_resource: None,
+                    adapter_error_resource: Some(resource),
+                    adapter_error: Some(detail),
                 }),
                 Err(e) => return Err(e),
             }
@@ -1351,6 +1431,10 @@ impl InspectedJournal {
 
     pub fn restore_all_scope(&self) -> Option<RestoreAllScope> {
         self.0.restore_all_scope()
+    }
+
+    pub fn has_interrupted_transaction(&self) -> bool {
+        self.0.has_interrupted_transaction()
     }
 
     /// Re-verifies exact store metadata, journal HMAC chain, and matching head seal without writing.

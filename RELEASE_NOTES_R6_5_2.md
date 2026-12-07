@@ -1,13 +1,33 @@
-# PC Detective V7 — Release Notes (`R6.5.2` / `R6.5.3` · `7.0.0-rc1`)
+# PC Detective V7 — Release Notes (`R6.5.2` / `R6.5.3` / Audit Remediation `P1–P4` · `7.0.0-rc1`)
 
-**Release Candidate:** `7.0.0-rc1` (`R6_5_3` Final Polish — `PC Detective` Display Branding, Corner-Isolated Top Bar Language Switcher, Everyday Optimizer Explanations, Built-In GitHub Update Checker, First-Run Welcome Guide, Post-Apply Restart Prompt & Settings Readiness Checklist on top of `R6_5_2`)  
+**Repository:** [https://github.com/itsALONE/pc-detective](https://github.com/itsALONE/pc-detective)  
+**Release Candidate:** `7.0.0-rc1` (`R6.5.3` + Full `P1–P4` Audit Remediation — Optimizer/Services/Recovery Hardening, Verified In-App Self-Update & Auto-Relaunch, Arabic RTL & Chart Polish, and `PC Detective` Branding)  
 **Target Platform:** Windows 10 (1903+) & Windows 11 (64-bit / x64)  
 **Languages:** Full English (LTR) & Arabic (RTL)  
 **Architecture:** Native Rust + DirectX 12 GUI · **0 Kernel Drivers** · **0 Permanent Background Services** · **Fail-Closed Encrypted Recovery**
 
 ---
 
-## What's New in `R6.5.2` & `R6.5.3`
+## What's New in Audit Remediation (`P1–P4`) & `itsALONE/pc-detective` Release
+
+### P1 — Optimizer, Services, Recovery & Rollback Reliability
+- **Reliable Post-Reboot Undo/Restore for `:keep` & `Manual` Services:** Rollback conflict checks exclude transient Windows runtime state (`Running`/`Stopped`) on startup-only (`:keep`) and `Manual` services so `Undo` and `Restore All` never fail with false external-conflict errors after reboots.
+- **Per-User Services (`BluetoothUserService_*`, `WpnUserService_*`) & Atomic SCM Writes:** Falls back to the base SCM template cleanly across disable+reboot and LUID rotation, protects multi-session users against stopping shared instances, verifies both `SERVICE_STOP` and `SERVICE_START` permissions upfront, checks `ChangeServiceConfig2W`, and reverts `StartType` atomically on any partial failure.
+- **Combined Power Plan + `cpu.ac-maximum` & Locale-Independent Win32 Probing:** Replaced English `powercfg` output parsing with Win32 `powrprof.dll` (`PowerGetActiveScheme` + `PowerReadACValueIndex`) so Arabic and all Windows locales scan and apply accurately, and snapshotting a combined power-scheme + CPU max batch records the target scheme's true pre-change value.
+- **Multi-State Tweaks Visible in `Simple View`, Entra ID SIDs, Batch Undo & Error Classification:** Fixed `Simple View` live-scan visibility for multi-state tweaks (`CPU & Power`, `Network`), added Microsoft Entra ID (`S-1-12-1-*`) interactive SID support, routed high-risk saved-profile entries through the confirmation modal, separated `adapter_error_resource` from true external `conflict_resource`, checked interrupted journals before creating a new restore point, and added full batch `Undo` across multi-tx batches sharing the same restore-point tag.
+
+### P2 — Auto-Best-Idle, `itsALONE/pc-detective` Releases, In-App Self-Update & Settings Recovery
+- **Verified In-App Self-Update & Auto-Relaunch:** Added explicit user-triggered **`Update`** / **`تحديث`** inside `Settings -> Software Updates` (in addition to `Open GitHub Release Page`), pointing by default to **`itsALONE/pc-detective`** (`/releases?per_page=10`, supporting both full releases and pre-releases). Downloads over allowlisted GitHub HTTPS redirects only, verifies the installer `SHA-256` via Windows CNG (`bcrypt.dll`) with constant-time comparison before execution, blocks when `Safe Mode` or an active game/anti-cheat is running, and safely closes, upgrades, and relaunches PC Detective.
+- **Auto-Best-Idle Tolerance & Clean Series Reset:** Relaxed settled-idle window bounds (`35s` buffer, `28s` minimum span) so real ~2014 ms jittered Windows polling qualifies cleanly, added a `15s` `boot_utc` jitter guard against false `After Reboot` triggers, cleared `auto_idle_after_reboot` on `Clear series`, and localized `Before (Baseline)` / `After (Candidate)` chart labels.
+- **Settings Recovery & Idle Vanguard Fix:** Preserved all 6 V7 fields (`first_launch_setup_dismissed`, `welcome_guide_completed`, `monitoring_setup_completed`, `last_verified_recovery_ready_utc`, `auto_check_updates`, `github_updates_repo`) across partial and truncated JSON recovery (auto-migrating legacy slugs to `itsALONE/pc-detective`), and stopped always-on idle Vanguard tray (`vgtray.exe`) from falsely blocking user-mode installs/updates/idle tracking while still blocking active games (`vgc.exe`, `valorant*`, `league of legends.exe`) and leaving kernel-driver checks intact.
+
+### P3 & P4 — Arabic RTL Fidelity, Chart Legends, Modals, Branding & Packaging Hygiene
+- **Arabic BiDi & Layout Precision:** Preserved `μs` / `µs` / `°C` units (`4419 μs` never reverses), Tatweel (`U+0640`) idempotence, `C:` drive letters, spaced operators (`< 10%`, `>= 0.85`), proper top-to-bottom RTL wrapping for tooltips and wrapped labels, right-aligned Arabic sidebar panels, localized Event Log channels (`System` → `النظام`, `Application` → `التطبيقات`, `Security` → `الأمان`), everyday Arabic search matching, and natural Arabic stutter/spike plural grammar.
+- **Cleaner UI & Modals:** Removed the duplicate small top-bar `Update` pill (keeping one crisp corner `Update Available` badge), synced runtime `Safe Mode` immediately to the update checker, triggered background worker/recovery readiness probing on startup, moved stacked game-chart legends above each plot to eliminate overlap, added `Esc` dismissal + adaptive scrolling to the Welcome Guide modal, added a global dismissible `status_banner` with accurate error styling, and sanitized `RELEASE_MANIFEST.json` (zero local host paths).
+
+---
+
+## Earlier `R6.5.2` & `R6.5.3` Milestones
 
 ### 0. Top-Bar Corner Language Switcher, Everyday Optimizer Explanations, Update Checker & Welcome Guide (`R6.5.3`)
 - **Clean `PC Detective` Display Branding & Directional Top Bar:** Primary navigation tabs (`Detective` / `Optimizer` / `Settings` on the leading left in EN LTR; `المحقق` / `المحسن` / `الإعدادات` on the leading right in AR RTL matching the Arabic sidebar), with the language switcher (`العربية (RTL)` / `English (LTR)`) visually isolated in the opposite corner and clear high-contrast update notifications. Internal binaries (`pc-detective-x.exe`), installer filename (`PCDetectiveX-7.0.0-rc1-Setup.exe`), and install/recovery paths remain 100% compatible.

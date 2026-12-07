@@ -473,10 +473,15 @@ fn emergency_rollback_v2(
                 .iter()
                 .filter(|r| r.conflict_resource.is_some())
                 .count();
+            let adapter_errors = rows
+                .iter()
+                .filter(|r| r.adapter_error_resource.is_some())
+                .count();
             serde_json::json!({
                 "mode": "restore-all-v2",
                 "restored_count": rows.len(),
                 "conflict_count": conflicts,
+                "adapter_error_count": adapter_errors,
                 "rows": rows,
                 "gui_required": false,
                 "new_restore_point_required": false,

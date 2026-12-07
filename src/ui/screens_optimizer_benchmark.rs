@@ -17,7 +17,7 @@ use crate::diagnostics::v7_benchmark::{
     AUTO_IDLE_BOOT_SETTLE_SECS,
 };
 use crate::settings::Language;
-use crate::ui::i18n::tr_logical;
+use crate::ui::i18n::{tr, tr_logical};
 use crate::ui::rtl;
 use crate::ui::screens_optimizer::{OptimizerHostContext, OptimizerUiState};
 use crate::ui::theme::{card_frame, subcard_frame, ButtonVariant, Palette, SeverityTone};
@@ -1573,10 +1573,10 @@ fn render_fps_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, lang: 
                 );
             } else {
                 let before_bars = BarChart::new(before_vec)
-                    .name("Before (Baseline)")
+                    .name(tr(lang, "Before (Baseline)", "قبل (الأساس)"))
                     .color(Color32::from_rgb(56, 189, 248));
                 let after_bars = BarChart::new(after_vec)
-                    .name("After (Candidate)")
+                    .name(tr(lang, "After (Candidate)", "بعد (المرشّح)"))
                     .color(Color32::from_rgb(16, 185, 129));
 
                 Plot::new("v7_bench_fps_plot")
@@ -1668,10 +1668,10 @@ fn render_frametime_chart_card(ui: &mut Ui, report: &BenchmarkComparisonReport, 
                 );
             } else {
                 let before_bars = BarChart::new(before_vec)
-                    .name("Before (ms)")
+                    .name(tr(lang, "Before (ms)", "قبل (ms)"))
                     .color(Color32::from_rgb(245, 158, 11));
                 let after_bars = BarChart::new(after_vec)
-                    .name("After (ms)")
+                    .name(tr(lang, "After (ms)", "بعد (ms)"))
                     .color(Color32::from_rgb(139, 92, 246));
 
                 Plot::new("v7_bench_ft_plot")
@@ -2231,7 +2231,7 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
             tr_logical(
                 lang,
                 "Observing Idle (<10% CPU / 30s)",
-                "يراقب السكون (<10% معالج / 30 ث)",
+                "يراقب السكون (أقل من 10% معالج / 30 ث)",
             ),
         )
     };
@@ -2258,7 +2258,7 @@ fn render_auto_best_idle_card(ui: &mut Ui, state: &OptimizerUiState, lang: Langu
                 tr_logical(
                     lang,
                     "Continuously tracks your lightest settled Windows idle state (<10% CPU for 30s, paused while gaming) before tweaks and after reboot — zero manual typing or waiting.",
-                    "يتتبّع تلقائياً أخف حالة سكون مستقرة لويندوز (<10% معالج لمدة 30 ثانية، ويتوقف فوراً أثناء اللعب) قبل التحسينات وبعد إعادة التشغيل — بدون كتابة يدوية أو انتظار.",
+                    "يتتبّع تلقائياً أخف حالة سكون مستقرة لويندوز (أقل من 10% معالج لمدة 30 ثانية، ويتوقف فوراً أثناء اللعب) قبل التحسينات وبعد إعادة التشغيل — بدون كتابة يدوية أو انتظار.",
                 ),
                 Palette::TEXT_SECONDARY,
             );
@@ -2465,7 +2465,7 @@ fn render_manual_system_snapshot_card(
                 if state.benchmark.confirm_clear {
                     if rtl::button(ui,lang,tr_logical(lang,"Confirm clear", "تأكيد المسح")).clicked() {
                         let mut next = state.benchmark.library.clone();
-                        next.system_before=None; next.system_after=None; next.system_rebooted=None; next.system_restored=None;
+                        next.system_before=None; next.system_after=None; next.system_rebooted=None; next.system_restored=None; next.auto_idle_after_reboot=None;
                         next.series_transactions.clear(); next.restored_transactions.clear(); state.benchmark.settling = None;
                         state.benchmark.save_library(next); state.benchmark.confirm_clear=false;
                     }
@@ -2575,7 +2575,21 @@ fn render_manual_system_snapshot_card(
                             let hdr = if lang == Language::Arabic {
                                 format!("المقارنة الفعلية: قبل ({}) ← بعد ({})", before.captured_at_utc, format_args!("{} {}", stage.label(lang), after.captured_at_utc))
                             } else {
-                                format!("Measured System Comparison: Before ({}) -> After ({})", before.captured_at_utc, format_args!("{} {}", stage.label(lang), after.captured_at_utc))
+                                if lang == Language::Arabic {
+                    format!(
+                        "مقارنة موارد النظام المقاسة: قبل ({}) -> بعد ({} {})",
+                        before.captured_at_utc,
+                        stage.label(lang),
+                        after.captured_at_utc
+                    )
+                } else {
+                    format!(
+                        "Measured System Comparison: Before ({}) -> After ({} {})",
+                        before.captured_at_utc,
+                        stage.label(lang),
+                        after.captured_at_utc
+                    )
+                }
                             };
                             rtl::strong(ui, lang, &hdr, Palette::ACCENT_EMERALD);
                             ui.add_space(6.0);

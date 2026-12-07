@@ -33,7 +33,10 @@ pub fn is_arabic_char(c: char) -> bool {
 }
 
 fn is_unshaped_arabic_letter(c: char) -> bool {
-    ('\u{0621}'..='\u{064A}').contains(&c) || ('\u{0671}'..='\u{06D3}').contains(&c)
+    // Exclude Tatweel (`U+0640`) because `ar-reshaper` emits it unchanged; treating it as
+    // unshaped breaks `is_already_visually_shaped()` idempotence on tatweel-containing strings.
+    (('\u{0621}'..='\u{064A}').contains(&c) && c != '\u{0640}')
+        || ('\u{0671}'..='\u{06D3}').contains(&c)
 }
 
 fn is_presentation_form(c: char) -> bool {
@@ -122,18 +125,36 @@ fn is_tech_start(chars: &[char], idx: usize) -> bool {
     if c.is_ascii_alphanumeric() {
         return true;
     }
+    // Scientific/measurement unit prefixes (`μs`, `µs`, `°C`, `°F`) must stay attached to their
+    // numeric value inside the LTR isolate so `4419 μs` never splits and reverses to `4419 sμ`.
+    if matches!(c, 'μ' | 'µ' | '°') {
+        if let Some(&next) = chars.get(idx + 1) {
+            return next.is_ascii_alphabetic();
+        }
+    }
     if matches!(c, '+' | '-' | '~' | '±' | '\\' | '%') {
         if let Some(&next) = chars.get(idx + 1) {
             return next.is_ascii_alphanumeric() || matches!(next, '.' | '\\' | '/');
         }
     }
-    // Keep numeric comparison operators (`<10%`, `<=5ms`, `>=30s`, `>60`) inside the LTR isolate
-    // so Unicode BiDi mirroring never flips `<10%` into `>10%` in Arabic RTL prose.
+    // Keep numeric comparison operators (`<10%`, `< 10%`, `<=5ms`, `>= 0.85`, `>60`) inside the
+    // LTR isolate so Unicode BiDi mirroring never flips `<10%` into `>10%` in Arabic RTL prose.
     if matches!(c, '<' | '>' | '≤' | '≥') {
         if let Some(&next) = chars.get(idx + 1) {
-            if next.is_ascii_digit()
-                || (next == '=' && chars.get(idx + 2).is_some_and(|ch| ch.is_ascii_digit()))
-            {
+            if next.is_ascii_digit() {
+                return true;
+            }
+            if next == '=' {
+                if let Some(&after_eq) = chars.get(idx + 2) {
+                    if after_eq.is_ascii_digit()
+                        || (after_eq == ' '
+                            && chars.get(idx + 3).is_some_and(|ch| ch.is_ascii_digit()))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if next == ' ' && chars.get(idx + 2).is_some_and(|ch| ch.is_ascii_digit()) {
                 return true;
             }
         }
@@ -219,6 +240,16 @@ pub fn auto_isolate_technical_tokens(input: &str) -> String {
                     end += 1;
                     continue;
                 }
+                // Bridge single space directly after a comparison operator (`< 10%`, `>= 0.85`).
+                if cur == ' '
+                    && end > start
+                    && matches!(chars[end - 1], '<' | '>' | '=' | '≤' | '≥')
+                    && end + 1 < chars.len()
+                    && chars[end + 1].is_ascii_digit()
+                {
+                    end += 1;
+                    continue;
+                }
                 // Bridge en-dash numeric ranges (e.g., "2–5s", "10–20%", "60–120 FPS")
                 // so ranges never reverse to "5–2" inside Arabic RTL text.
                 if cur == '–'
@@ -276,6 +307,10 @@ pub fn auto_isolate_technical_tokens(input: &str) -> String {
             while end > start + 1
                 && is_trailing_sentence_punct(chars[end - 1], chars.get(end).copied(), is_list_num)
             {
+                // Preserve Windows drive letters like `C:` or `D:` instead of stripping `:`.
+                if chars[end - 1] == ':' && end - start == 2 && chars[start].is_ascii_alphabetic() {
+                    break;
+                }
                 end -= 1;
             }
 

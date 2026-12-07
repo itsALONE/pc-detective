@@ -34,9 +34,9 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
   - **Automatic Best Idle State Comparison (`System Resources`):** Passively records your lightest settled desktop idle state (`<10% CPU` for 30s, strictly paused while gaming) before tweaks and after reboot, highlighting key deltas (`Processes`, `RAM In Use`, `Running Services`) alongside open-app context.
   - **Gameplay FPS Comparison (`Gameplay FPS`):** Auto-selects the cleanest PresentMon baseline per game and compares `Avg FPS`, `1% Low`, `0.1% Low`, frame times, and stutters with A/A noise floor honesty.
   - **One-Click Shareable Summary:** Copy or export a clean Markdown Before & After summary (`Copy Benchmark Summary` / `Export Summary (.md)`) ready for GitHub, Reddit, or Discord.
-- **Everyday Plain-Language Optimizer Guidance (145/145 Items):** Every service, startup mode (`Automatic`, `Auto (Delayed)`, `Manual`, `Disabled`), scheduled task, and tweak explains what it does, **When to keep ON** vs. **When safe to turn OFF**, and honest **Expected impact** in clear English and Arabic.
-- **Built-In Read-Only GitHub Update Notifications:** Optional non-blocking check against GitHub Releases (strictly read-only, paused in `Safe Mode`, zero auto-download/auto-install) with top-bar alerts and a `Settings -> Software Updates` card.
-- **Full Bilingual UI:** Native English (LTR) and Arabic (RTL) layouts, directional top bar with corner-isolated language switcher, shaped Arabic typography, mirrored tables/cards, and live language switching.
+- **Everyday Plain-Language Optimizer Guidance (145/145 Items):** Every service, startup mode (`Automatic`, `Auto (Delayed)`, `Manual`, `Disabled`), scheduled task, and tweak explains what it does, **When to keep ON** vs. **When safe to turn OFF**, and honest **Expected impact** in clear English and Arabic (searchable in both languages, including plain everyday terms).
+- **Verified In-App GitHub Update Checker & Self-Updater (`itsALONE/pc-detective`):** Non-blocking startup & on-demand checks against [github.com/itsALONE/pc-detective/releases](https://github.com/itsALONE/pc-detective/releases) (supporting both full releases and pre-releases, paused in `Safe Mode`) with a single high-contrast top-bar notification pill and a `Settings -> Software Updates` card offering both **`Open GitHub Release Page`** and explicit user-triggered **`Update`** (downloads the official installer over allowlisted GitHub HTTPS, verifies the `SHA-256` digest via Windows CNG before execution, blocks during active games/anti-cheat or `Safe Mode`, and cleanly closes & relaunches the updated app).
+- **Full Bilingual UI:** Native English (LTR) and Arabic (RTL) layouts, directional top bar with corner-isolated language switcher, shaped Arabic typography (`μs` units, drive letters, comparisons, plurals & Event Log channels), mirrored tables/cards, and live language switching.
 
 ---
 
@@ -49,7 +49,7 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 | **Encrypted Rollback Journal** | Every applied batch writes an authenticated pre-change snapshot under `C:\ProgramData\PCDetectiveX\Recovery` protected by strict Windows ACLs (`SYSTEM` + `Administrators` write, standard users read-only) before modifying a single setting. |
 | **Fail-Closed Pre-Apply Check** | If protected Recovery storage cannot be verified or written, system mutations are blocked automatically. |
 | **Windows Defender Integrity** | Never bypasses Windows Defender Tamper Protection. Defender services remain strictly read-only with a direct shortcut to Windows Security. |
-| **Gaming & Anti-Cheat Safety Gate** | Automatically pauses optimizer mutations and idle-benchmark tracking whenever active games or kernel anti-cheats (e.g., Easy Anti-Cheat, Vanguard, BattlEye) are detected. |
+| **Gaming & Anti-Cheat Safety Gate** | Automatically pauses optimizer mutations, self-updates, and idle-benchmark tracking whenever active games or active anti-cheat sessions (e.g., Easy Anti-Cheat, active Riot Vanguard `vgc.exe`/games, BattlEye) are detected — without false positives from idle always-on boot tray components (`vgtray.exe`). |
 | **Read-Only Safe Mode** | Optional `--safe-mode` / `Safe Mode` toggle blocks all diagnostic capture launches and system mutations. |
 
 ---
@@ -76,10 +76,12 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Building from Source
 
+Source repository: [https://github.com/itsALONE/pc-detective](https://github.com/itsALONE/pc-detective)
+
 PC Detective V7 is organized as three Rust crates:
 - Root crate (`Cargo.toml`): Main DX12 GUI (`pc-detective-x.exe`)
-- `optimizer/` (`pcdx-optimizer`): Read-only system scanner, hardware profile, tweak catalog & planner
-- `recovery/` (`pcdx-recovery`): Encrypted rollback journal, ACL hardening, `pcdx-optimizer-worker.exe`, `pcdx-recovery.exe`, and `pcdx-recovery-gui.exe`
+- `optimizer/` (`pcdx-optimizer`): Read-only system scanner, hardware profile, tweak catalog, CLI (`pcdx-optimizer.exe`), and elevated hash-verified companion worker (`pcdx-optimizer-worker.exe`)
+- `recovery/` (`pcdx-recovery`): Encrypted rollback journal, Windows CNG SHA-256/HMAC crypto, ACL hardening, real tweak adapters, and standalone CLI (`pcdx-emergency-recovery.exe`)
 
 ```powershell
 # Verify formatting, lints (zero warnings), release tests, and build all 4 cross-pinned Release binaries:

@@ -255,13 +255,23 @@ $pkgMeta = if (Test-Path -LiteralPath $pkgManifestPath -PathType Leaf) {
     (Get-Content -LiteralPath $pkgManifestPath -Raw) | ConvertFrom-Json
 } else { $null }
 
+$liveCommit = ''
+try {
+    $gitHead = (& git -C $RepoRoot rev-parse --short HEAD 2>$null)
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($gitHead)) {
+        $liveCommit = $gitHead.Trim()
+    }
+} catch {}
+$resolvedCommit = if (-not [string]::IsNullOrWhiteSpace($liveCommit)) { $liveCommit } elseif ($pkgMeta) { $pkgMeta.base_commit } else { '' }
+
 $manifest = [ordered]@{
-    product                  = 'PC DETECTIVE X V7'
+    product                  = 'PC Detective V7'
+    repository               = 'itsALONE/pc-detective'
     release_version          = $ReleaseVersion
     version_info_version     = $VersionInfoVersion
     packaged_at_utc          = [DateTime]::UtcNow.ToString('o')
-    source_package           = $PackageDir
-    base_commit              = if ($pkgMeta) { $pkgMeta.base_commit } else { '' }
+    source_package           = (Split-Path -Leaf $PackageDir)
+    base_commit              = $resolvedCommit
     rust_version             = if ($pkgMeta) { $pkgMeta.rust } else { '1.94.1' }
     verified_test_counts     = if ($pkgMeta) { $pkgMeta.test_counts } else { $null }
     main_app_execution_level = 'asInvoker'
