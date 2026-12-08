@@ -8,8 +8,12 @@
 
 ---
 
-## What's New in `1.0.0` (`cd1d0e1` — FPS Auto-Capture Sync Fix, Clean `1.0.0` Versioning, Task Ordering & Purple Shield Brand Art)
+## What's New in `1.0.0` (`02472d5` & `cd1d0e1` — Native Win32 Tray Lifecycle, Live Multi-Game & Freeze E2E, FPS Auto-Capture Sync, Clean `1.0.0`, Task Ordering & Purple Shield Brand Art)
 
+0. **Native Win32 System Tray, Silent `--minimized` Startup & Close-to-Tray Fixes (`02472d5`):**
+   - Replaced `tray-icon 0.19` with a zero-leak native Win32 `Shell_NotifyIconW` tray controller (proper `cbSize`, crisp embedded 32×32 purple-shield `HICON` via `CreateIconFromResourceEx`, `TaskbarCreated` & early-boot `Shell_TrayWnd` auto-registration, untitled `PcdxTrayWindowClass` window so single-instance lookup never targets the tray HWND, and a 500 ms `WM_TIMER` hidden-window `WM_PAINT` wakeup without `ControlFlow::Poll` CPU spin — **0.16% steady-state hidden CPU**).
+   - Counteracted `eframe 0.29`'s unconditional first-frame `post_rendering -> set_visible(true)` so `--minimized` / `--tray` launches stay strictly hidden (`IsWindowVisible == false`), restore cleanly via tray click/menu or a second single-instance launch, and intercept `X` / `SC_CLOSE` / `WM_CLOSE` via `CancelClose` + `Visible(false)` + Win32 `SW_HIDE` (keeping `pc-detective-x.exe` alive and hidden in the tray while `force_exit = true` / Tray Exit / Self-Update exits cleanly with code `0`).
+   - Verified live on physical RTX 4070 Ti SUPER / i9-14900KF hardware in an isolated `%TEMP%` sandbox (`%LOCALAPPDATA%\PCDetectiveX\data\` untouched): full tray lifecycle, Zero-UAC `PresentMon 2.6.0` auto-capture while hidden in tray across **Inside the Backrooms** (`231.12` / `175.39` Avg FPS, `powershell.exe` `1257.5 MB/s` culprit in EN & AR, 2.5s freeze -> `stutter_count 2 -> 3`, `4039.29 ms` worst frame) and **Call of Duty: Black Ops III** (`3,713` frames, `83.38` Avg FPS, `2500 ms` simulated freeze pinpointed at **`2513.25 ms`**, `FullDiagnostic` / `SmartAutoAnomaly`), plus **Auto-Best-Idle** pause during gaming and clean post-game `auto_idle_before` capture (`4.25%` CPU, `10,993 MB` RAM).
 1. **Fixed FPS Auto-Capture Sync (`capture not enabled` Bug):**
    - Synchronized `presentmon_live_capture_enabled = true` automatically on settings load (`AppSettings::sync_smart_auto_live_capture`) and whenever `Smart Auto Capture` is enabled outside Safe Mode so legacy `settings.json` files or Settings toggles never leave `Games & FPS` stuck on `FPS data unavailable — capture not enabled`.
    - Replaced the misleading `capture not enabled` placeholder on `Games & FPS` with a clear green **`Ready — Waiting for a Game to Launch`** / **`جاهز — بانتظار تشغيل لعبة`** state when automatic FPS monitoring is active, keeping `Start FPS Capture` ready immediately with zero hidden Advanced checkboxes required.
@@ -119,16 +123,16 @@
 
 | File | Size | SHA-256 |
 |---|---|---|
-| **`PCDetectiveX-1.0.0-Setup.exe`** (`1.0.0` · `cd1d0e1`) | `9,777,057` bytes (~9.32 MB) | `F3AC758EF0878DE3FFE7FE774DF44CE590BB5395165160524F043CE0197AEEAB` |
+| **`PCDetectiveX-1.0.0-Setup.exe`** (`1.0.0` · `02472d5`) | `9,753,888` bytes (~9.30 MB) | `8149228154F57E0232C3DC2EAEA2BD372BCF8BC038AC704BF6DB3640B6991D20` |
 
 Verify in PowerShell before running:
 ```powershell
 (Get-FileHash .\PCDetectiveX-1.0.0-Setup.exe -Algorithm SHA256).Hash
-# Expected: F3AC758EF0878DE3FFE7FE774DF44CE590BB5395165160524F043CE0197AEEAB
+# Expected: 8149228154F57E0232C3DC2EAEA2BD372BCF8BC038AC704BF6DB3640B6991D20
 ```
 
 Bundled cross-pinned release binaries inside the installer (also listed in `RELEASE_MANIFEST.json` & `SHA256SUMS.txt`):
-- `pc-detective-x.exe`: `69C786C370925B9DA1E351B181522B0F22CC8BE539AB1566410417C29B181044`
+- `pc-detective-x.exe`: `26040162A646E475C136559B3E1BF3417E2043E46D0AE2CD931E5189C6706AFE`
 - `pcdx-optimizer-worker.exe`: `FD894A13B8D9104F8896F46ED7FD438440A6E5EB0AD8B9E739EB01513897FFC2`
 - `pcdx-emergency-recovery.exe`: `C700B33540FADB09BA072F5F23CED4AAAABC63A10B5CEBC4F883E32BC0BFF526`
 - `pcdx-optimizer.exe`: `7E652A1941B73F03CA721501EFBF87F669CDA3CF2E3D6E4377B57F21465AFCAE`
@@ -146,14 +150,19 @@ Bundled cross-pinned release binaries inside the installer (also listed in `RELE
 
 ---
 
-## Verification Summary (`1.0.0` · `cd1d0e1`)
+## Verification Summary (`1.0.0` · `02472d5`)
 
 - **Formatting & Lints:** `cargo +1.94.1 fmt --check` (`0` diffs) & `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (`0` warnings across all 3 crates).
-- **Automated Release Tests:** **`494 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 395/0/2`, including `v7_r6_5_5_defaults_tray_culprits_icon_test` with legacy `settings.json` Smart Auto FPS sync, task order, `1.0.0` SemVer, and purple shield icon validation).
+- **Automated Release Tests:** **`495 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 396/0/2`, including `v7_r6_5_5_defaults_tray_culprits_icon_test` covering native Win32 tray policy & actions, legacy `settings.json` Smart Auto FPS sync, task order, `1.0.0` SemVer, and purple shield icon validation).
 - **Installer Security & ACL Simulation (`tests/v7_installer_acl_simulation.ps1`):** **`39/39 PASS`** (`S01..S42`).
-- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`c779fbd96a6944c4af8db4c6c622c9ea`) & `v7_release_qa_test.ps1` (**`30/30 PASS`**).
-- **PE Icon & Manifest Verification:** `ExtractAssociatedIcon` verified pixel-identical on both `pc-detective-x.exe` and `PCDetectiveX-1.0.0-Setup.exe` (`880` opaque / `585` dark obsidian / `127` neon purple / `20` white lightning pixels @ 32×32) alongside intact `level="asInvoker"` manifest.
-- **Read-Only PowerShell AST Audit (`optimizer/tests/read_only.ps1`):** **`PASS`**.
-- **Installer Package (`Inno Setup 6.7.3`):** `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,235,300` bytes, SHA-256 `A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1`), sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`, `base_commit: "751ac77"`).
+- **Build Recovery Package (`scripts/v7_build_recovery_package.ps1`):** **`12/12 PASS`**.
+- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`bfabc7cbe7c74b768cbbc8d45cd482cf`).
+- **Live Physical E2E Verification (`02472d5`, RTX 4070 Ti SUPER / i9-14900KF, isolated `%TEMP%` sandbox, Zero-UAC `S-1-5-32-559`):**
+  - Tray lifecycle: `--minimized` (`IsWindowVisible=False`, steady hidden CPU `0.1628%`), single-instance restore (`IsWindowVisible=True`), `SC_CLOSE` & `WM_CLOSE` (`alive=True`, `IsWindowVisible=False`), Tray Exit (`WM_COMMAND 1002` -> `exitCode=0`, `0` hung processes).
+  - Real Game #1 (`Inside the Backrooms.exe`): Auto-captured from hidden tray (`231.12` / `175.39` Avg FPS, `6,207` / `7,732` frames), synthetic `powershell.exe` Disk I/O culprit (`1257.5 MB/s`) identified in EN & AR, 2.5s freeze detected (`stutter_count 2 -> 3`, `4039.29 ms` worst frame).
+  - Real Game #2 (`BlackOps3.exe`): Auto-captured from hidden tray (`3,713` frames, `83.38` Avg FPS, `7.89` 1% Low), 2.5s simulated freeze (`2500 ms` suspend) pinpointed at **`2513.25 ms`** (`FullDiagnostic` / `SmartAutoAnomaly`), correlated background Disk I/O culprit (`Antigravity.exe`, `16.9 MB/s`, `5` episodes) localized in EN & AR.
+  - `Auto-Best-Idle`: Strictly paused during both games, auto-captured post-game settled idle (`auto_idle_before`, `34.1s` span, `4.25%` CPU, `10,993 MB` RAM).
+- **PE Icon & Manifest Verification:** `ExtractAssociatedIcon` (`32×32`) verified on both `pc-detective-x.exe` and `PCDetectiveX-1.0.0-Setup.exe` alongside intact `level="asInvoker"` manifest.
+- **Installer Package (`Inno Setup 6.7.3`):** `PCDetectiveX-1.0.0-Setup.exe` (`9,753,888` bytes, SHA-256 `8149228154F57E0232C3DC2EAEA2BD372BCF8BC038AC704BF6DB3640B6991D20`), sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`, `release_version: "1.0.0"`, `base_commit: "02472d5"`).
 - **Visual Review (`EN LTR` + `AR RTL` DX12):** **`14/14` `R6.5.3` + `12/12` `R6.5.4` screenshots visually verified** (plus preserved `10/10` `r6_5_2_review_pack`).
-- **Remaining Pre-GA Gates:** Live clean-builder Host QA & disposable Win10/Win11 VM acceptance, live real-GPU ETW gameplay verification, and EV/OV Authenticode code signing.
+- **Remaining Pre-GA Gates:** Clean-builder Host QA & disposable Win10/Win11 VM acceptance, interactive `WinSta0\Default` Alt+Tab foreground-focus live trial (verified via automated Rust unit tests; isolated `exebox` test desktop returns `GetForegroundWindow() == NULL`), and EV/OV Authenticode code signing.

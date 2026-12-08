@@ -67,7 +67,7 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-1.0.0-Setup.exe`** (`1.0.0`, `9,777,057` bytes, SHA-256: `F3AC758EF0878DE3FFE7FE774DF44CE590BB5395165160524F043CE0197AEEAB`; also verify against `PCDetectiveX-1.0.0-Setup.exe.sha256`).
+1. Download and run **`PCDetectiveX-1.0.0-Setup.exe`** (`1.0.0`, `9,753,888` bytes, SHA-256: `8149228154F57E0232C3DC2EAEA2BD372BCF8BC038AC704BF6DB3640B6991D20`; also verify against `PCDetectiveX-1.0.0-Setup.exe.sha256`).
 2. During setup (`Select Additional Tasks`), four **Recommended Setup** options are checked by default at the top (all freely uncheckable), with the optional Recovery desktop shortcut unchecked at the bottom:
    - **Create a desktop shortcut for PC Detective**
    - **Start silently in the system tray with Windows:** Registers per-user `HKCU\...\Run` (`PCDetectiveX`) with `--minimized` (removed cleanly on uninstall) for zero-popup background game monitoring.
