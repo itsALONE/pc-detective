@@ -20,6 +20,8 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ### Detective — Live Hardware, Crash & Game FPS Forensics
 - **Games & FPS Monitor (PresentMon 2.6.0):** Live Avg FPS, `1% Low`, `0.1% Low`, frame-time percentiles, stutter episode clustering, and **focus-aware Alt+Tab filtering** so desktop/alt-tab frame pauses never corrupt gameplay stutter scores.
+- **Read-Only Background Culprit & Download Detector During Gaming (`R6.5.5`):** Lightweight background process attribution during active gameplay & correlated stutter windows (excluding the tracked game and PC Detective itself, respecting `Safe Mode`), clearly identifying background downloaders/patchers (`steam.exe`, `EpicGamesLauncher.exe`, `Battle.net.exe`, `EADesktop.exe`, `XboxPcApp.exe`, `UbisoftConnect.exe`, `TiWorker.exe`, `TrustedInstaller.exe`, etc.), high Disk I/O, high CPU/RAM apps, and concurrent GPU/recorders (OBS, overlays, browsers) in both English (LTR) and Arabic (RTL) inside `Games & FPS -> Stutters` and `Game History`.
+- **Smart Out-of-the-Box Defaults & Silent System Tray Startup (`R6.5.5`):** Fresh installs automatically enable **Auto-Best-Idle** baseline tracking, **Smart Auto-Capture** (`PresentMon` live game recording), **Minimize to Tray** (`suspend_ui_when_minimized`), and **Auto-Check Updates** (`itsALONE/pc-detective`) while keeping existing user configs untouched and keeping Optimizer tweaks and optional kernel drivers strictly opt-in. Supports `--minimized` / `--tray` startup flags for silent boot into the tray with crisp custom multi-resolution icons (`16..256` embedded in EXE, window, tray, and Setup).
 - **Hybrid Instant Live FPS Capture:**
   - **Silent Zero-UAC Automatic Recording:** Optional installer task (checked by default, easily uncheckable) adds your user account to Windows `Performance Log Users` (`S-1-5-32-559`) so games record automatically after one Windows restart.
   - **No-Restart Instant Fallback:** Don't want to restart right away? Start live FPS immediately for the current session directly inside `Games & FPS`.
@@ -65,9 +67,11 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`7.0.0-rc1` · `R6.5.4`, `9,235,300` bytes, SHA-256: `A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
-2. During setup (`Select Additional Tasks`), the option **"Enable automatic game FPS recording permission"** is checked by default (and can be unchecked freely):
-   - Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.
+1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`7.0.0-rc1` · `R6.5.5`, `9,306,739` bytes, SHA-256: `A503391BF371D0830CAE583C2A9A2A0049091B42C62431AB439C5894463963AF`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
+2. During setup (`Select Additional Tasks`), three convenient options are checked by default (and can each be unchecked freely):
+   - **Start silently in the system tray with Windows:** Registers per-user `HKCU\...\Run` (`PCDetectiveX`) with `--minimized` (removed cleanly on uninstall) for zero-popup background game monitoring.
+   - **Enable automatic game FPS recording permission:** Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.
+   - **Pre-initialize Protected Recovery store:** Prepares `C:\ProgramData\PCDetectiveX\Recovery` with hardened `Admin+SYSTEM` ACLs while preserving any existing recovery store untouched.
 3. On first launch after setup, PC Detective displays a one-time **Welcome & Quick Setup Guide** (always re-openable from `Settings -> Setup Readiness Checklist`) walking through automatic monitoring, `Prepare Recovery`, and smart restart guidance (with an explicit reminder to save open work and finish active downloads):
    - After a single normal Windows restart/sign-in, automatic FPS capture runs silently with zero UAC prompts.
    - Until you restart, you can continue using the app immediately and measure live FPS via **`Start Live FPS Now (No Restart)`** inside `Games & FPS`.
@@ -101,13 +105,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl
 - **No Magic FPS Claims:** Reducing idle background processes or RAM usage is measured and reported separately under `System Resources`; PC Detective never claims that lowering background process counts guarantees higher in-game FPS.
 - **Hardware-Dependent Tweaks:** Network adapter settings, power plans, and GPU/display behaviors vary across drivers and silicon; always validate with Before & After measurements.
 - **No Defender / Anti-Cheat Bypass:** Protected OS components owned by `TrustedInstaller` or guarded by Tamper Protection are never bypassed or force-modified.
-- **Unsigned Release Candidate:** Pre-release RC builds (`7.0.0-rc1`) are not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (R6.5.4 / R6.5.3)](RELEASE_NOTES_R6_5_2.md).
+- **Unsigned Release Candidate:** Pre-release RC builds (`7.0.0-rc1`) are not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (R6.5.5 / R6.5.4)](RELEASE_NOTES_R6_5_2.md).
 
 ---
 
 ## Documentation & Release Verification
 
-- [Release Notes — R6.5.4 / R6.5.3 (7.0.0-rc1)](RELEASE_NOTES_R6_5_2.md)
+- [Release Notes — R6.5.5 / R6.5.4 (7.0.0-rc1)](RELEASE_NOTES_R6_5_2.md)
 - [Release Readiness & Test Matrix](docs/V7_RELEASE_READINESS_AND_TEST_MATRIX.md)
 - [R6.5 Implementation Checklist](docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md)
 - [Post-Gaming Validation Queue](docs/V7_POST_GAMING_VALIDATION_QUEUE.md)

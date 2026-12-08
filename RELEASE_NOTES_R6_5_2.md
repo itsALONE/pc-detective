@@ -1,14 +1,32 @@
-# PC Detective V7 — Release Notes (`R6.5.4` · `7.0.0-rc1`)
+# PC Detective V7 — Release Notes (`R6.5.5` · `7.0.0-rc1`)
 
 **Repository:** [https://github.com/itsALONE/pc-detective](https://github.com/itsALONE/pc-detective)  
-**Release Candidate:** `7.0.0-rc1` (`R6.5.4` — Bulletproof In-App Self-Update, Rollback & Per-User Service Hardening, Native `powrprof.dll` Scan, Context-Mismatch Benchmark Guard, Clickable Interactive Chart Legends Across All Plots, Setup Readiness Actions, Structured Bilingual Status Banner & Arabic RTL BiDi Polish)  
+**Release Candidate:** `7.0.0-rc1` (`R6.5.5` — Smart Out-of-the-Box Defaults, Silent Auto-Start in System Tray, Read-Only Background Culprit & Download Detector During Gaming, and Custom Multi-Resolution Application Icon Everywhere)  
 **Target Platform:** Windows 10 (1903+) & Windows 11 (64-bit / x64)  
 **Languages:** Full English (LTR) & Arabic (RTL)  
 **Architecture:** Native Rust + DirectX 12 GUI · **0 Kernel Drivers** · **0 Permanent Background Services** · **Fail-Closed Encrypted Recovery**
 
 ---
 
-## What's New in `R6.5.4` (`751ac77` — Final Audit Fixes & Improvement Ideas 1–6)
+## What's New in `R6.5.5` (`dfacab4` — Out-of-the-Box Defaults, Tray Auto-Start, Background Culprit Detector & Custom App Icon)
+
+1. **Smart Out-of-the-Box Defaults & Silent Auto-Start in System Tray:**
+   - Fresh installs enable **Auto-Best-Idle** (`auto_best_idle_enabled = true`, auto-paused during games & Safe Mode, with a Settings toggle), **Smart Auto-Capture** & **PresentMon Live Capture** (`smart_auto_capture_enabled = true`, `presentmon_live_capture_enabled = true`, scoped strictly to active games), **Background Tray Monitoring** (`minimize_to_tray_on_close = true`, `suspend_ui_when_minimized = true`), and **Auto-Check Updates** (`itsALONE/pc-detective`) out of the box — while strictly preserving any existing user's saved `settings.json` (`false` preferences untouched) and keeping Optimizer tweaks and optional kernel drivers (`PawnIO` / `native_thermal_broker_enabled`) strictly opt-in.
+   - Added `--minimized` / `--tray` / `--start-minimized` CLI startup support so Windows boot launches PC Detective silently in the system tray with zero popup window; clicking/double-clicking the tray icon, selecting **Show**, or launching the desktop shortcut restores and focuses the window cleanly. Also prevented Smart Auto from wiping already-captured frames if an active session already has live frames.
+   - Added three checked-by-default (freely user-uncheckable) Inno Setup tasks in `installer/PCDetectiveX_V7.iss`: (1) `autostart` (`HKCU\...\Run` `PCDetectiveX` with `--minimized` and `uninsdeletevalue`), (2) `perflogusers` (`S-1-5-32-559` zero-UAC FPS recording), and (3) `initrecovery` (pre-initializes `C:\ProgramData\PCDetectiveX\Recovery` with hardened Admin+SYSTEM ACLs, supporting `-SkipRecoveryInit` when unchecked without weakening Program Files hardening).
+   - Added a compact green **All Core Systems Ready** summary pill in the Welcome Guide when all 3 items are active/ready.
+2. **Read-Only Background Culprit & Download Detector During Gaming:**
+   - Preserved top heavy Disk I/O (`>= 1 MB/s`) and high CPU (`>= 5%`) background processes through both collector truncation (`src/collectors/mod.rs`) and session compaction (`compact_session_telemetry_frame`), strictly excluding the tracked game, `pc-detective-x.exe` itself, and Windows idle pseudo-processes, and respecting `Safe Mode`.
+   - Added `BackgroundCulpritKind`, `BackgroundCulpritFinding`, `detect_background_culprits_for_slice`, and `aggregate_session_background_culprits` detecting background downloaders/patchers (`steam.exe`, `EpicGamesLauncher.exe`, `Battle.net.exe`, `EADesktop.exe`, `XboxPcApp.exe`, `UbisoftConnect.exe`, `TiWorker.exe`, `TrustedInstaller.exe`, etc.), heavy Disk I/O, high CPU/RAM background apps, and concurrent GPU/recorders (`obs64.exe`, overlays, etc.).
+   - Surfaced clear bilingual explanations in **Arabic (RTL)** and **English (LTR)** inside `Games & FPS -> Stutters` (summary card + per-episode inspector) and on saved session cards in `Game History` (with `#[serde(default)]` for 100% `.pcdxs` backward compatibility).
+3. **Custom Multi-Resolution Application Icon (`16..256`) Everywhere:**
+   - Created a crisp 6-resolution (`16×16`, `32×32`, `48×48`, `64×64`, `128×128`, `256×256`) brand purple-gradient heartbeat `.ico` (`assets/pc_detective.ico`, byte-identical to `installer/pcdx.ico`).
+   - Embedded the `.ico` directly into `pc-detective-x.exe` via a zero-dependency Win32 `.res` emitter (`RT_ICON` + `RT_GROUP_ICON`) in `build.rs` alongside `level="asInvoker"` so Task Manager, File Explorer, Taskbar, and shortcuts display the real icon.
+   - Loaded the exact same embedded icon for the `eframe`/`egui` window icon (`ViewportBuilder::with_icon`), Windows System Tray icon (`tray_icon`), and Inno Setup installer/uninstaller (`SetupIconFile=pcdx.ico`, `UninstallDisplayIcon={app}\{#MyAppExeName}`).
+
+---
+
+## Earlier `R6.5.4` (`751ac77` — Final Audit Fixes & Improvement Ideas 1–6)
 
 1. **Bulletproof In-App Self-Update Lifecycle & Security (`itsALONE/pc-detective`):**
    - Sets `force_exit = true` on verified update exit so `Minimize to Tray` never blocks closing; keeps `update_checker.poll()` active even when `suspend_ui_when_minimized` is enabled; cancels active downloads immediately if `Safe Mode` is toggled mid-download.
@@ -85,17 +103,17 @@
 
 | File | Size | SHA-256 |
 |---|---|---|
-| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.4` · `751ac77`) | `9,235,300` bytes (~8.81 MB) | `A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1` |
+| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.5` · `dfacab4`) | `9,306,739` bytes (~8.88 MB) | `A503391BF371D0830CAE583C2A9A2A0049091B42C62431AB439C5894463963AF` |
 
 Verify in PowerShell before running:
 ```powershell
 (Get-FileHash .\PCDetectiveX-7.0.0-rc1-Setup.exe -Algorithm SHA256).Hash
-# Expected: A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1
+# Expected: A503391BF371D0830CAE583C2A9A2A0049091B42C62431AB439C5894463963AF
 ```
 
 Bundled cross-pinned release binaries inside the installer (also listed in `RELEASE_MANIFEST.json` & `SHA256SUMS.txt`):
-- `pc-detective-x.exe`: `E54C9D8FF2A82AD40A9DFA11E6205AD8BBB88CE8C180F359E6ED9717008DBA90`
-- `pcdx-optimizer-worker.exe`: `F23DB1937C04720F7A64D3C941EE00D5FBD1CEA02B6011CE5C5C39A9D48E26D8`
+- `pc-detective-x.exe`: `4B5B83F791319ADD422F0BD43114EFB9A9CEE499E499BC312E1E7DAA5301944D`
+- `pcdx-optimizer-worker.exe`: `FD894A13B8D9104F8896F46ED7FD438440A6E5EB0AD8B9E739EB01513897FFC2`
 - `pcdx-emergency-recovery.exe`: `C700B33540FADB09BA072F5F23CED4AAAABC63A10B5CEBC4F883E32BC0BFF526`
 - `pcdx-optimizer.exe`: `7E652A1941B73F03CA721501EFBF87F669CDA3CF2E3D6E4377B57F21465AFCAE`
 - `tools/PresentMon/PresentMon-2.6.0-x64.exe` (official Intel PresentMon): `B2A706BC6AD475749E3B7E3409263AA1E6906D45BDCF993F6DBC0F660188F1AF`
@@ -105,19 +123,20 @@ Bundled cross-pinned release binaries inside the installer (also listed in `RELE
 ## Important Transparency Notice — Unsigned Release Candidate (`RC`)
 
 > **Windows SmartScreen & Browser Download Warnings:**  
-> This `7.0.0-rc1` (`R6.5.4`) Release Candidate is **not yet signed with an EV/OV Authenticode code-signing certificate**. Because it is an unsigned executable, **Windows Defender SmartScreen ("Windows protected your PC") or your web browser may show an "Unrecognized app" warning** until EV/OV Authenticode signing and SmartScreen reputation are completed for General Availability (GA).
+> This `7.0.0-rc1` (`R6.5.5`) Release Candidate is **not yet signed with an EV/OV Authenticode code-signing certificate**. Because it is an unsigned executable, **Windows Defender SmartScreen ("Windows protected your PC") or your web browser may show an "Unrecognized app" warning** until EV/OV Authenticode signing and SmartScreen reputation are completed for General Availability (GA).
 >
 > - Always verify the exact `SHA-256` digest above before running the installer.
 > - PC Detective installs **zero kernel drivers**, **zero permanent background services**, never disables Windows Defender Tamper Protection, and protects rollback snapshots under `C:\ProgramData\PCDetectiveX\Recovery` with locked `SYSTEM`/`Administrators` ACLs.
 
 ---
 
-## Verification Summary (`R6.5.4` Final Release Candidate · `751ac77`)
+## Verification Summary (`R6.5.5` Final Release Candidate · `dfacab4`)
 
 - **Formatting & Lints:** `cargo +1.94.1 fmt --check` (`0` diffs) & `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (`0` warnings across all 3 crates).
-- **Automated Release Tests:** **`489 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 390/0/2`, including `v7_r6_5_4_final_polish_ideas_test`, `v7_r6_5_4_audit_remediation_test`, `v7_r6_5_3_rtl_updates_explanations_test`, `v7_r6_5_3_welcome_restart_readiness_test`, & `v7_r6_5_2_end_user_polish_test`).
+- **Automated Release Tests:** **`493 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 394/0/2`, including `v7_r6_5_5_defaults_tray_culprits_icon_test`, `v7_r6_5_4_final_polish_ideas_test`, `v7_r6_5_4_audit_remediation_test`, `v7_r6_5_3_rtl_updates_explanations_test`, `v7_r6_5_3_welcome_restart_readiness_test`, & `v7_r6_5_2_end_user_polish_test`).
 - **Installer Security & ACL Simulation (`tests/v7_installer_acl_simulation.ps1`):** **`39/39 PASS`** (`S01..S42`).
-- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`318ae9716ad84a42acca7289324505c4`).
+- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`5a41541165514c3e944420e6c17008ee`).
+- **PE Icon & Manifest Verification:** `ExtractAssociatedIcon` verified on both `pc-detective-x.exe` and `PCDetectiveX-7.0.0-rc1-Setup.exe` (`637` purple / `85` white heartbeat pixels @ 32×32) alongside intact `level="asInvoker"` manifest.
 - **Read-Only PowerShell AST Audit (`optimizer/tests/read_only.ps1`):** **`PASS`**.
 - **Installer Package (`Inno Setup 6.7.3`):** `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,235,300` bytes, SHA-256 `A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1`), sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`, `base_commit: "751ac77"`).
 - **Visual Review (`EN LTR` + `AR RTL` DX12):** **`14/14` `R6.5.3` + `12/12` `R6.5.4` screenshots visually verified** (plus preserved `10/10` `r6_5_2_review_pack`).
