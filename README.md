@@ -67,7 +67,7 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`7.0.0-rc1` · `R6.5.5`, `9,306,739` bytes, SHA-256: `A503391BF371D0830CAE583C2A9A2A0049091B42C62431AB439C5894463963AF`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
+1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`7.0.0-rc1` · `R6.5.5`, `9,794,426` bytes, SHA-256: `CCB6E1B635F04B2368192846B1D4ACB66827A5EF9A532E32186CA3C006BFB56A`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
 2. During setup (`Select Additional Tasks`), three convenient options are checked by default (and can each be unchecked freely):
    - **Start silently in the system tray with Windows:** Registers per-user `HKCU\...\Run` (`PCDetectiveX`) with `--minimized` (removed cleanly on uninstall) for zero-popup background game monitoring.
    - **Enable automatic game FPS recording permission:** Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.

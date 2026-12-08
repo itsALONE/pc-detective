@@ -8,7 +8,7 @@
 
 ---
 
-## What's New in `R6.5.5` (`dfacab4` — Out-of-the-Box Defaults, Tray Auto-Start, Background Culprit Detector & Custom App Icon)
+## What's New in `R6.5.5` (`dfacab4` + `5b518be` — Out-of-the-Box Defaults, Tray Auto-Start, Background Culprit Detector & Custom App Icon)
 
 1. **Smart Out-of-the-Box Defaults & Silent Auto-Start in System Tray:**
    - Fresh installs enable **Auto-Best-Idle** (`auto_best_idle_enabled = true`, auto-paused during games & Safe Mode, with a Settings toggle), **Smart Auto-Capture** & **PresentMon Live Capture** (`smart_auto_capture_enabled = true`, `presentmon_live_capture_enabled = true`, scoped strictly to active games), **Background Tray Monitoring** (`minimize_to_tray_on_close = true`, `suspend_ui_when_minimized = true`), and **Auto-Check Updates** (`itsALONE/pc-detective`) out of the box — while strictly preserving any existing user's saved `settings.json` (`false` preferences untouched) and keeping Optimizer tweaks and optional kernel drivers (`PawnIO` / `native_thermal_broker_enabled`) strictly opt-in.
@@ -20,7 +20,7 @@
    - Added `BackgroundCulpritKind`, `BackgroundCulpritFinding`, `detect_background_culprits_for_slice`, and `aggregate_session_background_culprits` detecting background downloaders/patchers (`steam.exe`, `EpicGamesLauncher.exe`, `Battle.net.exe`, `EADesktop.exe`, `XboxPcApp.exe`, `UbisoftConnect.exe`, `TiWorker.exe`, `TrustedInstaller.exe`, etc.), heavy Disk I/O, high CPU/RAM background apps, and concurrent GPU/recorders (`obs64.exe`, overlays, etc.).
    - Surfaced clear bilingual explanations in **Arabic (RTL)** and **English (LTR)** inside `Games & FPS -> Stutters` (summary card + per-episode inspector) and on saved session cards in `Game History` (with `#[serde(default)]` for 100% `.pcdxs` backward compatibility).
 3. **Custom Multi-Resolution Application Icon (`16..256`) Everywhere:**
-   - Created a crisp 6-resolution (`16×16`, `32×32`, `48×48`, `64×64`, `128×128`, `256×256`) brand purple-gradient heartbeat `.ico` (`assets/pc_detective.ico`, byte-identical to `installer/pcdx.ico`).
+   - Created a crisp 6-resolution (`16×16`, `32×32`, `48×48`, `64×64`, `128×128`, `256×256`) cyan-shield PC Detective logo `.ico` (`assets/pc_detective.ico`, byte-identical to `installer/pcdx.ico`, `242,579` bytes).
    - Embedded the `.ico` directly into `pc-detective-x.exe` via a zero-dependency Win32 `.res` emitter (`RT_ICON` + `RT_GROUP_ICON`) in `build.rs` alongside `level="asInvoker"` so Task Manager, File Explorer, Taskbar, and shortcuts display the real icon.
    - Loaded the exact same embedded icon for the `eframe`/`egui` window icon (`ViewportBuilder::with_icon`), Windows System Tray icon (`tray_icon`), and Inno Setup installer/uninstaller (`SetupIconFile=pcdx.ico`, `UninstallDisplayIcon={app}\{#MyAppExeName}`).
 
@@ -103,16 +103,16 @@
 
 | File | Size | SHA-256 |
 |---|---|---|
-| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.5` · `dfacab4`) | `9,306,739` bytes (~8.88 MB) | `A503391BF371D0830CAE583C2A9A2A0049091B42C62431AB439C5894463963AF` |
+| **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`R6.5.5` · `5b518be`) | `9,794,426` bytes (~9.34 MB) | `CCB6E1B635F04B2368192846B1D4ACB66827A5EF9A532E32186CA3C006BFB56A` |
 
 Verify in PowerShell before running:
 ```powershell
 (Get-FileHash .\PCDetectiveX-7.0.0-rc1-Setup.exe -Algorithm SHA256).Hash
-# Expected: A503391BF371D0830CAE583C2A9A2A0049091B42C62431AB439C5894463963AF
+# Expected: CCB6E1B635F04B2368192846B1D4ACB66827A5EF9A532E32186CA3C006BFB56A
 ```
 
 Bundled cross-pinned release binaries inside the installer (also listed in `RELEASE_MANIFEST.json` & `SHA256SUMS.txt`):
-- `pc-detective-x.exe`: `4B5B83F791319ADD422F0BD43114EFB9A9CEE499E499BC312E1E7DAA5301944D`
+- `pc-detective-x.exe`: `815C7AC4B25F2CB48010A9BB77F77DFE69F417EFFA0574424F17E007C1FB168F`
 - `pcdx-optimizer-worker.exe`: `FD894A13B8D9104F8896F46ED7FD438440A6E5EB0AD8B9E739EB01513897FFC2`
 - `pcdx-emergency-recovery.exe`: `C700B33540FADB09BA072F5F23CED4AAAABC63A10B5CEBC4F883E32BC0BFF526`
 - `pcdx-optimizer.exe`: `7E652A1941B73F03CA721501EFBF87F669CDA3CF2E3D6E4377B57F21465AFCAE`
@@ -130,13 +130,13 @@ Bundled cross-pinned release binaries inside the installer (also listed in `RELE
 
 ---
 
-## Verification Summary (`R6.5.5` Final Release Candidate · `dfacab4`)
+## Verification Summary (`R6.5.5` Final Release Candidate · `5b518be`)
 
 - **Formatting & Lints:** `cargo +1.94.1 fmt --check` (`0` diffs) & `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (`0` warnings across all 3 crates).
 - **Automated Release Tests:** **`493 passed, 0 failed, 3 ignored`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 394/0/2`, including `v7_r6_5_5_defaults_tray_culprits_icon_test`, `v7_r6_5_4_final_polish_ideas_test`, `v7_r6_5_4_audit_remediation_test`, `v7_r6_5_3_rtl_updates_explanations_test`, `v7_r6_5_3_welcome_restart_readiness_test`, & `v7_r6_5_2_end_user_polish_test`).
 - **Installer Security & ACL Simulation (`tests/v7_installer_acl_simulation.ps1`):** **`39/39 PASS`** (`S01..S42`).
-- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`5a41541165514c3e944420e6c17008ee`).
-- **PE Icon & Manifest Verification:** `ExtractAssociatedIcon` verified on both `pc-detective-x.exe` and `PCDetectiveX-7.0.0-rc1-Setup.exe` (`637` purple / `85` white heartbeat pixels @ 32×32) alongside intact `level="asInvoker"` manifest.
+- **Static Safe QA (`scripts/v7_release_qa.ps1 -Mode Safe`):** **`PASS`** (`76916752359048c0af7f43e0bc2e06c0`).
+- **PE Icon & Manifest Verification:** `ExtractAssociatedIcon` verified byte-matched on both `pc-detective-x.exe` and `PCDetectiveX-7.0.0-rc1-Setup.exe` (`888` opaque / `199` cyan emblem / `779` dark-navy pixels @ 32×32) alongside intact `level="asInvoker"` manifest.
 - **Read-Only PowerShell AST Audit (`optimizer/tests/read_only.ps1`):** **`PASS`**.
 - **Installer Package (`Inno Setup 6.7.3`):** `PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,235,300` bytes, SHA-256 `A5CB79418E2564BE134823FE9706086CCC6183D1F944AAB4C52BF203E81E71D1`), sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`, `base_commit: "751ac77"`).
 - **Visual Review (`EN LTR` + `AR RTL` DX12):** **`14/14` `R6.5.3` + `12/12` `R6.5.4` screenshots visually verified** (plus preserved `10/10` `r6_5_2_review_pack`).
