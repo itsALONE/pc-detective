@@ -8,6 +8,10 @@
   <strong>Safe, Transparent Windows Diagnostics, Live Game FPS Forensics &amp; Reversible System Optimization</strong>
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README.ar.md">العربية</a>
+</p>
+
 PC Detective (`1.0.0`) is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining two integrated toolsets in a single lightweight DX12 application — with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
 
 ---
