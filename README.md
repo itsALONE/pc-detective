@@ -67,8 +67,9 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-7.0.0-rc1-Setup.exe`** (`7.0.0-rc1` · `R6.5.5`, `9,794,426` bytes, SHA-256: `CCB6E1B635F04B2368192846B1D4ACB66827A5EF9A532E32186CA3C006BFB56A`; also verify against `PCDetectiveX-7.0.0-rc1-Setup.exe.sha256`).
-2. During setup (`Select Additional Tasks`), three convenient options are checked by default (and can each be unchecked freely):
+1. Download and run **`PCDetectiveX-1.0.0-Setup.exe`** (`1.0.0`, `9,777,057` bytes, SHA-256: `F3AC758EF0878DE3FFE7FE774DF44CE590BB5395165160524F043CE0197AEEAB`; also verify against `PCDetectiveX-1.0.0-Setup.exe.sha256`).
+2. During setup (`Select Additional Tasks`), four **Recommended Setup** options are checked by default at the top (all freely uncheckable), with the optional Recovery desktop shortcut unchecked at the bottom:
+   - **Create a desktop shortcut for PC Detective**
    - **Start silently in the system tray with Windows:** Registers per-user `HKCU\...\Run` (`PCDetectiveX`) with `--minimized` (removed cleanly on uninstall) for zero-popup background game monitoring.
    - **Enable automatic game FPS recording permission:** Adds your Windows user account to the built-in `Performance Log Users` group (`S-1-5-32-559`) — no driver or background service is installed.
    - **Pre-initialize Protected Recovery store:** Prepares `C:\ProgramData\PCDetectiveX\Recovery` with hardened `Admin+SYSTEM` ACLs while preserving any existing recovery store untouched.
@@ -105,13 +106,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl
 - **No Magic FPS Claims:** Reducing idle background processes or RAM usage is measured and reported separately under `System Resources`; PC Detective never claims that lowering background process counts guarantees higher in-game FPS.
 - **Hardware-Dependent Tweaks:** Network adapter settings, power plans, and GPU/display behaviors vary across drivers and silicon; always validate with Before & After measurements.
 - **No Defender / Anti-Cheat Bypass:** Protected OS components owned by `TrustedInstaller` or guarded by Tamper Protection are never bypassed or force-modified.
-- **Unsigned Release Candidate:** Pre-release RC builds (`7.0.0-rc1`) are not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (R6.5.5 / R6.5.4)](RELEASE_NOTES_R6_5_2.md).
+- **Unsigned Release:** Release `1.0.0` is not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (1.0.0)](RELEASE_NOTES_R6_5_2.md).
 
 ---
 
 ## Documentation & Release Verification
 
-- [Release Notes — R6.5.5 / R6.5.4 (7.0.0-rc1)](RELEASE_NOTES_R6_5_2.md)
+- [Release Notes — 1.0.0](RELEASE_NOTES_R6_5_2.md)
 - [Release Readiness & Test Matrix](docs/V7_RELEASE_READINESS_AND_TEST_MATRIX.md)
 - [R6.5 Implementation Checklist](docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md)
 - [Post-Gaming Validation Queue](docs/V7_POST_GAMING_VALIDATION_QUEUE.md)

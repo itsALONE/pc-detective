@@ -1,7 +1,7 @@
-# PC Detective V7 (`R6_5_5` · Smart Defaults, Tray Auto-Start, Background Culprit Detector & Custom App Icon) — Release Readiness, Test Matrix & Release-Blocker Audit
+# PC Detective (`1.0.0` · FPS Auto-Capture Sync, Clean `1.0.0`, Task Ordering & Purple Shield Brand Art) — Release Readiness, Test Matrix & Release-Blocker Audit
 
-> **HONEST RELEASE STATUS: GO FOR CONTROLLED MANUAL PHYSICAL LIVE TESTING & GITHUB RC PUBLISHING (`itsALONE/pc-detective`) / NO-GO FOR PUBLIC GA.**  
-> All `R6_5_5` upgrades (smart fresh-install defaults preserving existing user configs & Safe Mode lockdown; silent `--minimized` / `--tray` startup + 3 checked-by-default uncheckable Inno Setup tasks `autostart`, `perflogusers`, `initrecovery`; read-only Background Culprit & Download Detector during gaming across `Games & FPS -> Stutters` and `Game History` in EN & AR with `.pcdxs` compatibility; and custom 6-resolution `16..256` cyan-shield PC Detective `.ico` embedded into `pc-detective-x.exe` PE resources, `egui` window, Windows System Tray, and Inno Setup installer) are implemented and verified at commit `5b518be` on `feat/v7-comprehensive-optimizer`. **Public GA remains `NO-GO`** pending clean-builder Host QA + disposable Win10/Win11 VM acceptance (`NOT RUN / BLOCKED` on this physical host to protect existing user/recovery data), real-GPU live instant & zero-UAC ETW gameplay verification (`PENDING`), and EV/OV Authenticode code signing (`BLOCKED`).
+> **HONEST RELEASE STATUS: GO FOR CONTROLLED MANUAL PHYSICAL LIVE TESTING & GITHUB `1.0.0` PUBLISHING (`itsALONE/pc-detective`) / NO-GO FOR UNSIGNED PUBLIC GA.**  
+> All `1.0.0` updates (legacy `settings.json` + toggle Smart Auto FPS live-capture sync & Ready Games empty state; clean `1.0.0` app/updater/installer version `PCDetectiveX-1.0.0-Setup.exe`; reordered Inno Setup tasks with 4 Recommended defaults first and Optional Recovery last; and zero-halo 6-resolution purple shield `.ico` + matching `#120E1D` `pcdx-wizard.bmp` & `pcdx-wizard-small.bmp`) are implemented and verified at commit `cd1d0e1` on `feat/v7-comprehensive-optimizer`. **Unsigned Public GA remains `NO-GO`** pending clean-builder Host QA + disposable Win10/Win11 VM acceptance (`NOT RUN / BLOCKED` on this physical host to protect existing user/recovery data), real-GPU live instant & zero-UAC ETW gameplay verification (`PENDING`), and EV/OV Authenticode code signing (`BLOCKED`).
 
 ---
 
@@ -9,13 +9,13 @@
 
 | Field | Current `R6_5_0` Target Value |
 |---|---|
-| **Product Name** | PC Detective V7 (`R6_5_5` · Smart Defaults, Tray Auto-Start, Background Culprit Detector & Custom App Icon) |
+| **Product Name** | PC Detective (`1.0.0`) |
 | **GitHub Repository** | `https://github.com/itsALONE/pc-detective` |
-| **Installer Release Version** | `7.0.0-rc1` (`VersionInfoVersion = 7.0.0.1`) |
+| **Installer Release Version** | `1.0.0` (`VersionInfoVersion = 1.0.0.0`) |
 | **Active Git Branch** | `feat/v7-comprehensive-optimizer` (local only; ZERO remote pushes) |
-| **Latest Production Code Commit** | `5b518be` (`R6.5.5` + user cyan-shield icon on top of `dfacab4`, `fa7b05a`, `751ac77`, `8c77a11`, `5eef174`, `615dfa6`; prior verified `R6_4_6` preserved at `15f59e4`) |
-| **Verified Installer (`5b518be`, `Inno 6.7.3`)** | `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe` (`9,794,426` B) — SHA-256 `CCB6E1B635F04B2368192846B1D4ACB66827A5EF9A532E32186CA3C006BFB56A` |
-| **Verified 4 Release EXEs (`5b518be`)** | `pc-detective-x.exe` (`815C7AC4...`, `PE=2`, embedded 6-res cyan-shield `.ico`), `pcdx-optimizer-worker.exe` (`FD894A13...`, `PE=2`), `pcdx-emergency-recovery.exe` (`C700B335...`, `PE=3`), `pcdx-optimizer.exe` (`7E652A19...`, `PE=3`) |
+| **Latest Production Code Commit** | `cd1d0e1` (`1.0.0` on top of `5b518be`, `dfacab4`, `fa7b05a`, `751ac77`, `8c77a11`; prior verified `R6_4_6` preserved at `15f59e4`) |
+| **Verified Installer (`cd1d0e1`, `Inno 6.7.3`)** | `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-1.0.0-Setup.exe` (`9,777,057` B) — SHA-256 `F3AC758EF0878DE3FFE7FE774DF44CE590BB5395165160524F043CE0197AEEAB` |
+| **Verified 4 Release EXEs (`cd1d0e1`)** | `pc-detective-x.exe` (`69C786C3...`, `PE=2`, embedded 6-res purple shield `.ico`), `pcdx-optimizer-worker.exe` (`FD894A13...`, `PE=2`), `pcdx-emergency-recovery.exe` (`C700B335...`, `PE=3`), `pcdx-optimizer.exe` (`7E652A19...`, `PE=3`) |
 | **Pinned Rust Toolchain** | `1.94.1-x86_64-pc-windows-msvc` (`--locked --offline`, `+crt-static`) |
 | **Main App & Worker Execution Level** | `level="asInvoker"` (standard user GUI; `PE=2` zero console windows; zero `VCRUNTIME140.dll`) |
 | **Protected Install Target** | `C:\Program Files\PC Detective X` (`SE_DACL_PROTECTED`, Admin/SYSTEM Full, Users `RX 0x1200A9`) |
@@ -49,12 +49,12 @@
 
 > **Honest Non-Transfer Rule:** `R6_4_4` (`31967f7`) achieved `28/28 PASS` on BOTH `QA10` (Win10 `19045`) and `QA11` (Win11 `26300`), and `R6_4_6` (`15f59e4`) fixed and verified the pre-existing ProgramData ACL repair on physical PC. Because `R6_5_0` modifies production binaries and installer assets, **prior `R6_4_4`/`R6_4_6` acceptance results are NEVER blindly transferred to `R6_5_0`**.
 
-| Suite | `R6_4_4` Historical Baseline | `R6_5_5` Verified Status (`5b518be`) |
+| Suite | `R6_4_4` Historical Baseline | `1.0.0` Verified Status (`cd1d0e1`) |
 |---|---|---|
-| Offline Installer ACL & Upgrade Simulation (`tests/v7_installer_acl_simulation.ps1`) | `30/30` -> `37/37` (`R6_4_6`) | **PASS (`39/39`) at `5b518be`** |
-| Consolidated 3-Crate `fmt` + `clippy -D warnings` + Release Tests | `410/413` PASS (`R6_4_4`/`R6_4_5`) | **PASS (`493 passed, 0 failed, 3 ignored`, `0` warnings) at `5b518be`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 394/0/2`) |
-| `v7_release_qa.ps1 -Mode Safe` + `optimizer/tests/read_only.ps1` | PASS | **PASS (`76916752...`) at `5b518be`** |
-| `R6_5_5` 4-EXE Build & Inno Setup `6.7.3` Installer Compilation | `R6_4_6` `91CABDC0...` & `R6_5_1` `88A43C4D...` preserved | **PASS (`CCB6E1B635F04B2368192846B1D4ACB66827A5EF9A532E32186CA3C006BFB56A`, `9,794,426` B; cyan-shield PE icon verified)** |
+| Offline Installer ACL & Upgrade Simulation (`tests/v7_installer_acl_simulation.ps1`) | `30/30` -> `37/37` (`R6_4_6`) | **PASS (`39/39`) at `cd1d0e1`** |
+| Consolidated 3-Crate `fmt` + `clippy -D warnings` + Release Tests | `410/413` PASS (`R6_4_4`/`R6_4_5`) | **PASS (`494 passed, 0 failed, 3 ignored`, `0` warnings) at `cd1d0e1`** (`recovery 36/0/1`, `optimizer 63/0/0`, `root 395/0/2`) |
+| `v7_release_qa.ps1 -Mode Safe` + `optimizer/tests/read_only.ps1` | PASS | **PASS (`c779fbd9...`) at `cd1d0e1`** |
+| `1.0.0` 4-EXE Build & Inno Setup `6.7.3` Installer Compilation | `R6_4_6` `91CABDC0...` & `R6_5_1` `88A43C4D...` preserved | **PASS (`F3AC758EF0878DE3FFE7FE774DF44CE590BB5395165160524F043CE0197AEEAB`, `9,777,057` B; purple shield PE icon + wizard art verified)** |
 | Fresh DX12 EN/AR Visual Evidence Review Pack & Zero-Console Proof | `24/24` on `fbf7c85` | **PASS (`12/12` `r6_5_4_audit_check` + `14/14` `r6_5_3_review_pack` + `10/10` `r6_5_2_review_pack` + `8/8` `r6_5_1_review_pack` + `18/18` `r6_5_0_review_pack`; `0` visible console windows)** |
 | Live `INST-01..INST-14` & `VM-01..VM-14` on Disposable `QA10` + `QA11` | `28/28 PASS` on `R6_4_4` | **NOT RUN / BLOCKED on current physical host** (clean-host preflight protects existing user/recovery data; guest credentials not stored on host; all VMs `Off`) |
 | Non-Elevated `S-1-5-32-559` ETW PresentMon Live Gameplay Acceptance | N/A (new in `R6_5_0`) | **PENDING** (requires real GPU / manual physical trial or clean WDDM environment) |
@@ -76,9 +76,9 @@
 
 ## 5. Release-Blocking Issues Audit (Honest Pre-GA Disposition)
 
-**Current Decision:** **`GO`** for controlled manual physical installation, live testing & GitHub RC publishing (`itsALONE/pc-detective`, commit `5b518be`, `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-7.0.0-rc1-Setup.exe`); **`NO-GO`** for Public GA:
-1. **[PASS — `5b518be`]** Consolidated `cargo +1.94.1 fmt --check` (`0` diffs), `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (`0` warnings), and full 3-crate Release tests (**`493 passed, 0 failed, 3 ignored`** including `v7_r6_5_5_defaults_tray_culprits_icon_test`, `v7_r6_5_4_final_polish_ideas_test`, and `v7_r6_5_4_audit_remediation_test`).
-2. **[PASS — `5b518be`]** `v7_release_qa.ps1 -Mode Safe` (`76916752...`), `v7_installer_acl_simulation.ps1` (**`39/39`**), and `optimizer/tests/read_only.ps1`.
-3. **[PASS — `5b518be`]** Dependency-ordered cross-pinned 4-EXE build and Inno Setup `6.7.3` bilingual installer compilation (`PCDetectiveX-7.0.0-rc1-Setup.exe`, `9,794,426` B, SHA-256 `CCB6E1B635F04B2368192846B1D4ACB66827A5EF9A532E32186CA3C006BFB56A`) with embedded 6-resolution cyan-shield PE/window/tray/setup icon verified and sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`, `base_commit: "5b518be"`).
+**Current Decision:** **`GO`** for controlled manual physical installation, live testing & GitHub `1.0.0` publishing (`itsALONE/pc-detective`, commit `cd1d0e1`, `dist\R6_5_0_PRODUCTION_UX_PACKAGE\PCDetectiveX-1.0.0-Setup.exe`); **`NO-GO`** for Unsigned Public GA:
+1. **[PASS — `cd1d0e1`]** Consolidated `cargo +1.94.1 fmt --check` (`0` diffs), `cargo +1.94.1 clippy --all-targets --locked --offline -- -D warnings` (`0` warnings), and full 3-crate Release tests (**`494 passed, 0 failed, 3 ignored`** including legacy `settings.json` Smart Auto FPS sync, task order, `1.0.0` SemVer, and purple shield icon validation).
+2. **[PASS — `cd1d0e1`]** `v7_release_qa.ps1 -Mode Safe` (`c779fbd9...`), `v7_installer_acl_simulation.ps1` (**`39/39`**), `v7_release_qa_test.ps1` (**`30/30`**), and `optimizer/tests/read_only.ps1`.
+3. **[PASS — `cd1d0e1`]** Dependency-ordered cross-pinned 4-EXE build and Inno Setup `6.7.3` bilingual installer compilation (`PCDetectiveX-1.0.0-Setup.exe`, `9,777,057` B, SHA-256 `F3AC758EF0878DE3FFE7FE774DF44CE590BB5395165160524F043CE0197AEEAB`) with embedded 6-resolution purple shield PE/window/tray/setup icon + matching `pcdx-wizard.bmp`/`pcdx-wizard-small.bmp` verified and sanitized `RELEASE_MANIFEST.json` (`repository: "itsALONE/pc-detective"`, `release_version: "1.0.0"`, `base_commit: "cd1d0e1"`).
 4. **[NOT RUN / BLOCKED ON THIS HOST — PENDING FOR PUBLIC GA]** Clean-builder `v7_release_qa.ps1 -Mode Host` + live `R6_5_0` Win10/Win11 disposable VM acceptance (`QA10`/`QA11`), plus manual physical installation & live non-elevated `S-1-5-32-559` DXGI ETW gameplay FPS verification (**`PENDING`** user manual trial).
 5. **[BLOCKED — EXTERNAL PUBLIC GA GATE]** Obtain EV/OV Authenticode code-signing certificate with RFC 3161 timestamping for all release EXEs, `.ps1` scripts, and `PCDetectiveX-7.0.0-rc1-Setup.exe`.
