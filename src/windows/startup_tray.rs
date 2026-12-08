@@ -29,9 +29,10 @@ pub fn parse_ico_entry_sizes(ico: &[u8]) -> Result<Vec<(u32, u32)>, String> {
     Ok(sizes)
 }
 
-/// Decodes a 32-bit uncompressed DIB frame from `EMBEDDED_APP_ICON_ICO` closest to `preferred_size`
-/// into top-down RGBA bytes (`width * height * 4`) with zero external image crate dependencies.
-pub fn decode_embedded_app_icon_rgba(preferred_size: u32) -> Result<(Vec<u8>, u32, u32), String> {
+/// Finds the uncompressed 32bpp DIB frame inside `EMBEDDED_APP_ICON_ICO` closest to `preferred_size`.
+fn find_embedded_app_icon_dib(
+    preferred_size: u32,
+) -> Result<(&'static [u8], usize, u32, u32), String> {
     let ico = EMBEDDED_APP_ICON_ICO;
     if ico.len() < 6 {
         return Err("Embedded ICO too small".into());
@@ -41,7 +42,7 @@ pub fn decode_embedded_app_icon_rgba(preferred_size: u32) -> Result<(Vec<u8>, u3
         return Err("Invalid embedded ICO directory".into());
     }
 
-    let mut best: Option<(u32, usize, usize, u32, u32)> = None;
+    let mut best: Option<(u32, &'static [u8], usize, u32, u32)> = None;
     for idx in 0..count {
         let dir = 6 + idx * 16;
         let w = if ico[dir] == 0 { 256 } else { ico[dir] as u32 };
@@ -75,13 +76,20 @@ pub fn decode_embedded_app_icon_rgba(preferred_size: u32) -> Result<(Vec<u8>, u3
         }
         let dist = w.abs_diff(preferred_size);
         if best.is_none_or(|(best_dist, ..)| dist < best_dist) {
-            best = Some((dist, img_off + hdr_size, xor_bytes, w, h));
+            best = Some((dist, slice, hdr_size, w, h));
         }
     }
 
-    let (_, px_off, xor_bytes, w, h) =
-        best.ok_or_else(|| "No decodable 32bpp DIB frame found in embedded ICO".to_string())?;
-    let bgra = &ico[px_off..px_off + xor_bytes];
+    best.map(|(_, slice, hdr_size, w, h)| (slice, hdr_size, w, h))
+        .ok_or_else(|| "No decodable 32bpp DIB frame found in embedded ICO".to_string())
+}
+
+/// Decodes a 32-bit uncompressed DIB frame from `EMBEDDED_APP_ICON_ICO` closest to `preferred_size`
+/// into top-down RGBA bytes (`width * height * 4`) with zero external image crate dependencies.
+pub fn decode_embedded_app_icon_rgba(preferred_size: u32) -> Result<(Vec<u8>, u32, u32), String> {
+    let (slice, hdr_size, w, h) = find_embedded_app_icon_dib(preferred_size)?;
+    let xor_bytes = (w as usize) * (h as usize) * 4;
+    let bgra = &slice[hdr_size..hdr_size + xor_bytes];
     let mut rgba = vec![0u8; xor_bytes];
     let row_bytes = (w as usize) * 4;
     for y in 0..(h as usize) {
@@ -114,52 +122,473 @@ pub fn format_autostart_command(exe_path: &std::path::Path) -> String {
     format!("\"{}\" --minimized", exe_path.display())
 }
 
-#[cfg(windows)]
-pub struct SystemTray {
-    pub icon: tray_icon::TrayIcon,
-    pub show_id: tray_icon::menu::MenuId,
-    pub quit_id: tray_icon::menu::MenuId,
+/// Native system tray window class name (untitled hidden window so single-instance
+/// title matching never confuses it with the main GUI window).
+pub const TRAY_WINDOW_CLASS: &str = "PcdxTrayWindowClass";
+/// Menu command ID for "Show PC Detective" in the native system tray context menu.
+pub const TRAY_MENU_ID_SHOW: usize = 1001;
+/// Menu command ID for "Exit PC Detective" in the native system tray context menu.
+pub const TRAY_MENU_ID_EXIT: usize = 1002;
+
+/// User actions emitted by the native system tray icon and popup menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Show,
+    Quit,
 }
 
 #[cfg(windows)]
-pub fn create_tray() -> Result<SystemTray, String> {
-    use tray_icon::{
-        menu::{Menu, MenuItem},
-        Icon, TrayIconBuilder,
+mod native_tray {
+    use super::{
+        find_embedded_app_icon_dib, TrayAction, TRAY_MENU_ID_EXIT, TRAY_MENU_ID_SHOW,
+        TRAY_WINDOW_CLASS,
     };
-    let icon = match decode_embedded_app_icon_rgba(32) {
-        Ok((rgba, w, h)) => Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())?,
-        Err(_) => {
-            let mut pixels = vec![0u8; 16 * 16 * 4];
-            for y in 0..16 {
-                for x in 0..16 {
-                    let off = ((y * 16 + x) * 4) as usize;
-                    pixels[off..off + 4].copy_from_slice(&[117, 62, 194, 255]);
+    use crossbeam_channel::{unbounded, Receiver, Sender};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+        Arc,
+    };
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, FindWindowW, GetCursorPos, GetWindowLongPtrW,
+        KillTimer, LoadIconW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, TrackPopupMenu, CREATESTRUCTW, CW_USEDEFAULT, GWLP_USERDATA, HICON,
+        IDI_APPLICATION, LR_DEFAULTCOLOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NCCREATE, WM_NULL, WM_RBUTTONUP, WM_TIMER, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    };
+
+    #[repr(C)]
+    struct RawWndClassW {
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: HINSTANCE,
+        h_icon: HICON,
+        h_cursor: *mut std::ffi::c_void,
+        hbr_background: *mut std::ffi::c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(lp_wnd_class: *const RawWndClassW) -> u16;
+    }
+
+    const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+    const TIMER_HIDDEN_PUMP_ID: usize = 1;
+    const HIDDEN_PUMP_INTERVAL_MS: u32 = 500;
+    static NEXT_TRAY_ID: AtomicU32 = AtomicU32::new(1);
+
+    struct TrayWindowState {
+        tray_id: u32,
+        hicon: HICON,
+        tooltip: String,
+        taskbar_created_msg: u32,
+        action_tx: Sender<TrayAction>,
+        main_hwnd: Arc<AtomicIsize>,
+        hidden_pump_active: Arc<AtomicBool>,
+        shell_icon_registered: Arc<AtomicBool>,
+    }
+
+    pub struct SystemTray {
+        hwnd: isize,
+        hicon: isize,
+        tray_id: u32,
+        action_rx: Receiver<TrayAction>,
+        main_hwnd: Arc<AtomicIsize>,
+        hidden_pump_active: Arc<AtomicBool>,
+        shell_icon_registered: Arc<AtomicBool>,
+    }
+
+    impl SystemTray {
+        pub fn poll_actions(&self) -> Vec<TrayAction> {
+            let mut out = Vec::new();
+            while let Ok(action) = self.action_rx.try_recv() {
+                out.push(action);
+            }
+            out
+        }
+
+        pub fn set_main_hwnd(&self, hwnd: isize) {
+            self.main_hwnd.store(hwnd, Ordering::Release);
+        }
+
+        pub fn set_hidden_pump_active(&self, active: bool) {
+            self.hidden_pump_active.store(active, Ordering::Release);
+        }
+
+        pub fn trigger_hidden_wakeup(&self) {
+            let main = resolve_main_hwnd(&self.main_hwnd);
+            if main != 0 {
+                crate::windows::wake_window_paint(main);
+            }
+        }
+
+        pub fn tray_window_hwnd(&self) -> isize {
+            self.hwnd
+        }
+
+        pub fn is_shell_icon_registered(&self) -> bool {
+            self.shell_icon_registered.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for SystemTray {
+        fn drop(&mut self) {
+            self.hidden_pump_active.store(false, Ordering::Release);
+            unsafe {
+                if self.hwnd != 0 {
+                    let hwnd = HWND(self.hwnd as *mut _);
+                    if self.shell_icon_registered.swap(false, Ordering::AcqRel) {
+                        remove_notify_icon(hwnd, self.tray_id);
+                    }
+                    let _ = DestroyWindow(hwnd);
+                    self.hwnd = 0;
+                }
+                if self.hicon != 0 {
+                    let _ = DestroyIcon(HICON(self.hicon as *mut _));
+                    self.hicon = 0;
                 }
             }
-            Icon::from_rgba(pixels, 16, 16).map_err(|e| e.to_string())?
         }
-    };
-    let menu = Menu::new();
-    let show = MenuItem::new("Show PC Detective", true, None);
-    let quit = MenuItem::new("Exit PC Detective", true, None);
-    menu.append_items(&[&show, &quit])
-        .map_err(|e| e.to_string())?;
-    let tray = TrayIconBuilder::new()
-        .with_icon(icon)
-        .with_menu(Box::new(menu))
-        .with_tooltip("PC Detective — local monitoring")
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(SystemTray {
-        icon: tray,
-        show_id: show.id().clone(),
-        quit_id: quit.id().clone(),
-    })
+    }
+
+    fn encode_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn resolve_main_hwnd(slot: &AtomicIsize) -> isize {
+        let cur = slot.load(Ordering::Acquire);
+        if cur != 0 {
+            return cur;
+        }
+        if let Some(found) = crate::windows::find_own_main_window_hwnd() {
+            slot.store(found, Ordering::Release);
+            return found;
+        }
+        0
+    }
+
+    unsafe fn create_embedded_tray_hicon() -> Result<HICON, String> {
+        if let Ok((dib, _, w, h)) = find_embedded_app_icon_dib(32) {
+            if let Ok(hicon) = CreateIconFromResourceEx(
+                dib,
+                true,
+                0x0003_0000,
+                w as i32,
+                h as i32,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !hicon.0.is_null() {
+                    return Ok(hicon);
+                }
+            }
+        }
+        LoadIconW(None, IDI_APPLICATION)
+            .map_err(|e| format!("Failed creating tray icon handle: {e}"))
+    }
+
+    unsafe fn build_notify_icon_data(
+        hwnd: HWND,
+        tray_id: u32,
+        hicon: Option<HICON>,
+        tooltip: Option<&str>,
+    ) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: tray_id,
+            uFlags: NIF_MESSAGE,
+            uCallbackMessage: WM_TRAY_CALLBACK,
+            ..Default::default()
+        };
+        if let Some(icon) = hicon {
+            nid.uFlags |= NIF_ICON;
+            nid.hIcon = icon;
+        }
+        if let Some(tip) = tooltip {
+            nid.uFlags |= NIF_TIP;
+            let wide = encode_wide_nul(tip);
+            let max_len = nid.szTip.len().saturating_sub(1);
+            for (idx, ch) in wide.into_iter().take(max_len).enumerate() {
+                nid.szTip[idx] = ch;
+            }
+        }
+        nid
+    }
+
+    unsafe fn is_shell_taskbar_present() -> bool {
+        let cls = encode_wide_nul("Shell_TrayWnd");
+        FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()).is_ok_and(|h| !h.0.is_null())
+    }
+
+    unsafe fn register_notify_icon(hwnd: HWND, tray_id: u32, hicon: HICON, tooltip: &str) -> bool {
+        let nid = build_notify_icon_data(hwnd, tray_id, Some(hicon), Some(tooltip));
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+    }
+
+    unsafe fn remove_notify_icon(hwnd: HWND, tray_id: u32) {
+        let nid = build_notify_icon_data(hwnd, tray_id, None, None);
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND) {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let show_label = encode_wide_nul("Show PC Detective");
+        let exit_label = encode_wide_nul("Exit PC Detective");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            TRAY_MENU_ID_SHOW,
+            PCWSTR(show_label.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            TRAY_MENU_ID_EXIT,
+            PCWSTR(exit_label.as_ptr()),
+        );
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+    }
+
+    unsafe extern "system" fn tray_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayWindowState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let state = &*ptr;
+
+        match msg {
+            WM_DESTROY => {
+                let _ = KillTimer(hwnd, TIMER_HIDDEN_PUMP_ID);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+                return LRESULT(0);
+            }
+            WM_TRAY_CALLBACK => {
+                let mouse_msg = (lparam.0 as u32) & 0xFFFF;
+                if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+                    state.hidden_pump_active.store(false, Ordering::Release);
+                    let _ = state.action_tx.send(TrayAction::Show);
+                    let main = resolve_main_hwnd(&state.main_hwnd);
+                    if main != 0 {
+                        crate::windows::show_and_focus_window_handle(main);
+                    }
+                    return LRESULT(0);
+                }
+                if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
+                    show_context_menu(hwnd);
+                    return LRESULT(0);
+                }
+            }
+            WM_COMMAND => {
+                let cmd_id = wparam.0 & 0xFFFF;
+                if cmd_id == TRAY_MENU_ID_SHOW {
+                    state.hidden_pump_active.store(false, Ordering::Release);
+                    let _ = state.action_tx.send(TrayAction::Show);
+                    let main = resolve_main_hwnd(&state.main_hwnd);
+                    if main != 0 {
+                        crate::windows::show_and_focus_window_handle(main);
+                    }
+                    return LRESULT(0);
+                }
+                if cmd_id == TRAY_MENU_ID_EXIT {
+                    state.hidden_pump_active.store(false, Ordering::Release);
+                    let _ = state.action_tx.send(TrayAction::Quit);
+                    let main = resolve_main_hwnd(&state.main_hwnd);
+                    if main != 0 {
+                        crate::windows::wake_window_paint(main);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            WM_TIMER if wparam.0 == TIMER_HIDDEN_PUMP_ID => {
+                // Retry Shell_NotifyIconW once Explorer's taskbar (`Shell_TrayWnd`) comes up
+                // (fixes the classic Windows autostart boot race before Explorer is ready).
+                if !state.shell_icon_registered.load(Ordering::Acquire)
+                    && is_shell_taskbar_present()
+                    && register_notify_icon(hwnd, state.tray_id, state.hicon, &state.tooltip)
+                {
+                    state.shell_icon_registered.store(true, Ordering::Release);
+                }
+                if state.hidden_pump_active.load(Ordering::Acquire) {
+                    let main = resolve_main_hwnd(&state.main_hwnd);
+                    if main != 0 && !crate::windows::is_window_handle_visible(main) {
+                        crate::windows::wake_window_paint(main);
+                    }
+                }
+                return LRESULT(0);
+            }
+            _ if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg => {
+                if state.shell_icon_registered.swap(false, Ordering::AcqRel) {
+                    remove_notify_icon(hwnd, state.tray_id);
+                }
+                if register_notify_icon(hwnd, state.tray_id, state.hicon, &state.tooltip) {
+                    state.shell_icon_registered.store(true, Ordering::Release);
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn create_tray() -> Result<SystemTray, String> {
+        unsafe {
+            let hmod =
+                GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+            let hinstance = HINSTANCE(hmod.0);
+            let class_name = encode_wide_nul(TRAY_WINDOW_CLASS);
+            let wc = RawWndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(tray_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: hinstance,
+                h_icon: HICON::default(),
+                h_cursor: std::ptr::null_mut(),
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            let atom = RegisterClassW(&wc);
+            if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(format!(
+                    "RegisterClassW failed for tray window: {:?}",
+                    GetLastError()
+                ));
+            }
+
+            let hicon = create_embedded_tray_hicon()?;
+            let tray_id = NEXT_TRAY_ID.fetch_add(1, Ordering::Relaxed);
+            let tooltip = "PC Detective — local monitoring".to_owned();
+            let taskbar_msg_name = encode_wide_nul("TaskbarCreated");
+            let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr()));
+            let (action_tx, action_rx) = unbounded();
+            let main_hwnd = Arc::new(AtomicIsize::new(
+                crate::windows::find_own_main_window_hwnd().unwrap_or(0),
+            ));
+            let hidden_pump_active = Arc::new(AtomicBool::new(false));
+            let shell_icon_registered = Arc::new(AtomicBool::new(false));
+
+            let boxed_state = Box::new(TrayWindowState {
+                tray_id,
+                hicon,
+                tooltip: tooltip.clone(),
+                taskbar_created_msg,
+                action_tx,
+                main_hwnd: Arc::clone(&main_hwnd),
+                hidden_pump_active: Arc::clone(&hidden_pump_active),
+                shell_icon_registered: Arc::clone(&shell_icon_registered),
+            });
+            let state_ptr = Box::into_raw(boxed_state);
+
+            // Keep title empty (`PCWSTR::null()`) so single-instance window lookup for
+            // "PC Detective" never confuses this hidden tray window with the main GUI window.
+            let hwnd = match CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_OVERLAPPED,
+                CW_USEDEFAULT,
+                0,
+                CW_USEDEFAULT,
+                0,
+                None,
+                None,
+                hinstance,
+                Some(state_ptr as *const std::ffi::c_void),
+            ) {
+                Ok(h) if !h.0.is_null() => h,
+                other => {
+                    drop(Box::from_raw(state_ptr));
+                    let _ = DestroyIcon(hicon);
+                    return Err(format!("CreateWindowExW failed for tray window: {other:?}"));
+                }
+            };
+
+            // Register immediately when Explorer's taskbar (`Shell_TrayWnd`) is ready. If
+            // launching at early Windows boot (or on a secondary desktop without Explorer),
+            // keep the tray controller active and auto-register via `TaskbarCreated` / timer
+            // as soon as `Shell_TrayWnd` appears.
+            if is_shell_taskbar_present() && register_notify_icon(hwnd, tray_id, hicon, &tooltip) {
+                shell_icon_registered.store(true, Ordering::Release);
+            }
+
+            let _ = SetTimer(hwnd, TIMER_HIDDEN_PUMP_ID, HIDDEN_PUMP_INTERVAL_MS, None);
+
+            Ok(SystemTray {
+                hwnd: hwnd.0 as isize,
+                hicon: hicon.0 as isize,
+                tray_id,
+                action_rx,
+                main_hwnd,
+                hidden_pump_active,
+                shell_icon_registered,
+            })
+        }
+    }
 }
+
+#[cfg(windows)]
+pub use native_tray::{create_tray, SystemTray};
 
 #[cfg(not(windows))]
 pub struct SystemTray;
+#[cfg(not(windows))]
+impl SystemTray {
+    pub fn poll_actions(&self) -> Vec<TrayAction> {
+        Vec::new()
+    }
+    pub fn set_main_hwnd(&self, _hwnd: isize) {}
+    pub fn set_hidden_pump_active(&self, _active: bool) {}
+    pub fn trigger_hidden_wakeup(&self) {}
+    pub fn tray_window_hwnd(&self) -> isize {
+        0
+    }
+    pub fn is_shell_icon_registered(&self) -> bool {
+        false
+    }
+}
 #[cfg(not(windows))]
 pub fn create_tray() -> Result<SystemTray, String> {
     Err("Windows only".into())

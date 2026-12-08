@@ -1043,17 +1043,17 @@ pub fn write_startup_diagnostic_log(data_dir: &std::path::Path, level: &str, msg
     }
 }
 
-/// Attempts to bring an already-running visible window whose title contains `title_substring`
-/// into the foreground without creating locks, hooks, or blocking prompts.
+/// Attempts to bring an already-running visible or tray-hidden window whose title contains
+/// `title_substring` into the foreground without creating locks, hooks, or blocking prompts.
 pub fn bring_existing_window_to_front(title_substring: &str) -> bool {
     #[cfg(windows)]
     unsafe {
         use std::sync::atomic::{AtomicBool, Ordering};
-        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
             EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-            IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE,
-            SW_SHOW,
+            IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, GW_OWNER,
+            SW_RESTORE, SW_SHOW, WM_PAINT,
         };
 
         struct SearchCtx<'a> {
@@ -1090,6 +1090,7 @@ pub fn bring_existing_window_to_front(title_substring: &str) -> bool {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
                     }
                     let _ = SetForegroundWindow(hwnd);
+                    let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
                     ctx.found.store(true, Ordering::Release);
                     return BOOL(0);
                 }
@@ -1110,6 +1111,145 @@ pub fn bring_existing_window_to_front(title_substring: &str) -> bool {
     {
         let _ = title_substring;
         false
+    }
+}
+
+/// Locates this process's own top-level main PC Detective GUI window (`HWND` as `isize`).
+/// Ignores owned helper windows and untitled message/tray windows.
+pub fn find_own_main_window_hwnd() -> Option<isize> {
+    #[cfg(windows)]
+    unsafe {
+        use std::sync::atomic::{AtomicIsize, Ordering};
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            GW_OWNER,
+        };
+
+        struct OwnSearchCtx {
+            self_pid: u32,
+            found: AtomicIsize,
+        }
+
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &*(lparam.0 as *const OwnSearchCtx);
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            if win_pid != ctx.self_pid {
+                return BOOL(1);
+            }
+            if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let mut buf = vec![0u16; (len as usize) + 2];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            if copied > 0 {
+                let title = String::from_utf16_lossy(&buf[..copied as usize]);
+                if title.starts_with("PC Detective") {
+                    ctx.found.store(hwnd.0 as isize, Ordering::Release);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let ctx = OwnSearchCtx {
+            self_pid: std::process::id(),
+            found: AtomicIsize::new(0),
+        };
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&ctx as *const OwnSearchCtx as isize));
+        let raw = ctx.found.load(Ordering::Acquire);
+        if raw != 0 {
+            Some(raw)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns whether a native Win32 window handle is currently visible (`IsWindowVisible`).
+pub fn is_window_handle_visible(hwnd_raw: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        IsWindowVisible(HWND(hwnd_raw as *mut _)).as_bool()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        false
+    }
+}
+
+/// Hides a native Win32 window cleanly (`ShowWindow(SW_HIDE)`) without minimizing to 0x0.
+pub fn hide_window_handle(hwnd_raw: isize) {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd_raw == 0 {
+            return;
+        }
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        let _ = ShowWindow(HWND(hwnd_raw as *mut _), SW_HIDE);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+/// Shows, un-minimizes, focuses, and queues a paint wakeup for a native Win32 window.
+pub fn show_and_focus_window_handle(hwnd_raw: isize) {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd_raw == 0 {
+            return;
+        }
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, WM_PAINT,
+        };
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
+/// Posts a direct `WM_PAINT` wakeup to `hwnd_raw` so `winit`/`eframe` executes one update pass
+/// even while the window is hidden (`SW_HIDE`) in the system tray.
+pub fn wake_window_paint(hwnd_raw: isize) {
+    #[cfg(windows)]
+    unsafe {
+        if hwnd_raw == 0 {
+            return;
+        }
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_PAINT};
+        let _ = PostMessageW(HWND(hwnd_raw as *mut _), WM_PAINT, WPARAM(0), LPARAM(0));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
     }
 }
 

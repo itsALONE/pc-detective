@@ -504,7 +504,10 @@ pub struct PcDetectiveApp {
     deep_scan_report: Option<DeepScanReport>,
     recovered_blackbox: Vec<RecoveredSample>,
     tray: Option<crate::windows::startup_tray::SystemTray>,
+    main_window_hwnd: Option<isize>,
     hidden_in_tray: bool,
+    initial_tray_hide_frames: u8,
+    tray_hide_grace_until: Option<std::time::Instant>,
     force_exit: bool,
     pending_autostart_confirm: Option<bool>,
 
@@ -699,6 +702,18 @@ fn parse_cli_or_env_hist_range() -> Option<HistTimeRange> {
     }
 }
 
+/// Pure policy predicate deciding whether a viewport close request (`X` / `Alt+F4` /
+/// `WM_CLOSE` / `SC_CLOSE`) should be intercepted to hide quietly in the system tray
+/// instead of exiting the process.
+pub fn should_intercept_close_to_tray(
+    close_requested: bool,
+    allows_background_tray: bool,
+    has_tray: bool,
+    force_exit: bool,
+) -> bool {
+    close_requested && allows_background_tray && has_tray && !force_exit
+}
+
 impl PcDetectiveApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -759,12 +774,49 @@ impl PcDetectiveApp {
         let tray = if settings.effective_safe_mode() {
             None
         } else {
-            crate::windows::startup_tray::create_tray().ok()
+            match crate::windows::startup_tray::create_tray() {
+                Ok(t) => {
+                    let msg = if t.is_shell_icon_registered() {
+                        "System tray controller initialized (Shell_NotifyIconW icon registered)."
+                    } else {
+                        "System tray controller initialized (awaiting Explorer Shell_TrayWnd to register shell icon)."
+                    };
+                    tracing::info!("{msg}");
+                    crate::windows::write_startup_diagnostic_log(
+                        &crate::settings::app_data_directory(),
+                        "INFO",
+                        msg,
+                    );
+                    Some(t)
+                }
+                Err(err) => {
+                    tracing::warn!("System tray initialization failed: {err}");
+                    crate::windows::write_startup_diagnostic_log(
+                        &crate::settings::app_data_directory(),
+                        "WARN",
+                        &format!("System tray initialization failed: {err}"),
+                    );
+                    None
+                }
+            }
         };
+        let main_window_hwnd = crate::windows::find_own_main_window_hwnd();
+        if let (Some(t), Some(hwnd)) = (&tray, main_window_hwnd) {
+            t.set_main_hwnd(hwnd);
+        }
         let hidden_in_tray = tray.is_some()
             && !settings.effective_safe_mode()
             && crate::settings::parse_start_minimized_from_args(std::env::args())
             && std::env::var("PCDX_SCREENSHOT_BMP").is_err();
+        let initial_tray_hide_frames: u8 = if hidden_in_tray { 2 } else { 0 };
+        let tray_hide_grace_until = if hidden_in_tray {
+            Some(std::time::Instant::now() + Duration::from_millis(800))
+        } else {
+            None
+        };
+        if let Some(t) = &tray {
+            t.set_hidden_pump_active(hidden_in_tray);
+        }
         let status_banner = parse_update_notice_banner_from_args().unwrap_or_else(|| {
             if settings.effective_safe_mode() {
                 StatusBanner::default_safe_mode()
@@ -974,7 +1026,10 @@ impl PcDetectiveApp {
             deep_scan_report: None,
             recovered_blackbox,
             tray,
+            main_window_hwnd,
             hidden_in_tray,
+            initial_tray_hide_frames,
+            tray_hide_grace_until,
             force_exit: false,
             pending_autostart_confirm: None,
 
@@ -2004,7 +2059,10 @@ impl PcDetectiveApp {
             deep_scan_report: None,
             recovered_blackbox: Vec::new(),
             tray: None,
+            main_window_hwnd: None,
             hidden_in_tray: false,
+            initial_tray_hide_frames: 0,
+            tray_hide_grace_until: None,
             force_exit: false,
             pending_autostart_confirm: None,
             selected_incident_id: None,
@@ -3446,55 +3504,120 @@ impl PcDetectiveApp {
         // Apply Configurable Interface Scaling (Priority 7)
         ctx.set_zoom_factor(self.settings.ui_scale);
 
-        #[cfg(windows)]
+        if !self.headless_test_mode && self.main_window_hwnd.is_none() {
+            if let Some(hwnd) = crate::windows::find_own_main_window_hwnd() {
+                self.main_window_hwnd = Some(hwnd);
+                if let Some(tray) = &self.tray {
+                    tray.set_main_hwnd(hwnd);
+                }
+            }
+        }
+
         if let Some(tray) = &self.tray {
             let mut restore_from_tray = false;
-            while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                if event.id == tray.show_id {
-                    restore_from_tray = true;
-                } else if event.id == tray.quit_id {
-                    self.hidden_in_tray = false;
-                    self.force_exit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-            while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-                if matches!(
-                    event,
-                    tray_icon::TrayIconEvent::Click {
-                        button: tray_icon::MouseButton::Left,
-                        button_state: tray_icon::MouseButtonState::Up,
-                        ..
-                    } | tray_icon::TrayIconEvent::DoubleClick {
-                        button: tray_icon::MouseButton::Left,
-                        ..
+            let mut quit_from_tray = false;
+            for action in tray.poll_actions() {
+                match action {
+                    crate::windows::startup_tray::TrayAction::Show => {
+                        restore_from_tray = true;
                     }
-                ) {
-                    restore_from_tray = true;
+                    crate::windows::startup_tray::TrayAction::Quit => {
+                        quit_from_tray = true;
+                    }
                 }
             }
-            if restore_from_tray {
+            if quit_from_tray {
                 self.hidden_in_tray = false;
+                self.initial_tray_hide_frames = 0;
+                self.tray_hide_grace_until = None;
+                self.force_exit = true;
+                tray.set_hidden_pump_active(false);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                tray.trigger_hidden_wakeup();
+            } else if restore_from_tray {
+                self.hidden_in_tray = false;
+                self.initial_tray_hide_frames = 0;
+                self.tray_hide_grace_until = None;
+                tray.set_hidden_pump_active(false);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if let Some(hwnd) = self.main_window_hwnd {
+                    crate::windows::show_and_focus_window_handle(hwnd);
+                }
                 ctx.request_repaint();
             }
         }
-        // If another launch restored our hidden tray window via Win32 ShowWindow/SetForegroundWindow,
-        // clear hidden_in_tray immediately so the full UI paints cleanly.
-        if self.hidden_in_tray && ctx.input(|i| i.viewport().focused == Some(true)) {
-            self.hidden_in_tray = false;
+
+        // eframe 0.29 unconditionally calls `window.set_visible(true)` inside `post_rendering()`
+        // on the very first rendered frame (ignoring `ViewportBuilder::with_visible(false)`).
+        // Enforce `Visible(false)` + native `SW_HIDE` across the initial startup frames so
+        // `--minimized` / `--tray` launches remain strictly hidden (`IsWindowVisible == false`).
+        if self.hidden_in_tray && self.initial_tray_hide_frames > 0 {
+            let step = self.initial_tray_hide_frames;
+            self.initial_tray_hide_frames = step.saturating_sub(1);
+            // Frame 1 (`step == 2`): queue `ViewportCommand::Visible(false)` so `handle_viewport_output`
+            // immediately counteracts `eframe::post_rendering`'s first-frame `window.set_visible(true)`.
+            // Frame 2 (`step == 1`): enforce native `SW_HIDE` only if somehow still visible so we do
+            // not schedule another `request_repaint_of` spin once cleanly hidden.
+            if step >= 2 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            if let Some(hwnd) = self.main_window_hwnd {
+                if crate::windows::is_window_handle_visible(hwnd) {
+                    crate::windows::hide_window_handle(hwnd);
+                }
+            }
+            if let Some(tray) = &self.tray {
+                tray.set_hidden_pump_active(true);
+            }
         }
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.settings.allows_background_tray()
-            && self.tray.is_some()
-            && !self.force_exit
-        {
+
+        // Once the initial hide / close-to-tray grace period has settled, detect when another
+        // single-instance launch restored our hidden tray window via Win32 `ShowWindow(SW_SHOW)`
+        // (even if Windows focus-stealing rules did not grant `focused == Some(true)`), and
+        // un-suspend UI painting immediately.
+        let hide_grace_active = self
+            .tray_hide_grace_until
+            .is_some_and(|until| std::time::Instant::now() < until);
+        if self.hidden_in_tray && self.initial_tray_hide_frames == 0 && !hide_grace_active {
+            let externally_restored = if let Some(hwnd) = self.main_window_hwnd {
+                crate::windows::is_window_handle_visible(hwnd)
+            } else {
+                ctx.input(|i| i.viewport().focused == Some(true))
+            };
+            if externally_restored {
+                self.hidden_in_tray = false;
+                self.tray_hide_grace_until = None;
+                if let Some(tray) = &self.tray {
+                    tray.set_hidden_pump_active(false);
+                }
+                // Keep winit's cached WindowFlags::VISIBLE in sync after an external Win32 ShowWindow.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.request_repaint();
+            }
+        }
+
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if should_intercept_close_to_tray(
+            close_requested,
+            self.settings.allows_background_tray(),
+            self.tray.is_some(),
+            self.force_exit,
+        ) {
             self.hidden_in_tray = true;
+            self.initial_tray_hide_frames = 0;
+            self.tray_hide_grace_until =
+                Some(std::time::Instant::now() + Duration::from_millis(600));
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if let Some(hwnd) = self.main_window_hwnd {
+                crate::windows::hide_window_handle(hwnd);
+            }
+            if let Some(tray) = &self.tray {
+                tray.set_hidden_pump_active(true);
+            }
             self.status_banner = StatusBanner::custom(
                 SeverityTone::Info,
                 "Monitoring continues quietly in the system tray; click the tray icon to restore",
@@ -3510,24 +3633,40 @@ impl PcDetectiveApp {
         let update_poll_busy = self.update_checker.poll();
         if self.update_checker.take_ready_to_exit_for_update() && !self.headless_test_mode {
             self.hidden_in_tray = false;
+            self.initial_tray_hide_frames = 0;
+            self.tray_hide_grace_until = None;
             self.force_exit = true;
+            if let Some(tray) = &self.tray {
+                tray.set_hidden_pump_active(false);
+                tray.trigger_hidden_wakeup();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        if let Some(tray) = &self.tray {
+            tray.set_hidden_pump_active(self.hidden_in_tray && !self.force_exit);
         }
 
         let intervals = self.settings.active_intervals();
         let is_minimized =
             self.hidden_in_tray || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if is_minimized && self.settings.suspend_ui_when_minimized {
-            let wakeup = if self.hidden_in_tray
-                || self.game_detective.live_capture_handle.is_some()
-                || self.update_checker.is_updating()
-                || update_poll_busy
-            {
-                std::time::Duration::from_millis(250).min(intervals.ui_repaint_minimized)
-            } else {
-                intervals.ui_repaint_minimized
-            };
-            ctx.request_repaint_after(wakeup);
+            // While hidden (`SW_HIDE`) with our native Win32 tray active, DO NOT call
+            // `ctx.request_repaint_after(...)` because `eframe 0.29` switches winit to
+            // `ControlFlow::Poll` when a hidden window's `RedrawWindow` timer expires.
+            // Our native tray's low-overhead Win32 `WM_TIMER` pumps `WM_PAINT` cleanly
+            // while keeping the event loop in `ControlFlow::Wait` (~0.02% CPU).
+            if !(self.hidden_in_tray && self.tray.is_some()) {
+                let wakeup = if self.game_detective.live_capture_handle.is_some()
+                    || self.update_checker.is_updating()
+                    || update_poll_busy
+                {
+                    std::time::Duration::from_millis(250).min(intervals.ui_repaint_minimized)
+                } else {
+                    intervals.ui_repaint_minimized
+                };
+                ctx.request_repaint_after(wakeup);
+            }
             return;
         } else {
             let repaint_dur = if self.game_detective.live_capture_handle.is_some()
@@ -11883,7 +12022,13 @@ impl PcDetectiveApp {
             if rtl::btn_destructive(ui, lang, TextKey::SettingsExitApp.logical(lang), None)
                 .clicked()
             {
+                self.hidden_in_tray = false;
+                self.initial_tray_hide_frames = 0;
+                self.tray_hide_grace_until = None;
                 self.force_exit = true;
+                if let Some(tray) = &self.tray {
+                    tray.set_hidden_pump_active(false);
+                }
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });

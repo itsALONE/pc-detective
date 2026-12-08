@@ -5,6 +5,7 @@
 //! 4. Custom multi-resolution application icon (`16..256` ICO, window RGBA, tray RGBA, byte parity with installer)
 
 use pc_detective_x::{
+    app::should_intercept_close_to_tray,
     collectors::{
         GpuTelemetry, ProcessLeakAssessment, ProcessTelemetry, SelfResourceMetrics, TelemetryFrame,
         TrackedGameIdentity,
@@ -32,8 +33,9 @@ use pc_detective_x::{
     ui::{screens_game::compact_session_telemetry_frame, ScreenTab},
     windows::{
         startup_tray::{
-            decode_embedded_app_icon_rgba, format_autostart_command, load_egui_window_icon,
-            parse_ico_entry_sizes, EMBEDDED_APP_ICON_ICO,
+            create_tray, decode_embedded_app_icon_rgba, format_autostart_command,
+            load_egui_window_icon, parse_ico_entry_sizes, TrayAction, EMBEDDED_APP_ICON_ICO,
+            TRAY_MENU_ID_EXIT, TRAY_MENU_ID_SHOW, TRAY_WINDOW_CLASS,
         },
         EtwMonitoringPermissionState, SensorAvailability, SourcedMetric, SystemMemoryDetails,
     },
@@ -662,4 +664,42 @@ fn r655_custom_app_icon_multi_resolution_and_window_tray_decoding() {
     let egui_icon = load_egui_window_icon().expect("load egui window IconData");
     assert_eq!((egui_icon.width, egui_icon.height), (64, 64));
     assert_eq!(egui_icon.rgba.len(), 64 * 64 * 4);
+}
+
+#[test]
+fn v100_tray_close_interception_policy_and_native_win32_tray_actions() {
+    // Policy matrix: minimize-to-tray cancels close ONLY when close_requested &&
+    // allows_background_tray && has_tray && !force_exit.
+    assert!(should_intercept_close_to_tray(true, true, true, false));
+    assert!(!should_intercept_close_to_tray(false, true, true, false));
+    assert!(!should_intercept_close_to_tray(true, false, true, false));
+    assert!(!should_intercept_close_to_tray(true, true, false, false));
+    assert!(!should_intercept_close_to_tray(true, true, true, true));
+
+    assert_eq!(TRAY_WINDOW_CLASS, "PcdxTrayWindowClass");
+    assert_ne!(TRAY_MENU_ID_SHOW, TRAY_MENU_ID_EXIT);
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowTextLengthW, SendMessageW, WM_COMMAND,
+        };
+
+        let tray = create_tray().expect("native Win32 Shell_NotifyIconW tray must initialize");
+        let hwnd_raw = tray.tray_window_hwnd();
+        assert_ne!(hwnd_raw, 0, "native tray must own a valid hidden HWND");
+        let hwnd = HWND(hwnd_raw as *mut _);
+        unsafe {
+            // Tray window must remain untitled so single-instance "PC Detective" lookup
+            // never targets the tray message window instead of the main GUI window.
+            assert_eq!(GetWindowTextLengthW(hwnd), 0);
+
+            let _ = SendMessageW(hwnd, WM_COMMAND, WPARAM(TRAY_MENU_ID_SHOW), LPARAM(0));
+            let _ = SendMessageW(hwnd, WM_COMMAND, WPARAM(TRAY_MENU_ID_EXIT), LPARAM(0));
+        }
+        let actions = tray.poll_actions();
+        assert_eq!(actions, vec![TrayAction::Show, TrayAction::Quit]);
+        drop(tray);
+    }
 }

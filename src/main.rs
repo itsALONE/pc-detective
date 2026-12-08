@@ -241,7 +241,7 @@ fn main() -> eframe::Result<()> {
             main_viewport = main_viewport.with_icon(Arc::clone(icon));
         }
         if cli_start_minimized {
-            main_viewport = main_viewport.with_visible(false);
+            main_viewport = main_viewport.with_visible(false).with_active(false);
         }
         let native_options = eframe::NativeOptions {
             viewport: main_viewport,
