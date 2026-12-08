@@ -22,20 +22,24 @@ use pc_detective_x::{
             build_session_stutter_diagnosis_summary, evaluate_episode_evidence,
             DiagnosticCandidateCategory,
         },
-        update_checker::{APP_BUILD_LABEL, DEFAULT_GITHUB_UPDATES_REPO},
+        update_checker::{
+            format_app_display_version, is_newer_release, APP_RELEASE_VERSION,
+            DEFAULT_GITHUB_UPDATES_REPO,
+        },
     },
     settings::{parse_start_minimized_from_args, AppSettings, Language},
-    storage::game_sessions::SavedSessionSummary,
-    ui::screens_game::compact_session_telemetry_frame,
+    storage::{game_sessions::SavedSessionSummary, TelemetryStore},
+    ui::{screens_game::compact_session_telemetry_frame, ScreenTab},
     windows::{
         startup_tray::{
             decode_embedded_app_icon_rgba, format_autostart_command, load_egui_window_icon,
             parse_ico_entry_sizes, EMBEDDED_APP_ICON_ICO,
         },
-        SensorAvailability, SourcedMetric, SystemMemoryDetails,
+        EtwMonitoringPermissionState, SensorAvailability, SourcedMetric, SystemMemoryDetails,
     },
 };
 use std::path::Path;
+use std::sync::Arc;
 
 fn make_proc(
     pid: u32,
@@ -119,8 +123,13 @@ fn make_frame(ts_ms: i64, procs: Vec<ProcessTelemetry>) -> TelemetryFrame {
 
 #[test]
 fn r655_fresh_defaults_existing_config_preservation_and_safe_mode_lockdown() {
-    assert_eq!(APP_BUILD_LABEL, "R6.5.5");
+    assert_eq!(APP_RELEASE_VERSION, "1.0.0");
+    assert_eq!(format_app_display_version(), "1.0.0");
     assert_eq!(DEFAULT_GITHUB_UPDATES_REPO, "itsALONE/pc-detective");
+    assert!(is_newer_release("1.0.0", "v1.0.1"));
+    assert!(is_newer_release("1.0.0", "v1.1.0"));
+    assert!(!is_newer_release("1.0.0", "v1.0.0"));
+    assert!(!is_newer_release("1.0.0", "v1.0.0-rc1"));
 
     // 1. Fresh-install out-of-the-box smart defaults
     let fresh = AppSettings::default();
@@ -221,33 +230,158 @@ fn r655_minimized_tray_cli_parsing_autostart_command_and_installer_tasks() {
         r#""C:\Program Files\PC Detective X\pc-detective-x.exe" --minimized"#
     );
 
-    // Verify Inno Setup script defines checked-by-default, user-uncheckable tasks + HKCU Run --minimized + custom icon
+    // Verify Inno Setup script defines clean 1.0.0 version, purple shield wizard art,
+    // HKCU Run --minimized, and ordered tasks (4 recommended checked first, optional Recovery last).
     let iss_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"installer\PCDetectiveX_V7.iss");
     let iss = std::fs::read_to_string(&iss_path).expect("read PCDetectiveX_V7.iss");
+    assert!(iss.contains(r#"#define MyAppVersion "1.0.0""#));
     assert!(iss.contains("SetupIconFile=pcdx.ico"));
+    assert!(iss.contains("WizardImageFile=pcdx-wizard.bmp"));
+    assert!(iss.contains("WizardSmallImageFile=pcdx-wizard-small.bmp"));
     assert!(iss.contains(r"UninstallDisplayIcon={app}\{#MyAppExeName}"));
 
-    for task_name in ["autostart", "perflogusers", "initrecovery"] {
-        let line = iss
-            .lines()
-            .find(|l| {
-                l.trim_start()
-                    .starts_with(&format!("Name: \"{task_name}\";"))
-            })
-            .unwrap_or_else(|| panic!("Missing Inno Setup task: {task_name}"));
-        assert!(
-            !line.to_ascii_lowercase().contains("unchecked"),
-            "Task {task_name} must be checked by default: {line}"
-        );
-        assert!(
-            !line.to_ascii_lowercase().contains("fixed"),
-            "Task {task_name} must remain user-uncheckable: {line}"
-        );
+    let task_lines: Vec<&str> = iss
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("Name: \""))
+        .filter(|l| l.contains("Description: \"{cm:"))
+        .collect();
+    let ordered_names: Vec<&str> = task_lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("Name: \"")?.split('"').next())
+        .collect();
+    assert_eq!(
+        ordered_names,
+        vec![
+            "desktopicon",
+            "autostart",
+            "perflogusers",
+            "initrecovery",
+            "recoveryshortcut"
+        ],
+        "Installer tasks must list the 4 recommended defaults first and optional Recovery shortcut last"
+    );
+    for (idx, line) in task_lines.iter().enumerate() {
+        let is_optional_recovery = idx == 4;
+        if is_optional_recovery {
+            assert!(
+                line.to_ascii_lowercase().contains("unchecked"),
+                "Optional recovery shortcut must be unchecked by default: {line}"
+            );
+        } else {
+            assert!(
+                !line.to_ascii_lowercase().contains("unchecked"),
+                "Recommended task must be checked by default: {line}"
+            );
+            assert!(
+                !line.to_ascii_lowercase().contains("fixed"),
+                "Recommended task must remain user-uncheckable: {line}"
+            );
+        }
     }
     assert!(
         iss.contains(r#"ValueName: "PCDetectiveX"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart"#),
         "HKCU Run entry must launch minimized with uninsdeletevalue and Tasks: autostart"
     );
+}
+
+#[test]
+fn r655_smart_auto_capture_syncs_live_capture_from_legacy_settings_json_and_ui() {
+    // Legacy settings.json had Smart Auto ON while presentmon_live_capture_enabled remained false.
+    let legacy_json = r#"{
+        "smart_auto_capture_enabled": true,
+        "presentmon_live_capture_enabled": false,
+        "safe_mode": false
+    }"#;
+    let loaded = AppSettings::from_json_str_with_report(legacy_json);
+    assert!(!loaded.recovered_partially);
+    assert!(loaded.settings.smart_auto_capture_enabled);
+    assert!(
+        loaded.settings.presentmon_live_capture_enabled,
+        "Loading settings.json with smart_auto_capture_enabled=true must automatically sync presentmon_live_capture_enabled=true"
+    );
+    assert!(loaded.settings.allows_presentmon_live_capture());
+    assert!(loaded.settings.allows_smart_auto_capture());
+
+    // Safe Mode still strictly blocks live capture and refuses to auto-enable on load.
+    let legacy_safe = AppSettings::from_json_str_with_report(
+        r#"{"smart_auto_capture_enabled": true, "presentmon_live_capture_enabled": false, "safe_mode": true}"#,
+    )
+    .settings;
+    assert!(!legacy_safe.presentmon_live_capture_enabled);
+    assert!(!legacy_safe.allows_presentmon_live_capture());
+    assert!(!legacy_safe.allows_smart_auto_capture());
+
+    // Runtime toggle sync: turning Smart Auto ON immediately enables live capture.
+    let mut toggled = AppSettings {
+        smart_auto_capture_enabled: false,
+        presentmon_live_capture_enabled: false,
+        ..AppSettings::default()
+    };
+    assert!(!toggled.allows_presentmon_live_capture());
+    toggled.smart_auto_capture_enabled = true;
+    toggled.sync_smart_auto_live_capture();
+    assert!(toggled.presentmon_live_capture_enabled);
+    assert!(toggled.allows_presentmon_live_capture());
+
+    // Headless Games & FPS UI with synced settings must NEVER show "capture not enabled".
+    let work_dir =
+        std::env::temp_dir().join(format!("pcdx_v100_fps_sync_ui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).expect("create isolated test dir");
+    let store = Arc::new(TelemetryStore::open(&work_dir.join("telemetry.redb")).expect("open db"));
+    let ctx = egui::Context::default();
+    pc_detective_x::ui::configure_workstation_theme_and_fonts(&ctx);
+    let mut settings = loaded.settings;
+    settings.language = Language::English;
+    settings.welcome_guide_completed = true;
+    let mut app = pc_detective_x::app::PcDetectiveApp::new_headless_for_test(
+        store,
+        settings,
+        Vec::new(),
+        Vec::new(),
+        None,
+        ScreenTab::GamePerformanceDetective,
+    );
+    app.set_etw_permission_state_for_test(EtwMonitoringPermissionState::Ready);
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        },
+        |c| app.render_ui_frame_for_test(c),
+    );
+    let mut rendered = String::new();
+    for shape in &out.shapes {
+        collect_text_recursive(&shape.shape, &mut rendered);
+    }
+    assert!(
+        !rendered.contains("capture not enabled"),
+        "Games & FPS must never show 'capture not enabled' when Smart Auto Capture is ON: {rendered}"
+    );
+    assert!(
+        rendered.contains("Ready — Waiting for a Game to Launch"),
+        "Games & FPS should show Ready waiting state when Smart Auto Capture is ON: {rendered}"
+    );
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+fn collect_text_recursive(shape: &egui::Shape, out: &mut String) {
+    match shape {
+        egui::Shape::Text(t) => {
+            out.push_str(t.galley.text());
+            out.push('\n');
+        }
+        egui::Shape::Vec(v) => {
+            for s in v {
+                collect_text_recursive(s, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[test]
@@ -474,8 +608,17 @@ fn r655_custom_app_icon_multi_resolution_and_window_tray_decoding() {
         "Custom .ico must pack all 6 crisp Windows icon resolutions (16..256)"
     );
 
-    // Verify 32x32 (tray) and 64x64 (window) RGBA decoding yields the crisp cyan-shield PC Detective
-    // logo with clean transparent rounded corners and strong foreground/background contrast.
+    assert!(
+        root.join(r"installer\pcdx-wizard.bmp").is_file(),
+        "installer/pcdx-wizard.bmp must exist"
+    );
+    assert!(
+        root.join(r"installer\pcdx-wizard-small.bmp").is_file(),
+        "installer/pcdx-wizard-small.bmp must exist"
+    );
+
+    // Verify 32x32 (tray) and 64x64 (window) RGBA decoding yields the crisp dark rounded-square
+    // purple-neon shield + white lightning-pulse icon with transparent corners and zero white halo.
     for target in [32u32, 64u32] {
         let (rgba, w, h) = decode_embedded_app_icon_rgba(target).expect("decode embedded icon");
         assert_eq!((w, h), (target, target));
@@ -485,26 +628,34 @@ fn r655_custom_app_icon_multi_resolution_and_window_tray_decoding() {
             "Top-left rounded corner of {target}x{target} icon must be transparent"
         );
         let opaque_pixels = rgba.chunks_exact(4).filter(|px| px[3] > 200).count();
-        let cyan_emblem_pixels = rgba
+        let dark_obsidian_pixels = rgba
             .chunks_exact(4)
-            .filter(|px| px[3] > 200 && px[2] >= 120 && px[1] >= 100 && px[2] >= px[0])
+            .filter(|px| px[3] > 200 && px[0] < 60 && px[1] < 55 && px[2] < 85)
             .count();
-        let dark_navy_pixels = rgba
+        let neon_purple_pixels = rgba
             .chunks_exact(4)
-            .filter(|px| px[3] > 200 && px[2] >= px[0] && px[0] < 65)
+            .filter(|px| px[3] > 200 && px[0] >= 100 && px[2] >= 145 && px[2] > px[1])
+            .count();
+        let white_bolt_pixels = rgba
+            .chunks_exact(4)
+            .filter(|px| px[3] > 200 && px[0] >= 200 && px[1] >= 200 && px[2] >= 200)
             .count();
         let total = (target * target) as usize;
         assert!(
             opaque_pixels >= (total * 7) / 10,
-            "Decoded {target}x{target} icon must have a solid opaque body (got {opaque_pixels}/{total})"
+            "Decoded {target}x{target} icon must have a solid opaque rounded-square body (got {opaque_pixels}/{total})"
         );
         assert!(
-            cyan_emblem_pixels >= total / 10,
-            "Decoded {target}x{target} icon must contain crisp cyan shield/wordmark highlights (got {cyan_emblem_pixels})"
+            dark_obsidian_pixels >= total / 3,
+            "Decoded {target}x{target} icon must preserve the dark obsidian shield background (got {dark_obsidian_pixels})"
         );
         assert!(
-            dark_navy_pixels >= total / 5,
-            "Decoded {target}x{target} icon must contain deep dark-navy backdrop contrast (got {dark_navy_pixels})"
+            neon_purple_pixels >= total / 20,
+            "Decoded {target}x{target} icon must contain neon purple/violet shield glow pixels (got {neon_purple_pixels})"
+        );
+        assert!(
+            white_bolt_pixels >= total / 64,
+            "Decoded {target}x{target} icon must contain crisp white lightning-pulse pixels (got {white_bolt_pixels})"
         );
     }
 

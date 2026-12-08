@@ -126,7 +126,7 @@ if ($LASTEXITCODE -ne 0) {
 $verifiedHost = ($verifyRaw -join [Environment]::NewLine) | ConvertFrom-Json -ErrorAction Stop
 
 $hostRunDir = Split-Path -Parent (Resolve-Path -LiteralPath $HostReport).Path
-$setupSource = Join-Path $hostRunDir 'installer\PCDetectiveX-7.0.0-rc1-Setup.exe'
+$setupSource = Join-Path $hostRunDir 'installer\PCDetectiveX-1.0.0-Setup.exe'
 $stageSource = Join-Path $hostRunDir 'stage'
 if (!(Test-Path -LiteralPath $setupSource -PathType Leaf)) {
     throw "Verified Host QA installer missing: $setupSource"

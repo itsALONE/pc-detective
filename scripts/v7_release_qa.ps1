@@ -169,7 +169,7 @@ Add-Step installer 'Host' @('rust_package') {
         if ((Get-FileHash -InputStream $lock).Hash -ne '0A8757031B33777E4C9CBFFEE40F11A5062B36D25CBE144C1DB73B6102B80AD7') { throw 'Unrecognized Inno compiler digest' }
         $null=Script-Step 'scripts/package_v7_installer.ps1' @('-PackageDir',$ctx.pkg,'-OutDir',"$out\stage",'-IsccPath',$compiler,'-InstallerOutputDir',"$out/installer")
     } finally { $lock.Dispose() }
-    $setup=Join-Path $out 'installer/PCDetectiveX-7.0.0-rc1-Setup.exe'
+    $setup=Join-Path $out 'installer/PCDetectiveX-1.0.0-Setup.exe'
     $hash=(Get-FileHash -LiteralPath $setup).Hash
     if ((Get-Content -LiteralPath "$setup.sha256" -Raw).Trim() -ne "$hash  $(Split-Path $setup -Leaf)") { throw 'Installer digest mismatch' }
     $staged=Read-Json "$out/stage/RELEASE_MANIFEST.json"
@@ -300,7 +300,7 @@ function Confirm-HostEvidence {
     }
     if ($ctx.sha -notmatch '^[0-9a-fA-F]{64}$') { throw 'Missing installer digest' }
     $hostDir=Split-Path -Parent (Resolve-Path -LiteralPath $HostReport).Path
-    $setup=Join-Path $hostDir 'installer/PCDetectiveX-7.0.0-rc1-Setup.exe'
+    $setup=Join-Path $hostDir 'installer/PCDetectiveX-1.0.0-Setup.exe'
     if ((Get-FileHash -LiteralPath $setup -ErrorAction Stop).Hash -ne $ctx.sha) { throw 'Host installer changed after packaging' }
     foreach ($name in $ctx.hashes.Keys) {
         if ((Get-FileHash -LiteralPath (Join-Path $hostDir "stage/$name") -ErrorAction Stop).Hash -ne $ctx.hashes[$name]) {

@@ -7,8 +7,7 @@ use pc_detective_x::app::PcDetectiveApp;
 use pc_detective_x::diagnostics::update_checker::{
     compare_release_versions, is_newer_release, open_verified_release_url,
     parse_github_latest_release_json, validate_github_release_url, validate_github_repo_slug,
-    ReleaseInfo, UpdateCheckerController, UpdateErrorKind, UpdateStatus, APP_BUILD_LABEL,
-    APP_RELEASE_VERSION,
+    ReleaseInfo, UpdateCheckerController, UpdateErrorKind, UpdateStatus, APP_RELEASE_VERSION,
 };
 use pc_detective_x::settings::{AppSettings, Language, UiViewMode};
 use pc_detective_x::storage::TelemetryStore;
@@ -529,16 +528,16 @@ fn r653_github_update_checker_semver_security_safe_mode_and_settings_ui() {
             );
             text = collect_rendered_text(&out);
         }
+        let ver_display = pc_detective_x::diagnostics::update_checker::format_app_display_version();
         if lang == Language::English {
             assert!(text.contains("Software Updates"));
             assert!(text.contains(APP_RELEASE_VERSION));
-            assert!(text.contains(APP_BUILD_LABEL));
+            assert!(text.contains(&ver_display));
             assert!(text.contains("Check for Updates"));
             assert!(text.contains("Open GitHub Release Page"));
             assert!(text.contains("Auto-Check Updates on Startup"));
         } else {
-            assert!(text.contains(&format!("{APP_RELEASE_VERSION} ({APP_BUILD_LABEL})")));
-            assert!(text.contains(&format!("{APP_RELEASE_VERSION} / {APP_BUILD_LABEL}")));
+            assert!(text.contains(&ver_display));
             assert!(text.contains("GitHub"));
             assert!(text.contains("v7.1.0"));
         }

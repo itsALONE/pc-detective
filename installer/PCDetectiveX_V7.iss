@@ -40,10 +40,10 @@
 #define MyAppName "PC Detective X"
 #define MyAppDisplayName "PC Detective"
 #ifndef MyAppVersion
-  #define MyAppVersion "7.0.0-rc1"
+  #define MyAppVersion "1.0.0"
 #endif
 #ifndef MyVersionInfoVersion
-  #define MyVersionInfoVersion "7.0.0.1"
+  #define MyVersionInfoVersion "1.0.0.0"
 #endif
 #define MyAppPublisher "PC Detective X Systems Engineering"
 #define MyAppExeName "pc-detective-x.exe"
@@ -58,6 +58,8 @@
 [Setup]
 SetupIconFile=pcdx.ico
 WizardImageFile=pcdx-wizard.bmp
+WizardSmallImageFile=pcdx-wizard-small.bmp
+WizardImageStretch=yes
 AppId={{E9C4B812-3D71-4A95-8B2E-7F04C91A5E70}
 AppName={#MyAppDisplayName}
 AppVersion={#MyAppVersion}
@@ -99,14 +101,13 @@ Name: "arabic"; MessagesFile: "compiler:Languages\Arabic.isl"; InfoBeforeFile: "
 
 [CustomMessages]
 ; --- English ---
-english.ShortcutsGroup=Shortcuts:
+english.PermissionsGroup=Recommended Setup:
 english.DesktopShortcutTask=Create a desktop shortcut for PC Detective
-english.RecoveryShortcutTask=Create a desktop shortcut for Recovery
-english.StartupGroup=Startup & Background Monitoring:
 english.AutoStartTask=Start PC Detective silently in the system tray when Windows starts (zero popup, instant background game monitoring)
-english.PermissionsGroup=Optional Permissions & Protected Recovery:
 english.PerfLogUsersTask=Enable automatic game FPS recording permission (adds your user account to Windows Performance Log Users — no driver or background service)
 english.InitRecoveryTask=Pre-initialize Protected Recovery store (C:\ProgramData\PCDetectiveX\Recovery) with hardened Admin+SYSTEM ACLs
+english.OptionalGroup=Optional:
+english.RecoveryShortcutTask=Create a desktop shortcut for Recovery
 english.LaunchAppDesc=Launch PC Detective (Standard User — non-elevated)
 english.GameActiveBlock=SAFE PAUSE: An active game or anti-cheat process is currently running.%n%nTo avoid any interference with your game or anti-cheat software, setup will stop safely without making any changes. Close all games first and try again.
 english.AppRunningRetryPrompt=PC DETECTIVE X (or one of its companion tools) is currently running from this folder and may have an active recording or recovery operation.%n%nThis installer will NOT forcibly close the application. Please save your work and close PC DETECTIVE X normally (including from the system tray), then click Retry — or click Cancel to abort safely.
@@ -123,14 +124,13 @@ english.UninstallRecoveryWarning=RECOVERY DATA DETECTED:%n%nAuthenticated PC DET
 english.UninstallPreserveFailed=SAFETY ABORT: Could not verify and preserve standalone pcdx-emergency-recovery.exe while authenticated recovery data exists. Uninstall was aborted safely so Emergency Recovery remains accessible.
 
 ; --- Arabic ---
-arabic.ShortcutsGroup=الاختصارات:
+arabic.PermissionsGroup=الإعداد الموصى به:
 arabic.DesktopShortcutTask=إنشاء اختصار على سطح المكتب لتطبيق PC Detective
-arabic.RecoveryShortcutTask=إنشاء اختصار على سطح المكتب للاسترداد
-arabic.StartupGroup=بدء التشغيل والمراقبة الخلفية:
 arabic.AutoStartTask=تشغيل PC Detective بصمت في شريط النظام مع بدء تشغيل ويندوز (دون نافذة منبثقة، لمراقبة الألعاب تلقائياً)
-arabic.PermissionsGroup=الصلاحيات الاختيارية والاسترداد المحمي:
 arabic.PerfLogUsersTask=تفعيل صلاحية التسجيل التلقائي لمعدل إطارات الألعاب (يضيف حسابك إلى مجموعة Windows Performance Log Users — بدون تعريف نواة أو خدمة خلفية)
 arabic.InitRecoveryTask=التهيئة المسبقة لمخزن الاسترداد المحمي (C:\ProgramData\PCDetectiveX\Recovery) بصلاحيات محصّنة (Admin+SYSTEM)
+arabic.OptionalGroup=اختياري:
+arabic.RecoveryShortcutTask=إنشاء اختصار على سطح المكتب للاسترداد
 arabic.LaunchAppDesc=تشغيل PC Detective (مستخدم قياسي — بدون تصعيد مسؤول)
 arabic.GameActiveBlock=توقف آمن: تم رصد لعبة أو نظام مكافحة غش نشط حالياً.%n%nحفاظاً على استقرار لعبتك وعدم التداخل مع مضادات الغش، سيتوقف المثبّت بأمان دون إجراء أي تغيير. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
 arabic.AppRunningRetryPrompt=تطبيق PC DETECTIVE X (أو إحدى أدواته المرافقة) يعمل حالياً من هذا المجلد وقد يحتوي على جلسة تسجيل نشطة أو عملية استرداد.%n%nلن يقوم هذا المثبّت بإغلاق التطبيق قسراً. يرجى حفظ عملك وإغلاق التطبيق بشكل طبيعي (بما في ذلك من أيقونة شريط المهام)، ثم الضغط على «إعادة المحاولة» — أو «إلغاء» للتوقف بأمان.
@@ -147,11 +147,11 @@ arabic.UninstallRecoveryWarning=تم رصد بيانات استرداد محمي
 arabic.UninstallPreserveFailed=إيقاف أمان: تعذّر توثيق وحفظ نسخة مستقلة من pcdx-emergency-recovery.exe أثناء وجود بيانات استرداد موثّقة. تم إلغاء الإزالة بأمان لضمان بقاء الاسترداد الطارئ متاحاً.
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:DesktopShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"
-Name: "recoveryshortcut"; Description: "{cm:RecoveryShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"; Flags: unchecked
-Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:StartupGroup}"
+Name: "desktopicon"; Description: "{cm:DesktopShortcutTask}"; GroupDescription: "{cm:PermissionsGroup}"
+Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:PermissionsGroup}"
 Name: "perflogusers"; Description: "{cm:PerfLogUsersTask}"; GroupDescription: "{cm:PermissionsGroup}"
 Name: "initrecovery"; Description: "{cm:InitRecoveryTask}"; GroupDescription: "{cm:PermissionsGroup}"
+Name: "recoveryshortcut"; Description: "{cm:RecoveryShortcutTask}"; GroupDescription: "{cm:OptionalGroup}"; Flags: unchecked
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PCDetectiveX"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart

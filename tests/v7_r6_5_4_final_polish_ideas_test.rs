@@ -18,8 +18,8 @@ use pc_detective_x::app::StatusBanner;
 use pc_detective_x::diagnostics::game_perf::{AnalysisScope, FrameStatsSummary};
 use pc_detective_x::diagnostics::update_checker::{
     build_self_update_launcher_script_v2, decode_checksum_bytes, encode_powershell_utf16le_base64,
-    parse_github_releases_list_json, parse_sha256_for_asset, validate_github_release_url,
-    APP_BUILD_LABEL, DEFAULT_GITHUB_UPDATES_REPO,
+    format_app_display_version, parse_github_releases_list_json, parse_sha256_for_asset,
+    validate_github_release_url, APP_RELEASE_VERSION, DEFAULT_GITHUB_UPDATES_REPO,
 };
 use pc_detective_x::diagnostics::v7_benchmark::{
     has_open_apps_context_mismatch, DetectedOpenApp, SystemResourceSnapshot,
@@ -40,10 +40,8 @@ use std::path::Path;
 
 #[test]
 fn self_update_build_label_and_official_repo_pinned() {
-    assert!(
-        APP_BUILD_LABEL.starts_with("R6.5."),
-        "unexpected APP_BUILD_LABEL: {APP_BUILD_LABEL}"
-    );
+    assert_eq!(APP_RELEASE_VERSION, "1.0.0");
+    assert_eq!(format_app_display_version(), "1.0.0");
     assert_eq!(DEFAULT_GITHUB_UPDATES_REPO, "itsALONE/pc-detective");
 }
 

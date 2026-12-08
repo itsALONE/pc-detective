@@ -725,6 +725,7 @@ impl PcDetectiveApp {
         };
         let mut settings = settings_report.settings;
         settings.runtime_safe_mode_override = cli_safe_mode;
+        settings.sync_smart_auto_live_capture();
         settings.start_with_windows =
             crate::windows::startup_tray::is_start_with_windows_registered();
         let last_saved_settings = settings.clone();
@@ -4689,9 +4690,11 @@ impl PcDetectiveApp {
         }
 
         if self.settings != self.last_saved_settings {
+            self.settings.sync_smart_auto_live_capture();
             let smart_auto_just_turned_on = !self.last_saved_settings.allows_smart_auto_capture()
                 && self.settings.allows_smart_auto_capture();
             if smart_auto_just_turned_on {
+                self.game_detective.sync_provider_state(&self.settings);
                 self.game_detective
                     .smart_auto
                     .clear_manual_stops_on_reenable();
@@ -12116,9 +12119,7 @@ impl PcDetectiveApp {
     /// Renders the built-in GitHub Releases Software Updates card inside `Settings`.
     /// Read-only, non-blocking, strictly paused in Safe Mode, never auto-downloads or auto-installs.
     fn render_settings_updates_card(&mut self, ui: &mut Ui, lang: Language, safe_mode: bool) {
-        use crate::diagnostics::update_checker::{
-            open_verified_release_url, UpdateStatus, APP_BUILD_LABEL, APP_RELEASE_VERSION,
-        };
+        use crate::diagnostics::update_checker::{open_verified_release_url, UpdateStatus};
         let is_checking = self.update_checker.is_checking();
         let (badge_tone, badge_label) = match &self.update_checker.status {
             UpdateStatus::UpdateAvailable(rel) => (
@@ -12175,30 +12176,28 @@ impl PcDetectiveApp {
                     });
                     ui.add_space(6.0);
 
+                    let ver_display =
+                        crate::diagnostics::update_checker::format_app_display_version();
                     let current_line = if let Some(rel) = self.update_checker.available_release() {
                         if lang == Language::Arabic {
                             format!(
                                 "الإصدار الحالي: {}  •  الإصدار الجديد المتاح: {}",
-                                crate::ui::i18n::isolate_ltr(&format!(
-                                    "{APP_RELEASE_VERSION} ({APP_BUILD_LABEL})"
-                                )),
+                                crate::ui::i18n::isolate_ltr(&ver_display),
                                 crate::ui::i18n::isolate_ltr(&rel.tag_name),
                             )
                         } else {
                             format!(
-                                "Current Version: {APP_RELEASE_VERSION} ({APP_BUILD_LABEL})  •  Available: {}",
+                                "Current Version: {ver_display}  •  Available: {}",
                                 rel.tag_name
                             )
                         }
                     } else if lang == Language::Arabic {
                         format!(
                             "الإصدار الحالي: {}",
-                            crate::ui::i18n::isolate_ltr(&format!(
-                                "{APP_RELEASE_VERSION} ({APP_BUILD_LABEL})"
-                            ))
+                            crate::ui::i18n::isolate_ltr(&ver_display)
                         )
                     } else {
-                        format!("Current Version: {APP_RELEASE_VERSION} ({APP_BUILD_LABEL})")
+                        format!("Current Version: {ver_display}")
                     };
                     rtl::strong(ui, lang, &current_line, Palette::TEXT_PRIMARY);
                     ui.add_space(3.0);
@@ -12525,7 +12524,7 @@ impl PcDetectiveApp {
                 ui.add_space(4.0);
                 rtl::small(ui, lang, desc, Palette::TEXT_SECONDARY);
                 ui.add_space(6.0);
-                rtl::checkbox_enabled(
+                if rtl::checkbox_enabled(
                     ui,
                     lang,
                     !safe_mode,
@@ -12535,7 +12534,11 @@ impl PcDetectiveApp {
                         "Smart Auto Capture — automatically detect supported games and record FPS & stutters",
                         "الالتقاط الذكي التلقائي — اكتشاف الألعاب تلقائياً وتسجيل الإطارات والتقطيع",
                     ),
-                );
+                )
+                .changed()
+                {
+                    self.settings.sync_smart_auto_live_capture();
+                }
                 rtl::checkbox_enabled(
                     ui,
                     lang,

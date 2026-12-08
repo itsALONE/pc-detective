@@ -21,9 +21,19 @@ use std::sync::{
 };
 use std::time::Duration;
 
-pub const APP_RELEASE_VERSION: &str = "7.0.0-rc1";
-pub const APP_BUILD_LABEL: &str = "R6.5.5";
+pub const APP_RELEASE_VERSION: &str = "1.0.0";
+pub const APP_BUILD_LABEL: &str = "1.0.0";
 pub const DEFAULT_GITHUB_UPDATES_REPO: &str = "itsALONE/pc-detective";
+
+/// Clean user-facing display version (avoids redundant `"1.0.0 (1.0.0)"` when release version and
+/// build label match).
+pub fn format_app_display_version() -> String {
+    if APP_BUILD_LABEL.is_empty() || APP_BUILD_LABEL.eq_ignore_ascii_case(APP_RELEASE_VERSION) {
+        APP_RELEASE_VERSION.to_owned()
+    } else {
+        format!("{APP_RELEASE_VERSION} ({APP_BUILD_LABEL})")
+    }
+}
 
 const MAX_INSTALLER_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHECKSUM_DOWNLOAD_BYTES: usize = 256 * 1024;
@@ -170,16 +180,12 @@ impl UpdateStatus {
             },
             UpdateStatus::UpdateAvailable(info) => match lang {
                 Language::English => {
-                    format!(
-                        "New version available: {} (current: {} / {}).",
-                        info.tag_name, APP_RELEASE_VERSION, APP_BUILD_LABEL
-                    )
+                    let cur = format_app_display_version();
+                    format!("New version available: {} (current: {cur}).", info.tag_name)
                 }
                 Language::Arabic => {
                     let ver_new = crate::ui::i18n::isolate_ltr(&info.tag_name);
-                    let ver_cur = crate::ui::i18n::isolate_ltr(&format!(
-                        "{APP_RELEASE_VERSION} / {APP_BUILD_LABEL}"
-                    ));
+                    let ver_cur = crate::ui::i18n::isolate_ltr(&format_app_display_version());
                     format!("يتوفر إصدار جديد: {ver_new} — الإصدار الحالي: {ver_cur}")
                 }
             },

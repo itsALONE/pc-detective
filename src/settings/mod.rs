@@ -356,6 +356,15 @@ impl AppSettings {
         self.smart_auto_save_lightweight_normal = true;
     }
 
+    /// Synchronizes `presentmon_live_capture_enabled = true` whenever `smart_auto_capture_enabled`
+    /// is enabled outside Safe Mode so older `settings.json` files or Settings toggles never leave
+    /// Games & FPS stuck on "capture not enabled".
+    pub fn sync_smart_auto_live_capture(&mut self) {
+        if self.smart_auto_capture_enabled && !self.effective_safe_mode() {
+            self.presentmon_live_capture_enabled = true;
+        }
+    }
+
     pub fn active_intervals(&self) -> SamplingIntervals {
         self.custom_intervals
             .clone()
@@ -675,6 +684,7 @@ impl AppSettings {
         self.game_session_retention_hours = self.effective_game_session_retention_hours();
         self.game_session_max_storage_mib = self.effective_game_session_max_storage_mib();
         self.game_session_max_count = self.effective_game_session_max_count();
+        self.sync_smart_auto_live_capture();
     }
 
     /// Parses settings text with full UTF-8 BOM stripping, partial JSON field preservation,

@@ -22,7 +22,7 @@ param(
     [string]$OutDir = '',
     [string]$IsccPath = '',
     [string]$InstallerOutputDir = '',
-    [string]$ReleaseVersion = '7.0.0-rc1',
+    [string]$ReleaseVersion = '1.0.0',
     [switch]$ValidateOnly
 )
 
@@ -32,10 +32,10 @@ $ErrorActionPreference = 'Stop'
 if ($ReleaseVersion -in @('6.15.8', '6.16.0-rc1', '6.17.0-exp-broker', '6.17.0-exp-rc2', '6.17.0-exp-rc3')) {
     throw "SAFETY ABORT: Refusing to overwrite preserved v6 release version '$ReleaseVersion'."
 }
-if ($ReleaseVersion -notmatch '^7\.(\d+)\.(\d+)(?:-[0-9A-Za-z\.]+)?$') {
-    throw "VERSION ABORT: ReleaseVersion '$ReleaseVersion' must follow V7 semantic format '7.minor.patch[-prerelease]'."
+if ($ReleaseVersion -notmatch '^([1-9]\d*)\.(\d+)\.(\d+)(?:-[0-9A-Za-z\.]+)?$' -or $Matches[1] -eq '6') {
+    throw "VERSION ABORT: ReleaseVersion '$ReleaseVersion' must follow semantic format 'major.minor.patch[-prerelease]' (excluding preserved v6)."
 }
-$VersionInfoVersion = "7.$($Matches[1]).$($Matches[2]).1"
+$VersionInfoVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $IssPath = Join-Path $RepoRoot 'installer\PCDetectiveX_V7.iss'
@@ -43,7 +43,7 @@ $InfoEn = Join-Path $RepoRoot 'installer\INFO_BEFORE_V7_EN.txt'
 $InfoAr = Join-Path $RepoRoot 'installer\INFO_BEFORE_V7_AR.txt'
 $HardenPs1 = Join-Path $RepoRoot 'scripts\v7_harden_install_acl.ps1'
 $GameSafety = Join-Path $RepoRoot 'scripts\game_safety.ps1'
-$artwork = @('pcdx.ico','pcdx-wizard.bmp') | ForEach-Object { Join-Path $RepoRoot "installer\$_" }
+$artwork = @('pcdx.ico','pcdx-wizard.bmp','pcdx-wizard-small.bmp') | ForEach-Object { Join-Path $RepoRoot "installer\$_" }
 
 foreach ($req in (@($IssPath, $InfoEn, $InfoAr, $HardenPs1, $GameSafety) + $artwork)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
@@ -265,7 +265,7 @@ try {
 $resolvedCommit = if (-not [string]::IsNullOrWhiteSpace($liveCommit)) { $liveCommit } elseif ($pkgMeta) { $pkgMeta.base_commit } else { '' }
 
 $manifest = [ordered]@{
-    product                  = 'PC Detective V7'
+    product                  = 'PC Detective'
     repository               = 'itsALONE/pc-detective'
     release_version          = $ReleaseVersion
     version_info_version     = $VersionInfoVersion

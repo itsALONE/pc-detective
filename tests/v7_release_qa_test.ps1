@@ -51,7 +51,7 @@ if ($b.offline_probes.commands.Count) { throw 'Blocked dependency executed' }
 # Join receipts from three synthetic runs without executing their stages.
 $revision=(& git -C $root rev-parse HEAD)
 $null=New-Item -ItemType Directory -Path "$fixture/installer","$fixture/stage"
-$setup="$fixture/installer/PCDetectiveX-7.0.0-rc1-Setup.exe"
+$setup="$fixture/installer/PCDetectiveX-1.0.0-Setup.exe"
 Set-Content $setup 'fixture data only'
 $sha=(Get-FileHash -LiteralPath $setup).Hash
 $hashes=@{}

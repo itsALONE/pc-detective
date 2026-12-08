@@ -5288,13 +5288,53 @@ fn render_subpage_live_fps_monitor(
 
             match &state.frame_capture {
                 FrameCaptureStatus::Unavailable(reason) => {
-                    rtl::empty_state(
-                        ui,
-                        lang,
-                        SeverityTone::Neutral,
-                        &reason.localized_message(lang),
-                        TextKey::GameFpsUnavailableDetail.logical(lang),
-                    );
+                    let capture_ready_for_games = !settings.effective_safe_mode()
+                        && (settings.allows_smart_auto_capture()
+                            || settings.allows_presentmon_live_capture());
+                    let (empty_tone, empty_title, empty_detail) = if matches!(
+                        reason,
+                        FrameCaptureUnavailableReason::CaptureNotEnabled
+                    ) && capture_ready_for_games
+                    {
+                        if has_active_game || attachable_identity.is_some() {
+                            (
+                                SeverityTone::Info,
+                                tr_logical(
+                                    lang,
+                                    "Ready to capture FPS — click Start FPS Capture or wait for automatic attach",
+                                    "جاهز لالتقاط الفريمات — اضغط «بدء التقاط FPS» أو انتظر الارتباط التلقائي",
+                                )
+                                .to_owned(),
+                                tr_logical(
+                                    lang,
+                                    "PresentMon 2.6.0 is ready. Live FPS, 1% Low, and stutter episodes will appear as soon as frames arrive.",
+                                    "PresentMon 2.6.0 جاهز. ستظهر الفريمات الحية وأدنى 1% ونوبات التقطيع فور وصول الإطارات.",
+                                ),
+                            )
+                        } else {
+                            (
+                                SeverityTone::Ok,
+                                tr_logical(
+                                    lang,
+                                    "Ready — Waiting for a Game to Launch",
+                                    "جاهز — بانتظار تشغيل لعبة",
+                                )
+                                .to_owned(),
+                                tr_logical(
+                                    lang,
+                                    "Automatic FPS recording is active. Launch any game and PC Detective will record FPS, 1% Low, and stutters automatically.",
+                                    "التسجيل التلقائي للفريمات مفعّل وجاهز. شغّل أي لعبة وسيبدأ PC Detective تسجيل الإطارات وأدنى 1% والتقطيع تلقائياً.",
+                                ),
+                            )
+                        }
+                    } else {
+                        (
+                            SeverityTone::Neutral,
+                            reason.localized_message(lang),
+                            TextKey::GameFpsUnavailableDetail.logical(lang),
+                        )
+                    };
+                    rtl::empty_state(ui, lang, empty_tone, &empty_title, empty_detail);
                 }
                 FrameCaptureStatus::Available {
                     source_name,
@@ -5789,7 +5829,7 @@ fn render_advanced_presentmon_and_thresholds(
                 TextKey::GameLiveCaptureOptInToggle.logical(lang),
             );
             ui.add_enabled_ui(!settings.effective_safe_mode(), |ui| {
-                rtl::checkbox(
+                if rtl::checkbox(
                     ui,
                     lang,
                     &mut settings.smart_auto_capture_enabled,
@@ -5798,7 +5838,11 @@ fn render_advanced_presentmon_and_thresholds(
                         "Smart Auto Capture (auto-detect supported games & save anomalies with rolling 15s/10s windows)",
                         "الالتقاط الذكي التلقائي (اكتشاف الألعاب المدعومة تلقائياً وحفظ الخلل مع نافذة 15 ثانية قبل / 10 ثوانٍ بعد)",
                     ),
-                );
+                )
+                .changed()
+                {
+                    settings.sync_smart_auto_live_capture();
+                }
             });
             rtl::small(
                 ui,
