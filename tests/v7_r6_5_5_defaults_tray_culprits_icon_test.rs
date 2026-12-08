@@ -474,26 +474,37 @@ fn r655_custom_app_icon_multi_resolution_and_window_tray_decoding() {
         "Custom .ico must pack all 6 crisp Windows icon resolutions (16..256)"
     );
 
-    // Verify 32x32 (tray) and 64x64 (window) RGBA decoding yields non-empty purple + white heartbeat pixels
+    // Verify 32x32 (tray) and 64x64 (window) RGBA decoding yields the crisp cyan-shield PC Detective
+    // logo with clean transparent rounded corners and strong foreground/background contrast.
     for target in [32u32, 64u32] {
         let (rgba, w, h) = decode_embedded_app_icon_rgba(target).expect("decode embedded icon");
         assert_eq!((w, h), (target, target));
         assert_eq!(rgba.len(), (target * target * 4) as usize);
-        let white_pulse_pixels = rgba
+        assert_eq!(
+            rgba[3], 0,
+            "Top-left rounded corner of {target}x{target} icon must be transparent"
+        );
+        let opaque_pixels = rgba.chunks_exact(4).filter(|px| px[3] > 200).count();
+        let cyan_emblem_pixels = rgba
             .chunks_exact(4)
-            .filter(|px| px[3] > 200 && px[0] > 220 && px[1] > 220 && px[2] > 220)
+            .filter(|px| px[3] > 200 && px[2] >= 120 && px[1] >= 100 && px[2] >= px[0])
             .count();
-        let purple_bg_pixels = rgba
+        let dark_navy_pixels = rgba
             .chunks_exact(4)
-            .filter(|px| px[3] > 200 && px[2] > 140 && px[0] > 80 && px[1] < 120)
+            .filter(|px| px[3] > 200 && px[2] >= px[0] && px[0] < 65)
             .count();
+        let total = (target * target) as usize;
         assert!(
-            white_pulse_pixels >= 12,
-            "Decoded {target}x{target} icon must contain crisp white heartbeat waveform pixels (got {white_pulse_pixels})"
+            opaque_pixels >= (total * 7) / 10,
+            "Decoded {target}x{target} icon must have a solid opaque body (got {opaque_pixels}/{total})"
         );
         assert!(
-            purple_bg_pixels >= (target * target / 3) as usize,
-            "Decoded {target}x{target} icon must contain signature purple brand badge pixels (got {purple_bg_pixels})"
+            cyan_emblem_pixels >= total / 10,
+            "Decoded {target}x{target} icon must contain crisp cyan shield/wordmark highlights (got {cyan_emblem_pixels})"
+        );
+        assert!(
+            dark_navy_pixels >= total / 5,
+            "Decoded {target}x{target} icon must contain deep dark-navy backdrop contrast (got {dark_navy_pixels})"
         );
     }
 
