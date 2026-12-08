@@ -1,8 +1,0 @@
-﻿
-Channel     TotalRecordsInLog XPathMatchedTotalOnHost AppPerChannelCap LoadedWithCap100
--------     ----------------- ----------------------- ---------------- ----------------
-System                  39460                    4187              100              100
-Application             16127                   11704              100              100
-
-
-

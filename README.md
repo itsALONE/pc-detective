@@ -1,8 +1,14 @@
-# PC Detective (V7)
+<h1 align="center">PC Detective</h1>
 
-**Safe, Transparent Windows Diagnostics, Live Game FPS Forensics & Reversible System Optimization**
+<p align="center">
+  <img src="assets/logo.png" alt="PC Detective" width="140" />
+</p>
 
-PC Detective V7 (formerly packaged as *PC Detective X*) is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining two integrated toolsets in a single lightweight DX12 application — with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
+<p align="center">
+  <strong>Safe, Transparent Windows Diagnostics, Live Game FPS Forensics &amp; Reversible System Optimization</strong>
+</p>
+
+PC Detective (`1.0.0`) is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining two integrated toolsets in a single lightweight DX12 application — with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
 
 ---
 
@@ -20,8 +26,8 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ### Detective — Live Hardware, Crash & Game FPS Forensics
 - **Games & FPS Monitor (PresentMon 2.6.0):** Live Avg FPS, `1% Low`, `0.1% Low`, frame-time percentiles, stutter episode clustering, and **focus-aware Alt+Tab filtering** so desktop/alt-tab frame pauses never corrupt gameplay stutter scores.
-- **Read-Only Background Culprit & Download Detector During Gaming (`R6.5.5`):** Lightweight background process attribution during active gameplay & correlated stutter windows (excluding the tracked game and PC Detective itself, respecting `Safe Mode`), clearly identifying background downloaders/patchers (`steam.exe`, `EpicGamesLauncher.exe`, `Battle.net.exe`, `EADesktop.exe`, `XboxPcApp.exe`, `UbisoftConnect.exe`, `TiWorker.exe`, `TrustedInstaller.exe`, etc.), high Disk I/O, high CPU/RAM apps, and concurrent GPU/recorders (OBS, overlays, browsers) in both English (LTR) and Arabic (RTL) inside `Games & FPS -> Stutters` and `Game History`.
-- **Smart Out-of-the-Box Defaults & Silent System Tray Startup (`R6.5.5`):** Fresh installs automatically enable **Auto-Best-Idle** baseline tracking, **Smart Auto-Capture** (`PresentMon` live game recording), **Minimize to Tray** (`suspend_ui_when_minimized`), and **Auto-Check Updates** (`itsALONE/pc-detective`) while keeping existing user configs untouched and keeping Optimizer tweaks and optional kernel drivers strictly opt-in. Supports `--minimized` / `--tray` startup flags for silent boot into the tray with crisp custom multi-resolution icons (`16..256` embedded in EXE, window, tray, and Setup).
+- **Read-Only Background Culprit & Download Detector During Gaming:** Lightweight background process attribution during active gameplay & correlated stutter windows (excluding the tracked game and PC Detective itself, respecting `Safe Mode`), clearly identifying background downloaders/patchers (`steam.exe`, `EpicGamesLauncher.exe`, `Battle.net.exe`, `EADesktop.exe`, `XboxPcApp.exe`, `UbisoftConnect.exe`, `TiWorker.exe`, `TrustedInstaller.exe`, etc.), high Disk I/O, high CPU/RAM apps, and concurrent GPU/recorders (OBS, overlays, browsers) in both English (LTR) and Arabic (RTL) inside `Games & FPS -> Stutters` and `Game History`.
+- **Smart Out-of-the-Box Defaults & Silent System Tray Startup:** Fresh installs automatically enable **Auto-Best-Idle** baseline tracking, **Smart Auto-Capture** (`PresentMon` live game recording), **Minimize to Tray** (`suspend_ui_when_minimized`), and **Auto-Check Updates** (`itsALONE/pc-detective`) while keeping existing user configs untouched and keeping Optimizer tweaks and optional kernel drivers strictly opt-in. Supports `--minimized` / `--tray` startup flags for silent boot into the tray with crisp custom multi-resolution icons (`16..256` embedded in EXE, window, tray, and Setup).
 - **Hybrid Instant Live FPS Capture:**
   - **Silent Zero-UAC Automatic Recording:** Optional installer task (checked by default, easily uncheckable) adds your user account to Windows `Performance Log Users` (`S-1-5-32-559`) so games record automatically after one Windows restart.
   - **No-Restart Instant Fallback:** Don't want to restart right away? Start live FPS immediately for the current session directly inside `Games & FPS`.
@@ -83,7 +89,7 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 Source repository: [https://github.com/itsALONE/pc-detective](https://github.com/itsALONE/pc-detective)
 
-PC Detective V7 is organized as three Rust crates:
+PC Detective is organized as three Rust crates:
 - Root crate (`Cargo.toml`): Main DX12 GUI (`pc-detective-x.exe`)
 - `optimizer/` (`pcdx-optimizer`): Read-only system scanner, hardware profile, tweak catalog, CLI (`pcdx-optimizer.exe`), and elevated hash-verified companion worker (`pcdx-optimizer-worker.exe`)
 - `recovery/` (`pcdx-recovery`): Encrypted rollback journal, Windows CNG SHA-256/HMAC crypto, ACL hardening, real tweak adapters, and standalone CLI (`pcdx-emergency-recovery.exe`)
@@ -114,6 +120,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl
 
 - [Release Notes — 1.0.0](RELEASE_NOTES_R6_5_2.md)
 - [Release Readiness & Test Matrix](docs/V7_RELEASE_READINESS_AND_TEST_MATRIX.md)
-- [R6.5 Implementation Checklist](docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md)
+- [Implementation Checklist](docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md)
 - [Post-Gaming Validation Queue](docs/V7_POST_GAMING_VALIDATION_QUEUE.md)
 - [Handoff & Verification Log](CODEX_HANDOFF.md)
