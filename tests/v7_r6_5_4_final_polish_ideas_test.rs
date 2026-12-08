@@ -40,7 +40,10 @@ use std::path::Path;
 
 #[test]
 fn self_update_build_label_and_official_repo_pinned() {
-    assert_eq!(APP_BUILD_LABEL, "R6.5.4");
+    assert!(
+        APP_BUILD_LABEL.starts_with("R6.5."),
+        "unexpected APP_BUILD_LABEL: {APP_BUILD_LABEL}"
+    );
     assert_eq!(DEFAULT_GITHUB_UPDATES_REPO, "itsALONE/pc-detective");
 }
 

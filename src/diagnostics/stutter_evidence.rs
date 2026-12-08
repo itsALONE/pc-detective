@@ -350,9 +350,29 @@ pub struct SessionStutterDiagnosisSummary {
     pub telemetry_coverage_pct: f64,
     pub is_historical_limited: bool,
     pub evidence_status_phrase: BilingualText,
+    /// R6.5.5 Read-only attribution of heavy background processes (downloaders, patchers, CPU/RAM/GPU-recorder)
+    /// detected during gameplay or correlated with stutter episodes.
+    #[serde(default)]
+    pub background_culprits: Vec<crate::diagnostics::game_perf::BackgroundCulpritFinding>,
 }
 
 impl SessionStutterDiagnosisSummary {
+    /// Enriches `background_culprits` with session-wide telemetry frames (catching downloaders or
+    /// heavy apps running during the game session even between individual stutter windows).
+    pub fn with_session_frames_culprits(
+        mut self,
+        correlated_episodes: &[CorrelatedStutterEpisode],
+        session_frames: &[crate::collectors::TelemetryFrame],
+        identity: &crate::collectors::TrackedGameIdentity,
+    ) -> Self {
+        self.background_culprits =
+            crate::diagnostics::game_perf::aggregate_session_background_culprits(
+                correlated_episodes,
+                session_frames,
+                Some(identity),
+            );
+        self
+    }
     /// Returns the status badge tone and text for the Stutter Diagnosis Summary header,
     /// guaranteeing that a zero-stutter session never displays a misleading "Strong correlation"
     /// warning badge.
@@ -947,6 +967,12 @@ pub fn build_session_stutter_diagnosis_summary(
         ));
     }
 
+    let background_culprits = crate::diagnostics::game_perf::aggregate_session_background_culprits(
+        correlated_episodes,
+        &[],
+        None,
+    );
+
     SessionStutterDiagnosisSummary {
         confirmed_anomaly_count: confirmed_count,
         non_gameplay_count,
@@ -965,6 +991,7 @@ pub fn build_session_stutter_diagnosis_summary(
         telemetry_coverage_pct: coverage_pct,
         is_historical_limited,
         evidence_status_phrase,
+        background_culprits,
     }
 }
 
@@ -1643,8 +1670,24 @@ fn eval_storage_io(
     let burst_vs_before =
         before_mbps.is_some_and(|bm| total_mbps >= 120.0 && total_mbps >= bm * 3.0);
     let heavy_burst = total_mbps >= 200.0;
+    let ext_disk_mbps =
+        dur.external_disk_leader_read_kbps
+            .unwrap_or(0)
+            .saturating_add(dur.external_disk_leader_write_kbps.unwrap_or(0)) as f64
+            / 1024.0;
+    let ext_disk_downloader = dur.external_disk_leader_name.as_deref().is_some_and(|n| {
+        crate::diagnostics::game_perf::is_known_downloader_or_updater_process(n)
+            && ext_disk_mbps >= 5.0
+    });
+    let ext_disk_heavy = dur.external_disk_leader_name.is_some() && ext_disk_mbps >= 25.0;
 
-    if !has_storage_event && !high_latency && !elevated_latency && !burst_vs_before && !heavy_burst
+    if !has_storage_event
+        && !high_latency
+        && !elevated_latency
+        && !burst_vs_before
+        && !heavy_burst
+        && !ext_disk_downloader
+        && !ext_disk_heavy
     {
         return None;
     }
@@ -1696,6 +1739,19 @@ fn eval_storage_io(
             format!("Game process I/O rate: R {gr} KB/s / W {gw} KB/s."),
             format!("معدل إدخال/إخراج عملية اللعبة: قراءة {gr} KB/s / كتابة {gw} KB/s."),
         ));
+    }
+    if let Some(ref ext_name) = dur.external_disk_leader_name {
+        if ext_disk_downloader || ext_disk_heavy {
+            let ext_pid = dur.external_disk_leader_pid.unwrap_or(0);
+            obs.push(BilingualText::new(
+                format!(
+                    "High background download/disk activity: {ext_name} (PID {ext_pid}) at {ext_disk_mbps:.1} MB/s."
+                ),
+                format!(
+                    "نشاط تحميل/قرص مرتفع في الخلفية: \u{2066}{ext_name}\u{2069} (PID {ext_pid}) بمعدل \u{2066}{ext_disk_mbps:.1} MB/s\u{2069}."
+                ),
+            ));
+        }
     }
 
     let mut absent_notes = Vec::new();
@@ -1882,12 +1938,24 @@ fn eval_background_workload(
         || dur.ram_available_mb.is_some_and(|a| a <= 1_536)
         || dur.page_faults_per_sec.is_some_and(|pf| pf >= 25.0);
     let ram_contention = ext_ram >= 2048 && dur.ram_pct >= 84.0 && corroborated_mem_pressure;
+    let ext_disk_mbps =
+        dur.external_disk_leader_read_kbps
+            .unwrap_or(0)
+            .saturating_add(dur.external_disk_leader_write_kbps.unwrap_or(0)) as f64
+            / 1024.0;
+    let disk_downloader_burst = dur.external_disk_leader_name.as_deref().is_some_and(|n| {
+        (crate::diagnostics::game_perf::is_known_downloader_or_updater_process(n)
+            && ext_disk_mbps >= 5.0)
+            || ext_disk_mbps >= 20.0
+    });
 
-    if !cpu_burst && !ram_contention {
+    if !cpu_burst && !ram_contention && !disk_downloader_burst {
         return None;
     }
 
-    let raw_strength = if cpu_burst && ext_cpu >= 30.0 && dur.cpu_avg_pct >= 75.0 {
+    let raw_strength = if (cpu_burst && ext_cpu >= 30.0 && dur.cpu_avg_pct >= 75.0)
+        || (disk_downloader_burst && ext_disk_mbps >= 30.0)
+    {
         EvidenceStrength::Moderate
     } else {
         EvidenceStrength::Weak
@@ -1896,6 +1964,20 @@ fn eval_background_workload(
     let (ph_en, ph_ar) = strength.status_phrase();
 
     let mut obs = Vec::new();
+    if disk_downloader_burst {
+        if let Some(ref name) = dur.external_disk_leader_name {
+            obs.push(BilingualText::new(
+                format!(
+                    "High background download/disk activity: {name} ({ext_disk_mbps:.1} MB/s, PID {}).",
+                    dur.external_disk_leader_pid.unwrap_or(0)
+                ),
+                format!(
+                    "نشاط تحميل/قرص مرتفع في الخلفية: \u{2066}{name}\u{2069} (\u{2066}{ext_disk_mbps:.1} MB/s\u{2069}، PID {}).",
+                    dur.external_disk_leader_pid.unwrap_or(0)
+                ),
+            ));
+        }
+    }
     if cpu_burst {
         if let Some(ref name) = dur.external_cpu_leader_name {
             obs.push(BilingualText::new(
@@ -1949,7 +2031,15 @@ fn eval_background_workload(
             "Re-test gameplay with heavy background editors, browsers, or updaters closed to check whether pacing improves.",
             "أعد تجربة اللعب بعد إغلاق المحررات أو المتصفحات أو برامج التحديث الثقيلة لمعرفة تحسن السلاسة.",
         ),
-        score: if cpu_burst { 50 } else { 34 },
+        score: if disk_downloader_burst && ext_disk_mbps >= 25.0 {
+            54
+        } else if cpu_burst {
+            50
+        } else if disk_downloader_burst {
+            44
+        } else {
+            34
+        },
     })
 }
 

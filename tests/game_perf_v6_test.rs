@@ -1263,9 +1263,17 @@ fn forensic_uncorroborated_gpu_event_does_not_confirm_tdr_and_separates_wer_dump
 #[test]
 fn v63_settings_opt_in_default_and_safe_mode_blocking() {
     let defaults = AppSettings::default();
-    assert!(!defaults.presentmon_live_capture_enabled);
+    // R6.5.5: Smart out-of-the-box live PresentMon capture is enabled by default on fresh installs,
+    // strictly scoped to active games and blocked in Safe Mode.
+    assert!(defaults.presentmon_live_capture_enabled);
     assert!(defaults.presentmon_exe_path.is_empty());
-    assert!(!defaults.allows_presentmon_live_capture());
+    assert!(defaults.allows_presentmon_live_capture());
+
+    let disabled = AppSettings {
+        presentmon_live_capture_enabled: false,
+        ..AppSettings::default()
+    };
+    assert!(!disabled.allows_presentmon_live_capture());
 
     let mut enabled = AppSettings {
         presentmon_live_capture_enabled: true,

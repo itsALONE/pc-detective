@@ -504,6 +504,7 @@ pub struct PcDetectiveApp {
     deep_scan_report: Option<DeepScanReport>,
     recovered_blackbox: Vec<RecoveredSample>,
     tray: Option<crate::windows::startup_tray::SystemTray>,
+    hidden_in_tray: bool,
     force_exit: bool,
     pending_autostart_confirm: Option<bool>,
 
@@ -724,6 +725,8 @@ impl PcDetectiveApp {
         };
         let mut settings = settings_report.settings;
         settings.runtime_safe_mode_override = cli_safe_mode;
+        settings.start_with_windows =
+            crate::windows::startup_tray::is_start_with_windows_registered();
         let last_saved_settings = settings.clone();
         let lang_override = parse_cli_or_env_lang();
         if let Some(l) = lang_override {
@@ -757,6 +760,10 @@ impl PcDetectiveApp {
         } else {
             crate::windows::startup_tray::create_tray().ok()
         };
+        let hidden_in_tray = tray.is_some()
+            && !settings.effective_safe_mode()
+            && crate::settings::parse_start_minimized_from_args(std::env::args())
+            && std::env::var("PCDX_SCREENSHOT_BMP").is_err();
         let status_banner = parse_update_notice_banner_from_args().unwrap_or_else(|| {
             if settings.effective_safe_mode() {
                 StatusBanner::default_safe_mode()
@@ -966,6 +973,7 @@ impl PcDetectiveApp {
             deep_scan_report: None,
             recovered_blackbox,
             tray,
+            hidden_in_tray,
             force_exit: false,
             pending_autostart_confirm: None,
 
@@ -1995,6 +2003,7 @@ impl PcDetectiveApp {
             deep_scan_report: None,
             recovered_blackbox: Vec::new(),
             tray: None,
+            hidden_in_tray: false,
             force_exit: false,
             pending_autostart_confirm: None,
             selected_incident_id: None,
@@ -2492,8 +2501,10 @@ impl PcDetectiveApp {
                 Some(&self.session_store),
                 latest_ts_ms,
             );
-            // Continuous read-only "Best Idle State" tracking (strictly paused while gaming).
-            if !self.optimizer_ui.disable_auto_scan_for_test {
+            // Continuous read-only "Best Idle State" tracking (strictly paused while gaming or in Safe Mode).
+            if !self.optimizer_ui.disable_auto_scan_for_test
+                && self.settings.allows_auto_best_idle()
+            {
                 let game_active = self
                     .game_detective
                     .active_session
@@ -3436,28 +3447,57 @@ impl PcDetectiveApp {
 
         #[cfg(windows)]
         if let Some(tray) = &self.tray {
+            let mut restore_from_tray = false;
             while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
                 if event.id == tray.show_id {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    restore_from_tray = true;
                 } else if event.id == tray.quit_id {
+                    self.hidden_in_tray = false;
                     self.force_exit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+            while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+                if matches!(
+                    event,
+                    tray_icon::TrayIconEvent::Click {
+                        button: tray_icon::MouseButton::Left,
+                        button_state: tray_icon::MouseButtonState::Up,
+                        ..
+                    } | tray_icon::TrayIconEvent::DoubleClick {
+                        button: tray_icon::MouseButton::Left,
+                        ..
+                    }
+                ) {
+                    restore_from_tray = true;
+                }
+            }
+            if restore_from_tray {
+                self.hidden_in_tray = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+        }
+        // If another launch restored our hidden tray window via Win32 ShowWindow/SetForegroundWindow,
+        // clear hidden_in_tray immediately so the full UI paints cleanly.
+        if self.hidden_in_tray && ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.hidden_in_tray = false;
         }
         if ctx.input(|i| i.viewport().close_requested())
             && self.settings.allows_background_tray()
             && self.tray.is_some()
             && !self.force_exit
         {
+            self.hidden_in_tray = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.status_banner = StatusBanner::custom(
                 SeverityTone::Info,
-                "Monitoring continues while minimized; use tray icon to restore",
-                "تستمر المراقبة أثناء التصغير؛ استخدم أيقونة شريط المهام للاستعادة",
+                "Monitoring continues quietly in the system tray; click the tray icon to restore",
+                "تستمر المراقبة بهدوء في شريط النظام؛ انقر على أيقونة التطبيق للاستعادة",
             );
         }
 
@@ -3468,14 +3508,17 @@ impl PcDetectiveApp {
             .sync_safe_mode(self.settings.effective_safe_mode());
         let update_poll_busy = self.update_checker.poll();
         if self.update_checker.take_ready_to_exit_for_update() && !self.headless_test_mode {
+            self.hidden_in_tray = false;
             self.force_exit = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         let intervals = self.settings.active_intervals();
-        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let is_minimized =
+            self.hidden_in_tray || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if is_minimized && self.settings.suspend_ui_when_minimized {
-            let wakeup = if self.game_detective.live_capture_handle.is_some()
+            let wakeup = if self.hidden_in_tray
+                || self.game_detective.live_capture_handle.is_some()
                 || self.update_checker.is_updating()
                 || update_poll_busy
             {
@@ -11030,6 +11073,9 @@ impl PcDetectiveApp {
             )
             .show(ctx, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
+                    let all_ready = readiness.auto_monitoring_enabled
+                        && readiness.recovery_ready
+                        && readiness.fps_permission_active;
                     rtl::row_wrapped(ui, lang, |ui| {
                         rtl::subheading(
                             ui,
@@ -11044,20 +11090,44 @@ impl PcDetectiveApp {
                         rtl::pill(
                             ui,
                             lang,
-                            SeverityTone::Info,
-                            tr_logical(lang, "Quick Setup Guide", "دليل الإعداد السريع"),
+                            if all_ready {
+                                SeverityTone::Ok
+                            } else {
+                                SeverityTone::Info
+                            },
+                            if all_ready {
+                                tr_logical(
+                                    lang,
+                                    "All Core Systems Ready",
+                                    "جميع الأنظمة الأساسية جاهزة",
+                                )
+                            } else {
+                                tr_logical(lang, "Quick Setup Guide", "دليل الإعداد السريع")
+                            },
                         );
                     });
                     ui.add_space(7.0);
                     rtl::small(
                         ui,
                         lang,
-                        tr_logical(
-                            lang,
-                            "Clean first-run setup — zero kernel drivers, zero leftover sample data, and encrypted rollback before every system change.",
-                            "بداية نظيفة لأول مرة — بدون تعريفات نواة، وبدون بيانات تجريبية متبقية، مع نسخة استرداد مشفّرة قبل كل تعديل على النظام.",
-                        ),
-                        Palette::TEXT_SECONDARY,
+                        if all_ready {
+                            tr_logical(
+                                lang,
+                                "Automatic FPS recording, lightest-idle baseline tracking, and Protected Recovery are ready out of the box — close this card to start immediately.",
+                                "التسجيل التلقائي للفريمات وتتبع أخف حالة سكون والاسترداد المحمي جاهزة للعمل فوراً — يمكنك إغلاق هذه النافذة والبدء مباشرة.",
+                            )
+                        } else {
+                            tr_logical(
+                                lang,
+                                "Clean first-run setup — zero kernel drivers, zero leftover sample data, and encrypted rollback before every system change.",
+                                "بداية نظيفة لأول مرة — بدون تعريفات نواة، وبدون بيانات تجريبية متبقية، مع نسخة استرداد مشفّرة قبل كل تعديل على النظام.",
+                            )
+                        },
+                        if all_ready {
+                            Palette::ACCENT_EMERALD
+                        } else {
+                            Palette::TEXT_SECONDARY
+                        },
                     );
                     ui.add_space(12.0);
 
@@ -14199,6 +14269,17 @@ impl PcDetectiveApp {
                     lang,
                     &mut self.settings.suspend_ui_when_minimized,
                     TextKey::SettingsSuspendMinimized.logical(lang),
+                );
+                rtl::checkbox_enabled(
+                    ui,
+                    lang,
+                    !safe_mode,
+                    &mut self.settings.auto_best_idle_enabled,
+                    tr_logical(
+                        lang,
+                        "Auto-Best-Idle baseline tracking (auto-pauses during games & Safe Mode)",
+                        "تتبع أخف حالة سكون تلقائياً للمقارنة قبل وبعد التحسين (يتوقف تلقائياً أثناء اللعب وفي الوضع الآمن)",
+                    ),
                 );
             });
         });

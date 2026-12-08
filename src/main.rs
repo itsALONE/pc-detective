@@ -22,11 +22,15 @@ fn show_non_blocking_startup_notice(title: &str, message: &str, auto_close_secs:
         .first()
         .map(pcdx_win::graphics::build_wgpu_configuration)
         .unwrap_or_default();
+    let mut notice_viewport = egui::ViewportBuilder::default()
+        .with_title(title_owned.clone())
+        .with_inner_size([520.0, 210.0])
+        .with_resizable(false);
+    if let Some(icon) = pcdx_win::startup_tray::load_egui_window_icon() {
+        notice_viewport = notice_viewport.with_icon(Arc::new(icon));
+    }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(title_owned.clone())
-            .with_inner_size([520.0, 210.0])
-            .with_resizable(false),
+        viewport: notice_viewport,
         persist_window: false,
         persistence_path: None,
         wgpu_options,
@@ -124,6 +128,11 @@ fn main() -> eframe::Result<()> {
             std::env::var("PCDX_SAFE_MODE").as_deref(),
             Ok("1" | "true" | "TRUE" | "yes" | "YES")
         );
+    let cli_start_minimized =
+        pc_detective_x::settings::parse_start_minimized_from_args(std::env::args())
+            && !cli_safe_mode
+            && std::env::var("PCDX_SCREENSHOT_BMP").is_err();
+    let app_window_icon = pcdx_win::startup_tray::load_egui_window_icon().map(Arc::new);
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -224,11 +233,18 @@ fn main() -> eframe::Result<()> {
             "Launching GUI with graphics backend candidate..."
         );
 
+        let mut main_viewport = egui::ViewportBuilder::default()
+            .with_title("PC Detective — Windows Diagnostics, FPS Forensics & Safe Optimizer")
+            .with_inner_size(init_size)
+            .with_min_inner_size([1100.0, 680.0]);
+        if let Some(ref icon) = app_window_icon {
+            main_viewport = main_viewport.with_icon(Arc::clone(icon));
+        }
+        if cli_start_minimized {
+            main_viewport = main_viewport.with_visible(false);
+        }
         let native_options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_title("PC Detective — Windows Diagnostics, FPS Forensics & Safe Optimizer")
-                .with_inner_size(init_size)
-                .with_min_inner_size([1100.0, 680.0]),
+            viewport: main_viewport,
             persist_window: false,
             persistence_path: None,
             wgpu_options: pcdx_win::graphics::build_wgpu_configuration(attempt),

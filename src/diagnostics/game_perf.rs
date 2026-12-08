@@ -4294,6 +4294,500 @@ pub struct TelemetrySliceMetrics {
     pub disk_avg_response_ms: Option<f64>,
     #[serde(default)]
     pub disk_queue_length: Option<f64>,
+    #[serde(default)]
+    pub external_disk_leader_name: Option<String>,
+    #[serde(default)]
+    pub external_disk_leader_pid: Option<u32>,
+    #[serde(default)]
+    pub external_disk_leader_read_kbps: Option<u64>,
+    #[serde(default)]
+    pub external_disk_leader_write_kbps: Option<u64>,
+    #[serde(default)]
+    pub external_disk_leader_exe_path: Option<String>,
+}
+
+/// Classification of a read-only background process detected competing with an active game session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum BackgroundCulpritKind {
+    BackgroundDownloadOrPatch,
+    HighDiskIo,
+    ConcurrentGpuOrRecorder,
+    HighCpuUsage,
+    HighRamUsage,
+}
+
+impl BackgroundCulpritKind {
+    pub fn badge_label(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::BackgroundDownloadOrPatch, Language::English) => "Download / Patch",
+            (Self::BackgroundDownloadOrPatch, Language::Arabic) => "تحميل / تحديث",
+            (Self::HighDiskIo, Language::English) => "Disk I/O",
+            (Self::HighDiskIo, Language::Arabic) => "نشاط قرص",
+            (Self::ConcurrentGpuOrRecorder, Language::English) => "GPU / Recorder",
+            (Self::ConcurrentGpuOrRecorder, Language::Arabic) => "تسجيل / طبقة GPU",
+            (Self::HighCpuUsage, Language::English) => "High CPU",
+            (Self::HighCpuUsage, Language::Arabic) => "استهلاك معالج",
+            (Self::HighRamUsage, Language::English) => "High RAM",
+            (Self::HighRamUsage, Language::Arabic) => "استهلاك ذاكرة",
+        }
+    }
+
+    fn priority_rank(self) -> u8 {
+        match self {
+            Self::BackgroundDownloadOrPatch => 5,
+            Self::HighDiskIo => 4,
+            Self::ConcurrentGpuOrRecorder => 3,
+            Self::HighCpuUsage => 2,
+            Self::HighRamUsage => 1,
+        }
+    }
+}
+
+/// Lightweight, read-only attribution of a background process competing with gameplay
+/// (e.g., Steam/Epic/Windows Update downloading or patching, high CPU browser/app, or OBS/recorder).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundCulpritFinding {
+    pub process_name: String,
+    #[serde(default)]
+    pub pid: u32,
+    pub kind: BackgroundCulpritKind,
+    /// Primary observed magnitude: MB/s for disk/download, CPU % for CPU/GPU-recorder, MB for RAM.
+    #[serde(default)]
+    pub peak_metric_value: f64,
+    #[serde(default)]
+    pub secondary_metric_value: Option<f64>,
+    /// Number of confirmed stutter episodes that coincided with this culprit (`0` if session-level).
+    #[serde(default)]
+    pub correlated_episode_count: usize,
+    pub summary_en: String,
+    pub summary_ar: String,
+}
+
+impl BackgroundCulpritFinding {
+    pub fn summary(&self, lang: Language) -> &str {
+        match lang {
+            Language::English => &self.summary_en,
+            Language::Arabic => &self.summary_ar,
+        }
+    }
+
+    pub fn build_localized_summaries(
+        process_name: &str,
+        kind: BackgroundCulpritKind,
+        peak_metric_value: f64,
+    ) -> (String, String) {
+        match kind {
+            BackgroundCulpritKind::BackgroundDownloadOrPatch => (
+                format!(
+                    "High background download/disk activity: {process_name} ({peak_metric_value:.1} MB/s)"
+                ),
+                format!(
+                    "نشاط تحميل/قرص مرتفع في الخلفية: \u{2066}{process_name}\u{2069} (\u{2066}{peak_metric_value:.1} MB/s\u{2069})"
+                ),
+            ),
+            BackgroundCulpritKind::HighDiskIo => (
+                format!(
+                    "High background disk activity: {process_name} ({peak_metric_value:.1} MB/s)"
+                ),
+                format!(
+                    "نشاط قرص مرتفع في الخلفية: \u{2066}{process_name}\u{2069} (\u{2066}{peak_metric_value:.1} MB/s\u{2069})"
+                ),
+            ),
+            BackgroundCulpritKind::ConcurrentGpuOrRecorder => (
+                format!(
+                    "Concurrent recorder/overlay GPU workload: {process_name} ({peak_metric_value:.1}% CPU)"
+                ),
+                format!(
+                    "تطبيق تسجيل أو طبقة رسوميات نشط في الخلفية: \u{2066}{process_name}\u{2069} (\u{2066}{peak_metric_value:.1}% CPU\u{2069})"
+                ),
+            ),
+            BackgroundCulpritKind::HighCpuUsage => (
+                format!(
+                    "High background CPU usage: {process_name} ({peak_metric_value:.1}% CPU)"
+                ),
+                format!(
+                    "استهلاك معالج مرتفع في الخلفية: \u{2066}{process_name}\u{2069} (\u{2066}{peak_metric_value:.1}% CPU\u{2069})"
+                ),
+            ),
+            BackgroundCulpritKind::HighRamUsage => (
+                format!(
+                    "High background RAM usage: {process_name} ({:.0} MB RAM)",
+                    peak_metric_value
+                ),
+                format!(
+                    "استهلاك ذاكرة مرتفع في الخلفية: \u{2066}{process_name}\u{2069} (\u{2066}{:.0} MB RAM\u{2069})",
+                    peak_metric_value
+                ),
+            ),
+        }
+    }
+}
+
+fn is_ignored_system_pseudo_process(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "" | "system idle process" | "idle" | "memory compression" | "registry" | "secure system"
+    )
+}
+
+/// Returns `true` for well-known game launchers, download managers, cloud sync tools,
+/// and Windows Update/Servicing patchers whose heavy disk writes typically indicate
+/// background downloads or patching during gameplay.
+pub fn is_known_downloader_or_updater_process(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "steam.exe"
+            | "steamservice.exe"
+            | "steamwebhelper.exe"
+            | "epicgameslauncher.exe"
+            | "epicwebhelper.exe"
+            | "battle.net.exe"
+            | "agent.exe"
+            | "eadesktop.exe"
+            | "eabackgroundservice.exe"
+            | "xboxpcapp.exe"
+            | "gamingservices.exe"
+            | "ubisoftconnect.exe"
+            | "upc.exe"
+            | "galaxyclient.exe"
+            | "riotclientservices.exe"
+            | "tiworker.exe"
+            | "trustedinstaller.exe"
+            | "mousocoreworker.exe"
+            | "wuauclt.exe"
+            | "usoclient.exe"
+            | "msiexec.exe"
+            | "qbittorrent.exe"
+            | "utorrent.exe"
+            | "idman.exe"
+            | "aria2c.exe"
+            | "onedrive.exe"
+            | "dropbox.exe"
+            | "googleupdate.exe"
+            | "msmpeng.exe"
+    )
+}
+
+/// Returns `true` for dedicated screen recorders, capture encoders, animated wallpaper engines,
+/// and overlay tools known to compete for GPU/encoder/CPU cycles during gameplay.
+pub fn is_known_gpu_or_recorder_process(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "obs64.exe"
+            | "obs32.exe"
+            | "streamlabs obs.exe"
+            | "xsplit.core.exe"
+            | "nvidia share.exe"
+            | "nvidia overlay.exe"
+            | "medal.exe"
+            | "medalencoder.exe"
+            | "overwolf.exe"
+            | "steelseriesmoments.exe"
+            | "wallpaper32.exe"
+            | "wallpaper64.exe"
+            | "lively.exe"
+            | "amdow.exe"
+    )
+}
+
+/// Detects significant non-game background culprits from a single `TelemetrySliceMetrics` window.
+pub fn detect_background_culprits_for_slice(
+    slice: &TelemetrySliceMetrics,
+) -> Vec<BackgroundCulpritFinding> {
+    let mut findings = Vec::new();
+
+    // 1. Background download / patcher or heavy Disk I/O process
+    if let Some(ref disk_name) = slice.external_disk_leader_name {
+        if !is_ignored_system_pseudo_process(disk_name) {
+            let total_kbps = slice
+                .external_disk_leader_read_kbps
+                .unwrap_or(0)
+                .saturating_add(slice.external_disk_leader_write_kbps.unwrap_or(0));
+            let total_mbps = total_kbps as f64 / 1024.0;
+            let known_dl = is_known_downloader_or_updater_process(disk_name);
+            let kind = if known_dl && total_mbps >= 5.0 {
+                Some(BackgroundCulpritKind::BackgroundDownloadOrPatch)
+            } else if total_mbps >= 15.0 {
+                Some(BackgroundCulpritKind::HighDiskIo)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                let (summary_en, summary_ar) = BackgroundCulpritFinding::build_localized_summaries(
+                    disk_name, kind, total_mbps,
+                );
+                findings.push(BackgroundCulpritFinding {
+                    process_name: disk_name.clone(),
+                    pid: slice.external_disk_leader_pid.unwrap_or(0),
+                    kind,
+                    peak_metric_value: total_mbps,
+                    secondary_metric_value: None,
+                    correlated_episode_count: 0,
+                    summary_en,
+                    summary_ar,
+                });
+            }
+        }
+    }
+
+    // 2. High background CPU usage or concurrent GPU/recorder workload
+    if let (Some(ref cpu_name), Some(ext_cpu)) =
+        (&slice.external_cpu_leader_name, slice.max_external_cpu_pct)
+    {
+        if !is_ignored_system_pseudo_process(cpu_name) && ext_cpu.is_finite() {
+            let is_rec = is_known_gpu_or_recorder_process(cpu_name);
+            let kind = if is_rec && ext_cpu >= 8.0 {
+                Some(BackgroundCulpritKind::ConcurrentGpuOrRecorder)
+            } else if ext_cpu >= 12.0 {
+                Some(BackgroundCulpritKind::HighCpuUsage)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                let val = ext_cpu as f64;
+                let (summary_en, summary_ar) =
+                    BackgroundCulpritFinding::build_localized_summaries(cpu_name, kind, val);
+                findings.push(BackgroundCulpritFinding {
+                    process_name: cpu_name.clone(),
+                    pid: slice.external_cpu_leader_pid.unwrap_or(0),
+                    kind,
+                    peak_metric_value: val,
+                    secondary_metric_value: None,
+                    correlated_episode_count: 0,
+                    summary_en,
+                    summary_ar,
+                });
+            }
+        }
+    }
+
+    // 3. Heavy background RAM contention
+    if let (Some(ref ram_name), Some(ws_mb)) = (
+        &slice.external_ram_leader_name,
+        slice.external_ram_leader_ws_mb,
+    ) {
+        if !is_ignored_system_pseudo_process(ram_name)
+            && ((ws_mb >= 2048 && slice.ram_pct >= 78.0) || ws_mb >= 3584)
+        {
+            let already_listed = findings
+                .iter()
+                .any(|f| f.process_name.eq_ignore_ascii_case(ram_name));
+            if !already_listed {
+                let val = ws_mb as f64;
+                let (summary_en, summary_ar) = BackgroundCulpritFinding::build_localized_summaries(
+                    ram_name,
+                    BackgroundCulpritKind::HighRamUsage,
+                    val,
+                );
+                findings.push(BackgroundCulpritFinding {
+                    process_name: ram_name.clone(),
+                    pid: slice.external_ram_leader_pid.unwrap_or(0),
+                    kind: BackgroundCulpritKind::HighRamUsage,
+                    peak_metric_value: val,
+                    secondary_metric_value: Some(slice.ram_pct),
+                    correlated_episode_count: 0,
+                    summary_en,
+                    summary_ar,
+                });
+            }
+        }
+    }
+
+    findings
+}
+
+/// Aggregates and deduplicates background culprits across confirmed stutter episodes and
+/// (optionally) full session telemetry frames, returning up to 5 highest-impact culprits.
+pub fn aggregate_session_background_culprits(
+    correlated_episodes: &[CorrelatedStutterEpisode],
+    session_frames: &[TelemetryFrame],
+    identity: Option<&TrackedGameIdentity>,
+) -> Vec<BackgroundCulpritFinding> {
+    let mut merged: std::collections::BTreeMap<
+        (String, BackgroundCulpritKind),
+        BackgroundCulpritFinding,
+    > = std::collections::BTreeMap::new();
+
+    let mut merge_finding = |finding: BackgroundCulpritFinding, from_episode: bool| {
+        let key = (finding.process_name.to_ascii_lowercase(), finding.kind);
+        match merged.entry(key) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                let mut item = finding;
+                item.correlated_episode_count = usize::from(from_episode);
+                v.insert(item);
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                let cur = o.get_mut();
+                if from_episode {
+                    cur.correlated_episode_count = cur.correlated_episode_count.saturating_add(1);
+                }
+                if finding.peak_metric_value > cur.peak_metric_value {
+                    cur.peak_metric_value = finding.peak_metric_value;
+                    cur.pid = finding.pid;
+                    cur.secondary_metric_value = finding.secondary_metric_value;
+                    let (en, ar) = BackgroundCulpritFinding::build_localized_summaries(
+                        &cur.process_name,
+                        cur.kind,
+                        cur.peak_metric_value,
+                    );
+                    cur.summary_en = en;
+                    cur.summary_ar = ar;
+                }
+            }
+        }
+    };
+
+    // 1. Confirmed gameplay stutter episodes carry highest causal correlation weight
+    for ep in correlated_episodes {
+        if !ep.episode.classification.is_confirmed_gameplay_stutter() {
+            continue;
+        }
+        if let Some(ref dur) = ep.during {
+            for f in detect_background_culprits_for_slice(dur) {
+                merge_finding(f, true);
+            }
+        }
+    }
+
+    // 2. Session-wide telemetry frames catch background downloads/heavy apps active during gameplay
+    // even when they happened between stutter windows or in lightweight summaries.
+    if let Some(id) = identity {
+        let self_pid = std::process::id();
+        for frame in session_frames {
+            let tot_ram = frame.memory.total_physical_mb.max(1) as f64;
+            let ram_pct = (frame.memory.in_use_physical_mb as f64 / tot_ram) * 100.0;
+            for p in &frame.top_processes {
+                if p.pid == id.pid
+                    || p.pid == self_pid
+                    || p.name.eq_ignore_ascii_case(&id.name)
+                    || is_ignored_system_pseudo_process(&p.name)
+                {
+                    continue;
+                }
+                let total_mbps = p.disk_read_kbps.saturating_add(p.disk_write_kbps) as f64 / 1024.0;
+                if is_known_downloader_or_updater_process(&p.name) && total_mbps >= 5.0 {
+                    let (en, ar) = BackgroundCulpritFinding::build_localized_summaries(
+                        &p.name,
+                        BackgroundCulpritKind::BackgroundDownloadOrPatch,
+                        total_mbps,
+                    );
+                    merge_finding(
+                        BackgroundCulpritFinding {
+                            process_name: p.name.clone(),
+                            pid: p.pid,
+                            kind: BackgroundCulpritKind::BackgroundDownloadOrPatch,
+                            peak_metric_value: total_mbps,
+                            secondary_metric_value: None,
+                            correlated_episode_count: 0,
+                            summary_en: en,
+                            summary_ar: ar,
+                        },
+                        false,
+                    );
+                } else if total_mbps >= 20.0 {
+                    let (en, ar) = BackgroundCulpritFinding::build_localized_summaries(
+                        &p.name,
+                        BackgroundCulpritKind::HighDiskIo,
+                        total_mbps,
+                    );
+                    merge_finding(
+                        BackgroundCulpritFinding {
+                            process_name: p.name.clone(),
+                            pid: p.pid,
+                            kind: BackgroundCulpritKind::HighDiskIo,
+                            peak_metric_value: total_mbps,
+                            secondary_metric_value: None,
+                            correlated_episode_count: 0,
+                            summary_en: en,
+                            summary_ar: ar,
+                        },
+                        false,
+                    );
+                }
+
+                if p.cpu_pct.is_finite() {
+                    if is_known_gpu_or_recorder_process(&p.name) && p.cpu_pct >= 8.0 {
+                        let val = p.cpu_pct as f64;
+                        let (en, ar) = BackgroundCulpritFinding::build_localized_summaries(
+                            &p.name,
+                            BackgroundCulpritKind::ConcurrentGpuOrRecorder,
+                            val,
+                        );
+                        merge_finding(
+                            BackgroundCulpritFinding {
+                                process_name: p.name.clone(),
+                                pid: p.pid,
+                                kind: BackgroundCulpritKind::ConcurrentGpuOrRecorder,
+                                peak_metric_value: val,
+                                secondary_metric_value: None,
+                                correlated_episode_count: 0,
+                                summary_en: en,
+                                summary_ar: ar,
+                            },
+                            false,
+                        );
+                    } else if p.cpu_pct >= 15.0 {
+                        let val = p.cpu_pct as f64;
+                        let (en, ar) = BackgroundCulpritFinding::build_localized_summaries(
+                            &p.name,
+                            BackgroundCulpritKind::HighCpuUsage,
+                            val,
+                        );
+                        merge_finding(
+                            BackgroundCulpritFinding {
+                                process_name: p.name.clone(),
+                                pid: p.pid,
+                                kind: BackgroundCulpritKind::HighCpuUsage,
+                                peak_metric_value: val,
+                                secondary_metric_value: None,
+                                correlated_episode_count: 0,
+                                summary_en: en,
+                                summary_ar: ar,
+                            },
+                            false,
+                        );
+                    }
+                }
+
+                if (p.working_set_mb >= 2048 && ram_pct >= 80.0) || p.working_set_mb >= 4096 {
+                    let val = p.working_set_mb as f64;
+                    let (en, ar) = BackgroundCulpritFinding::build_localized_summaries(
+                        &p.name,
+                        BackgroundCulpritKind::HighRamUsage,
+                        val,
+                    );
+                    merge_finding(
+                        BackgroundCulpritFinding {
+                            process_name: p.name.clone(),
+                            pid: p.pid,
+                            kind: BackgroundCulpritKind::HighRamUsage,
+                            peak_metric_value: val,
+                            secondary_metric_value: Some(ram_pct),
+                            correlated_episode_count: 0,
+                            summary_en: en,
+                            summary_ar: ar,
+                        },
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut list: Vec<BackgroundCulpritFinding> = merged.into_values().collect();
+    list.sort_by(|a, b| {
+        (b.correlated_episode_count > 0)
+            .cmp(&(a.correlated_episode_count > 0))
+            .then_with(|| b.correlated_episode_count.cmp(&a.correlated_episode_count))
+            .then_with(|| b.kind.priority_rank().cmp(&a.kind.priority_rank()))
+            .then_with(|| b.peak_metric_value.total_cmp(&a.peak_metric_value))
+            .then_with(|| a.process_name.cmp(&b.process_name))
+    });
+    list.truncate(5);
+    list
 }
 
 pub fn summarize_telemetry_slice(
@@ -4403,15 +4897,16 @@ pub fn summarize_telemetry_slice(
 
     let last_frame = frames.last().expect("frames non-empty");
     let self_pid = std::process::id();
-    let external_ram_leader = last_frame
-        .top_processes
+    let is_external_proc = |p: &&ProcessTelemetry| -> bool {
+        p.pid != identity.pid
+            && p.pid != self_pid
+            && !p.name.eq_ignore_ascii_case(&identity.name)
+            && !is_ignored_system_pseudo_process(&p.name)
+    };
+    let external_ram_leader = frames
         .iter()
-        .filter(|p| {
-            p.pid != identity.pid
-                && p.pid != self_pid
-                && !p.name.eq_ignore_ascii_case(&identity.name)
-                && p.working_set_mb > 0
-        })
+        .flat_map(|f| f.top_processes.iter())
+        .filter(|p| is_external_proc(p) && p.working_set_mb > 0)
         .max_by_key(|p| p.working_set_mb);
 
     let sensor_statuses = SliceSensorStatuses {
@@ -4511,26 +5006,20 @@ pub fn summarize_telemetry_slice(
     );
     let game_disk_read_kbps = matching_procs.last().map(|p| p.disk_read_kbps);
     let game_disk_write_kbps = matching_procs.last().map(|p| p.disk_write_kbps);
-    let external_cpu_leader = last_frame
-        .top_processes
+    let external_cpu_leader = frames
         .iter()
-        .filter(|p| {
-            p.pid != identity.pid
-                && p.pid != self_pid
-                && !p.name.eq_ignore_ascii_case(&identity.name)
-                && p.cpu_pct.is_finite()
-                && p.cpu_pct > 0.0
-        })
+        .flat_map(|f| f.top_processes.iter())
+        .filter(|p| is_external_proc(p) && p.cpu_pct.is_finite() && p.cpu_pct > 0.0)
         .max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct));
+    let external_disk_leader = frames
+        .iter()
+        .flat_map(|f| f.top_processes.iter())
+        .filter(|p| is_external_proc(p) && p.disk_read_kbps.saturating_add(p.disk_write_kbps) > 0)
+        .max_by_key(|p| p.disk_read_kbps.saturating_add(p.disk_write_kbps));
     let competing_process_count_mem = last_frame
         .top_processes
         .iter()
-        .filter(|p| {
-            p.pid != identity.pid
-                && p.pid != self_pid
-                && !p.name.eq_ignore_ascii_case(&identity.name)
-                && p.working_set_mb >= 1024
-        })
+        .filter(|p| is_external_proc(p) && p.working_set_mb >= 1024)
         .count();
     let min_sample_timestamp_ms = frames.iter().map(|f| f.timestamp_unix_ms).min();
     let max_sample_timestamp_ms = frames.iter().map(|f| f.timestamp_unix_ms).max();
@@ -4576,6 +5065,13 @@ pub fn summarize_telemetry_slice(
         max_sample_timestamp_ms,
         disk_avg_response_ms: None,
         disk_queue_length: None,
+        external_disk_leader_name: external_disk_leader.map(|p| p.name.clone()),
+        external_disk_leader_pid: external_disk_leader.map(|p| p.pid),
+        external_disk_leader_read_kbps: external_disk_leader.map(|p| p.disk_read_kbps),
+        external_disk_leader_write_kbps: external_disk_leader.map(|p| p.disk_write_kbps),
+        external_disk_leader_exe_path: external_disk_leader
+            .filter(|p| !p.exe_path.trim().is_empty())
+            .map(|p| p.exe_path.clone()),
     })
 }
 

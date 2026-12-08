@@ -1147,6 +1147,30 @@ pub(crate) fn render_subpage_session_history(
                             };
                             rtl::label_colored(ui, lang, &summary_line, Palette::TEXT_SECONDARY);
 
+                            if !s.top_background_culprits.is_empty() {
+                                ui.add_space(3.0);
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    let top_c = &s.top_background_culprits[0];
+                                    rtl::pill(
+                                        ui,
+                                        lang,
+                                        SeverityTone::Warn,
+                                        top_c.kind.badge_label(lang),
+                                    );
+                                    let extra = s.top_background_culprits.len().saturating_sub(1);
+                                    let culprit_line = if extra > 0 {
+                                        if lang == Language::Arabic {
+                                            format!("{} (\u{2066}+{extra}\u{2069} آخر)", top_c.summary(lang))
+                                        } else {
+                                            format!("{} (+{extra} more)", top_c.summary(lang))
+                                        }
+                                    } else {
+                                        top_c.summary(lang).to_owned()
+                                    };
+                                    rtl::small(ui, lang, &culprit_line, Palette::ACCENT_AMBER);
+                                });
+                            }
+
                             if view_mode.is_advanced() {
                                 let gpu_txt = s
                                     .telemetry_agg

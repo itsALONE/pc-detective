@@ -938,7 +938,8 @@ fn v613_phase4_5_archived_vs_live_terminology_and_ui_matrix() {
 #[test]
 fn v613_phase6_compatibility_and_safe_mode() {
     let def_settings = AppSettings::default();
-    assert!(!def_settings.smart_auto_capture_enabled);
+    assert!(def_settings.smart_auto_capture_enabled);
+    assert!(def_settings.presentmon_live_capture_enabled);
     assert_eq!(def_settings.game_session_retention_hours, 72);
     assert_eq!(def_settings.game_session_max_count, 20);
     assert_eq!(def_settings.game_session_max_storage_mib, 500);

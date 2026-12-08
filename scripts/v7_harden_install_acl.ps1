@@ -43,6 +43,7 @@ param(
 
     [switch]$AllowNonProgramFilesForTest,
     [switch]$SkipGamingGateForTest,
+    [switch]$SkipRecoveryInit,
     [switch]$DryRunForTest
 )
 
@@ -1184,9 +1185,13 @@ if ($Mode -eq 'HardenAndVerify') {
     #    or prior tooling), harden it in place while preserving all existing children untouched and failing closed on any
     #    reparse point, non-admin owner squatting, or tampered ACL over an already-populated Recovery store.
     $script:CurrentOp = 'harden-create-recovery-dirs'
-    Ensure-HardenedRecoveryDirectory -DirPath $normRecovery -Label 'recovery-root'
     $recSub = Join-Path $normRecovery 'Recovery'
-    Ensure-HardenedRecoveryDirectory -DirPath $recSub -Label 'recovery-store' -RefuseIfPopulatedRecoveryStore
+    if (-not $SkipRecoveryInit) {
+        Ensure-HardenedRecoveryDirectory -DirPath $normRecovery -Label 'recovery-root'
+        Ensure-HardenedRecoveryDirectory -DirPath $recSub -Label 'recovery-store' -RefuseIfPopulatedRecoveryStore
+    } else {
+        Write-HelperDiag 'recovery-init=SKIPPED_BY_USER_TASK'
+    }
 
     # 4. Re-verify EVERY hardened target independently after applying ACLs.
     $script:CurrentOp = 'harden-verify-acls'
@@ -1195,8 +1200,12 @@ if ($Mode -eq 'HardenAndVerify') {
     foreach ($bin in $script:V7_BINARIES) {
         $audits.Add((Get-PathAclAudit -TargetPath (Join-Path $normInstall $bin)))
     }
-    $audits.Add((Get-PathAclAudit -TargetPath $normRecovery -RequireAdminOnlyNoUsers))
-    $audits.Add((Get-PathAclAudit -TargetPath $recSub -RequireAdminOnlyNoUsers))
+    if ((-not $SkipRecoveryInit) -or (Test-Path -LiteralPath $normRecovery)) {
+        $audits.Add((Get-PathAclAudit -TargetPath $normRecovery -RequireAdminOnlyNoUsers))
+    }
+    if ((-not $SkipRecoveryInit) -or (Test-Path -LiteralPath $recSub)) {
+        $audits.Add((Get-PathAclAudit -TargetPath $recSub -RequireAdminOnlyNoUsers))
+    }
 
     $auditsArr = $audits.ToArray()
     $failed = @($auditsArr | Where-Object { -not $_.compliant })

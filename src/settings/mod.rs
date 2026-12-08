@@ -113,10 +113,13 @@ pub struct AppSettings {
     #[serde(default = "default_ai_model")]
     pub ai_model: String,
     pub suspend_ui_when_minimized: bool,
-    #[serde(default)]
+    #[serde(default = "default_minimize_to_tray_on_close")]
     pub minimize_to_tray_on_close: bool,
     #[serde(default)]
     pub start_with_windows: bool,
+    /// R6.5.5 Automatic Before & After lightest-idle baseline tracking (auto-pauses during gaming and in Safe Mode).
+    #[serde(default = "default_auto_best_idle_enabled")]
+    pub auto_best_idle_enabled: bool,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
     /// Strict unprivileged read-only mode: disables optional PresentMon import, AI HTTP calls,
@@ -126,8 +129,9 @@ pub struct AppSettings {
     /// Optional external PresentMon CSV ingestion (%LOCALAPPDATA%\PCDetectiveX\imports\presentmon.csv). Off by default.
     #[serde(default)]
     pub presentmon_import_enabled: bool,
-    /// Optional external Intel PresentMon console live stdout CSV streaming. Off by default.
-    #[serde(default)]
+    /// Intel PresentMon console live stdout CSV streaming. Enabled by default on fresh installs;
+    /// strictly blocked in Safe Mode and scoped strictly to active game processes.
+    #[serde(default = "default_presentmon_live_capture_enabled")]
     pub presentmon_live_capture_enabled: bool,
     /// User-configured path to an existing trusted PresentMon console executable (e.g., PresentMon.exe / PresentMon_x64.exe).
     #[serde(default)]
@@ -162,10 +166,10 @@ pub struct AppSettings {
     /// V6.10 Automatically prune expired and oldest unpinned saved sessions when limits are reached.
     #[serde(default = "default_game_session_auto_cleanup")]
     pub game_session_auto_cleanup: bool,
-    /// V6.11 Opt-in Smart Automatic Game Monitoring: automatically detects supported games and
+    /// V6.11/R6.5.5 Smart Automatic Game Monitoring: automatically detects supported games and
     /// captures PresentMon FPS + rolling pre/post-event hardware telemetry only while a game runs.
-    /// Off by default; blocked in Safe Mode; never captures desktop continuously.
-    #[serde(default)]
+    /// Enabled by default on fresh installs; blocked in Safe Mode; never captures desktop continuously.
+    #[serde(default = "default_smart_auto_capture_enabled")]
     pub smart_auto_capture_enabled: bool,
     /// V6.11 Save lightweight summaries (FPS percentiles & hardware aggregates without full frame plots)
     /// when a smart-monitored game session finishes normally without anomalies or crashes.
@@ -217,6 +221,22 @@ pub struct AppSettings {
     /// Ephemeral override from `--safe-mode` / `PCDX_SAFE_MODE` CLI/env; never persisted into settings.json.
     #[serde(skip)]
     pub runtime_safe_mode_override: bool,
+}
+
+fn default_minimize_to_tray_on_close() -> bool {
+    true
+}
+
+fn default_auto_best_idle_enabled() -> bool {
+    true
+}
+
+fn default_presentmon_live_capture_enabled() -> bool {
+    true
+}
+
+fn default_smart_auto_capture_enabled() -> bool {
+    true
 }
 
 fn default_native_cpu_temp_enabled() -> bool {
@@ -292,12 +312,13 @@ impl Default for AppSettings {
             allow_remote_ai: false,
             ai_model: default_ai_model(),
             suspend_ui_when_minimized: true,
-            minimize_to_tray_on_close: false,
+            minimize_to_tray_on_close: default_minimize_to_tray_on_close(),
             start_with_windows: false,
+            auto_best_idle_enabled: default_auto_best_idle_enabled(),
             ui_scale: 1.0,
             safe_mode: false,
             presentmon_import_enabled: false,
-            presentmon_live_capture_enabled: false,
+            presentmon_live_capture_enabled: default_presentmon_live_capture_enabled(),
             presentmon_exe_path: String::new(),
             frame_spike_threshold_ms: default_frame_spike_threshold_ms(),
             frame_spike_multiplier: default_frame_spike_multiplier(),
@@ -309,7 +330,7 @@ impl Default for AppSettings {
             game_session_max_storage_mib: default_game_session_max_storage_mib(),
             game_session_max_count: default_game_session_max_count(),
             game_session_auto_cleanup: default_game_session_auto_cleanup(),
-            smart_auto_capture_enabled: false,
+            smart_auto_capture_enabled: default_smart_auto_capture_enabled(),
             smart_auto_save_lightweight_normal: default_smart_auto_save_lightweight_normal(),
             network_ping_test_enabled: false,
             network_ping_target: default_network_ping_target(),
@@ -427,6 +448,10 @@ impl AppSettings {
 
     pub fn allows_background_tray(&self) -> bool {
         self.minimize_to_tray_on_close && !self.effective_safe_mode()
+    }
+
+    pub fn allows_auto_best_idle(&self) -> bool {
+        self.auto_best_idle_enabled && !self.effective_safe_mode()
     }
 
     pub fn effective_retention_hours(&self) -> u32 {
@@ -761,6 +786,12 @@ impl AppSettings {
                 &mut recovered.start_with_windows,
                 &mut bad_keys,
             );
+            decode_map_field(
+                &map,
+                "auto_best_idle_enabled",
+                &mut recovered.auto_best_idle_enabled,
+                &mut bad_keys,
+            );
             decode_map_field(&map, "ui_scale", &mut recovered.ui_scale, &mut bad_keys);
             decode_map_field(&map, "safe_mode", &mut recovered.safe_mode, &mut bad_keys);
             decode_map_field(
@@ -945,6 +976,12 @@ impl AppSettings {
         // still preserve recognizable Smart Auto, PresentMon, language, view, and retention choices.
         if let Some(b) = extract_raw_bool(clean, "smart_auto_capture_enabled") {
             recovered.smart_auto_capture_enabled = b;
+        }
+        if let Some(b) = extract_raw_bool(clean, "auto_best_idle_enabled") {
+            recovered.auto_best_idle_enabled = b;
+        }
+        if let Some(b) = extract_raw_bool(clean, "minimize_to_tray_on_close") {
+            recovered.minimize_to_tray_on_close = b;
         }
         if let Some(b) = extract_raw_bool(clean, "smart_auto_save_lightweight_normal") {
             recovered.smart_auto_save_lightweight_normal = b;
@@ -1209,4 +1246,19 @@ impl AppSettings {
 
 fn default_ai_model() -> String {
     "llama3.2".to_owned()
+}
+
+/// Parses `--minimized`, `--tray`, or `--start-minimized` from CLI arguments (case-insensitive)
+/// so Windows startup entries launch PC Detective silently in the system tray without popping up a window.
+pub fn parse_start_minimized_from_args<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| {
+        let trimmed = arg.as_ref().trim();
+        trimmed.eq_ignore_ascii_case("--minimized")
+            || trimmed.eq_ignore_ascii_case("--tray")
+            || trimmed.eq_ignore_ascii_case("--start-minimized")
+    })
 }

@@ -1051,8 +1051,9 @@ pub fn bring_existing_window_to_front(title_substring: &str) -> bool {
         use std::sync::atomic::{AtomicBool, Ordering};
         use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-            IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE,
+            SW_SHOW,
         };
 
         struct SearchCtx<'a> {
@@ -1065,7 +1066,14 @@ pub fn bring_existing_window_to_front(title_substring: &str) -> bool {
             let ctx = &*(lparam.0 as *const SearchCtx<'_>);
             let mut win_pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
-            if win_pid == 0 || win_pid == ctx.self_pid || !IsWindowVisible(hwnd).as_bool() {
+            if win_pid == 0 || win_pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            // Allow restoring an existing top-level PC Detective window even when it started
+            // hidden in the system tray (`--minimized` / `Visible(false)`), while ignoring
+            // owned helper/tooltip windows.
+            let is_visible = IsWindowVisible(hwnd).as_bool();
+            if !is_visible && GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
                 return BOOL(1);
             }
             let len = GetWindowTextLengthW(hwnd);
@@ -1077,10 +1085,9 @@ pub fn bring_existing_window_to_front(title_substring: &str) -> bool {
             if copied > 0 {
                 let title = String::from_utf16_lossy(&buf[..copied as usize]);
                 if title.contains(ctx.needle) {
-                    if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    if IsIconic(hwnd).as_bool() || !is_visible {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
-                    } else {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
                     }
                     let _ = SetForegroundWindow(hwnd);
                     ctx.found.store(true, Ordering::Release);

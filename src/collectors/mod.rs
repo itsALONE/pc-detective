@@ -763,6 +763,7 @@ pub fn spawn_collector_worker(
                         let mut tracked_tail: Vec<ProcessTelemetry> = Vec::new();
                         let mut game_tail: Vec<ProcessTelemetry> = Vec::new();
                         let mut leak_tail: Vec<ProcessTelemetry> = Vec::new();
+                        let mut rest_tail: Vec<ProcessTelemetry> = Vec::new();
                         let self_pid_u32 = self_pid.as_u32();
                         for p in tail {
                             let is_tracked = tracked_game.as_ref().is_some_and(|t| {
@@ -787,11 +788,55 @@ pub fn spawn_collector_worker(
                             ) && leak_tail.len() < 10
                             {
                                 leak_tail.push(p);
+                            } else {
+                                rest_tail.push(p);
                             }
                         }
+                        // R6.5.5: Also preserve heavy background Disk I/O downloaders/updaters
+                        // (>= 1 MB/s) and heavy CPU processes (>= 5%) even when their RAM footprint
+                        // falls outside the top-35 working-set cutoff.
+                        let mut io_indices: Vec<usize> = rest_tail
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| {
+                                p.disk_read_kbps.saturating_add(p.disk_write_kbps) >= 1024
+                            })
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        io_indices.sort_by(|&a, &b| {
+                            let io_b = rest_tail[b]
+                                .disk_read_kbps
+                                .saturating_add(rest_tail[b].disk_write_kbps);
+                            let io_a = rest_tail[a]
+                                .disk_read_kbps
+                                .saturating_add(rest_tail[a].disk_write_kbps);
+                            io_b.cmp(&io_a)
+                        });
+                        let mut cpu_indices: Vec<usize> = rest_tail
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.cpu_pct.is_finite() && p.cpu_pct >= 5.0)
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        cpu_indices.sort_by(|&a, &b| {
+                            rest_tail[b].cpu_pct.total_cmp(&rest_tail[a].cpu_pct)
+                        });
+                        let mut keep_rest = std::collections::HashSet::new();
+                        for idx in io_indices.into_iter().take(6) {
+                            keep_rest.insert(idx);
+                        }
+                        for idx in cpu_indices.into_iter().take(5) {
+                            keep_rest.insert(idx);
+                        }
+                        let mut active_tail: Vec<ProcessTelemetry> = rest_tail
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(idx, p)| keep_rest.contains(&idx).then_some(p))
+                            .collect();
                         procs.extend(tracked_tail);
                         procs.extend(game_tail);
                         procs.extend(leak_tail);
+                        procs.append(&mut active_tail);
                     }
                     last_disk_read_mbps = disk_read_mbps;
                     last_disk_write_mbps = disk_write_mbps;

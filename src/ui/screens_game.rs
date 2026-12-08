@@ -130,6 +130,21 @@ pub fn compact_session_telemetry_frame(
         push_unique(p);
     }
 
+    // 5. Top non-game Disk I/O consumers (preserving external_disk_leader_* / background downloaders)
+    let mut by_disk: Vec<&ProcessTelemetry> = frame
+        .top_processes
+        .iter()
+        .filter(|p| !is_tracked(p) && p.disk_read_kbps.saturating_add(p.disk_write_kbps) > 0)
+        .collect();
+    by_disk.sort_by(|a, b| {
+        let io_b = b.disk_read_kbps.saturating_add(b.disk_write_kbps);
+        let io_a = a.disk_read_kbps.saturating_add(a.disk_write_kbps);
+        io_b.cmp(&io_a)
+    });
+    for p in by_disk.into_iter().take(4) {
+        push_unique(p);
+    }
+
     let mut out = frame.clone();
     out.top_processes = compacted;
     out.storage_health.clear();
@@ -1586,12 +1601,19 @@ impl GameDetectiveState {
         );
         if let Some(primary) = primary_sum {
             let full_hw_agg = GameTelemetryAggregates::from_telemetry_frames(&combined_frames);
-            diagnosis.stutter_diagnosis_report = Some(build_session_stutter_diagnosis_summary(
-                primary,
-                &correlated_episodes,
-                &full_hw_agg,
-                false,
-            ));
+            diagnosis.stutter_diagnosis_report = Some(
+                build_session_stutter_diagnosis_summary(
+                    primary,
+                    &correlated_episodes,
+                    &full_hw_agg,
+                    false,
+                )
+                .with_session_frames_culprits(
+                    &correlated_episodes,
+                    &combined_frames,
+                    &session.identity,
+                ),
+            );
         }
 
         let has_frametime_anomaly = self.rolling_windows.has_anomaly()
@@ -1715,6 +1737,13 @@ impl GameDetectiveState {
             Vec::new()
         };
 
+        let computed_culprits =
+            crate::diagnostics::game_perf::aggregate_session_background_culprits(
+                &correlated_episodes,
+                &combined_frames,
+                Some(&session.identity),
+            );
+
         if detail_level == SavedSessionDetailLevel::LightweightSummary {
             plot_samples.clear();
             correlated_episodes.clear();
@@ -1727,7 +1756,7 @@ impl GameDetectiveState {
             );
         }
 
-        let summary = build_summary_for_record_with_mode(
+        let mut summary = build_summary_for_record_with_mode(
             session_id,
             &session,
             status,
@@ -1747,6 +1776,7 @@ impl GameDetectiveState {
             detail_level,
             trigger_kind,
         );
+        summary.top_background_culprits = computed_culprits;
 
         Some(SavedGameSessionRecord {
             schema_version: GAME_SESSION_SCHEMA_VERSION,
@@ -2831,7 +2861,8 @@ impl GameDetectiveState {
                     }
                     return;
                 }
-                if is_recognized_game {
+                // Never wipe already-captured frames of an active session by restarting capture.
+                if is_recognized_game && !has_real_frames {
                     if !self.smart_auto.can_auto_attach_run(&active_id) {
                         if self.smart_auto.is_manually_stopped(&active_id) {
                             self.smart_auto.status_reason = Some((
@@ -3898,7 +3929,12 @@ pub fn render_game_detective_screen_with_store(
                 );
                 let hw_agg = GameTelemetryAggregates::from_telemetry_frames(&effective_telemetry);
                 let diag_sum =
-                    build_session_stutter_diagnosis_summary(active_sum, &eps, &hw_agg, false);
+                    build_session_stutter_diagnosis_summary(active_sum, &eps, &hw_agg, false)
+                        .with_session_frames_culprits(
+                            &eps,
+                            &effective_telemetry,
+                            &session.identity,
+                        );
                 state.live_stutter_cache = Some(CachedStutterCorrelation {
                     key: cache_key,
                     episodes: eps.clone(),
@@ -7286,6 +7322,67 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                 rtl::pill(ui, lang, SeverityTone::Ok, gpu_note.text(lang));
             }
 
+            if !summary.background_culprits.is_empty() {
+                ui.add_space(6.0);
+                subcard_frame(true)
+                    .stroke(egui::Stroke::new(1.0, Palette::ACCENT_AMBER))
+                    .show(ui, |ui| {
+                        rtl::card_scope(ui, lang, |ui| {
+                            rtl::row_wrapped(ui, lang, |ui| {
+                                rtl::strong(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Background Activity Detected During Gameplay",
+                                        "نشاط خلفي مؤثر تم رصده أثناء اللعب",
+                                    ),
+                                    Palette::ACCENT_AMBER,
+                                );
+                                rtl::pill(
+                                    ui,
+                                    lang,
+                                    SeverityTone::Warn,
+                                    tr_logical(lang, "Read-Only Attribution", "تحديد بالاسم فقط"),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            for culprit in summary.background_culprits.iter().take(4) {
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    let badge_tone = match culprit.kind {
+                                        crate::diagnostics::game_perf::BackgroundCulpritKind::BackgroundDownloadOrPatch
+                                        | crate::diagnostics::game_perf::BackgroundCulpritKind::HighDiskIo => SeverityTone::Warn,
+                                        crate::diagnostics::game_perf::BackgroundCulpritKind::ConcurrentGpuOrRecorder
+                                        | crate::diagnostics::game_perf::BackgroundCulpritKind::HighCpuUsage => SeverityTone::Info,
+                                        crate::diagnostics::game_perf::BackgroundCulpritKind::HighRamUsage => SeverityTone::Neutral,
+                                    };
+                                    rtl::pill(ui, lang, badge_tone, culprit.kind.badge_label(lang));
+                                    rtl::label_colored(
+                                        ui,
+                                        lang,
+                                        culprit.summary(lang),
+                                        Palette::TEXT_PRIMARY,
+                                    );
+                                    if culprit.correlated_episode_count > 0 {
+                                        let ep_tag = if lang == Language::Arabic {
+                                            format!(
+                                                "متزامن مع {} نوبة تقطيع",
+                                                culprit.correlated_episode_count
+                                            )
+                                        } else {
+                                            format!(
+                                                "coincided with {} stutter(s)",
+                                                culprit.correlated_episode_count
+                                            )
+                                        };
+                                        rtl::small(ui, lang, &ep_tag, Palette::ACCENT_AMBER);
+                                    }
+                                });
+                            }
+                        });
+                    });
+            }
+
             ui.add_space(4.0);
 
             // Compact 4-KPI Strip + Next Investigation / Missing Limits (keeps Explorer above the fold on 1366x768)
@@ -9376,6 +9473,16 @@ fn render_episode_detail_inspector(
                 corr.cause_candidate.disclaimer_note(lang),
                 Palette::TEXT_MUTED,
             );
+            if let Some(ref dur_slice) = corr.during {
+                let ep_culprits =
+                    crate::diagnostics::game_perf::detect_background_culprits_for_slice(dur_slice);
+                for culprit in ep_culprits.iter().take(3) {
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        rtl::pill(ui, lang, SeverityTone::Warn, culprit.kind.badge_label(lang));
+                        rtl::small(ui, lang, culprit.summary(lang), Palette::ACCENT_AMBER);
+                    });
+                }
+            }
             if let Some(ext_line) = corr.during.as_ref().and_then(|m| {
                 m.external_ram_leader_name.as_ref().map(|n| {
                     format!(

@@ -22,7 +22,7 @@ use std::sync::{
 use std::time::Duration;
 
 pub const APP_RELEASE_VERSION: &str = "7.0.0-rc1";
-pub const APP_BUILD_LABEL: &str = "R6.5.4";
+pub const APP_BUILD_LABEL: &str = "R6.5.5";
 pub const DEFAULT_GITHUB_UPDATES_REPO: &str = "itsALONE/pc-detective";
 
 const MAX_INSTALLER_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;

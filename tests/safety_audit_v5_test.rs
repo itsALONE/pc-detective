@@ -24,7 +24,10 @@ fn v5_defaults_are_safe_read_only_and_opt_in() {
     assert!(!d.safe_mode);
     assert!(!d.effective_safe_mode());
     assert!(!d.start_with_windows);
-    assert!(!d.minimize_to_tray_on_close);
+    assert!(d.minimize_to_tray_on_close);
+    assert!(d.suspend_ui_when_minimized);
+    assert!(d.auto_best_idle_enabled);
+    assert!(!d.native_thermal_broker_enabled);
     assert!(!d.ai_assistant_enabled);
     assert!(!d.allow_remote_ai);
     assert!(!d.presentmon_import_enabled);

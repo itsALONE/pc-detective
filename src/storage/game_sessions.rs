@@ -258,6 +258,10 @@ pub struct SavedSessionSummary {
     pub excluded_transition_time_s: f64,
     #[serde(default)]
     pub summary_metric_revision: u32,
+    /// R6.5.5 Top read-only background culprits (downloaders, patchers, high CPU/RAM/recorder)
+    /// detected during gameplay or correlated with stutter episodes.
+    #[serde(default)]
+    pub top_background_culprits: Vec<crate::diagnostics::game_perf::BackgroundCulpritFinding>,
 }
 
 impl SavedSessionSummary {
@@ -1177,6 +1181,12 @@ pub fn build_summary_for_record_with_mode(
             .map(|s| s.excluded_transition_time_s)
             .unwrap_or(0.0),
         summary_metric_revision: CURRENT_SUMMARY_METRIC_REVISION,
+        top_background_culprits:
+            crate::diagnostics::game_perf::aggregate_session_background_culprits(
+                &[],
+                telemetry_frames,
+                Some(&session.identity),
+            ),
     }
 }
 
@@ -3704,7 +3714,12 @@ pub fn compute_v614_stutter_view_read_only(
         || record.telemetry_frames.is_empty();
 
     let summary =
-        build_session_stutter_diagnosis_summary(active_sum, &episodes, &hw, is_historical_limited);
+        build_session_stutter_diagnosis_summary(active_sum, &episodes, &hw, is_historical_limited)
+            .with_session_frames_culprits(
+                &episodes,
+                &record.telemetry_frames,
+                &record.session.identity,
+            );
 
     (episodes, summary)
 }

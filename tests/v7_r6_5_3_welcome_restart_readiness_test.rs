@@ -195,14 +195,22 @@ fn r653_post_apply_restart_prompt_rules_safe_mode_guard_and_rendering() {
 #[test]
 fn r653_settings_readiness_checklist_states_and_reopen_button() {
     let mut settings = AppSettings::default();
+    let s_default = evaluate_setup_readiness(
+        EtwMonitoringPermissionState::PendingSignOut,
+        false,
+        &settings,
+    );
+    assert!(!s_default.fps_permission_active);
+    assert!(s_default.fps_restart_required);
+    assert!(!s_default.recovery_ready);
+    assert!(s_default.auto_monitoring_enabled);
+
+    settings.smart_auto_capture_enabled = false;
     let s0 = evaluate_setup_readiness(
         EtwMonitoringPermissionState::PendingSignOut,
         false,
         &settings,
     );
-    assert!(!s0.fps_permission_active);
-    assert!(s0.fps_restart_required);
-    assert!(!s0.recovery_ready);
     assert!(!s0.auto_monitoring_enabled);
 
     settings.enable_automatic_session_recording();

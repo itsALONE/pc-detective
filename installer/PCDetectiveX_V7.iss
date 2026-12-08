@@ -100,11 +100,14 @@ Name: "arabic"; MessagesFile: "compiler:Languages\Arabic.isl"; InfoBeforeFile: "
 [CustomMessages]
 ; --- English ---
 english.ShortcutsGroup=Shortcuts:
-english.DesktopShortcutTask=Create a desktop shortcut for PC DETECTIVE X V7
+english.DesktopShortcutTask=Create a desktop shortcut for PC Detective
 english.RecoveryShortcutTask=Create a desktop shortcut for Recovery
-english.PermissionsGroup=Optional Permissions:
+english.StartupGroup=Startup & Background Monitoring:
+english.AutoStartTask=Start PC Detective silently in the system tray when Windows starts (zero popup, instant background game monitoring)
+english.PermissionsGroup=Optional Permissions & Protected Recovery:
 english.PerfLogUsersTask=Enable automatic game FPS recording permission (adds your user account to Windows Performance Log Users — no driver or background service)
-english.LaunchAppDesc=Launch PC DETECTIVE X V7 (Standard User — non-elevated)
+english.InitRecoveryTask=Pre-initialize Protected Recovery store (C:\ProgramData\PCDetectiveX\Recovery) with hardened Admin+SYSTEM ACLs
+english.LaunchAppDesc=Launch PC Detective (Standard User — non-elevated)
 english.GameActiveBlock=SAFE PAUSE: An active game or anti-cheat process is currently running.%n%nTo avoid any interference with your game or anti-cheat software, setup will stop safely without making any changes. Close all games first and try again.
 english.AppRunningRetryPrompt=PC DETECTIVE X (or one of its companion tools) is currently running from this folder and may have an active recording or recovery operation.%n%nThis installer will NOT forcibly close the application. Please save your work and close PC DETECTIVE X normally (including from the system tray), then click Retry — or click Cancel to abort safely.
 english.AppRunningAbortMsg=Operation cancelled safely because PC DETECTIVE X is still running. Close the application before installing, upgrading, repairing, or uninstalling.
@@ -121,11 +124,14 @@ english.UninstallPreserveFailed=SAFETY ABORT: Could not verify and preserve stan
 
 ; --- Arabic ---
 arabic.ShortcutsGroup=الاختصارات:
-arabic.DesktopShortcutTask=إنشاء اختصار على سطح المكتب لتطبيق PC DETECTIVE X V7
+arabic.DesktopShortcutTask=إنشاء اختصار على سطح المكتب لتطبيق PC Detective
 arabic.RecoveryShortcutTask=إنشاء اختصار على سطح المكتب للاسترداد
-arabic.PermissionsGroup=الصلاحيات الاختيارية:
+arabic.StartupGroup=بدء التشغيل والمراقبة الخلفية:
+arabic.AutoStartTask=تشغيل PC Detective بصمت في شريط النظام مع بدء تشغيل ويندوز (دون نافذة منبثقة، لمراقبة الألعاب تلقائياً)
+arabic.PermissionsGroup=الصلاحيات الاختيارية والاسترداد المحمي:
 arabic.PerfLogUsersTask=تفعيل صلاحية التسجيل التلقائي لمعدل إطارات الألعاب (يضيف حسابك إلى مجموعة Windows Performance Log Users — بدون تعريف نواة أو خدمة خلفية)
-arabic.LaunchAppDesc=تشغيل PC DETECTIVE X V7 (مستخدم قياسي — بدون تصعيد مسؤول)
+arabic.InitRecoveryTask=التهيئة المسبقة لمخزن الاسترداد المحمي (C:\ProgramData\PCDetectiveX\Recovery) بصلاحيات محصّنة (Admin+SYSTEM)
+arabic.LaunchAppDesc=تشغيل PC Detective (مستخدم قياسي — بدون تصعيد مسؤول)
 arabic.GameActiveBlock=توقف آمن: تم رصد لعبة أو نظام مكافحة غش نشط حالياً.%n%nحفاظاً على استقرار لعبتك وعدم التداخل مع مضادات الغش، سيتوقف المثبّت بأمان دون إجراء أي تغيير. أغلق جميع الألعاب أولاً ثم أعد المحاولة.
 arabic.AppRunningRetryPrompt=تطبيق PC DETECTIVE X (أو إحدى أدواته المرافقة) يعمل حالياً من هذا المجلد وقد يحتوي على جلسة تسجيل نشطة أو عملية استرداد.%n%nلن يقوم هذا المثبّت بإغلاق التطبيق قسراً. يرجى حفظ عملك وإغلاق التطبيق بشكل طبيعي (بما في ذلك من أيقونة شريط المهام)، ثم الضغط على «إعادة المحاولة» — أو «إلغاء» للتوقف بأمان.
 arabic.AppRunningAbortMsg=تم إلغاء العملية بأمان لأن PC DETECTIVE X لا يزال يعمل. يرجى إغلاق التطبيق قبل التثبيت أو الترقية أو الإصلاح أو الإزالة.
@@ -143,7 +149,12 @@ arabic.UninstallPreserveFailed=إيقاف أمان: تعذّر توثيق وحف
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"
 Name: "recoveryshortcut"; Description: "{cm:RecoveryShortcutTask}"; GroupDescription: "{cm:ShortcutsGroup}"; Flags: unchecked
+Name: "autostart"; Description: "{cm:AutoStartTask}"; GroupDescription: "{cm:StartupGroup}"
 Name: "perflogusers"; Description: "{cm:PerfLogUsersTask}"; GroupDescription: "{cm:PermissionsGroup}"
+Name: "initrecovery"; Description: "{cm:InitRecoveryTask}"; GroupDescription: "{cm:PermissionsGroup}"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PCDetectiveX"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Files]
 Source: "{#StageDir}\pc-detective-x.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -894,6 +905,13 @@ begin
     ' -ExpectedEmergencySha256 {#ExpectedEmergencyExeSha256}' +
     ' -AuditDir ' + SafeQuotedArg(AuditDir) +
     ' -DiagnosticLogPath ' + SafeQuotedArg(DiagLog);
+  if not WizardIsTaskSelected('initrecovery') then
+  begin
+    PsParams := PsParams + ' -SkipRecoveryInit';
+    Log('PCDX:initrecovery-task=skipped');
+  end
+  else
+    Log('PCDX:initrecovery-task=selected');
 
   ExecOk := Exec(PsExe, PsParams, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
   LogHelperDiagnostics('HardenAndVerify', DiagLog, ExecOk, ResultCode);

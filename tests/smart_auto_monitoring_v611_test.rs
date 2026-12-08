@@ -214,14 +214,26 @@ fn contains_unshaped_nominal_arabic_run(rendered: &str) -> bool {
 #[test]
 fn v611_smart_auto_defaults_opt_in_safe_mode_and_process_scoping() {
     let defaults = AppSettings::default();
-    assert!(!defaults.smart_auto_capture_enabled);
+    // R6.5.5: Fresh installs enable Smart Auto-Capture & PresentMon Live Capture out of the box
+    // (always strictly blocked in Safe Mode and scoped to active game sessions).
+    assert!(defaults.smart_auto_capture_enabled);
+    assert!(defaults.presentmon_live_capture_enabled);
     assert!(defaults.smart_auto_save_lightweight_normal);
-    assert!(!defaults.allows_smart_auto_capture());
-    assert!(!defaults.allows_scoped_live_capture_for_game(true));
-    assert!(!defaults.allows_scoped_live_capture_for_game(false));
+    assert!(defaults.allows_smart_auto_capture());
+    assert!(defaults.allows_scoped_live_capture_for_game(true));
+
+    let disabled = AppSettings {
+        smart_auto_capture_enabled: false,
+        presentmon_live_capture_enabled: false,
+        ..Default::default()
+    };
+    assert!(!disabled.allows_smart_auto_capture());
+    assert!(!disabled.allows_scoped_live_capture_for_game(true));
+    assert!(!disabled.allows_scoped_live_capture_for_game(false));
 
     let opt_in = AppSettings {
         smart_auto_capture_enabled: true,
+        presentmon_live_capture_enabled: false,
         ..Default::default()
     };
     assert!(opt_in.allows_smart_auto_capture());
