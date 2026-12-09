@@ -12,6 +12,7 @@ pub mod network;
 pub mod startup_tray;
 pub mod storage_io;
 pub mod thermal_broker_ipc;
+pub mod winget_apps;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

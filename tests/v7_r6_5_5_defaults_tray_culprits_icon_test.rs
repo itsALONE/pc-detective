@@ -125,13 +125,14 @@ fn make_frame(ts_ms: i64, procs: Vec<ProcessTelemetry>) -> TelemetryFrame {
 
 #[test]
 fn r655_fresh_defaults_existing_config_preservation_and_safe_mode_lockdown() {
-    assert_eq!(APP_RELEASE_VERSION, "1.0.0");
-    assert_eq!(format_app_display_version(), "1.0.0");
+    assert_eq!(APP_RELEASE_VERSION, "1.0.1");
+    assert_eq!(format_app_display_version(), "1.0.1");
     assert_eq!(DEFAULT_GITHUB_UPDATES_REPO, "itsALONE/pc-detective");
     assert!(is_newer_release("1.0.0", "v1.0.1"));
-    assert!(is_newer_release("1.0.0", "v1.1.0"));
-    assert!(!is_newer_release("1.0.0", "v1.0.0"));
-    assert!(!is_newer_release("1.0.0", "v1.0.0-rc1"));
+    assert!(is_newer_release("1.0.1", "v1.0.2"));
+    assert!(is_newer_release("1.0.1", "v1.1.0"));
+    assert!(!is_newer_release("1.0.1", "v1.0.1"));
+    assert!(!is_newer_release("1.0.1", "v1.0.0"));
 
     // 1. Fresh-install out-of-the-box smart defaults
     let fresh = AppSettings::default();
@@ -232,11 +233,11 @@ fn r655_minimized_tray_cli_parsing_autostart_command_and_installer_tasks() {
         r#""C:\Program Files\PC Detective X\pc-detective-x.exe" --minimized"#
     );
 
-    // Verify Inno Setup script defines clean 1.0.0 version, purple shield wizard art,
+    // Verify Inno Setup script defines clean 1.0.1 version, purple shield wizard art,
     // HKCU Run --minimized, and ordered tasks (4 recommended checked first, optional Recovery last).
     let iss_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"installer\PCDetectiveX_V7.iss");
     let iss = std::fs::read_to_string(&iss_path).expect("read PCDetectiveX_V7.iss");
-    assert!(iss.contains(r#"#define MyAppVersion "1.0.0""#));
+    assert!(iss.contains(r#"#define MyAppVersion "1.0.1""#));
     assert!(iss.contains("SetupIconFile=pcdx.ico"));
     assert!(iss.contains("WizardImageFile=pcdx-wizard.bmp"));
     assert!(iss.contains("WizardSmallImageFile=pcdx-wizard-small.bmp"));

@@ -5,6 +5,7 @@ pub mod i18n;
 pub mod icons;
 pub mod locale_catalog;
 pub mod rtl;
+pub mod screens_essential_apps;
 pub mod screens_game;
 pub mod screens_game_history;
 pub mod screens_optimizer;
@@ -34,11 +35,17 @@ pub enum AppArea {
     #[default]
     Detective,
     Optimizer,
+    EssentialApps,
     Recovery,
 }
 
 impl AppArea {
-    pub const ALL: [AppArea; 3] = [AppArea::Detective, AppArea::Optimizer, AppArea::Recovery];
+    pub const ALL: [AppArea; 4] = [
+        AppArea::Detective,
+        AppArea::Optimizer,
+        AppArea::EssentialApps,
+        AppArea::Recovery,
+    ];
 
     pub const fn label_logical(self, lang: Language) -> &'static str {
         match (self, lang) {
@@ -46,6 +53,8 @@ impl AppArea {
             (AppArea::Detective, Language::Arabic) => "المحقق",
             (AppArea::Optimizer, Language::English) => "Optimizer",
             (AppArea::Optimizer, Language::Arabic) => "المحسّن",
+            (AppArea::EssentialApps, Language::English) => "Essential Apps",
+            (AppArea::EssentialApps, Language::Arabic) => "التطبيقات الأساسية",
             (AppArea::Recovery, Language::English) => "Recovery",
             (AppArea::Recovery, Language::Arabic) => "الاسترداد",
         }
@@ -65,6 +74,12 @@ impl AppArea {
             (AppArea::Optimizer, Language::Arabic) => {
                 "تحسينات ويندوز الآمنة وملفات الألعاب ومقارنة الأداء قبل وبعد وفحص السلامة مع الاسترداد المحمي"
             }
+            (AppArea::EssentialApps, Language::English) => {
+                "Post-format official Microsoft Winget app installer (39 curated apps, zero hosted binaries)"
+            }
+            (AppArea::EssentialApps, Language::Arabic) => {
+                "مثبّت التطبيقات الأساسية بعد الفورمات عبر Winget الرسمي (39 تطبيقاً موثقاً)"
+            }
             (AppArea::Recovery, Language::English) => {
                 "Protected recovery status, verified transaction rollback, and emergency recovery tools"
             }
@@ -78,6 +93,7 @@ impl AppArea {
         match raw.trim().to_ascii_lowercase().as_str() {
             "detective" | "diagnostics" | "diag" => Some(AppArea::Detective),
             "optimizer" | "opt" | "tweaks" => Some(AppArea::Optimizer),
+            "essential_apps" | "essential-apps" | "apps" | "winget" => Some(AppArea::EssentialApps),
             "recovery" | "rec" | "rollback" => Some(AppArea::Recovery),
             _ => None,
         }

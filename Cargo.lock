@@ -2367,7 +2367,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pc-detective-x"
-version = "3.0.0"
+version = "1.0.1"
 dependencies = [
  "ar-reshaper",
  "bincode",
@@ -2381,6 +2381,7 @@ dependencies = [
  "nvml-wrapper",
  "pcdx-optimizer",
  "pcdx-recovery",
+ "png 0.18.1",
  "quick-xml 0.37.5",
  "redb",
  "serde",

@@ -36,6 +36,9 @@ use crate::ui::locale_catalog::{
     sensor_status_text, TextKey,
 };
 use crate::ui::rtl;
+use crate::ui::screens_essential_apps::{
+    render_essential_apps_screen, render_essential_apps_sidebar,
+};
 use crate::ui::screens_game::{
     render_game_detective_screen_with_store, EpisodeFilterMode, EpisodeSortField,
     GameDetectiveState, GameSubPage,
@@ -65,7 +68,7 @@ use crate::windows::{
     WindowsEventQueryMetadata, WindowsSystemEvent,
 };
 use crossbeam_channel::{Receiver, Sender};
-use egui::{Align, Color32, Layout, RichText, ScrollArea, Ui};
+use egui::{Align, Color32, Layout, RichText, ScrollArea, Stroke, Ui};
 use egui_plot::{Line, Plot, PlotPoints, Polygon, VLine};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -260,6 +263,7 @@ pub struct TopBarGeometrySnapshot {
     pub panel_rect: egui::Rect,
     pub nav_detective_rect: egui::Rect,
     pub nav_optimizer_rect: egui::Rect,
+    pub nav_essential_apps_rect: egui::Rect,
     pub nav_settings_rect: egui::Rect,
     pub lang_switch_rect: egui::Rect,
     pub update_pill_rect: Option<egui::Rect>,
@@ -271,11 +275,65 @@ impl Default for TopBarGeometrySnapshot {
             panel_rect: egui::Rect::NOTHING,
             nav_detective_rect: egui::Rect::NOTHING,
             nav_optimizer_rect: egui::Rect::NOTHING,
+            nav_essential_apps_rect: egui::Rect::NOTHING,
             nav_settings_rect: egui::Rect::NOTHING,
             lang_switch_rect: egui::Rect::NOTHING,
             update_pill_rect: None,
         }
     }
+}
+
+/// Paints a crisp vector-drawn Gear icon button for Settings (avoids missing Unicode font glyphs
+/// across Windows DPI scales and matches the obsidian-violet workstation palette).
+fn paint_settings_gear_button(
+    ui: &mut Ui,
+    lang: Language,
+    selected: bool,
+    tooltip_logical: &str,
+) -> egui::Response {
+    let size = egui::vec2(32.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let (fill, stroke, icon_col) = if selected {
+            (
+                Palette::BG_SELECTED,
+                Stroke::new(1.3, Palette::ACCENT_PURPLE_SOFT),
+                Color32::WHITE,
+            )
+        } else if response.hovered() {
+            (
+                Palette::BG_HOVER,
+                Stroke::new(1.2, Palette::BORDER_STRONG),
+                Palette::TEXT_LUMINOUS,
+            )
+        } else {
+            (
+                Palette::BG_ELEVATED,
+                Stroke::new(1.0, Color32::from_rgb(56, 54, 80)),
+                Palette::TEXT_SECONDARY,
+            )
+        };
+        painter.rect(rect, egui::Rounding::same(7.0), fill, stroke);
+
+        let center = rect.center();
+        let outer_r = 6.2_f32;
+        let tooth_r = 8.4_f32;
+        let inner_r = 2.8_f32;
+        // 8 crisp gear teeth
+        for i in 0..8 {
+            let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let p1 = center + egui::vec2(cos_a * (outer_r - 0.8), sin_a * (outer_r - 0.8));
+            let p2 = center + egui::vec2(cos_a * tooth_r, sin_a * tooth_r);
+            painter.line_segment([p1, p2], Stroke::new(2.1, icon_col));
+        }
+        // Outer gear body ring & hollow inner hub
+        painter.circle_stroke(center, outer_r - 1.1, Stroke::new(2.0, icon_col));
+        painter.circle_filled(center, inner_r, fill);
+        painter.circle_stroke(center, inner_r, Stroke::new(1.1, icon_col));
+    }
+    response.on_hover_text(rtl::tooltip_job(ui, lang, tooltip_logical))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,6 +659,7 @@ pub struct PcDetectiveApp {
     settings_highlight_until: Option<std::time::Instant>,
     auto_run_health_check_once: bool,
     update_checker: crate::diagnostics::update_checker::UpdateCheckerController,
+    essential_apps: crate::windows::winget_apps::EssentialAppsState,
     top_bar_geometry: TopBarGeometrySnapshot,
 }
 
@@ -995,7 +1054,21 @@ impl PcDetectiveApp {
                 _ => (None, None, None),
             };
 
-        let requested_area = parse_cli_or_env_area().unwrap_or(AppArea::Detective);
+        let requested_tab_num: Option<usize> = {
+            let args: Vec<String> = std::env::args().collect();
+            args.windows(2)
+                .find(|w| w[0] == "--tab")
+                .map(|w| w[1].clone())
+                .or_else(|| std::env::var("PCDX_INITIAL_TAB").ok())
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        };
+        let requested_area = parse_cli_or_env_area().unwrap_or_else(|| {
+            if requested_tab_num == Some(16) {
+                AppArea::EssentialApps
+            } else {
+                AppArea::Detective
+            }
+        });
         let initial_area = if requested_area == AppArea::Recovery {
             optimizer_ui.open_recovery_drawer();
             AppArea::Optimizer
@@ -1101,6 +1174,7 @@ impl PcDetectiveApp {
             settings_highlight_until,
             auto_run_health_check_once,
             update_checker: crate::diagnostics::update_checker::UpdateCheckerController::new(),
+            essential_apps: crate::windows::winget_apps::EssentialAppsState::default(),
             top_bar_geometry: TopBarGeometrySnapshot::default(),
         };
         let suppress_update_net = std::env::var("PCDX_SCREENSHOT_BMP").is_ok()
@@ -2128,9 +2202,55 @@ impl PcDetectiveApp {
             settings_highlight_until: None,
             auto_run_health_check_once: false,
             update_checker: crate::diagnostics::update_checker::UpdateCheckerController::new(),
+            essential_apps: crate::windows::winget_apps::EssentialAppsState {
+                disable_auto_scan_for_test: true,
+                ..Default::default()
+            },
             top_bar_geometry: TopBarGeometrySnapshot::default(),
         };
         (app, frame_tx, events_tx)
+    }
+
+    fn active_gaming_gate_names(&self) -> Vec<String> {
+        let mut hits: Vec<String> = Vec::new();
+        if let Some(sess) = &self.game_detective.active_session {
+            if sess.is_active && !sess.identity.name.trim().is_empty() {
+                let name = sess.identity.name.clone();
+                if !hits.iter().any(|h| h.eq_ignore_ascii_case(&name)) {
+                    hits.push(name);
+                }
+            }
+        }
+        if let Some(det) = &self.game_detective.smart_auto.detected_game {
+            if !det.identity.name.trim().is_empty() {
+                let name = det.identity.name.clone();
+                if !hits.iter().any(|h| h.eq_ignore_ascii_case(&name)) {
+                    hits.push(name);
+                }
+            }
+        }
+        if let Some(frame) = self.history.back() {
+            for proc_item in &frame.top_processes {
+                let low = proc_item.name.to_ascii_lowercase();
+                let is_gate_proc = low.contains("easyanticheat")
+                    || low.contains("battleye")
+                    || low == "vgc.exe"
+                    || low.starts_with("valorant")
+                    || low == "league of legends.exe"
+                    || low == "cod.exe"
+                    || low == "blackops3.exe"
+                    || low == "discovery.exe"
+                    || low == "overwatch.exe"
+                    || low == "cs2.exe"
+                    || low == "r5apex.exe"
+                    || low.starts_with("fortniteclient")
+                    || low.contains("gameoverlayui");
+                if is_gate_proc && !hits.iter().any(|h| h.eq_ignore_ascii_case(&proc_item.name)) {
+                    hits.push(proc_item.name.clone());
+                }
+            }
+        }
+        hits
     }
 
     pub fn navigate_to_settings_section(&mut self, target: SettingsFocusTarget) {
@@ -3631,6 +3751,10 @@ impl PcDetectiveApp {
         self.update_checker
             .sync_safe_mode(self.settings.effective_safe_mode());
         let update_poll_busy = self.update_checker.poll();
+        let essential_apps_changed = self.essential_apps.poll_background();
+        let essential_apps_busy = essential_apps_changed
+            || self.essential_apps.is_scanning()
+            || self.essential_apps.is_busy();
         if self.update_checker.take_ready_to_exit_for_update() && !self.headless_test_mode {
             self.hidden_in_tray = false;
             self.initial_tray_hide_frames = 0;
@@ -3680,8 +3804,8 @@ impl PcDetectiveApp {
             ctx.request_repaint_after(repaint_dur);
         }
 
-        if self.optimizer_ui.poll_async_jobs() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        if self.optimizer_ui.poll_async_jobs() || essential_apps_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(180));
         }
 
         let lang = self.settings.language;
@@ -3731,6 +3855,7 @@ impl PcDetectiveApp {
                 let panel_rect = ui.max_rect();
                 let mut nav_detective_rect = egui::Rect::NOTHING;
                 let mut nav_optimizer_rect = egui::Rect::NOTHING;
+                let mut nav_essential_apps_rect = egui::Rect::NOTHING;
                 let mut nav_settings_rect = egui::Rect::NOTHING;
                 let mut lang_switch_rect = egui::Rect::NOTHING;
                 let mut update_pill_rect: Option<egui::Rect> = None;
@@ -3738,16 +3863,26 @@ impl PcDetectiveApp {
                 let mut corner_rendered_inline = false;
                 let mut smart_ind_rendered_inline = false;
                 let min_corner_width = if available_update_tag.is_some() {
-                    320.0
+                    520.0
                 } else {
-                    142.0
+                    365.0
                 };
 
                 let mut jump_to_settings = false;
                 let mut switch_lang_clicked: Option<Language> = None;
+                let mut selected_view_mode: Option<UiViewMode> = None;
+
+                let settings_selected = self.active_area == AppArea::Detective
+                    && self.active_tab == ScreenTab::SettingsAndPerformance;
+                let settings_tip = tr_logical(
+                    lang,
+                    "Settings — Language, software updates, tray integration, and safety",
+                    "الإعدادات — اللغة وتحديثات التطبيق وشريط النظام وإعدادات السلامة",
+                );
 
                 let row_h = ui.spacing().interact_size.y.max(28.0);
-                // Row 1: Primary Leading Navigation + View Mode on Leading Side | Corner-Isolated Language Switcher on Opposite Corner
+                // Row 1: Leading Primary Modes (Detective | Optimizer | Essential Apps + Auto Monitoring)
+                //      | Trailing Controls (Simple View | Advanced View | Gear Settings | Language Switcher)
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), row_h),
                     leading_layout,
@@ -3792,7 +3927,7 @@ impl PcDetectiveApp {
                         true,
                         Some(AppArea::Detective.tooltip_logical(lang)),
                         None,
-                        Some(60.0),
+                        Some(64.0),
                     );
                     nav_detective_rect = det_resp.rect;
                     if det_resp.clicked() {
@@ -3816,74 +3951,36 @@ impl PcDetectiveApp {
                         true,
                         Some(AppArea::Optimizer.tooltip_logical(lang)),
                         None,
-                        Some(64.0),
+                        Some(68.0),
                     );
                     nav_optimizer_rect = opt_resp.rect;
                     if opt_resp.clicked() {
                         self.active_area = AppArea::Optimizer;
                     }
 
-                    let settings_selected = self.active_area == AppArea::Detective
-                        && self.active_tab == ScreenTab::SettingsAndPerformance;
-                    let set_resp = rtl::button_styled_with_min_width(
+                    let apps_selected = self.active_area == AppArea::EssentialApps;
+                    let apps_resp = rtl::button_styled_with_min_width(
                         ui,
                         lang,
                         ButtonVariant::Tab,
-                        tr_logical(lang, "Settings", "الإعدادات"),
-                        settings_selected,
+                        AppArea::EssentialApps.label_logical(lang),
+                        apps_selected,
                         true,
-                        Some(tr_logical(
-                            lang,
-                            "Language, software updates, display density, and safety settings",
-                            "اللغة وتحديثات التطبيق وكثافة العرض وإعدادات السلامة",
-                        )),
+                        Some(AppArea::EssentialApps.tooltip_logical(lang)),
                         None,
-                        Some(60.0),
+                        Some(96.0),
                     );
-                    nav_settings_rect = set_resp.rect;
-                    if set_resp.clicked() {
-                        jump_to_settings = true;
-                    }
-
-                    ui.separator();
-                    for vm in [UiViewMode::Simple, UiViewMode::Advanced] {
-                        let vm_tip = match vm {
-                            UiViewMode::Simple => tr_logical(
-                                lang,
-                                "Clean everyday view focused on clear answers",
-                                "عرض مبسط يركّز على النتائج الواضحة دون تعقيد",
-                            ),
-                            UiViewMode::Advanced => tr_logical(
-                                lang,
-                                "Full technical telemetry, PIDs, paths, and sampling controls",
-                                "العرض المتقدم مع القياسات الفنية والمعرّفات وإعدادات المسح",
-                            ),
-                        };
-                        if rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Tab,
-                            vm.label(lang),
-                            self.settings.view_mode == vm,
-                            true,
-                            Some(vm_tip),
-                            None,
-                            Some(56.0),
-                        )
-                        .clicked()
-                        {
-                            self.settings.view_mode = vm;
-                            if vm == UiViewMode::Simple
-                                && !self.game_detective.active_subpage.is_simple_primary()
-                            {
-                                self.game_detective.active_subpage = GameSubPage::LiveFpsMonitor;
-                            }
+                    nav_essential_apps_rect = apps_resp.rect;
+                    if apps_resp.clicked() {
+                        if self.active_area == AppArea::Optimizer {
+                            self.optimizer_ui.release_transient_caches();
                         }
+                        self.active_area = AppArea::EssentialApps;
                     }
 
                     if !adv_view
                         && !smart_ind.is_empty()
-                        && ui.available_width() > min_corner_width + 320.0
+                        && ui.available_width() > min_corner_width + 140.0
                     {
                         smart_ind_rendered_inline = true;
                         ui.separator();
@@ -3892,7 +3989,7 @@ impl PcDetectiveApp {
                         }
                     }
 
-                    // Opposite-Corner Isolated Language Switcher + Optional Update Available Pill
+                    // Trailing Controls Side: [Update?] [Simple View] [Advanced View] [Gear Settings] [Language Switcher]
                     if ui.available_width() >= min_corner_width {
                         corner_rendered_inline = true;
                         ui.allocate_ui_with_layout(
@@ -3927,8 +4024,54 @@ impl PcDetectiveApp {
                                 switch_lang_clicked = Some(switch_lang);
                             }
 
+                            // Crisp vector Gear Icon button for Settings
+                            let gear_resp = paint_settings_gear_button(
+                                ui,
+                                lang,
+                                settings_selected,
+                                settings_tip,
+                            );
+                            nav_settings_rect = gear_resp.rect;
+                            if gear_resp.clicked() {
+                                jump_to_settings = true;
+                            }
+
+                            ui.separator();
+
+                            // In opposite_corner_layout (right-to-left in EN, left-to-right in AR),
+                            // emit Advanced first then Simple so visual reading order is Simple | Advanced | Gear | Lang!
+                            for vm in [UiViewMode::Advanced, UiViewMode::Simple] {
+                                let vm_tip = match vm {
+                                    UiViewMode::Simple => tr_logical(
+                                        lang,
+                                        "Clean everyday view focused on clear answers",
+                                        "عرض مبسط يركّز على النتائج الواضحة دون تعقيد",
+                                    ),
+                                    UiViewMode::Advanced => tr_logical(
+                                        lang,
+                                        "Full technical telemetry, PIDs, paths, and sampling controls",
+                                        "العرض المتقدم مع القياسات الفنية والمعرّفات وإعدادات المسح",
+                                    ),
+                                };
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Tab,
+                                    vm.label(lang),
+                                    self.settings.view_mode == vm,
+                                    true,
+                                    Some(vm_tip),
+                                    None,
+                                    Some(56.0),
+                                )
+                                .clicked()
+                                {
+                                    selected_view_mode = Some(vm);
+                                }
+                            }
+
                             if let Some(ref tag) = available_update_tag {
-                                ui.add_space(10.0);
+                                ui.add_space(6.0);
                                 let upd_label = if is_ar {
                                     format!("تحديث متاح: {tag}")
                                 } else {
@@ -3944,7 +4087,7 @@ impl PcDetectiveApp {
                                 .stroke(egui::Stroke::new(1.3, Color32::from_rgb(52, 211, 153)))
                                 .rounding(egui::Rounding::same(8.0))
                                 .wrap_mode(egui::TextWrapMode::Extend)
-                                .min_size(egui::vec2(158.0, 26.0));
+                                .min_size(egui::vec2(150.0, 26.0));
                                 let upd_resp = ui.add(upd_btn).on_hover_text(rtl::tooltip_job(
                                     ui,
                                     lang,
@@ -3963,7 +4106,7 @@ impl PcDetectiveApp {
                     }
                 });
 
-                // Fallback opposite-corner row on ultra-narrow viewports so the language switcher never clips
+                // Fallback trailing controls row on ultra-narrow viewports so controls never clip
                 if !corner_rendered_inline {
                     ui.add_space(3.0);
                     ui.allocate_ui_with_layout(
@@ -3997,8 +4140,40 @@ impl PcDetectiveApp {
                         if lang_resp.clicked() {
                             switch_lang_clicked = Some(switch_lang);
                         }
+
+                        let gear_resp = paint_settings_gear_button(
+                            ui,
+                            lang,
+                            settings_selected,
+                            settings_tip,
+                        );
+                        nav_settings_rect = gear_resp.rect;
+                        if gear_resp.clicked() {
+                            jump_to_settings = true;
+                        }
+
+                        ui.separator();
+
+                        for vm in [UiViewMode::Advanced, UiViewMode::Simple] {
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Tab,
+                                vm.label(lang),
+                                self.settings.view_mode == vm,
+                                true,
+                                None,
+                                None,
+                                Some(56.0),
+                            )
+                            .clicked()
+                            {
+                                selected_view_mode = Some(vm);
+                            }
+                        }
+
                         if let Some(ref tag) = available_update_tag {
-                            ui.add_space(10.0);
+                            ui.add_space(6.0);
                             let upd_label = if is_ar {
                                 format!("تحديث متاح: {tag}")
                             } else {
@@ -4014,7 +4189,7 @@ impl PcDetectiveApp {
                             .stroke(egui::Stroke::new(1.3, Color32::from_rgb(52, 211, 153)))
                             .rounding(egui::Rounding::same(8.0))
                             .wrap_mode(egui::TextWrapMode::Extend)
-                            .min_size(egui::vec2(158.0, 26.0));
+                            .min_size(egui::vec2(150.0, 26.0));
                             let upd_resp = ui.add(upd_btn).on_hover_text(rtl::tooltip_job(
                                 ui,
                                 lang,
@@ -4030,6 +4205,15 @@ impl PcDetectiveApp {
                             }
                         }
                     });
+                }
+
+                if let Some(vm) = selected_view_mode {
+                    self.settings.view_mode = vm;
+                    if vm == UiViewMode::Simple
+                        && !self.game_detective.active_subpage.is_simple_primary()
+                    {
+                        self.game_detective.active_subpage = GameSubPage::LiveFpsMonitor;
+                    }
                 }
 
                 // Row 2: Active Smart Auto status pills (when not inline on Row 1) and/or Advanced View controls.
@@ -4153,6 +4337,7 @@ impl PcDetectiveApp {
                     panel_rect,
                     nav_detective_rect,
                     nav_optimizer_rect,
+                    nav_essential_apps_rect,
                     nav_settings_rect,
                     lang_switch_rect,
                     update_pill_rect,
@@ -4265,6 +4450,15 @@ impl PcDetectiveApp {
                                         self.optimizer_ui.sub_view = OptimizerSubView::Tweaks;
                                         self.optimizer_ui.open_recovery_drawer();
                                     }
+                                }
+                                AppArea::EssentialApps => {
+                                    render_essential_apps_sidebar(
+                                        ui,
+                                        &mut self.essential_apps,
+                                        lang,
+                                        compact,
+                                        btn_w,
+                                    );
                                 }
                                 AppArea::Optimizer | AppArea::Recovery => {
                                     if !self
@@ -4558,6 +4752,17 @@ impl PcDetectiveApp {
                                     &self.optimizer_ui.benchmark.library.baseline_session_ids,
                                 );
                             }
+                        }
+                        AppArea::EssentialApps => {
+                            let active_games = self.active_gaming_gate_names();
+                            let safe_mode = self.settings.effective_safe_mode();
+                            render_essential_apps_screen(
+                                ui,
+                                &mut self.essential_apps,
+                                lang,
+                                safe_mode,
+                                &active_games,
+                            );
                         }
                         AppArea::Recovery => {
                             render_recovery_screen_with_mode(
@@ -4948,13 +5153,17 @@ impl eframe::App for PcDetectiveApp {
                     && self.active_tab == ScreenTab::WindowsEventAnalyzer
                     && self.events.is_empty()
                     && pass < 120;
+                let essential_apps_waiting = self.active_area == AppArea::EssentialApps
+                    && self.essential_apps.is_scanning()
+                    && pass < 220;
                 let max_wait_passes = if optimizer_waiting { 900 } else { 220 };
                 if (self.live_samples_received == 0
                     || self.inventory.is_none()
                     || (self.network_history.is_empty() && pass < 40)
                     || self.game_detective.session_async_loader.is_loading_any()
                     || optimizer_waiting
-                    || events_waiting)
+                    || events_waiting
+                    || essential_apps_waiting)
                     && pass < max_wait_passes
                 {
                     std::thread::sleep(Duration::from_millis(35));

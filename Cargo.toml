@@ -1,6 +1,6 @@
 [package]
 name = "pc-detective-x"
-version = "3.0.0"
+version = "1.0.1"
 edition = "2021"
 authors = ["PC Detective X Systems Engineering"]
 description = "Ultra-low-overhead native Windows hardware, freeze, and memory forensics suite"
@@ -32,6 +32,7 @@ quick-xml = "0.37"
 arabic_reshaper = { package = "ar-reshaper", version = "1.5" }
 ureq = { version = "2.10", features = ["json"] }
 url = "2.5"
+png = "0.18.1"
 pcdx-optimizer = { path = "optimizer" }
 pcdx-recovery = { path = "recovery" }
 

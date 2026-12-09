@@ -85,6 +85,7 @@ define_catalog! {
     Tab13ReportCenter => { en: "13. Professional Report Center", ar: "13. مركز التقارير الاحترافية" },
     Tab14Settings => { en: "14. Settings & Performance", ar: "14. الإعدادات والأداء" },
     Tab15GameDetective => { en: "15. Game Performance & Crashes", ar: "15. محقق أداء الألعاب والأعطال" },
+    Tab16EssentialApps => { en: "16. Essential Apps", ar: "16. التطبيقات الأساسية" },
 
     // Common Labels, Actions & Empty States
     BtnRunDeepScan => { en: "Run 6-Stage Deep Scan", ar: "تشغيل الفحص العميق (6 مراحل)" },

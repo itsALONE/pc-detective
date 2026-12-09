@@ -12,7 +12,13 @@
   <strong>English</strong> | <a href="README.ar.md">العربية</a>
 </p>
 
-PC Detective (`1.0.0`) is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining two integrated toolsets in a single lightweight DX12 application — with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
+<p align="center">
+  <a href="https://github.com/itsALONE/pc-detective/releases/latest/download/PCDetectiveX-1.0.1-Setup.exe">
+    <strong>⬇️ Download PC Detective 1.0.1 for Windows 10/11 (64-bit)</strong>
+  </a>
+</p>
+
+PC Detective (`1.0.1`) is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining three integrated toolsets — **Detective**, **Optimizer**, and **Essential Apps** — in a single lightweight DX12 application, with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
 
 ---
 
@@ -48,7 +54,13 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
   - **One-Click Shareable Summary:** Copy or export a clean Markdown Before & After summary (`Copy Benchmark Summary` / `Export Summary (.md)`) ready for GitHub, Reddit, or Discord.
 - **Everyday Plain-Language Optimizer Guidance (145/145 Items):** Every service, startup mode (`Automatic`, `Auto (Delayed)`, `Manual`, `Disabled`), scheduled task, and tweak explains what it does, **When to keep ON** vs. **When safe to turn OFF**, and honest **Expected impact** in clear English and Arabic (searchable in both languages, including plain everyday terms), with a **Batch Preview** inside `Undo Last Change`.
 - **Verified In-App GitHub Update Checker & Self-Updater (`itsALONE/pc-detective`):** Non-blocking startup & on-demand checks against [github.com/itsALONE/pc-detective/releases](https://github.com/itsALONE/pc-detective/releases) (supporting both full releases and pre-releases, pinned to the immutable official trust root, paused in `Safe Mode`) with a single high-contrast top-bar notification pill and a `Settings -> Software Updates` card offering both **`Open GitHub Release Page`** and explicit user-triggered **`Update`** (downloads the official `*-Setup.exe` over allowlisted GitHub HTTPS into a `BCryptGenRandom` directory, verifies the `SHA-256` digest via Windows CNG and re-checks before elevation via UTF-16LE `-EncodedCommand`, blocks during active games/anti-cheat, active recovery ops, or `Safe Mode`, passes `/LANG=arabic`/`/LANG=english`, cleanly exits even with `Minimize to Tray`, and auto-relaunches with status feedback on cancel/failure).
-- **Full Bilingual UI:** Native English (LTR) and Arabic (RTL) layouts, directional top bar with corner-isolated language switcher, shaped Arabic typography (`μs` units, drive letters, arrows `120 -> 45 FPS`, negative comparisons `< -5%`, NBSP units, plurals & Event Log channels), clickable external chart legends across every plot, structured bilingual status banners, and live language switching.
+- **Full Bilingual UI & Streamlined Top Navigation Bar:** Native English (LTR) and Arabic (RTL) layouts with primary `Detective | Optimizer | Essential Apps` mode tabs, dedicated `Simple View | Advanced View`, Settings gear button (`⚙`), instant language toggle, shaped Arabic typography (`μs` units, drive letters, arrows `120 -> 45 FPS`, negative comparisons `< -5%`, NBSP units, plurals & Event Log channels), and clickable external chart legends across every plot.
+
+### Essential Apps — Official Post-Format Winget Installer (65 Verified Apps)
+- **65 Official Winget & Microsoft Store Apps Across 7 Categories:** Browsers (3), Gaming Launchers (7), AI & Dev (12), Security & Drivers (8), Comms & Media (11), Essential Utilities (21), and Gaming Runtimes (3) — **100% official sources, zero hosted binaries, zero bundled adware**.
+- **Crisp Real 48×48 Embedded Icons & Clean 2-Line Cards:** Instantly recognizable app icons with spacious bold titles and concise bilingual descriptions (search, category filters, and one-click **`Gamer Pack`** / **`Fresh Format`** presets).
+- **Hybrid Installed Detection (Windows Uninstall Registry + `winget list`):** Accurately detects apps installed from official standalone websites as well as Winget/Store (such as `NVIDIA App`, `Stremio`, `Python 3`), while filtering out orphaned/ghost registry keys whose files no longer exist on disk.
+- **One-Click Batch Install & Per-App Uninstall (`Delete / حذف`):** Sequential non-blocking install queue with live progress, cancellation, strict UAC-cancel & post-action verification, `0x800401F5` standalone-installer fallback (`winget uninstall --name`), and full **Gaming Safety Gate** protection.
 
 ---
 
@@ -77,7 +89,7 @@ Many Windows "optimizer" utilities apply opaque registry edits with no rollback 
 
 ## Installation & First-Run Guide
 
-1. Download and run **`PCDetectiveX-1.0.0-Setup.exe`** (`1.0.0`, `9,753,888` bytes, SHA-256: `8149228154F57E0232C3DC2EAEA2BD372BCF8BC038AC704BF6DB3640B6991D20`; also verify against `PCDetectiveX-1.0.0-Setup.exe.sha256`).
+1. Download and run **[`PCDetectiveX-1.0.1-Setup.exe`](https://github.com/itsALONE/pc-detective/releases/latest/download/PCDetectiveX-1.0.1-Setup.exe)** (`1.0.1`, `10,007,686` bytes, SHA-256: `7AC7A803428E491076C44F0CD10DF0D3CADAF57024089521585952410D392BC9`; also verify against `PCDetectiveX-1.0.1-Setup.exe.sha256`).
 2. During setup (`Select Additional Tasks`), four **Recommended Setup** options are checked by default at the top (all freely uncheckable), with the optional Recovery desktop shortcut unchecked at the bottom:
    - **Create a desktop shortcut for PC Detective**
    - **Start silently in the system tray with Windows:** Registers per-user `HKCU\...\Run` (`PCDetectiveX`) with `--minimized` (removed cleanly on uninstall) for zero-popup background game monitoring.
@@ -116,13 +128,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\v7_installer_acl
 - **No Magic FPS Claims:** Reducing idle background processes or RAM usage is measured and reported separately under `System Resources`; PC Detective never claims that lowering background process counts guarantees higher in-game FPS.
 - **Hardware-Dependent Tweaks:** Network adapter settings, power plans, and GPU/display behaviors vary across drivers and silicon; always validate with Before & After measurements.
 - **No Defender / Anti-Cheat Bypass:** Protected OS components owned by `TrustedInstaller` or guarded by Tamper Protection are never bypassed or force-modified.
-- **Unsigned Release:** Release `1.0.0` is not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes (1.0.0)](RELEASE_NOTES_R6_5_2.md).
+- **Unsigned Release:** Release `1.0.1` is not yet signed with an EV/OV Authenticode code-signing certificate, so Windows Defender SmartScreen or web browsers may display an unrecognized-app warning until signing is completed. Always verify binary integrity using the published `SHA256SUMS.txt`, `RELEASE_MANIFEST.json`, and [Release Notes](RELEASE_NOTES_R6_5_2.md).
 
 ---
 
 ## Documentation & Release Verification
 
-- [Release Notes — 1.0.0](RELEASE_NOTES_R6_5_2.md)
+- [Release Notes](RELEASE_NOTES_R6_5_2.md)
 - [Release Readiness & Test Matrix](docs/V7_RELEASE_READINESS_AND_TEST_MATRIX.md)
 - [Implementation Checklist](docs/V7_R6_5_0_IMPLEMENTATION_CHECKLIST.md)
 - [Post-Gaming Validation Queue](docs/V7_POST_GAMING_VALIDATION_QUEUE.md)

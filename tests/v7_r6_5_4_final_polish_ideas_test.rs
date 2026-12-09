@@ -40,8 +40,8 @@ use std::path::Path;
 
 #[test]
 fn self_update_build_label_and_official_repo_pinned() {
-    assert_eq!(APP_RELEASE_VERSION, "1.0.0");
-    assert_eq!(format_app_display_version(), "1.0.0");
+    assert_eq!(APP_RELEASE_VERSION, "1.0.1");
+    assert_eq!(format_app_display_version(), "1.0.1");
     assert_eq!(DEFAULT_GITHUB_UPDATES_REPO, "itsALONE/pc-detective");
 }
 

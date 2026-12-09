@@ -40,10 +40,10 @@
 #define MyAppName "PC Detective X"
 #define MyAppDisplayName "PC Detective"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 #ifndef MyVersionInfoVersion
-  #define MyVersionInfoVersion "1.0.0.0"
+  #define MyVersionInfoVersion "1.0.1.0"
 #endif
 #define MyAppPublisher "PC Detective X Systems Engineering"
 #define MyAppExeName "pc-detective-x.exe"

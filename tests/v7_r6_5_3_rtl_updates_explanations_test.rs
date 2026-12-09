@@ -100,11 +100,11 @@ fn r653_top_bar_leading_nav_and_opposite_corner_language_switcher_ltr_and_rtl() 
         let g = app.top_bar_geometry_for_test();
         assert!(
             g.nav_detective_rect.left() < g.nav_optimizer_rect.left()
-                && g.nav_optimizer_rect.left() < g.nav_settings_rect.left(),
-            "EN LTR primary nav must flow left-to-right: det={:?} opt={:?} set={:?}",
+                && g.nav_optimizer_rect.left() < g.nav_essential_apps_rect.left(),
+            "EN LTR primary nav must flow left-to-right (Detective -> Optimizer -> Essential Apps): det={:?} opt={:?} apps={:?}",
             g.nav_detective_rect,
             g.nav_optimizer_rect,
-            g.nav_settings_rect
+            g.nav_essential_apps_rect
         );
         assert!(
             g.lang_switch_rect.right() >= g.panel_rect.right() - 28.0,
@@ -113,10 +113,12 @@ fn r653_top_bar_leading_nav_and_opposite_corner_language_switcher_ltr_and_rtl() 
             g.panel_rect
         );
         assert!(
-            g.lang_switch_rect.left() > g.nav_settings_rect.right() + 200.0,
-            "EN LTR language switcher must be visually separated from leading nav/mode pills: lang={:?}, settings={:?}",
+            g.nav_settings_rect.right() <= g.lang_switch_rect.left()
+                && g.nav_settings_rect.left() > g.nav_essential_apps_rect.right() + 150.0,
+            "EN LTR gear settings icon must sit on the right controls side next to language switcher: gear={:?}, lang={:?}, apps={:?}",
+            g.nav_settings_rect,
             g.lang_switch_rect,
-            g.nav_settings_rect
+            g.nav_essential_apps_rect
         );
         assert!(g.update_pill_rect.is_some());
         assert!(text.contains("Update Available: v7.1.0"));
@@ -157,11 +159,11 @@ fn r653_top_bar_leading_nav_and_opposite_corner_language_switcher_ltr_and_rtl() 
         let g = app.top_bar_geometry_for_test();
         assert!(
             g.nav_detective_rect.right() > g.nav_optimizer_rect.right()
-                && g.nav_optimizer_rect.right() > g.nav_settings_rect.right(),
-            "AR RTL primary nav must start on the right leading side moving left: det={:?} opt={:?} set={:?}",
+                && g.nav_optimizer_rect.right() > g.nav_essential_apps_rect.right(),
+            "AR RTL primary nav must start on the right leading side moving left (Detective -> Optimizer -> Essential Apps): det={:?} opt={:?} apps={:?}",
             g.nav_detective_rect,
             g.nav_optimizer_rect,
-            g.nav_settings_rect
+            g.nav_essential_apps_rect
         );
         assert!(
             g.lang_switch_rect.left() <= g.panel_rect.left() + 28.0,
@@ -170,21 +172,23 @@ fn r653_top_bar_leading_nav_and_opposite_corner_language_switcher_ltr_and_rtl() 
             g.panel_rect
         );
         assert!(
-            g.nav_settings_rect.left() > g.lang_switch_rect.right() + 200.0,
-            "AR RTL language switcher must be cleanly separated from right-side nav/mode pills: lang={:?}, settings={:?}",
+            g.nav_settings_rect.left() >= g.lang_switch_rect.right()
+                && g.nav_essential_apps_rect.left() > g.nav_settings_rect.right() + 150.0,
+            "AR RTL gear settings icon must sit on the left controls side next to language switcher: gear={:?}, lang={:?}, apps={:?}",
+            g.nav_settings_rect,
             g.lang_switch_rect,
-            g.nav_settings_rect
+            g.nav_essential_apps_rect
         );
         let upd_rect = g
             .update_pill_rect
             .expect("AR RTL top bar update pill must be rendered");
         assert!(
             upd_rect.width() >= 145.0
-                && upd_rect.left() >= g.lang_switch_rect.right()
-                && upd_rect.right() < g.nav_settings_rect.left(),
-            "AR RTL update pill must stay full-width, unclipped, and separated from nav: upd={upd_rect:?} lang={:?} set={:?}",
-            g.lang_switch_rect,
-            g.nav_settings_rect
+                && upd_rect.left() >= g.nav_settings_rect.right()
+                && upd_rect.right() < g.nav_essential_apps_rect.left(),
+            "AR RTL update pill must stay full-width, unclipped, and separated from primary nav: upd={upd_rect:?} gear={:?} apps={:?}",
+            g.nav_settings_rect,
+            g.nav_essential_apps_rect
         );
         assert!(text.contains("English (LTR)"));
         assert!(text.contains("v7.1.0"));
