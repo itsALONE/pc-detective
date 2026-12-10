@@ -18,7 +18,39 @@
   </a>
 </p>
 
+<p align="center">
+  <a href="https://www.virustotal.com/gui/file/7ac7a803428e491076c44f0cd10df0d3cadaf57024089521585952410d392bc9">
+    <img src="https://img.shields.io/badge/VirusTotal-66%2F70%20Clean-2ea44f?style=flat-square&logo=virustotal" alt="VirusTotal 66/70 Clean" />
+  </a>
+  <a href="#security-virustotal--smartscreen">
+    <img src="https://img.shields.io/badge/Zero%20Kernel%20Drivers-Verified-6f42c1?style=flat-square" alt="Zero Kernel Drivers" />
+  </a>
+  <a href="#building-from-source">
+    <img src="https://img.shields.io/badge/Open%20Source-Native%20Rust-orange?style=flat-square&logo=rust" alt="Open Source Native Rust" />
+  </a>
+</p>
+
 PC Detective (`1.0.1`) is a native Rust desktop workstation for Windows 10 and Windows 11 (64-bit) combining three integrated toolsets — **Detective**, **Optimizer**, and **Essential Apps** — in a single lightweight DX12 application, with full **English (LTR)** and **Arabic (RTL)** localization, **zero kernel drivers**, and **fail-closed encrypted rollback**.
+
+---
+
+## Security, VirusTotal & SmartScreen
+
+Every release binary is built reproducibly from this public repository with zero kernel drivers, zero telemetry, and published SHA-256 verification metadata.
+
+- **Installer:** `PCDetectiveX-1.0.1-Setup.exe` (`9.54 MB` / `10,007,686` bytes)
+- **VirusTotal Scan:** [**View full VirusTotal report (66/70 Clean)**](https://www.virustotal.com/gui/file/7ac7a803428e491076c44f0cd10df0d3cadaf57024089521585952410d392bc9) — *Undetected by Kaspersky, BitDefender, ESET, Malwarebytes, CrowdStrike, SentinelOne, Google, and 59 other engines.*
+- **SHA-256 Checksum:**
+  ```text
+  7ac7a803428e491076c44f0cd10df0d3cadaf57024089521585952410d392bc9
+  ```
+- **Verify locally in PowerShell before running:**
+  ```powershell
+  Get-FileHash .\PCDetectiveX-1.0.1-Setup.exe -Algorithm SHA256
+  ```
+
+> **Windows SmartScreen & False-Positive Note:**  
+> PC Detective is a free, open-source indie project and does not yet have a paid EV code-signing certificate. Because the installer is currently unsigned (and packaged with Inno Setup), Windows SmartScreen or generic machine-learning scanners (`!ml`, such as Microsoft Defender's `Trojan:Win32/Wacatac.B!ml`) may show a false-positive warning. **66/70 major antivirus engines report the file completely clean**, and a developer false-positive review is being submitted directly to Microsoft Security Intelligence. If you prefer maximum verification, you are welcome to audit the complete source code in this repository and [build PC Detective directly from source](#building-from-source).
 
 ---
 
