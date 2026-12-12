@@ -101,20 +101,34 @@ pub fn shape_arabic_logical(input: &str) -> String {
     if !input.chars().any(is_unshaped_arabic_letter) {
         return input.to_string();
     }
-    // Trim any leading combining mark before passing to ar_reshaper to guard empty output slice.
-    let safe_input = input.trim_start_matches(is_combining_mark);
-    if safe_input.is_empty() {
-        return String::new();
-    }
-    let mut shaped = String::with_capacity(safe_input.len() * 2);
-    for (idx, line) in safe_input.split('\n').enumerate() {
+    let mut shaped = String::with_capacity(input.len() * 2);
+    for (idx, line) in input.split('\n').enumerate() {
         if idx > 0 {
             shaped.push('\n');
         }
-        if line.chars().any(is_unshaped_arabic_letter) {
-            shaped.push_str(&reshape_line(line));
-        } else {
+        if !line.chars().any(is_unshaped_arabic_letter) {
             shaped.push_str(line);
+            continue;
+        }
+        // Guard against `ar_reshaper` 1.5 panic when a ZWJ (`\u{200D}`, common in Arabic typography
+        // and ZWJ emojis like `👨‍💻`) precedes an Arabic ligature (`لا`, `لأ`, `لإ`, `لآ`, `الله`),
+        // or when a segment starts with a combining mark. Splitting on `\u{200D}` ensures
+        // `reshape_line` never sees a ZWJ while preserving emoji ZWJ sequences cleanly.
+        let mut first_seg = true;
+        let mut prev_ended_arabic = false;
+        for raw_seg in line.split('\u{200D}') {
+            let safe_seg = raw_seg.trim_start_matches(is_combining_mark);
+            let starts_arabic = safe_seg.chars().next().is_some_and(is_arabic_char);
+            if !first_seg && !prev_ended_arabic && !starts_arabic {
+                shaped.push('\u{200D}');
+            }
+            first_seg = false;
+            if safe_seg.chars().any(is_unshaped_arabic_letter) {
+                shaped.push_str(&reshape_line(safe_seg));
+            } else {
+                shaped.push_str(safe_seg);
+            }
+            prev_ended_arabic = safe_seg.chars().last().is_some_and(is_arabic_char);
         }
     }
     shaped

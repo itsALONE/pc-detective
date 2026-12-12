@@ -130,6 +130,15 @@ impl SavedSessionAsyncLoader {
         self.decoded_cache.push_back((id, record));
     }
 
+    pub fn evict_cached(&mut self, session_id: &str) {
+        self.decoded_cache
+            .retain(|(existing, _)| existing != session_id);
+    }
+
+    pub fn clear_all_cached(&mut self) {
+        self.decoded_cache.clear();
+    }
+
     pub fn status_for(&self, session_id: &str) -> Option<&AsyncSessionLoadStatus> {
         self.slot_status.get(session_id)
     }
@@ -1471,6 +1480,10 @@ pub(crate) fn render_subpage_session_history(
 
     // Apply deferred compare slot selection & navigation strictly after scroll pass completes cleanly
     if let Some((sid_a, pinned, pinned_at)) = select_compare_a_id {
+        if state.compare_session_b_id.as_deref() == Some(sid_a.as_str()) {
+            state.compare_session_b_id = None;
+            state.compare_loaded_b = None;
+        }
         state.compare_session_a_id = Some(sid_a.clone());
         state.compare_result_cache = None;
         state.session_async_loader.clear_failure(&sid_a);
@@ -1485,6 +1498,10 @@ pub(crate) fn render_subpage_session_history(
         );
     }
     if let Some((sid_b, pinned, pinned_at)) = select_compare_b_id {
+        if state.compare_session_a_id.as_deref() == Some(sid_b.as_str()) {
+            state.compare_session_a_id = None;
+            state.compare_loaded_a = None;
+        }
         state.compare_session_b_id = Some(sid_b.clone());
         state.compare_result_cache = None;
         state.session_async_loader.clear_failure(&sid_b);
@@ -1568,6 +1585,7 @@ pub(crate) fn render_subpage_session_history(
                         Arc::make_mut(b).summary.pinned = pin_val;
                     }
                 }
+                state.session_async_loader.evict_cached(&id);
                 state.history_action_banner = Some((
                     if pin_val {
                         tr_logical(
@@ -2713,6 +2731,9 @@ fn render_saved_fps_monitor(
                     .clicked()
                     {
                         state.saved_viewer_scope = scope;
+                        state.saved_viewer_spike_idx = None;
+                        state.saved_viewer_episode_idx = None;
+                        state.saved_viewer_episode_id = None;
                     }
                 }
             });
@@ -2738,7 +2759,7 @@ fn render_saved_fps_monitor(
                 }
                 let focused_ref = record.focused_summary.as_ref().unwrap_or(active_sum);
                 let dur_hms = format_duration_hms(record.summary.duration_ms);
-                render_hero_fps_kpis(
+                let mut open_stutters_subpage = render_hero_fps_kpis(
                     ui,
                     lang,
                     view_mode,
@@ -2751,6 +2772,37 @@ fn render_saved_fps_monitor(
                     false,
                     true,
                 );
+                if active_sum.confirmed_focused_stutter_count > 0 {
+                    let diag_summary = if let Some(cached) = state
+                        .saved_stutter_cache
+                        .as_ref()
+                        .filter(|c| c.session_id == record.summary.session_id && c.scope == eff_scope)
+                    {
+                        cached.summary.clone()
+                    } else {
+                        let (eps, dsum) =
+                            compute_v614_stutter_view_read_only(record, eff_scope, active_sum);
+                        state.saved_stutter_cache = Some(CachedSavedStutterView {
+                            session_id: record.summary.session_id.clone(),
+                            scope: eff_scope,
+                            episodes: eps,
+                            summary: dsum.clone(),
+                        });
+                        dsum
+                    };
+                    ui.add_space(6.0);
+                    if crate::ui::screens_game::render_inline_top_stutter_causes_strip(
+                        ui,
+                        lang,
+                        Some(&diag_summary),
+                        active_sum.confirmed_focused_stutter_count,
+                    ) {
+                        open_stutters_subpage = true;
+                    }
+                }
+                if open_stutters_subpage {
+                    state.active_subpage = GameSubPage::GameplayAndStutters;
+                }
                 ui.add_space(6.0);
                 let hw_agg = crate::diagnostics::game_perf::GameTelemetryAggregates::from_telemetry_frames(
                     &record.telemetry_frames,
@@ -3068,10 +3120,25 @@ fn render_saved_hardware_correlation(
     lang: Language,
     view_mode: UiViewMode,
 ) {
-    let selected_spike_ts = state
-        .saved_viewer_spike_idx
-        .and_then(|idx| record.correlated_spikes.get(idx))
-        .and_then(|c| c.estimated_unix_ms);
+    let selected_spike_ts = state.saved_viewer_spike_idx.and_then(|idx| {
+        if let Some((_, active_sum)) = select_saved_summary(record, state.saved_viewer_scope) {
+            let scoped_spikes = compute_v614_spikes_view_read_only(record, active_sum, &[]);
+            scoped_spikes
+                .get(idx)
+                .and_then(|c| c.estimated_unix_ms)
+                .or_else(|| {
+                    record
+                        .correlated_spikes
+                        .get(idx)
+                        .and_then(|c| c.estimated_unix_ms)
+                })
+        } else {
+            record
+                .correlated_spikes
+                .get(idx)
+                .and_then(|c| c.estimated_unix_ms)
+        }
+    });
 
     let frame_override = if !record.plot_samples.is_empty() {
         let thresh = select_saved_summary(record, state.saved_viewer_scope)

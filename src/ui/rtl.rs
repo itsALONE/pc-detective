@@ -1167,6 +1167,106 @@ pub fn hero_metric_tile(
     }
 }
 
+/// Interactive clickable KPI hero metric tile with hover border/fill feedback, pointer cursor,
+/// and a subtle bottom action cue (e.g. `"Click to inspect causes →"`). Returns `true` on click.
+#[allow(clippy::too_many_arguments)]
+pub fn hero_metric_tile_clickable(
+    ui: &mut Ui,
+    lang: Language,
+    id_salt: impl std::hash::Hash,
+    title_logical: &str,
+    value_logical: &str,
+    badge_tone_and_text: Option<(SeverityTone, &str)>,
+    subtitle_logical: &str,
+    action_cue_logical: &str,
+    tooltip_logical: Option<&str>,
+    value_color: Color32,
+) -> bool {
+    let interact_id = ui.make_persistent_id(id_salt);
+    let was_hovered = ui.ctx().memory(|m| {
+        m.data
+            .get_temp::<bool>(interact_id.with("hovered"))
+            .unwrap_or(false)
+    });
+    let mut frame = crate::ui::theme::subcard_frame(false);
+    if was_hovered {
+        frame = frame
+            .stroke(egui::Stroke::new(1.5, Palette::BORDER_STRONG))
+            .fill(Palette::BG_ELEVATED);
+    }
+    let inner = frame.show(ui, |ui| {
+        ui.set_min_height(106.0);
+        card_scope(ui, lang, |ui| {
+            let avail_w = ui.available_width().max(120.0);
+            if let Some((tone, btext)) = badge_tone_and_text {
+                let mut font_id = TextStyle::Small.resolve(ui.style());
+                font_id.size = font_id.size.max(11.0);
+                let title_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        visual_str(lang, title_logical),
+                        font_id.clone(),
+                        Palette::TEXT_MUTED,
+                    )
+                    .size()
+                    .x;
+                let badge_w = ui
+                    .painter()
+                    .layout_no_wrap(visual_str(lang, btext), font_id, tone.color())
+                    .size()
+                    .x
+                    + 18.0;
+                if title_w + badge_w + 12.0 <= avail_w {
+                    row_wrapped(ui, lang, |ui| {
+                        small(ui, lang, title_logical, Palette::TEXT_MUTED);
+                        pill(ui, lang, tone, btext);
+                    });
+                } else {
+                    small(ui, lang, title_logical, Palette::TEXT_MUTED);
+                    ui.add_space(3.0);
+                    ui.with_layout(egui::Layout::top_down(text_align(lang)), |ui| {
+                        pill(ui, lang, tone, btext);
+                    });
+                }
+            } else {
+                small(ui, lang, title_logical, Palette::TEXT_MUTED);
+            }
+            ui.add_space(3.0);
+            heading_colored(ui, lang, value_logical, value_color);
+            if !subtitle_logical.is_empty() {
+                ui.add_space(1.0);
+                small(ui, lang, subtitle_logical, Palette::TEXT_SECONDARY);
+            }
+            if !action_cue_logical.is_empty() {
+                ui.add_space(2.0);
+                small(
+                    ui,
+                    lang,
+                    action_cue_logical,
+                    if was_hovered {
+                        Palette::ACCENT_CYAN
+                    } else {
+                        Palette::ACCENT_VIOLET
+                    },
+                );
+            }
+        });
+    });
+    let resp = ui
+        .interact(inner.response.rect, interact_id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    ui.ctx()
+        .memory_mut(|m| m.data.insert_temp(interact_id.with("hovered"), hovered));
+    if hovered != was_hovered {
+        ui.ctx().request_repaint();
+    }
+    if let Some(tip) = tooltip_logical {
+        resp.clone().on_hover_text(tooltip_job(ui, lang, tip));
+    }
+    resp.clicked()
+}
+
 /// Unified telemetry metric classification driving V6.8 adaptive gauge thresholds,
 /// colors, and non-alarmist user-facing status explanations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2712,6 +2812,55 @@ pub fn table_row_proportional(
                 }
             });
         });
+}
+
+/// Same as `table_row_proportional` but makes the entire row interactive (hover pointer + click).
+pub fn table_row_proportional_clickable(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    lang: Language,
+    col_widths: &[f32],
+    fill: Color32,
+    stroke: Stroke,
+    mut render_cell: impl FnMut(&mut Ui, usize, f32),
+) -> bool {
+    let total_w: f32 = col_widths.iter().sum();
+    let row_layout = match lang {
+        Language::English => Layout::left_to_right(Align::Min),
+        Language::Arabic => Layout::right_to_left(Align::Min),
+    };
+    let inner = egui::Frame::none()
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(5.0))
+        .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+        .show(ui, |ui| {
+            let inner_w = (total_w - 12.0).max(80.0);
+            ui.set_min_width(inner_w);
+            ui.with_layout(row_layout, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (idx, &w) in col_widths.iter().enumerate() {
+                    let cell_w = (w - 6.0).max(36.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cell_w, 0.0),
+                        Layout::top_down(text_align(lang)),
+                        |ui| {
+                            ui.set_min_width(cell_w);
+                            ui.set_max_width(cell_w);
+                            render_cell(ui, idx, cell_w);
+                        },
+                    );
+                }
+            });
+        });
+    let resp = ui
+        .interact(
+            inner.response.rect,
+            ui.make_persistent_id(id_salt),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.clicked()
 }
 
 /// Renders an external, RTL-aware clickable legend strip for `egui_plot` charts so users can

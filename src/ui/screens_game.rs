@@ -359,6 +359,7 @@ impl EpisodeFilterMode {
                 ep.classification,
                 StutterClassification::FocusTransitionHitch
                     | StutterClassification::BackgroundFpsCap
+                    | StutterClassification::LoadingOrSceneTransition
             ),
         }
     }
@@ -380,6 +381,12 @@ pub fn compact_classification_label(cls: StutterClassification, lang: Language) 
         (StutterClassification::BackgroundFpsCap, Language::Arabic) => "سقف الخلفية",
         (StutterClassification::StableLowFpsPacing, Language::English) => "Steady low pacing",
         (StutterClassification::StableLowFpsPacing, Language::Arabic) => "وتيرة منخفضة مستقرة",
+        (StutterClassification::LoadingOrSceneTransition, Language::English) => {
+            "Loading / scene transition"
+        }
+        (StutterClassification::LoadingOrSceneTransition, Language::Arabic) => {
+            "شاشة تحميل / انتقال مشهد"
+        }
         (StutterClassification::InsufficientEvidence, Language::English) => "Insufficient evidence",
         (StutterClassification::InsufficientEvidence, Language::Arabic) => "أدلة غير كافية",
     }
@@ -426,16 +433,26 @@ pub fn telemetry_window_status_label(
 }
 
 pub fn format_episode_timestamp(ep: &StutterEpisode, anchor_ms: Option<i64>) -> String {
+    let start_s = if ep.start_time_s.is_finite() {
+        ep.start_time_s
+    } else {
+        0.0
+    };
+    let end_s = if ep.end_time_s.is_finite() {
+        ep.end_time_s
+    } else {
+        start_s
+    };
     if let Some(anchor) = anchor_ms {
-        let ep_ms = anchor + (ep.start_time_s * 1000.0).round() as i64;
+        let ep_ms = crate::diagnostics::game_perf::anchor_plus_seconds_ms(anchor, start_s);
         if let Some(utc) = chrono::DateTime::from_timestamp_millis(ep_ms) {
             let local_str = chrono::DateTime::<chrono::Local>::from(utc)
                 .format("%H:%M:%S")
                 .to_string();
-            return format!("t+{:.2}s · {local_str}", ep.start_time_s);
+            return format!("t+{:.2}s · {local_str}", start_s);
         }
     }
-    format!("{:.2}..{:.2}s", ep.start_time_s, ep.end_time_s)
+    format!("{:.2}..{:.2}s", start_s, end_s)
 }
 
 /// Filters and sorts stutter episode indices without mutating underlying forensic episode records.
@@ -1308,7 +1325,9 @@ impl GameDetectiveState {
                         .unwrap_or(summary);
                     for ep in &eff.stutter_episodes {
                         let mid_s = (ep.start_time_s + ep.end_time_s) * 0.5;
-                        priority.push(anchor_ms + (mid_s * 1000.0).round() as i64);
+                        priority.push(crate::diagnostics::game_perf::anchor_plus_seconds_ms(
+                            anchor_ms, mid_s,
+                        ));
                     }
                 }
             }
@@ -2226,7 +2245,9 @@ impl GameDetectiveState {
                 break;
             };
             if has_tracking {
-                s.focus_state = self.focus_timeline.classify_sample_time(s.time_s);
+                s.focus_state = self
+                    .focus_timeline
+                    .classify_sample_time_with_duration(s.time_s, s.frame_time_ms);
             }
             let dt_s = if s.frame_time_ms.is_finite() && s.frame_time_ms > 0.0 {
                 s.frame_time_ms / 1000.0
@@ -2243,6 +2264,14 @@ impl GameDetectiveState {
                 GameFocusState::Unknown => {
                     if has_tracking {
                         self.focused_aggregator.record_unknown_excluded(1, dt_s);
+                    } else if crate::diagnostics::game_perf::is_uncapped_menu_burst_frame(
+                        s.frame_time_ms,
+                    ) {
+                        self.focused_aggregator.record_uncapped_menu_excluded(1);
+                    } else if crate::diagnostics::game_perf::is_loading_screen_freeze_frame(
+                        s.frame_time_ms,
+                    ) {
+                        self.focused_aggregator.record_loading_excluded(1, dt_s);
                     } else {
                         self.focused_aggregator.push(
                             &s,
@@ -2252,8 +2281,20 @@ impl GameDetectiveState {
                     }
                 }
                 GameFocusState::Foreground => {
-                    self.focused_aggregator
-                        .push(&s, self.focused_staging_has_dropped, thresholds);
+                    if crate::diagnostics::game_perf::is_uncapped_menu_burst_frame(s.frame_time_ms)
+                    {
+                        self.focused_aggregator.record_uncapped_menu_excluded(1);
+                    } else if crate::diagnostics::game_perf::is_loading_screen_freeze_frame(
+                        s.frame_time_ms,
+                    ) {
+                        self.focused_aggregator.record_loading_excluded(1, dt_s);
+                    } else {
+                        self.focused_aggregator.push(
+                            &s,
+                            self.focused_staging_has_dropped,
+                            thresholds,
+                        );
+                    }
                 }
             }
         }
@@ -2314,12 +2355,13 @@ impl GameDetectiveState {
                     .find(|ev| matches!(ev, LiveCaptureEvent::FramesBatch { samples, .. } if !samples.is_empty()))
                 {
                     self.calibration_done_for_run = true;
-                    let last_t_ms =
-                        (samples.last().unwrap().time_s.max(0.0) * 1000.0).round() as i64;
+                    let last_t_ms = crate::diagnostics::game_perf::seconds_to_ms_saturated(
+                        samples.last().unwrap().time_s.max(0.0),
+                    );
                     let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
                     if self
                         .live_capture_started_unix_ms
-                        .is_none_or(|s| (estimated_anchor - s).abs() > 200)
+                        .is_none_or(|s| estimated_anchor.abs_diff(s) > 200)
                     {
                         self.live_capture_started_unix_ms = Some(estimated_anchor);
                         self.focus_timeline
@@ -2423,8 +2465,10 @@ impl GameDetectiveState {
                 }
                 self.last_recorded_episode_id = ep.episode_id;
                 new_episode_recorded = true;
-                let ev_start = a_ms + (ep.start_time_s * 1000.0).round() as i64;
-                let ev_end = a_ms + (ep.end_time_s * 1000.0).round() as i64;
+                let ev_start =
+                    crate::diagnostics::game_perf::anchor_plus_seconds_ms(a_ms, ep.start_time_s);
+                let ev_end =
+                    crate::diagnostics::game_perf::anchor_plus_seconds_ms(a_ms, ep.end_time_s);
                 self.rolling_windows.record_anomaly_event(
                     ev_start,
                     ev_end,
@@ -2577,11 +2621,13 @@ impl GameDetectiveState {
                 queued_batches.iter().find(|b| !b.0.is_empty())
             {
                 self.calibration_done_for_run = true;
-                let last_t_ms = (samples.last().unwrap().time_s.max(0.0) * 1000.0).round() as i64;
+                let last_t_ms = crate::diagnostics::game_perf::seconds_to_ms_saturated(
+                    samples.last().unwrap().time_s.max(0.0),
+                );
                 let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
                 if self
                     .live_capture_started_unix_ms
-                    .is_none_or(|s| (estimated_anchor - s).abs() > 1_500)
+                    .is_none_or(|s| estimated_anchor.abs_diff(s) > 1_500)
                 {
                     self.live_capture_started_unix_ms = Some(estimated_anchor);
                     self.focus_timeline
@@ -3275,6 +3321,9 @@ impl GameDetectiveState {
                     0
                 };
             fsum.excluded_unknown_time_s = filtered.excluded_unknown_time_s;
+            fsum.loading_frames_excluded = filtered.loading_frames_excluded;
+            fsum.excluded_loading_time_s = filtered.excluded_loading_time_s;
+            fsum.uncapped_menu_frames_excluded += filtered.uncapped_menu_frames_excluded;
             fsum.distinct_swap_chains = self
                 .live_distinct_swap_chains
                 .max(fsum.distinct_swap_chains);
@@ -3486,8 +3535,10 @@ impl GameDetectiveState {
                 if mtime_ms < sess.session_start_unix_ms - 5_000 || mtime_ms > end_bound {
                     return None;
                 }
-                let est_start = mtime_ms - (duration_s.max(0.0) * 1000.0).round() as i64;
-                if est_start < sess.session_start_unix_ms - 30_000 {
+                let est_start = mtime_ms.saturating_sub(
+                    crate::diagnostics::game_perf::seconds_to_ms_saturated(duration_s.max(0.0)),
+                );
+                if est_start < sess.session_start_unix_ms.saturating_sub(30_000) {
                     None
                 } else {
                     Some(est_start)
@@ -4078,6 +4129,7 @@ pub fn render_game_detective_screen_with_store(
                         state,
                         settings,
                         &effective_telemetry,
+                        stutter_diag_summary.as_ref(),
                         anchor_ms,
                         tick_ms,
                         current_thresholds,
@@ -4905,6 +4957,7 @@ fn render_subpage_live_fps_monitor(
     state: &mut GameDetectiveState,
     settings: &mut AppSettings,
     history: &[TelemetryFrame],
+    stutter_diag_summary: Option<&SessionStutterDiagnosisSummary>,
     anchor_ms: Option<i64>,
     tick_ms: i64,
     current_thresholds: FrameSpikeThresholds,
@@ -5285,6 +5338,7 @@ fn render_subpage_live_fps_monitor(
                 .as_ref()
                 .map(|s| format_duration_hms(s.duration_ms(tick_ms)));
             let live_capture_active = state.live_capture_handle.is_some();
+            let mut pending_open_stutters = false;
 
             match &state.frame_capture {
                 FrameCaptureStatus::Unavailable(reason) => {
@@ -5372,7 +5426,7 @@ fn render_subpage_live_fps_monitor(
                     }
                     let focused_ref = state.focused_summary_cache.as_ref().unwrap_or(summary);
 
-                    render_hero_fps_kpis(
+                    if render_hero_fps_kpis(
                         ui,
                         lang,
                         view_mode,
@@ -5384,7 +5438,20 @@ fn render_subpage_live_fps_monitor(
                         session_dur_hms.as_deref(),
                         live_capture_active,
                         false,
-                    );
+                    ) {
+                        pending_open_stutters = true;
+                    }
+                    if active_sum.confirmed_focused_stutter_count > 0 {
+                        ui.add_space(6.0);
+                        if render_inline_top_stutter_causes_strip(
+                            ui,
+                            lang,
+                            stutter_diag_summary,
+                            active_sum.confirmed_focused_stutter_count,
+                        ) {
+                            pending_open_stutters = true;
+                        }
+                    }
                     let game_title = state
                         .active_session
                         .as_ref()
@@ -5404,29 +5471,8 @@ fn render_subpage_live_fps_monitor(
                     if view_mode.is_advanced() {
                         ui.add_space(6.0);
                         render_plain_diagnostic_card(ui, lang, view_mode, &plain_diag, None);
-                    }
-                    ui.add_space(8.0);
-                    let link_id = egui::Id::new(("game_fps_subpage_axes", plot_salt));
-                    let noop_markers = |_plot_ui: &mut egui_plot::PlotUi| {};
-                    let _ = source_name;
-                    render_live_frame_plots(
-                        ui,
-                        &LiveFramePlotCfg {
-                            samples,
-                            spike_thresh_ms: active_sum.effective_spike_threshold_ms,
-                            anchor_ms,
-                            time_window: state.time_window,
-                            analysis_scope: eff_scope,
-                            sync_bounds: None,
-                            link_id,
-                            plot_salt,
-                            lang,
-                            is_archived: false,
-                        },
-                        &noop_markers,
-                    );
-                    if !view_mode.is_advanced() {
-                        ui.add_space(6.0);
+                    } else {
+                        ui.add_space(4.0);
                         rtl::collapsing_section(
                             ui,
                             lang,
@@ -5448,6 +5494,26 @@ fn render_subpage_live_fps_monitor(
                             },
                         );
                     }
+                    ui.add_space(6.0);
+                    let link_id = egui::Id::new(("game_fps_subpage_axes", plot_salt));
+                    let noop_markers = |_plot_ui: &mut egui_plot::PlotUi| {};
+                    let _ = source_name;
+                    render_live_frame_plots(
+                        ui,
+                        &LiveFramePlotCfg {
+                            samples,
+                            spike_thresh_ms: active_sum.effective_spike_threshold_ms,
+                            anchor_ms,
+                            time_window: state.time_window,
+                            analysis_scope: eff_scope,
+                            sync_bounds: None,
+                            link_id,
+                            plot_salt,
+                            lang,
+                            is_archived: false,
+                        },
+                        &noop_markers,
+                    );
 
                     if view_mode.is_advanced() {
                         ui.add_space(4.0);
@@ -5469,6 +5535,9 @@ fn render_subpage_live_fps_monitor(
                         );
                     }
                 }
+            }
+            if pending_open_stutters {
+                state.active_subpage = GameSubPage::GameplayAndStutters;
             }
 
             // Advanced PresentMon Config & Mathematical Thresholds — hidden inside expandable panel in Simple View
@@ -5513,7 +5582,7 @@ pub(crate) fn render_hero_fps_kpis(
     session_dur_hms: Option<&str>,
     live_capture_active: bool,
     is_archived_recording: bool,
-) {
+) -> bool {
     let (live_fps_val, live_fps_badge_tone, live_fps_badge_text, live_fps_sub) =
         if is_archived_recording {
             (
@@ -5765,6 +5834,9 @@ pub(crate) fn render_hero_fps_kpis(
                     StutterClassification::StableLowFpsPacing => {
                         tr_logical(lang, "Steady Lower FPS", "معدل منخفض ثابت")
                     }
+                    StutterClassification::LoadingOrSceneTransition => {
+                        tr_logical(lang, "Loading / Scene", "تحميل / انتقال")
+                    }
                     StutterClassification::SustainedFpsDegradation => {
                         tr_logical(lang, "Sustained Drop", "هبوط مستمر")
                     }
@@ -5801,16 +5873,178 @@ pub(crate) fn render_hero_fps_kpis(
             Palette::TEXT_PRIMARY,
         ),
     ];
+    let mut stutters_clicked = false;
+    let stutter_cue = if active_sum.confirmed_focused_stutter_count > 0 {
+        tr_logical(lang, "Click to inspect causes →", "اضغط لعرض الأسباب ←")
+    } else {
+        tr_logical(lang, "Open Stutters view →", "فتح عرض التقطيع ←")
+    };
+    let stutter_tip = tr_logical(
+        lang,
+        "Click to jump straight to the Stutters breakdown and culprit analysis",
+        "اضغط للانتقال مباشرةً إلى تحليل التقطيع وأبرز الأسباب",
+    );
     for (row_idx, chunk) in cards.chunks(per_row).enumerate() {
         if row_idx > 0 {
             ui.add_space(6.0);
         }
         ui.columns(chunk.len(), |c| {
             for (idx, (title, val, badge, sub, val_col)) in chunk.iter().enumerate() {
-                rtl::hero_metric_tile(&mut c[idx], lang, title, val, *badge, sub, None, *val_col);
+                let global_idx = row_idx * per_row + idx;
+                if global_idx == 3 {
+                    if rtl::hero_metric_tile_clickable(
+                        &mut c[idx],
+                        lang,
+                        ("hero_stutter_kpi", is_archived_recording),
+                        title,
+                        val,
+                        *badge,
+                        sub,
+                        stutter_cue,
+                        Some(stutter_tip),
+                        *val_col,
+                    ) {
+                        stutters_clicked = true;
+                    }
+                } else {
+                    rtl::hero_metric_tile(
+                        &mut c[idx],
+                        lang,
+                        title,
+                        val,
+                        *badge,
+                        sub,
+                        None,
+                        *val_col,
+                    );
+                }
             }
         });
     }
+    stutters_clicked
+}
+
+/// Inline "Top Stutter Causes" summary strip placed directly underneath the Hero FPS KPI cards
+/// whenever confirmed stutters > 0, giving ordinary users 1-glance clarity without hunting tabs.
+/// Returns `true` when the user clicks `"Inspect All Episodes"`.
+pub(crate) fn render_inline_top_stutter_causes_strip(
+    ui: &mut Ui,
+    lang: Language,
+    summary: Option<&SessionStutterDiagnosisSummary>,
+    confirmed_count: usize,
+) -> bool {
+    let mut inspect_clicked = false;
+    let frame = crate::ui::theme::subcard_frame(false).stroke(egui::Stroke::new(
+        1.2,
+        Palette::ACCENT_AMBER.linear_multiply(0.65),
+    ));
+    frame.show(ui, |ui| {
+        rtl::card_scope(ui, lang, |ui| {
+            rtl::row_wrapped(ui, lang, |ui| {
+                let heading = tr_logical(
+                    lang,
+                    "Top Stutter Causes",
+                    "أبرز أسباب التقطيع المرصودة",
+                );
+                rtl::strong(ui, lang, heading, Palette::ACCENT_AMBER);
+                if let Some(sum) = summary {
+                    let top_culprit_name = sum
+                        .background_culprits
+                        .first()
+                        .map(|c| c.process_name.as_str());
+                    if !sum.top_cause_breakdown.is_empty() {
+                        for item in sum.top_cause_breakdown.iter().take(3) {
+                            let base_lbl = item.category.short_label(lang);
+                            let attach_proc = top_culprit_name.filter(|_| {
+                                matches!(
+                                    item.category,
+                                    DiagnosticCandidateCategory::BackgroundWorkloadInterference
+                                        | DiagnosticCandidateCategory::CpuOrMainThreadLimitation
+                                        | DiagnosticCandidateCategory::PhysicalRamAndCommitPressure
+                                        | DiagnosticCandidateCategory::StorageIoCorrelation
+                                )
+                            });
+                            let chip_text = if let Some(proc_name) = attach_proc {
+                                format!(
+                                    "{base_lbl} ({}) — {:.0}%",
+                                    crate::ui::i18n::isolate_ltr(proc_name),
+                                    item.pct_of_confirmed.round()
+                                )
+                            } else {
+                                format!("{base_lbl} — {:.0}%", item.pct_of_confirmed.round())
+                            };
+                            let tone = match item.category {
+                                DiagnosticCandidateCategory::UnknownUndetermined => {
+                                    SeverityTone::Info
+                                }
+                                DiagnosticCandidateCategory::FocusMenuLoadingOrFrameCap => {
+                                    SeverityTone::Neutral
+                                }
+                                _ => SeverityTone::Warn,
+                            };
+                            rtl::pill(ui, lang, tone, &chip_text);
+                        }
+                    } else if let Some(c) = sum.background_culprits.first() {
+                        let txt = if lang == Language::Arabic {
+                            format!(
+                                "نشاط خلفي: {} ({})",
+                                crate::ui::i18n::isolate_ltr(&c.process_name),
+                                c.kind.badge_label(lang)
+                            )
+                        } else {
+                            format!(
+                                "Background activity: {} ({})",
+                                c.process_name,
+                                c.kind.badge_label(lang)
+                            )
+                        };
+                        rtl::pill(ui, lang, SeverityTone::Warn, &txt);
+                    } else {
+                        let fallback = if lang == Language::Arabic {
+                            format!(
+                                "{confirmed_count} نوبة تقطيع مؤكدة — افتح التفاصيل لمراجعة العتاد والتطبيقات الخلفية"
+                            )
+                        } else {
+                            format!(
+                                "{confirmed_count} confirmed stutter(s) — inspect episodes for hardware & background details"
+                            )
+                        };
+                        rtl::small(ui, lang, &fallback, Palette::TEXT_SECONDARY);
+                    }
+                } else {
+                    let fallback = if lang == Language::Arabic {
+                        format!("{confirmed_count} نوبة تقطيع مؤكدة — اضغط لعرض التحليل الكامل")
+                    } else {
+                        format!(
+                            "{confirmed_count} confirmed stutter(s) — click to inspect full breakdown"
+                        )
+                    };
+                    rtl::small(ui, lang, &fallback, Palette::TEXT_SECONDARY);
+                }
+
+                let btn_lbl = tr_logical(
+                    lang,
+                    "Inspect All Episodes →",
+                    "عرض جميع النوبات ←",
+                );
+                if rtl::button_styled(
+                    ui,
+                    lang,
+                    ButtonVariant::Primary,
+                    btn_lbl,
+                    false,
+                    true,
+                    None,
+                    None,
+                )
+                .clicked()
+                {
+                    inspect_clicked = true;
+                }
+            });
+        });
+    });
+    inspect_clicked
 }
 
 fn render_advanced_presentmon_and_thresholds(
@@ -7440,17 +7674,21 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                 (
                     tr_logical(lang, "Confirmed Anomalies", "التقطيعات المؤكدة"),
                     if summary.isolated_spike_count > 0 {
+                        let ep_cap = if summary.episodes_capped { "+" } else { "" };
+                        let sp_cap = if summary.spikes_capped { "+" } else { "" };
                         if lang == Language::Arabic {
                             format!(
-                                "{} (\u{2066}+{}\u{2069} قفزة)",
+                                "{}{ep_cap} (\u{2066}+{}{sp_cap}\u{2069} قفزة)",
                                 summary.confirmed_anomaly_count, summary.isolated_spike_count
                             )
                         } else {
                             format!(
-                                "{} (+{} spikes)",
+                                "{}{ep_cap} (+{}{sp_cap} spikes)",
                                 summary.confirmed_anomaly_count, summary.isolated_spike_count
                             )
                         }
+                    } else if summary.episodes_capped {
+                        format!("{}+", summary.confirmed_anomaly_count)
                     } else {
                         format!("{}", summary.confirmed_anomaly_count)
                     },
@@ -7947,7 +8185,8 @@ pub(crate) fn stutter_classification_tone(cls: StutterClassification) -> Severit
         StutterClassification::SustainedFpsDegradation => SeverityTone::Warn,
         StutterClassification::FocusTransitionHitch
         | StutterClassification::BackgroundFpsCap
-        | StutterClassification::StableLowFpsPacing => SeverityTone::Neutral,
+        | StutterClassification::StableLowFpsPacing
+        | StutterClassification::LoadingOrSceneTransition => SeverityTone::Neutral,
         StutterClassification::InsufficientEvidence => SeverityTone::Info,
     }
 }
@@ -8685,8 +8924,12 @@ pub(crate) fn render_stutter_episodes_table_and_inspector(
                             } else {
                                 SpikeCorrelationStatus::TimestampUnaligned
                             };
-                            let fallback_est = resolved_anchor_ms
-                                .map(|a| a + (ep.start_time_s * 1000.0).round() as i64);
+                            let fallback_est = resolved_anchor_ms.map(|a| {
+                                crate::diagnostics::game_perf::anchor_plus_seconds_ms(
+                                    a,
+                                    ep.start_time_s,
+                                )
+                            });
                             let fallback_ev = crate::diagnostics::stutter_evidence::evaluate_episode_evidence(
                                 ep,
                                 fallback_status,
@@ -9438,7 +9681,7 @@ fn render_episode_detail_inspector(
                         ui,
                         lang,
                         ButtonVariant::Secondary,
-                        tr_logical(lang, "◀ Prev", "السابق ▶"),
+                        tr_logical(lang, "◀ Prev", "▶ السابق"),
                         false,
                         prev_enabled,
                         None,
@@ -9460,7 +9703,7 @@ fn render_episode_detail_inspector(
                         ui,
                         lang,
                         ButtonVariant::Secondary,
-                        tr_logical(lang, "Next ▶", "◀ التالي"),
+                        tr_logical(lang, "Next ▶", "التالي ◀"),
                         false,
                         next_enabled,
                         None,

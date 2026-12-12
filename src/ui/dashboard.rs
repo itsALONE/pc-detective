@@ -202,7 +202,7 @@ pub fn evaluate_ssd_dashboard_state(
             note_ar: format!("يتوفر {avail_gb} GB — كافية حالياً، راقبها قبل التثبيتات الكبيرة."),
             is_actionable_warning: false,
         }
-    } else if (70.0..85.0).contains(&pct) {
+    } else if pct >= 70.0 {
         SsdDashboardEvaluation {
             has_capacity,
             used_pct: Some(pct),
@@ -239,6 +239,52 @@ pub fn evaluate_ssd_dashboard_state(
             is_actionable_warning: false,
         }
     }
+}
+
+/// Evaluates all mounted storage drives individually so a critically full system drive (`C:`)
+/// is never masked by an empty secondary data drive (`D:`). Returns the highest-severity drive
+/// state when any drive has an actionable warning (or SMART failure), or the fullest drive's
+/// status while preserving accurate capacity numbers.
+pub fn evaluate_ssd_drives_dashboard_state(
+    drives: &[crate::windows::StorageSmartHealth],
+) -> SsdDashboardEvaluation {
+    if drives.is_empty() {
+        return evaluate_ssd_dashboard_state(0, 0, 0, false, false, None);
+    }
+    let severity_rank = |tone: SeverityTone| -> u8 {
+        match tone {
+            SeverityTone::Critical => 4,
+            SeverityTone::Warn => 3,
+            SeverityTone::Info => 2,
+            SeverityTone::Ok => 1,
+            SeverityTone::Neutral => 0,
+        }
+    };
+    let mut worst: Option<SsdDashboardEvaluation> = None;
+    for d in drives {
+        let eval = evaluate_ssd_dashboard_state(
+            d.used_gb,
+            d.available_gb,
+            d.capacity_gb,
+            d.predicted_failure.value == Some(true),
+            d.predicted_failure.value == Some(false),
+            d.temperature_c.value,
+        );
+        let replace = match &worst {
+            None => true,
+            Some(cur) => {
+                let r_new = severity_rank(eval.tone);
+                let r_cur = severity_rank(cur.tone);
+                r_new > r_cur
+                    || (r_new == r_cur
+                        && eval.used_pct.unwrap_or(-1.0) > cur.used_pct.unwrap_or(-1.0))
+            }
+        };
+        if replace {
+            worst = Some(eval);
+        }
+    }
+    worst.unwrap_or_else(|| evaluate_ssd_dashboard_state(0, 0, 0, false, false, None))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -761,7 +807,7 @@ pub fn select_top_priority_warning(
                     "افحص سرعة المراوح وتدفق الهواء واتجاه الحرارة في تبويب كارت الشاشة.".to_owned(),
                 target_tab: ScreenTab::GpuDetective,
                 target_label_en: "Open GPU →",
-                target_label_ar: "← فتح كارت الشاشة",
+                target_label_ar: "فتح كارت الشاشة ←",
             });
         }
         if let Some(t) = frame.cpu_temp_c.value.filter(|&t| t >= 88.0) {
@@ -791,7 +837,7 @@ pub fn select_top_priority_warning(
                 next_action_ar: "تحقق من المشتت والمراوح وتوزيع الضغط في تبويب المعالج.".to_owned(),
                 target_tab: ScreenTab::CpuDetective,
                 target_label_en: "Open CPU →",
-                target_label_ar: "← فتح المعالج",
+                target_label_ar: "فتح المعالج ←",
             });
         }
 
@@ -824,34 +870,18 @@ pub fn select_top_priority_warning(
                     .to_owned(),
                 target_tab: ScreenTab::RamDetective,
                 target_label_en: "Open RAM →",
-                target_label_ar: "← فتح الذاكرة",
+                target_label_ar: "فتح الذاكرة ←",
             });
         }
 
-        // 4. SMART predicted failure or genuinely low SSD free capacity
-        let cap_gb: u64 = frame.storage_health.iter().map(|d| d.capacity_gb).sum();
-        let used_gb: u64 = frame.storage_health.iter().map(|d| d.used_gb).sum();
-        let avail_gb: u64 = frame.storage_health.iter().map(|d| d.available_gb).sum();
+        // 4. SMART predicted failure or genuinely low SSD free capacity (evaluated per-drive
+        // so a critically full C: drive is never masked by an empty secondary data drive)
         let any_smart_fail = frame
             .storage_health
             .iter()
             .any(|d| d.predicted_failure.value == Some(true));
-        let any_smart_ok = frame
-            .storage_health
-            .iter()
-            .any(|d| d.predicted_failure.value == Some(false));
-        let first_temp = frame
-            .storage_health
-            .iter()
-            .find_map(|d| d.temperature_c.value);
-        let ssd = evaluate_ssd_dashboard_state(
-            used_gb,
-            avail_gb,
-            cap_gb,
-            any_smart_fail,
-            any_smart_ok,
-            first_temp,
-        );
+        let ssd = evaluate_ssd_drives_dashboard_state(&frame.storage_health);
+        let avail_gb = ssd.avail_gb;
         if ssd.is_actionable_warning {
             return Some(PriorityWarning {
                 tone: ssd.tone,
@@ -881,7 +911,7 @@ pub fn select_top_priority_warning(
                 },
                 target_tab: ScreenTab::SsdStorageHealth,
                 target_label_en: "Open Disks & SSD →",
-                target_label_ar: "← فتح الأقراص",
+                target_label_ar: "فتح الأقراص ←",
             });
         }
     }
@@ -898,20 +928,20 @@ pub fn select_top_priority_warning(
         .or_else(|| findings.first())?;
 
     let (target_tab, target_label_en, target_label_ar) = if top_finding.id.starts_with("gpu-") {
-        (ScreenTab::GpuDetective, "Open GPU →", "← فتح كارت الشاشة")
+        (ScreenTab::GpuDetective, "Open GPU →", "فتح كارت الشاشة ←")
     } else if top_finding.id.starts_with("mem-") || top_finding.id.starts_with("proc-leak-") {
-        (ScreenTab::RamDetective, "Open RAM →", "← فتح الذاكرة")
+        (ScreenTab::RamDetective, "Open RAM →", "فتح الذاكرة ←")
     } else if top_finding.id.starts_with("storage-") {
         (
             ScreenTab::SsdStorageHealth,
             "Open Disks & SSD →",
-            "← فتح الأقراص",
+            "فتح الأقراص ←",
         )
     } else {
         (
             ScreenTab::FreezeCrashDetective,
             "Inspect Diagnostics →",
-            "← فحص التشخيص",
+            "فحص التشخيص ←",
         )
     };
 
@@ -1875,7 +1905,7 @@ pub fn render_gaming_dashboard_card(
         let act_galley = elided_galley(
             ui,
             lang,
-            tr_logical(lang, "Open Games & FPS →", "← فتح أداء الألعاب"),
+            tr_logical(lang, "Open Games & FPS →", "فتح أداء الألعاب ←"),
             FontId::new(11.0, egui::FontFamily::Proportional),
             act_col,
             inner_w,

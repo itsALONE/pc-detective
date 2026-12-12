@@ -33,6 +33,44 @@ use pcdx_optimizer::{
 };
 use std::path::PathBuf;
 
+/// Stages a profile's entries into Dry Run preview safely: uses `:keep` for services (never
+/// silently stopping running services), omits High-Risk entries (which require explicit High-Risk
+/// confirmation), and avoids placing multi-state or un-GUIDed NIC/TCP keys into bool `selections`.
+/// Returns `(staged_count, high_risk_skipped)`.
+fn stage_profile_safely_for_preview(
+    prof: &OptimizerProfile,
+    state: &mut OptimizerUiState,
+) -> (usize, usize) {
+    let mut safe_toggles = pcdx_optimizer::Selection::new();
+    let mut safe_typed = std::collections::BTreeMap::new();
+    let mut high_risk_skipped = 0usize;
+    for entry in &prof.entries {
+        if pcdx_recovery::real_adapters::is_high_risk_warning_tweak(&entry.id) {
+            high_risk_skipped += 1;
+            continue;
+        }
+        if pcdx_recovery::real_adapters::is_any_production_service(&entry.id) {
+            safe_typed.insert(
+                entry.id.clone(),
+                if entry.desired {
+                    "manual:keep".to_owned()
+                } else {
+                    "disabled:keep".to_owned()
+                },
+            );
+        } else if !crate::ui::screens_optimizer::is_multi_state_tweak(&entry.id)
+            && !entry.id.starts_with("nic.")
+            && !entry.id.starts_with("tcp.")
+        {
+            safe_toggles.insert(entry.id.clone(), entry.desired);
+        }
+    }
+    let staged_count = safe_toggles.len() + safe_typed.len();
+    state.selections = safe_toggles;
+    state.typed_selections = safe_typed;
+    (staged_count, high_risk_skipped)
+}
+
 /// Persistent + interactive UI state for Gaming Profiles & Safe Export/Import.
 pub struct OptimizerProfilesUiState {
     simple_draft: Option<ProfileDraft>,
@@ -1646,37 +1684,9 @@ fn render_profiles_list_column(ui: &mut Ui, state: &mut OptimizerUiState, lang: 
                 state.profiles.edit_synced_id = None;
             }
             if let Some(prof) = action_load_preview {
-                let count = prof.entry_count();
                 let name = localized_profile_title(&prof, lang);
-                // Stage safely: use `:keep` for services (never silently upgrading disables to `:stop`),
-                // route any High-Risk entries through explicit confirmation, and skip un-GUIDed NIC/TCP
-                // items that require adapter selection.
-                let mut safe_toggles = pcdx_optimizer::Selection::new();
-                let mut safe_typed = std::collections::BTreeMap::new();
-                let mut high_risk_skipped = 0usize;
-                for entry in &prof.entries {
-                    if pcdx_recovery::real_adapters::is_high_risk_warning_tweak(&entry.id) {
-                        high_risk_skipped += 1;
-                        continue;
-                    }
-                    if pcdx_recovery::real_adapters::is_any_production_service(&entry.id) {
-                        safe_typed.insert(
-                            entry.id.clone(),
-                            if entry.desired {
-                                "manual:keep".to_owned()
-                            } else {
-                                "disabled:keep".to_owned()
-                            },
-                        );
-                    } else if !crate::ui::screens_optimizer::is_multi_state_tweak(&entry.id)
-                        && !entry.id.starts_with("nic.")
-                        && !entry.id.starts_with("tcp.")
-                    {
-                        safe_toggles.insert(entry.id.clone(), entry.desired);
-                    }
-                }
-                state.selections = safe_toggles;
-                state.typed_selections = safe_typed;
+                let (staged_count, high_risk_skipped) =
+                    stage_profile_safely_for_preview(&prof, state);
                 state.sim_error = None;
                 state.sub_view = OptimizerSubView::Review;
                 let hr_en = if high_risk_skipped > 0 {
@@ -1696,10 +1706,10 @@ fn render_profiles_list_column(ui: &mut Ui, state: &mut OptimizerUiState, lang: 
                 state.profiles.set_feedback(
                     SeverityTone::Info,
                     format!(
-                        "Loaded '{name}' ({count} setting(s)) into Dry Run Preview{hr_en}. Zero Windows settings were modified."
+                        "Loaded '{name}' ({staged_count} setting(s) staged) into Dry Run Preview{hr_en}. Zero Windows settings were modified."
                     ),
                     format!(
-                        "تم تحميل «{name}» ({count} إعداداً) في المعاينة الجافة{hr_ar}. لم يتم تعديل أي إعداد في ويندوز."
+                        "تم تحميل «{name}» ({staged_count} إعداداً في المعاينة الجافة){hr_ar}. لم يتم تعديل أي إعداد في ويندوز."
                     ),
                 );
             }
@@ -2551,17 +2561,15 @@ fn render_export_import_card(ui: &mut Ui, state: &mut OptimizerUiState, lang: La
                                 || review.compatibility.informational_count > 0
                             {
                                 ui.add_space(4.0);
-                                ui.checkbox(
+                                rtl::checkbox(
+                                    ui,
+                                    lang,
                                     &mut state.profiles.import_strip_readonly,
-                                    rtl::visual_str(
+                                    tr_logical(
                                         lang,
-                                        tr_logical(
-                                            lang,
-                                            "Exclude Protected & Informational (read-only) items on import",
-                                            "استبعاد العناصر المحمية والمعلوماتية (للقراءة فقط) عند الاستيراد",
-                                        ),
-                                    )
-                                    .as_str(),
+                                        "Exclude Protected & Informational (read-only) items on import",
+                                        "استبعاد العناصر المحمية والمعلوماتية (للقراءة فقط) عند الاستيراد",
+                                    ),
                                 );
                             }
 
@@ -2633,22 +2641,35 @@ fn render_export_import_card(ui: &mut Ui, state: &mut OptimizerUiState, lang: La
                                         Ok(imported) => {
                                             let iname = imported.name.clone();
                                             let iid = imported.id.clone();
-                                            let sel = imported.to_selection();
                                             state.profiles.selected_profile_id = Some(iid);
                                             state.profiles.edit_synced_id = None;
                                             state.profiles.pending_import_review = None;
                                             if state.profiles.persist_library() {
+                                                let mut hr_en = String::new();
+                                                let mut hr_ar = String::new();
                                                 if open_preview {
-                                                    state.selections = sel;
+                                                    let (staged, skipped) =
+                                                        stage_profile_safely_for_preview(
+                                                            &imported, state,
+                                                        );
+                                                    state.sim_error = None;
                                                     state.sub_view = OptimizerSubView::Review;
+                                                    if skipped > 0 {
+                                                        hr_en = format!(
+                                                            " ({staged} staged; {skipped} High-Risk item(s) omitted from preview)"
+                                                        );
+                                                        hr_ar = format!(
+                                                            " (تم تجهيز {staged} واستبعاد {skipped} إعداداً عالي الخطورة من المعاينة)"
+                                                        );
+                                                    }
                                                 }
                                                 state.profiles.set_feedback(
                                                     SeverityTone::Ok,
                                                     format!(
-                                                        "Imported profile '{iname}' after explicit review (never auto-applied)."
+                                                        "Imported profile '{iname}' after explicit review{hr_en} (never auto-applied)."
                                                     ),
                                                     format!(
-                                                        "تم استيراد الملف «{iname}» بعد المراجعة الصريحة (دون أي تطبيق تلقائي)."
+                                                        "تم استيراد الملف «{iname}» بعد المراجعة الصريحة{hr_ar} (دون أي تطبيق تلقائي)."
                                                     ),
                                                 );
                                             }

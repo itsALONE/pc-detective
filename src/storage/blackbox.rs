@@ -98,20 +98,29 @@ impl BlackBox {
 
     /// Writes one bounded 64-byte sample; verifies sample checksum on recovery.
     pub fn record(&mut self, frame: &TelemetryFrame) -> io::Result<()> {
-        let sequence = u64_at(&self.mmap, 24).wrapping_add(1);
-        let index = (sequence as usize - 1) % CAPACITY;
+        let mut sequence = u64_at(&self.mmap, 24).wrapping_add(1);
+        if sequence == 0 {
+            sequence = 1;
+        }
+        let index = (sequence.wrapping_sub(1) as usize) % CAPACITY;
         let start = HEADER_SIZE + index * RECORD_SIZE;
         let row = &mut self.mmap[start..start + RECORD_SIZE];
         row.fill(0);
         row[..8].copy_from_slice(&sequence.to_le_bytes());
         row[8..16].copy_from_slice(&frame.timestamp_unix_ms.to_le_bytes());
-        row[16..20].copy_from_slice(&frame.cpu_total_pct.to_le_bytes());
+        let cpu_pct = if frame.cpu_total_pct.is_finite() {
+            frame.cpu_total_pct
+        } else {
+            0.0
+        };
+        row[16..20].copy_from_slice(&cpu_pct.to_le_bytes());
         row[20..24].copy_from_slice(
             &frame
                 .gpu
                 .temperature_c
                 .value
                 .map(|x| x as f32)
+                .filter(|x| x.is_finite())
                 .unwrap_or(f32::NAN)
                 .to_le_bytes(),
         );
@@ -138,6 +147,9 @@ impl BlackBox {
             return Vec::new();
         }
         let max_seq = u64_at(&self.mmap, 24);
+        if max_seq == 0 || limit == 0 {
+            return Vec::new();
+        }
         let min_seq = max_seq
             .saturating_sub(CAPACITY as u64)
             .saturating_add(1)
@@ -148,19 +160,20 @@ impl BlackBox {
             if out.len() >= limit {
                 break;
             }
-            let index = (sequence as usize - 1) % CAPACITY;
+            let index = (sequence.wrapping_sub(1) as usize) % CAPACITY;
             let start = HEADER_SIZE + index * RECORD_SIZE;
             let row = &self.mmap[start..start + RECORD_SIZE];
             if u64_at(row, 0) != sequence || u32_at(row, 60) != checksum(&row[..60]) {
                 continue;
             }
+            let cpu_raw = f32::from_le_bytes(row[16..20].try_into().expect("fixed"));
             let gpu = f32::from_le_bytes(row[20..24].try_into().expect("fixed"));
             let commit = u64_at(row, 32);
             out.push(RecoveredSample {
                 sequence,
                 timestamp_ms: i64::from_le_bytes(row[8..16].try_into().expect("fixed")),
-                cpu_pct: f32::from_le_bytes(row[16..20].try_into().expect("fixed")),
-                gpu_temp_c: if gpu.is_nan() { None } else { Some(gpu) },
+                cpu_pct: if cpu_raw.is_finite() { cpu_raw } else { 0.0 },
+                gpu_temp_c: if gpu.is_finite() { Some(gpu) } else { None },
                 ram_used_mb: u64_at(row, 24),
                 commit_mb: if commit == u64::MAX {
                     None

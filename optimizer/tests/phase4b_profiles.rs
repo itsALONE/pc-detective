@@ -93,12 +93,13 @@ fn sample_scan() -> Scan {
 fn example_profiles_are_valid_editable_honest_and_never_contain_protected_targets() {
     let cat = catalog().unwrap();
     let examples = default_example_profiles("2026-11-26T13:20:00Z");
-    assert_eq!(examples.len(), 3);
+    assert_eq!(examples.len(), 4);
 
     let names: Vec<&str> = examples.iter().map(|p| p.name.as_str()).collect();
     assert!(names.iter().any(|n| n.contains("Competitive Gaming")));
     assert!(names.iter().any(|n| n.contains("Streaming & Gaming")));
     assert!(names.iter().any(|n| n.contains("Daily Use")));
+    assert!(names.iter().any(|n| n.contains("Safe to Turn Off")));
 
     for p in &examples {
         assert_eq!(p.origin, ProfileOrigin::ExamplePreset);
@@ -315,10 +316,10 @@ fn atomic_storage_persistence_upgrade_preservation_and_corruption_recovery() {
     let dir = temp_dir("storage");
     let store = ProfileStore::new(&dir);
 
-    // 1. Fresh load seeds 3 optional example profiles with zero warnings
+    // 1. Fresh load seeds 4 optional example profiles with zero warnings
     let (mut lib, warn) = store.load(&cat, "2026-11-26T13:20:00Z");
     assert!(warn.is_none());
-    assert_eq!(lib.profiles.len(), 3);
+    assert_eq!(lib.profiles.len(), 4);
 
     // Delete one example + add custom profile, then save atomically
     lib.delete("example.daily-use").unwrap();
@@ -339,7 +340,7 @@ fn atomic_storage_persistence_upgrade_preservation_and_corruption_recovery() {
     assert!(warn2.is_none());
     assert!(reloaded.get(&custom.id).is_some());
     assert!(reloaded.get("example.daily-use").is_none());
-    assert_eq!(reloaded.profiles.len(), 3);
+    assert_eq!(reloaded.profiles.len(), 4);
 
     // 3. Corrupt the store file -> must preserve a .corrupt backup and return a clear bilingual warning
     std::fs::write(store.file_path(), b"{ truncated corrupt json !!!").unwrap();
@@ -351,7 +352,7 @@ fn atomic_storage_persistence_upgrade_preservation_and_corruption_recovery() {
     assert!(backup.exists());
     assert!(!warn3.message.en.is_empty());
     assert!(!warn3.message.ar.is_empty());
-    assert_eq!(recovered.profiles.len(), 3);
+    assert_eq!(recovered.profiles.len(), 4);
 
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -14,7 +14,8 @@ pub fn filter_frames_by_window(
         None => frames,
         Some(secs) => {
             let latest_ts = frames.last().unwrap().timestamp_unix_ms;
-            let cutoff_ms = latest_ts.saturating_sub((secs * 1000) as i64);
+            let delta_ms = secs.saturating_mul(1000).min(i64::MAX as u64) as i64;
+            let cutoff_ms = latest_ts.saturating_sub(delta_ms);
             let start_idx = frames.partition_point(|f| f.timestamp_unix_ms < cutoff_ms);
             &frames[start_idx..]
         }
@@ -41,9 +42,9 @@ where
 
     for frame in frames {
         let t = frame.timestamp_unix_ms as f64 / 1000.0;
-        if let Some(val) = extractor(frame) {
+        if let Some(val) = extractor(frame).filter(|v| v.is_finite() && t.is_finite()) {
             if let Some(prev_t) = last_sample_t {
-                if t - prev_t > max_gap_secs && !current_segment.is_empty() {
+                if (t - prev_t > max_gap_secs || t < prev_t) && !current_segment.is_empty() {
                     segments.push(std::mem::take(&mut current_segment));
                 }
             }
@@ -86,6 +87,9 @@ pub fn detect_time_gaps(frames: &[TelemetryFrame], max_gap_secs: f64) -> Vec<(f6
 
 /// Formats a Unix timestamp (seconds) into the local Windows time `HH:MM:SS`.
 pub fn format_local_timestamp(secs: f64) -> String {
+    if !secs.is_finite() {
+        return "--:--:--".to_owned();
+    }
     let s = secs.floor() as i64;
     DateTime::from_timestamp(s, 0)
         .map(|utc| DateTime::<Local>::from(utc).format("%H:%M:%S").to_string())
@@ -94,6 +98,9 @@ pub fn format_local_timestamp(secs: f64) -> String {
 
 /// Formats a Unix timestamp (seconds) into compact local date and time `MM-DD HH:MM` for 24h+ axes.
 pub fn format_local_short_datetime(secs: f64) -> String {
+    if !secs.is_finite() {
+        return "--".to_owned();
+    }
     let s = secs.floor() as i64;
     DateTime::from_timestamp(s, 0)
         .map(|utc| {
@@ -106,6 +113,9 @@ pub fn format_local_short_datetime(secs: f64) -> String {
 
 /// Formats a Unix timestamp (seconds) into local date and time `YYYY-MM-DD HH:MM:SS`.
 pub fn format_local_datetime(secs: f64) -> String {
+    if !secs.is_finite() {
+        return "--".to_owned();
+    }
     let s = secs.floor() as i64;
     DateTime::from_timestamp(s, 0)
         .map(|utc| {

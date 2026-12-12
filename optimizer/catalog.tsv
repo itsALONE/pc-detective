@@ -144,3 +144,28 @@ features.xps	Features	Fact	xps	C	XPS document writer	طابعة مستندات �
 visual.animation	Visual	Fact	animation	E	Window animation	حركة النوافذ	-	-	-	-
 storage.trim	Storage	Fact	trim	I	Filesystem trim notifications	إشعارات تحرير كتل القرص	A	-	-	-
 power.performance	Power	Fact	performance	C	High performance power plan	خطة الطاقة عالية الأداء	-	-	-	power.balanced
+privacy.start-suggestions	Privacy	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager|SubscribedContent-338388Enabled	C	Start Menu app suggestions and ads	اقتراحات وإعلانات قائمة ابدأ	-	-	-	-
+privacy.lockscreen-tips	Privacy	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager|RotatingLockScreenOverlayEnabled	C	Lock screen tips and Spotlight facts	نصائح وتلميحات شاشة القفل	-	-	-	-
+privacy.explorer-ads	Privacy	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced|ShowSyncProviderNotifications	C	File Explorer ads and sync banners	إعلانات وإشعارات مستكشف الملفات	-	-	-	-
+privacy.settings-suggestions	Privacy	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager|SubscribedContent-338393Enabled	C	Settings app suggested content	المحتوى المقترح في تطبيق الإعدادات	-	-	-	-
+privacy.welcome-experience	Privacy	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager|SubscribedContent-310093Enabled	C	Windows Welcome Experience prompts	شاشات الترحيب وإشعارات «احصل على المزيد»	-	-	-	-
+privacy.bing-search	Privacy	Registry	HKCU:\Software\Policies\Microsoft\Windows\Explorer|DisableSearchBoxSuggestions	C	Bing web search in Start Menu	بحث Bing على الويب في قائمة ابدأ	S	-	-	-
+background.widgets	Background	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced|TaskbarDa	C	Taskbar Widgets and news feed	الأدوات المصغّرة وموجز الأخبار في شريط المهام	-	-	-	-
+privacy.copilot-button	Privacy	Registry	HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot|TurnOffWindowsCopilot	C	Windows Copilot integration	تكامل Windows Copilot في الخلفية	S	-	-	-
+privacy.tailored-experiences	Privacy	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy|TailoredExperiencesWithDiagnosticDataEnabled	C	Tailored experiences with diagnostics	التجارب المخصّصة ببيانات التشخيص	-	-	-	-
+privacy.app-launch-tracking	Privacy	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced|Start_TrackProgs	C	Start Menu app launch tracking	تتبّع تشغيل التطبيقات في قائمة ابدأ	-	-	-	-
+privacy.feedback-frequency	Privacy	Registry	HKCU:\Software\Microsoft\Siuf\Rules|NumberOfSIUFInPeriod	C	Windows feedback frequency prompts	تكرار طلبات الملاحظات من ويندوز	-	-	-	-
+privacy.consumer-features	Privacy	Registry	HKLM:\SOFTWARE\Policies\Microsoft\Windows\CloudContent|DisableWindowsConsumerFeatures	C	Auto-installed promotional apps	التثبيت التلقائي للتطبيقات الترويجية	A	-	-	-
+updates.delivery-optimization	Updates	Registry	HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization|DODownloadMode	C	Delivery Optimization P2P sharing	مشاركة النطاق الترددي للتحديثات (P2P)	A	-	-	-
+background.uwp-apps	Background	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications|GlobalUserDisabled	C	Background Store apps preference	عمل تطبيقات المتجر في الخلفية	S	-	-	-
+gaming.gamebar-tips	Gaming	Registry	HKCU:\Software\Microsoft\GameBar|ShowStartupPanel	C	Xbox Game Bar startup tips	تلميحات بدء شريط Xbox Game Bar	-	-	-	-
+gaming.mouse-acceleration	Gaming	Registry	HKCU:\Control Panel\Mouse|MouseSpeed	C	Mouse acceleration (Enhance Pointer Precision)	تسارع الفأرة (تحسين دقة المؤشر)	-	-	-	-
+gaming.sticky-keys	Gaming	Registry	HKCU:\Control Panel\Accessibility\StickyKeys|Flags	C	Sticky Keys 5x Shift popup shortcut	اختصار نافذة المفاتيح الثابتة (Sticky Keys)	S	-	-	-
+gaming.filter-keys	Gaming	Registry	HKCU:\Control Panel\Accessibility\Keyboard Response|Flags	C	Filter Keys hold-Shift popup shortcut	اختصار نافذة مفاتيح التصفية (Filter Keys)	S	-	-	-
+gaming.fullscreen-optimizations	Gaming	Registry	HKCU:\System\GameConfigStore|GameDVR_FSEBehaviorMode	C	Fullscreen Optimizations mode	تحسينات وضع ملء الشاشة	S	-	-	-
+gaming.mmcss-responsiveness	Gaming	Registry	HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile|SystemResponsiveness	C	MMCSS gaming CPU responsiveness	تخصيص استجابة المعالج للألعاب (MMCSS)	AR	-	-	-
+gaming.mmcss-priority	Gaming	Registry	HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games|Priority	C	MMCSS Games task scheduling priority	أولوية جدولة مهام الألعاب (MMCSS)	AR	-	-	-
+visual.transparency	Visual	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize|EnableTransparency	C	Window and taskbar transparency	تأثيرات الشفافية للنوافذ وشريط المهام	-	-	-	-
+visual.aero-shake	Visual	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced|DisallowShaking	C	Title bar window shake (Aero Shake)	هزّ شريط العنوان لتصغير النوافذ (Aero Shake)	S	-	-	-
+visual.menu-delay	Visual	Registry	HKCU:\Control Panel\Desktop|MenuShowDelay	C	Classic menu show delay	تأخير ظهور القوائم الكلاسيكية	S	-	-	-
+visual.snap-assist-flyout	Visual	Registry	HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced|SnapAssist	C	Window Snap Assist suggestions	اقتراحات تقسيم النوافذ (Snap Assist)	-	-	-	-

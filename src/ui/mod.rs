@@ -75,10 +75,10 @@ impl AppArea {
                 "تحسينات ويندوز الآمنة وملفات الألعاب ومقارنة الأداء قبل وبعد وفحص السلامة مع الاسترداد المحمي"
             }
             (AppArea::EssentialApps, Language::English) => {
-                "Post-format official Microsoft Winget app installer (39 curated apps, zero hosted binaries)"
+                "Post-format official Microsoft Winget app installer (65 curated apps, zero hosted binaries)"
             }
             (AppArea::EssentialApps, Language::Arabic) => {
-                "مثبّت التطبيقات الأساسية بعد الفورمات عبر Winget الرسمي (39 تطبيقاً موثقاً)"
+                "مثبّت التطبيقات الأساسية بعد الفورمات عبر Winget الرسمي (65 تطبيقاً موثقاً)"
             }
             (AppArea::Recovery, Language::English) => {
                 "Protected recovery status, verified transaction rollback, and emergency recovery tools"

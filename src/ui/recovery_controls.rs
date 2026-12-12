@@ -122,6 +122,7 @@ struct OperationReport {
     canary_preflight: Option<bool>,
     prepared_ok: bool,
     setup_monitoring_ok: bool,
+    setup_thermal_sensor_ok: bool,
     apply_outcome: Option<ApplyOutcomeSummary>,
 }
 
@@ -139,6 +140,8 @@ pub(super) struct Controls {
     report_shown_at: Option<std::time::Instant>,
     last_apply_outcome: Option<ApplyOutcomeSummary>,
     setup_monitoring_just_succeeded: bool,
+    setup_thermal_sensor_just_succeeded: bool,
+    thermal_setup_feedback: Option<(String, String, bool)>,
     verified_recovery_ready_utc: Option<String>,
     worker_boundary: Option<Result<(), String>>,
     prepared_in_session: bool,
@@ -166,6 +169,8 @@ impl Default for Controls {
             report_shown_at: None,
             last_apply_outcome: None,
             setup_monitoring_just_succeeded: false,
+            setup_thermal_sensor_just_succeeded: false,
+            thermal_setup_feedback: None,
             verified_recovery_ready_utc: None,
             worker_boundary: None,
             prepared_in_session: false,
@@ -940,6 +945,49 @@ fn summarize_worker_json(
                 ),
             };
         }
+        if op == "setup-thermal-sensor" {
+            let mode_ok = val.get("mode").and_then(|v| v.as_str()) == Some("setup-thermal-sensor");
+            let pawnio_ok = val.get("pawnio_installed").and_then(|v| v.as_bool()) == Some(true);
+            let broker_ok = val.get("broker_installed").and_then(|v| v.as_bool()) == Some(true);
+            let reboot = val.get("reboot_required").and_then(|v| v.as_bool()) == Some(true);
+            if !mode_ok || !pawnio_ok {
+                return (
+                    false,
+                    "Native CPU temperature sensor setup could not be verified. Expand Technical Details for diagnostic information."
+                        .into(),
+                    "تعذّر التحقق من تفعيل مستشعر حرارة المعالج الأصلي. افتح «التفاصيل التقنية» لمعلومات التشخيص."
+                        .into(),
+                    None,
+                );
+            }
+            if reboot {
+                return (
+                    true,
+                    "Signed PawnIO driver installed — restart Windows once, then click 'Enable Native CPU Temperature Now' to finish activating live readings."
+                        .into(),
+                    "تم تثبيت تعريف PawnIO الموقّع — أعد تشغيل ويندوز مرة واحدة ثم اضغط «تفعيل حرارة المعالج الآن» لإكمال التفعيل."
+                        .into(),
+                    None,
+                );
+            }
+            if broker_ok {
+                return (
+                    true,
+                    "Native CPU temperature sensor is now active — live package temperature will appear in a moment."
+                        .into(),
+                    "تم تفعيل مستشعر حرارة المعالج الأصلي بنجاح — ستظهر درجة الحرارة المباشرة خلال لحظات."
+                        .into(),
+                    None,
+                );
+            }
+            return (
+                true,
+                "Signed PawnIO driver is installed and ready. Probing live CPU temperature now…"
+                    .into(),
+                "تم تثبيت تعريف PawnIO الموقّع وهو جاهز الآن. جارٍ فحص حرارة المعالج المباشرة…".into(),
+                None,
+            );
+        }
         if op == "point" {
             if let Some(seq) = val.get("sequence_number").and_then(|v| v.as_u64()) {
                 return (
@@ -966,7 +1014,7 @@ fn summarize_worker_json(
     }
     if matches!(
         op,
-        "prepare" | "point" | "points" | "history" | "setup-monitoring"
+        "prepare" | "point" | "points" | "history" | "setup-monitoring" | "setup-thermal-sensor"
     ) {
         return (
             false,
@@ -1024,14 +1072,41 @@ impl Controls {
         }
     }
 
+    pub(super) fn launch_setup_thermal_sensor(&mut self) {
+        if !self.is_busy() {
+            self.thermal_setup_feedback = None;
+            self.start_with_arg("setup-thermal-sensor", "recovery", "0".into());
+        }
+    }
+
     pub(super) fn launch_prepare_recovery(&mut self) {
         if !self.is_busy() {
             self.start_with_arg("prepare", "recovery", "0".into());
         }
     }
 
+    pub(super) fn launch_restore_all(&mut self) {
+        if !self.is_busy() && self.worker_verified() {
+            self.start_with_arg("all", "recovery", "0".into());
+        }
+    }
+
     pub(super) fn take_setup_monitoring_succeeded(&mut self) -> bool {
         std::mem::take(&mut self.setup_monitoring_just_succeeded)
+    }
+
+    pub(super) fn take_setup_thermal_sensor_succeeded(&mut self) -> bool {
+        std::mem::take(&mut self.setup_thermal_sensor_just_succeeded)
+    }
+
+    pub(super) fn thermal_setup_feedback(&self) -> Option<(&str, &str, bool)> {
+        self.thermal_setup_feedback
+            .as_ref()
+            .map(|(en, ar, ok)| (en.as_str(), ar.as_str(), *ok))
+    }
+
+    pub(super) fn set_thermal_setup_feedback(&mut self, en: String, ar: String, ok: bool) {
+        self.thermal_setup_feedback = Some((en, ar, ok));
     }
 
     pub(super) fn seed_verified_ready_from_settings(&mut self, ts_opt: Option<&str>) {
@@ -1091,6 +1166,17 @@ impl Controls {
                         lang,
                         "Completing monitoring & recovery permission setup (check UAC prompt)…",
                         "جارٍ إكمال إعداد صلاحيات المراقبة والاسترداد (تحقق من نافذة UAC)…",
+                    )
+                    .to_owned(),
+                );
+            }
+            if op == "setup-thermal-sensor" {
+                return (
+                    RecoveryUiState::Preparing,
+                    tr_logical(
+                        lang,
+                        "Enabling native CPU temperature sensor (check Windows UAC prompt)…",
+                        "جارٍ تفعيل مستشعر حرارة المعالج الأصلي (تحقق من نافذة UAC)…",
                     )
                     .to_owned(),
                 );
@@ -1317,6 +1403,16 @@ impl Controls {
                             if report.setup_monitoring_ok {
                                 self.setup_monitoring_just_succeeded = true;
                             }
+                            if report.op == "setup-thermal-sensor" {
+                                self.thermal_setup_feedback = Some((
+                                    report.summary_en.clone(),
+                                    report.summary_ar.clone(),
+                                    report.ok,
+                                ));
+                                if report.setup_thermal_sensor_ok {
+                                    self.setup_thermal_sensor_just_succeeded = true;
+                                }
+                            }
                             if let Some(outcome) = report.apply_outcome {
                                 self.last_apply_outcome = Some(outcome);
                             }
@@ -1351,6 +1447,9 @@ impl Controls {
                                 self.restored_production_ids = extract_partial_restored_ids(&e);
                             }
                             let (en, ar) = sanitize_user_facing_error(&e);
+                            if finished_op.as_deref() == Some("setup-thermal-sensor") {
+                                self.thermal_setup_feedback = Some((en.clone(), ar.clone(), false));
+                            }
                             if matches!(
                                 finished_op.as_deref(),
                                 Some("prepare" | "setup-monitoring")
@@ -2407,12 +2506,19 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
             canary_preflight: Some(ready),
             prepared_ok: false,
             setup_monitoring_ok: false,
+            setup_thermal_sensor_ok: false,
             apply_outcome: None,
         });
     }
     let detail = run_action(op, store, tx_arg)?;
     let (ok, summary_en, summary_ar, structured) = summarize_worker_json(op, &detail);
     let setup_monitoring_ok = op == "setup-monitoring" && ok;
+    let setup_thermal_sensor_ok = op == "setup-thermal-sensor"
+        && ok
+        && serde_json::from_str::<serde_json::Value>(&detail)
+            .ok()
+            .and_then(|v| v.get("reboot_required").and_then(|r| r.as_bool()))
+            != Some(true);
     let setup_recovery_ready = setup_monitoring_ok
         && serde_json::from_str::<serde_json::Value>(&detail)
             .ok()
@@ -2439,6 +2545,7 @@ fn operation_report(op: &str, store: &str, tx_arg: &str) -> Result<OperationRepo
         canary_preflight: None,
         prepared_ok,
         setup_monitoring_ok,
+        setup_thermal_sensor_ok,
         apply_outcome,
     })
 }
@@ -3095,5 +3202,31 @@ mod tests {
             "English-mode visual_str must shape embedded Arabic: {shaped_ltr}"
         );
         assert!(shaped_ltr.starts_with("\"message_ar\": "));
+    }
+
+    #[test]
+    fn setup_thermal_sensor_worker_json_summary_handles_live_reboot_and_invalid() {
+        let live = r#"{"mode":"setup-thermal-sensor","pawnio_installed":true,"broker_installed":true,"reboot_required":false,"activated_live":true}"#;
+        let (ok, en, ar, _) = summarize_worker_json("setup-thermal-sensor", live);
+        assert!(ok, "live thermal setup must report ok: {en}");
+        assert!(en.contains("now active"), "{en}");
+        assert!(ar.contains("تم تفعيل"), "{ar}");
+
+        let reboot = r#"{"mode":"setup-thermal-sensor","pawnio_installed":true,"broker_installed":false,"reboot_required":true,"activated_live":false}"#;
+        let (ok, en, ar, _) = summarize_worker_json("setup-thermal-sensor", reboot);
+        assert!(ok, "reboot-required 3010 must report clean ok notice");
+        assert!(en.contains("restart Windows"), "{en}");
+        assert!(ar.contains("أعد تشغيل ويندوز"), "{ar}");
+
+        for invalid in [
+            r#"{"mode":"setup-thermal-sensor","pawnio_installed":false}"#,
+            r#"{"mode":"wrong","pawnio_installed":true}"#,
+            "not json",
+        ] {
+            assert!(
+                !summarize_worker_json("setup-thermal-sensor", invalid).0,
+                "invalid thermal sensor report must fail closed: {invalid}"
+            );
+        }
     }
 }

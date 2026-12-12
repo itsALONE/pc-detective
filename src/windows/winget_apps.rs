@@ -10,7 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -37,6 +37,21 @@ const NTSTATUS_CONTROL_C_EXIT: i32 = -1_073_741_510; // 0xC000013A
 /// (`CO_E_APPNOTFOUND = 0x800401F5`, `APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND = 0x8A150014`).
 pub const HRESULT_CO_E_APPNOTFOUND: i32 = -2_147_221_003; // 0x800401F5
 pub const WINGET_CLI_ERROR_NO_APPLICATIONS_FOUND: i32 = -1_978_335_212; // 0x8A150014
+
+/// Common Windows / WinINet / Winget network/offline error codes.
+const HRESULT_WININET_NAME_NOT_RESOLVED: i32 = -2_147_012_889; // 0x80072EE7
+const HRESULT_WININET_CANNOT_CONNECT: i32 = -2_147_012_867; // 0x80072EFD
+const HRESULT_WININET_CONNECTION_ABORTED: i32 = -2_147_012_866; // 0x80072EFE
+const HRESULT_WININET_TIMEOUT: i32 = -2_147_012_894; // 0x80072EE2
+const WINGET_CLI_ERROR_NO_INTERNET: i32 = -1_978_335_227; // 0x8A150005
+
+/// Maximum stdout/stderr bytes buffered per `winget` subprocess stream (remainder is drained & discarded
+/// so the child can never deadlock on pipe full while host RAM stays strictly bounded).
+const MAX_WINGET_PIPE_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+const WINGET_VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+const WINGET_LIST_TIMEOUT: Duration = Duration::from_secs(45);
+const WINGET_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+const WINGET_UNINSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppCategory {
@@ -1946,29 +1961,48 @@ pub fn query_hybrid_installed_apps_blocking() -> Result<HybridDetectionResult, S
     #[cfg(target_os = "windows")]
     list_cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let winget_out = list_cmd.output();
-    match winget_out {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let combined =
-                combine_winget_and_registry_detection(Some(&stdout), &reg_entries, |p| {
-                    std::path::Path::new(p).exists()
-                });
-            if !out.status.success() && combined.installed_ids.is_empty() {
-                Err("winget list did not complete cleanly.".to_owned())
-            } else {
-                Ok(combined)
-            }
-        }
+    let mut child = match list_cmd.spawn() {
+        Ok(c) => c,
         Err(err) => {
             // Even if `winget list` failed to launch, still surface verified Registry entries cleanly.
             let reg_only = combine_winget_and_registry_detection(None, &reg_entries, |p| {
                 std::path::Path::new(p).exists()
             });
             if !reg_only.installed_ids.is_empty() {
+                return Ok(reg_only);
+            }
+            return Err(format!("Could not run winget list: {err}"));
+        }
+    };
+
+    let no_cancel = AtomicBool::new(false);
+    match wait_child_draining_pipes_with_cancel_and_timeout(
+        &mut child,
+        &no_cancel,
+        Some(WINGET_LIST_TIMEOUT),
+    ) {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let combined =
+                combine_winget_and_registry_detection(Some(&stdout), &reg_entries, |p| {
+                    std::path::Path::new(p).exists()
+                });
+            if out.timed_out && combined.installed_ids.is_empty() {
+                Err("winget list timed out after 45 seconds.".to_owned())
+            } else if out.exit_code != Some(0) && combined.installed_ids.is_empty() {
+                Err("winget list did not complete cleanly.".to_owned())
+            } else {
+                Ok(combined)
+            }
+        }
+        Err(err) => {
+            let reg_only = combine_winget_and_registry_detection(None, &reg_entries, |p| {
+                std::path::Path::new(p).exists()
+            });
+            if !reg_only.installed_ids.is_empty() {
                 Ok(reg_only)
             } else {
-                Err(format!("Could not run winget list: {err}"))
+                Err(format!("Could not read winget list output: {err}"))
             }
         }
     }
@@ -2001,14 +2035,25 @@ fn run_winget_scan_blocking() -> ScanWorkerMessage {
     #[cfg(target_os = "windows")]
     ver_cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let ver_output = match ver_cmd.output() {
-        Ok(out) if out.status.success() => out,
+    let no_cancel = AtomicBool::new(false);
+    let ver_output = match ver_cmd.spawn().and_then(|mut c| {
+        wait_child_draining_pipes_with_cancel_and_timeout(
+            &mut c,
+            &no_cancel,
+            Some(WINGET_VERSION_TIMEOUT),
+        )
+    }) {
+        Ok(out) if !out.timed_out && out.exit_code == Some(0) => out,
         Ok(out) => {
             let reg_entries = scan_windows_uninstall_registry();
             let reg_only = combine_winget_and_registry_detection(None, &reg_entries, |p| {
                 std::path::Path::new(p).exists()
             });
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let detail = if out.timed_out {
+                "winget --version timed out after 20 seconds".to_owned()
+            } else {
+                String::from_utf8_lossy(&out.stderr).trim().to_owned()
+            };
             return ScanWorkerMessage::Completed {
                 availability: WingetAvailability::Missing {
                     reason_en: if detail.is_empty() {
@@ -2114,6 +2159,45 @@ pub fn is_winget_user_cancelled(exit_code: Option<i32>, stdout: &str, stderr: &s
         || combined.contains("exit code: 1602")
 }
 
+/// Returns `true` when the exit code or diagnostic output indicates offline / network failure.
+pub fn is_winget_offline_or_network_error(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> bool {
+    if matches!(
+        exit_code,
+        Some(HRESULT_WININET_NAME_NOT_RESOLVED)
+            | Some(HRESULT_WININET_CANNOT_CONNECT)
+            | Some(HRESULT_WININET_CONNECTION_ABORTED)
+            | Some(HRESULT_WININET_TIMEOUT)
+            | Some(WINGET_CLI_ERROR_NO_INTERNET)
+    ) {
+        return true;
+    }
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    combined.contains("0x80072ee7")
+        || combined.contains("0x80072efd")
+        || combined.contains("0x80072efe")
+        || combined.contains("0x80072ee2")
+        || combined.contains("0x8a150005")
+        || combined.contains("no internet")
+        || combined.contains("failed when searching source")
+        || combined.contains("cannot connect to")
+        || combined.contains("server name or address could not be resolved")
+}
+
+/// Picks the last non-spinner diagnostic line across `stderr` first, then `stdout` so spinner-only
+/// `stderr` (`- \ | /`) never hides real error messages emitted on `stdout`.
+fn extract_best_winget_error_detail(stdout: &str, stderr: &str) -> String {
+    let from_stderr = extract_last_meaningful_line(stderr);
+    if !from_stderr.is_empty() {
+        from_stderr
+    } else {
+        extract_last_meaningful_line(stdout)
+    }
+}
+
 /// Classifies a single `winget install` process result strictly (NEVER blindly marks non-zero or
 /// UAC-cancelled runs as `Installed`).
 pub fn classify_winget_install_exit(
@@ -2128,15 +2212,20 @@ pub fn classify_winget_install_exit(
     match exit_code {
         Some(0) | Some(WINGET_ALREADY_INSTALLED_NO_UPDATE) => AppInstallStatus::Installed,
         code => {
-            let combined = if !stderr.trim().is_empty() {
-                stderr
-            } else {
-                stdout
-            };
-            let detail = extract_last_meaningful_line(combined);
             let code_label = code
                 .map(|c| format!("0x{:08X}", c as u32))
                 .unwrap_or_else(|| "unknown".to_owned());
+            if is_winget_offline_or_network_error(code, stdout, stderr) {
+                return AppInstallStatus::Failed {
+                    reason_en: format!(
+                        "No internet connection or official winget source unreachable (code {code_label})."
+                    ),
+                    reason_ar: format!(
+                        "تعذّر الاتصال بالإنترنت أو بخادم winget الرسمي ({code_label})."
+                    ),
+                };
+            }
+            let detail = extract_best_winget_error_detail(stdout, stderr);
             let reason_en = if detail.is_empty() {
                 format!("Install exited with code {code_label}.")
             } else {
@@ -2187,12 +2276,7 @@ pub fn classify_winget_uninstall_attempt(
     if exit_code == Some(0) {
         return UninstallAttempt::Uninstalled;
     }
-    let combined = if !stderr.trim().is_empty() {
-        stderr
-    } else {
-        stdout
-    };
-    let detail = extract_last_meaningful_line(combined);
+    let detail = extract_best_winget_error_detail(stdout, stderr);
     let code_label = exit_code
         .map(|c| format!("0x{:08X}", c as u32))
         .unwrap_or_else(|| "unknown".to_owned());
@@ -2412,6 +2496,97 @@ pub fn execute_install_queue_with_runner<F, V>(
     });
 }
 
+/// Output captured from a child process whose stdout/stderr were drained concurrently.
+#[derive(Debug, Clone)]
+pub struct DrainedChildOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub cancelled: bool,
+    pub timed_out: bool,
+}
+
+fn drain_pipe_bounded<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
+/// Waits for a spawned child process while concurrently draining both `stdout` and `stderr`
+/// on reader threads (preventing the 4 KiB Windows anonymous pipe deadlock on verbose output)
+/// with bounded capture buffers, `cancel_flag`, and optional hard `timeout`.
+pub fn wait_child_draining_pipes_with_cancel_and_timeout(
+    child: &mut std::process::Child,
+    cancel_flag: &AtomicBool,
+    timeout: Option<Duration>,
+) -> Result<DrainedChildOutput, std::io::Error> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || match stdout_pipe {
+        Some(r) => drain_pipe_bounded(r, MAX_WINGET_PIPE_CAPTURE_BYTES),
+        None => Vec::new(),
+    });
+    let stderr_handle = std::thread::spawn(move || match stderr_pipe {
+        Some(r) => drain_pipe_bounded(r, MAX_WINGET_PIPE_CAPTURE_BYTES),
+        None => Vec::new(),
+    });
+
+    let started = Instant::now();
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let status = loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            cancelled = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        if let Some(limit) = timeout {
+            if started.elapsed() >= limit {
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait()?;
+            }
+        }
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => std::thread::sleep(Duration::from_millis(80)),
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(DrainedChildOutput {
+        exit_code: status.code(),
+        stdout,
+        stderr,
+        cancelled,
+        timed_out,
+    })
+}
+
+/// Waits for a spawned child process while concurrently draining both `stdout` and `stderr`
+/// on reader threads (preventing the 4 KiB Windows anonymous pipe deadlock on verbose output)
+/// and honoring `cancel_flag`.
+pub fn wait_child_draining_pipes_with_cancel(
+    child: &mut std::process::Child,
+    cancel_flag: &AtomicBool,
+) -> Result<DrainedChildOutput, std::io::Error> {
+    wait_child_draining_pipes_with_cancel_and_timeout(child, cancel_flag, None)
+}
+
 fn run_single_winget_install_blocking(
     winget_id: &str,
     cancel_flag: &AtomicBool,
@@ -2441,30 +2616,21 @@ fn run_single_winget_install_blocking(
         }
     };
 
-    loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return AppInstallStatus::Cancelled;
-        }
-        match child.try_wait() {
-            Ok(Some(_status)) => break,
-            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
-            Err(err) => {
-                return AppInstallStatus::Failed {
-                    reason_en: format!("Error waiting for winget: {err}"),
-                    reason_ar: format!("حدث خطأ أثناء انتظار winget: {err}"),
-                };
-            }
-        }
-    }
-
-    match child.wait_with_output() {
+    match wait_child_draining_pipes_with_cancel_and_timeout(
+        &mut child,
+        cancel_flag,
+        Some(WINGET_INSTALL_TIMEOUT),
+    ) {
+        Ok(out) if out.cancelled => AppInstallStatus::Cancelled,
+        Ok(out) if out.timed_out => AppInstallStatus::Failed {
+            reason_en: "winget install timed out after 5 minutes (possible stalled installer or network hang).".to_owned(),
+            reason_ar: "انتهت مهلة التثبيت عبر winget بعد 5 دقائق (قد يكون المثبّت أو الاتصال متوقفاً).".to_owned(),
+        },
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             classify_winget_install_exit(
-                out.status.code(),
+                out.exit_code,
                 &stdout,
                 &stderr,
                 cancel_flag.load(Ordering::Relaxed),
@@ -2730,15 +2896,33 @@ fn run_winget_uninstall_args_blocking(args: &[String]) -> UninstallAttempt {
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    match cmd.output() {
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return UninstallAttempt::Failed {
+                reason_en: format!("Failed to start winget uninstall: {err}"),
+                reason_ar: format!("تعذّر تشغيل winget لحذف التطبيق: {err}"),
+            };
+        }
+    };
+    let no_cancel = AtomicBool::new(false);
+    match wait_child_draining_pipes_with_cancel_and_timeout(
+        &mut child,
+        &no_cancel,
+        Some(WINGET_UNINSTALL_TIMEOUT),
+    ) {
+        Ok(out) if out.timed_out => UninstallAttempt::Failed {
+            reason_en: "winget uninstall timed out after 3 minutes.".to_owned(),
+            reason_ar: "انتهت مهلة حذف التطبيق عبر winget بعد 3 دقائق.".to_owned(),
+        },
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-            classify_winget_uninstall_attempt(out.status.code(), &stdout, &stderr)
+            classify_winget_uninstall_attempt(out.exit_code, &stdout, &stderr)
         }
         Err(err) => UninstallAttempt::Failed {
-            reason_en: format!("Failed to start winget uninstall: {err}"),
-            reason_ar: format!("تعذّر تشغيل winget لحذف التطبيق: {err}"),
+            reason_en: format!("Could not read winget uninstall output: {err}"),
+            reason_ar: format!("تعذّرت قراءة نتيجة حذف التطبيق عبر winget: {err}"),
         },
     }
 }
@@ -2812,6 +2996,7 @@ pub struct EssentialAppsState {
     pub last_summary: Option<(String, String)>,
     pub pending_gaming_warning_confirm: bool,
     pub store_open_error: Option<(String, String)>,
+    pub safe_mode_locked: bool,
     pub disable_auto_scan_for_test: bool,
 }
 
@@ -2839,6 +3024,7 @@ impl Default for EssentialAppsState {
             last_summary: None,
             pending_gaming_warning_confirm: false,
             store_open_error: None,
+            safe_mode_locked: false,
             disable_auto_scan_for_test: false,
         }
     }
@@ -2862,7 +3048,7 @@ impl EssentialAppsState {
     }
 
     pub fn trigger_scan(&mut self) {
-        if self.scan_rx.is_some() {
+        if self.safe_mode_locked || self.scan_rx.is_some() || self.is_busy() {
             return;
         }
         self.scan_requested_once = true;
@@ -2893,9 +3079,12 @@ impl EssentialAppsState {
     }
 
     pub fn start_selected_queue(&mut self) {
-        if self.is_busy() || self.selected_ids.is_empty() {
+        if self.safe_mode_locked || self.is_busy() || self.selected_ids.is_empty() {
+            self.pending_gaming_warning_confirm = false;
             return;
         }
+        // Discard any older in-flight scan so stale results cannot clobber post-install state.
+        self.scan_rx = None;
         // Filter out any already-installed apps defensively.
         let ordered: Vec<String> = ESSENTIAL_APPS
             .iter()
@@ -2923,9 +3112,12 @@ impl EssentialAppsState {
     }
 
     pub fn start_uninstall(&mut self, winget_id: &str) {
-        if self.is_busy() || find_app_spec(winget_id).is_none() {
+        if self.safe_mode_locked || self.is_busy() || find_app_spec(winget_id).is_none() {
+            self.pending_delete_confirm_id = None;
             return;
         }
+        // Discard any older in-flight scan so stale results cannot clobber post-uninstall state.
+        self.scan_rx = None;
         let id = winget_id.to_owned();
         let known_display_name = self.installed_display_names.get(&id).cloned();
         self.pending_delete_confirm_id = None;
@@ -2958,6 +3150,19 @@ impl EssentialAppsState {
                     // Never keep already-installed apps checked for installation.
                     self.selected_ids
                         .retain(|id| !self.installed_ids.contains(id));
+                    // Reconcile stale per-app status badges against freshly scanned host state
+                    // (without clobbering active in-flight install/uninstall entries).
+                    self.statuses.retain(|id, st| match st {
+                        AppInstallStatus::Installing
+                        | AppInstallStatus::Deleting
+                        | AppInstallStatus::Pending => true,
+                        AppInstallStatus::Installed => self.installed_ids.contains(id),
+                        AppInstallStatus::Uninstalled => !self.installed_ids.contains(id),
+                        AppInstallStatus::Failed { .. } | AppInstallStatus::Cancelled => {
+                            !self.installed_ids.contains(id)
+                        }
+                        AppInstallStatus::Idle => false,
+                    });
                     self.scan_error = scan_error;
                     self.scan_rx = None;
                     changed = true;

@@ -133,6 +133,20 @@ pub trait ResourceAdapter {
     fn is_coupled_rollback_peer(&self, _restored: &ResourceId, _target: &ResourceId) -> bool {
         false
     }
+
+    /// Returns `true` ONLY when an earlier step `earlier` in the same transaction legitimately
+    /// created a shared parent container (e.g., an HKCU/HKLM registry subkey) so `target`'s own
+    /// value is still absent (`None`), even though its pre-transaction snapshot recorded `AbsentKey`.
+    /// Any external write to `target` itself (`Some(...)`) STILL fails closed with `Error::Conflict`.
+    fn is_shared_container_apply_peer(
+        &self,
+        _earlier: &ResourceId,
+        _target: &ResourceId,
+        _original: &Option<Value>,
+        _current: &Option<Value>,
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1136,7 +1150,15 @@ impl RecoveryEngine {
                 AdapterRead::Observed {
                     value,
                     policy_controlled: false,
-                } if &value == original => {}
+                } if &value == original
+                    || self.history[&tx_id].snapshots[..i].iter().any(|earlier| {
+                        adapter.is_shared_container_apply_peer(
+                            &earlier.change.id,
+                            &c.id,
+                            original,
+                            &value,
+                        )
+                    }) => {}
                 _ => return Err(Error::Conflict(c.id)),
             }
             self.record(EngineEvent::Intent(tx_id, i))?;

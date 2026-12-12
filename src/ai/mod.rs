@@ -92,8 +92,17 @@ pub fn request_explanation_checked(
             .send_json(body)
             .map_err(|e| e.to_string())
             .and_then(|r| {
-                r.into_json::<serde_json::Value>()
-                    .map_err(|e| e.to_string())
+                const MAX_AI_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+                use std::io::Read;
+                let mut raw = Vec::new();
+                r.into_reader()
+                    .take(MAX_AI_RESPONSE_BYTES + 1)
+                    .read_to_end(&mut raw)
+                    .map_err(|e| e.to_string())?;
+                if raw.len() as u64 > MAX_AI_RESPONSE_BYTES {
+                    return Err("AI response exceeded 2 MiB safety limit.".to_string());
+                }
+                serde_json::from_slice::<serde_json::Value>(&raw).map_err(|e| e.to_string())
             })
             .and_then(|v| {
                 let text = if local {

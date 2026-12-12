@@ -22,7 +22,7 @@ param(
     [string]$OutDir = '',
     [string]$IsccPath = '',
     [string]$InstallerOutputDir = '',
-    [string]$ReleaseVersion = '1.0.1',
+    [string]$ReleaseVersion = '1.0.3',
     [switch]$ValidateOnly
 )
 
@@ -209,9 +209,22 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutDir 'scripts') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutDir 'docs') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutDir 'tools\PresentMon') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir 'tools\PawnIO\modules') -Force | Out-Null
 
 foreach ($name in $binPaths.Keys) {
     Copy-Item -LiteralPath $binPaths[$name] -Destination (Join-Path $OutDir $name) -Force
+}
+$brokerSrc = Join-Path $binDir 'pcdx-thermal-broker.exe'
+if (Test-Path -LiteralPath $brokerSrc -PathType Leaf) {
+    Copy-Item -LiteralPath $brokerSrc -Destination (Join-Path $OutDir 'pcdx-thermal-broker.exe') -Force
+}
+$intelMsrSrc = Join-Path $RepoRoot 'tools\PawnIO\modules\IntelMSR.bin'
+if (Test-Path -LiteralPath $intelMsrSrc -PathType Leaf) {
+    $msrDest = Join-Path $OutDir 'tools\PawnIO\modules\IntelMSR.bin'
+    Copy-Item -LiteralPath $intelMsrSrc -Destination $msrDest -Force
+    if ((Get-FileHash -LiteralPath $msrDest -Algorithm SHA256).Hash -ne '30A5A302283DE1E080DFEE99E686ECA91D7E53E911095CB91A320FB961F1CE12') {
+        throw 'PACKAGING ABORT: bundled IntelMSR.bin digest mismatch'
+    }
 }
 Copy-Item -LiteralPath $HardenPs1 -Destination (Join-Path $OutDir 'scripts\v7_harden_install_acl.ps1') -Force
 Copy-Item -LiteralPath $GameSafety -Destination (Join-Path $OutDir 'scripts\game_safety.ps1') -Force

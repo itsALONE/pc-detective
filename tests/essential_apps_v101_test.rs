@@ -28,11 +28,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
-fn version_1_0_1_is_consistent_across_crate_and_updater() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.1");
-    assert_eq!(APP_RELEASE_VERSION, "1.0.1");
-    assert_eq!(APP_BUILD_LABEL, "1.0.1");
-    assert_eq!(format_app_display_version(), "1.0.1");
+fn version_1_0_3_is_consistent_across_crate_and_updater() {
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.3");
+    assert_eq!(APP_RELEASE_VERSION, "1.0.3");
+    assert_eq!(APP_BUILD_LABEL, "1.0.3");
+    assert_eq!(format_app_display_version(), "1.0.3");
 }
 
 #[test]

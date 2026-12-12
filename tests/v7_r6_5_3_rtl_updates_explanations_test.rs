@@ -384,7 +384,7 @@ fn r653_everyday_optimizer_explanations_cover_every_catalog_item_en_and_ar() {
             RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1600.0, 1000.0),
+                    egui::vec2(1600.0, 1600.0),
                 )),
                 ..Default::default()
             },

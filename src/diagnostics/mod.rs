@@ -72,11 +72,7 @@ impl DiagnosticFinding {
 /// Ordinary Least Squares (OLS) linear regression on `(time_minutes, private_mb)`
 /// Returns `(slope_mb_per_min, r_squared)`
 pub fn compute_ols_slope_and_r2(points: &[(f64, f64)]) -> (f64, f64) {
-    let n = points.len();
-    if n < 5 {
-        return (0.0, 0.0);
-    }
-    let nf = n as f64;
+    let mut n = 0usize;
     let mut sum_x = 0.0;
     let mut sum_y = 0.0;
     let mut sum_xy = 0.0;
@@ -84,6 +80,10 @@ pub fn compute_ols_slope_and_r2(points: &[(f64, f64)]) -> (f64, f64) {
     let mut sum_y2 = 0.0;
 
     for &(x, y) in points {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        n += 1;
         sum_x += x;
         sum_y += y;
         sum_xy += x * y;
@@ -91,21 +91,36 @@ pub fn compute_ols_slope_and_r2(points: &[(f64, f64)]) -> (f64, f64) {
         sum_y2 += y * y;
     }
 
-    let denom = nf * sum_x2 - sum_x * sum_x;
-    if denom.abs() < 1e-9 {
+    if n < 5 {
+        return (0.0, 0.0);
+    }
+    let nf = n as f64;
+    let var_x = nf * sum_x2 - sum_x * sum_x;
+    if !var_x.is_finite() || var_x.abs() < 1e-9 {
         return (0.0, 0.0);
     }
 
-    let slope = (nf * sum_xy - sum_x * sum_y) / denom;
-    let r_num = nf * sum_xy - sum_x * sum_y;
-    let r_den = ((nf * sum_x2 - sum_x * sum_x) * (nf * sum_y2 - sum_y * sum_y)).sqrt();
-    let r2 = if r_den.abs() < 1e-9 {
+    let cov_xy = nf * sum_xy - sum_x * sum_y;
+    let slope = cov_xy / var_x;
+    if !slope.is_finite() {
+        return (0.0, 0.0);
+    }
+    let var_y = (nf * sum_y2 - sum_y * sum_y).max(0.0);
+    let prod = (var_x.max(0.0) * var_y).max(0.0);
+    let r_den = prod.sqrt();
+    let r2 = if !r_den.is_finite() || r_den.abs() < 1e-9 {
         0.0
     } else {
-        (r_num / r_den).powi(2)
+        let ratio = cov_xy / r_den;
+        let sq = ratio * ratio;
+        if sq.is_finite() {
+            sq.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     };
 
-    (slope, r2.clamp(0.0, 1.0))
+    (slope, r2)
 }
 
 /// Evaluates persisted telemetry and Windows Event Logs without overclaiming root causes.

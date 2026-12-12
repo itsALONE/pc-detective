@@ -331,11 +331,99 @@ pub struct EpisodeDiagnosticEvidence {
     pub is_historical_limited: bool,
 }
 
+/// Per-category mutually exclusive breakdown of confirmed gameplay stutter causes
+/// for the inline "Top Stutter Causes" summary strip directly underneath the FPS KPI cards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StutterCauseBreakdownItem {
+    pub category: DiagnosticCandidateCategory,
+    pub episode_count: usize,
+    pub pct_of_confirmed: f64,
+    pub max_strength: EvidenceStrength,
+    pub top_score: u16,
+}
+
+/// Computes the top `max_items` mutually exclusive primary cause categories across confirmed
+/// gameplay stutter episodes (summing cleanly to 100%, prioritizing identified hardware/workload
+/// causes ahead of `UnknownUndetermined`).
+pub fn compute_top_stutter_causes(
+    correlated_episodes: &[CorrelatedStutterEpisode],
+    max_items: usize,
+) -> Vec<StutterCauseBreakdownItem> {
+    if max_items == 0 {
+        return Vec::new();
+    }
+    let mut confirmed_total = 0usize;
+    let mut buckets: Vec<(DiagnosticCandidateCategory, usize, EvidenceStrength, u16)> = Vec::new();
+    for ep_corr in correlated_episodes {
+        if !ep_corr
+            .episode
+            .classification
+            .is_confirmed_gameplay_stutter()
+        {
+            continue;
+        }
+        confirmed_total += 1;
+        let (cat, strn, score) = if let Some(ev) = &ep_corr.evidence {
+            let top_score = ev
+                .ranked_candidates
+                .iter()
+                .find(|c| c.category == ev.primary_category)
+                .map(|c| c.score)
+                .unwrap_or(0);
+            (ev.primary_category, ev.primary_strength, top_score)
+        } else {
+            (
+                DiagnosticCandidateCategory::UnknownUndetermined,
+                EvidenceStrength::Insufficient,
+                0,
+            )
+        };
+        if let Some(slot) = buckets.iter_mut().find(|(c, _, _, _)| *c == cat) {
+            slot.1 += 1;
+            if strn > slot.2 {
+                slot.2 = strn;
+            }
+            slot.3 = slot.3.max(score);
+        } else {
+            buckets.push((cat, 1, strn, score));
+        }
+    }
+    if confirmed_total == 0 {
+        return Vec::new();
+    }
+    buckets.sort_by(|a, b| {
+        let a_known = a.0 != DiagnosticCandidateCategory::UnknownUndetermined;
+        let b_known = b.0 != DiagnosticCandidateCategory::UnknownUndetermined;
+        b_known
+            .cmp(&a_known)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    buckets
+        .into_iter()
+        .take(max_items)
+        .map(
+            |(category, episode_count, max_strength, top_score)| StutterCauseBreakdownItem {
+                category,
+                episode_count,
+                pct_of_confirmed: (episode_count as f64 / confirmed_total as f64) * 100.0,
+                max_strength,
+                top_score,
+            },
+        )
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionStutterDiagnosisSummary {
     pub confirmed_anomaly_count: usize,
     pub non_gameplay_count: usize,
     pub isolated_spike_count: usize,
+    #[serde(default)]
+    pub episodes_capped: bool,
+    #[serde(default)]
+    pub spikes_capped: bool,
     pub worst_measured_frame_ms: f64,
     pub canonical_avg_fps: f64,
     pub canonical_low_1_pct_fps: Option<f64>,
@@ -350,6 +438,9 @@ pub struct SessionStutterDiagnosisSummary {
     pub telemetry_coverage_pct: f64,
     pub is_historical_limited: bool,
     pub evidence_status_phrase: BilingualText,
+    /// Top 2–3 mutually exclusive primary cause categories across confirmed stutter episodes.
+    #[serde(default)]
+    pub top_cause_breakdown: Vec<StutterCauseBreakdownItem>,
     /// R6.5.5 Read-only attribution of heavy background processes (downloaders, patchers, CPU/RAM/GPU-recorder)
     /// detected during gameplay or correlated with stutter episodes.
     #[serde(default)]
@@ -438,13 +529,14 @@ pub fn evaluate_episode_evidence(
         is_historical_limited,
     );
 
-    // Non-gameplay / steady frame-cap classifications take precedence (Category H)
-    // so hardware components are never falsely blamed for Alt+Tab or menu caps.
+    // Non-gameplay / steady frame-cap / loading-screen classifications take precedence (Category H)
+    // so hardware components are never falsely blamed for Alt+Tab, loading freezes, or menu caps.
     if matches!(
         ep.classification,
         StutterClassification::FocusTransitionHitch
             | StutterClassification::BackgroundFpsCap
             | StutterClassification::StableLowFpsPacing
+            | StutterClassification::LoadingOrSceneTransition
     ) {
         let cand = build_focus_cap_candidate(ep, &what_happened);
         return EpisodeDiagnosticEvidence {
@@ -972,11 +1064,14 @@ pub fn build_session_stutter_diagnosis_summary(
         &[],
         None,
     );
+    let top_cause_breakdown = compute_top_stutter_causes(correlated_episodes, 3);
 
     SessionStutterDiagnosisSummary {
         confirmed_anomaly_count: confirmed_count,
         non_gameplay_count,
         isolated_spike_count,
+        episodes_capped: frame_sum.stutter_episodes_capped,
+        spikes_capped: frame_sum.stutter_spikes_capped,
         worst_measured_frame_ms: worst_ms,
         canonical_avg_fps: avg_fps,
         canonical_low_1_pct_fps: low_1,
@@ -991,6 +1086,7 @@ pub fn build_session_stutter_diagnosis_summary(
         telemetry_coverage_pct: coverage_pct,
         is_historical_limited,
         evidence_status_phrase,
+        top_cause_breakdown,
         background_culprits,
     }
 }
@@ -1133,6 +1229,10 @@ fn build_focus_cap_candidate(
         StutterClassification::BackgroundFpsCap => BilingualText::new(
             "The game window was unfocused/minimized in the background; engines and drivers intentionally throttle unfocused FPS to conserve GPU/CPU power.",
             "كانت نافذة اللعبة في الخلفية؛ تقوم معظم الألعاب والتعريفات بتقييد الإطارات عمداً في الخلفية لتقليل الاستهلاك.",
+        ),
+        StutterClassification::LoadingOrSceneTransition => BilingualText::new(
+            "Isolated long freeze (>= 500 ms) consistent with a loading screen, level stream, or scene switch — excluded from active gameplay micro-stutter counts.",
+            "تجمّد معزول طويل (>= 500 مللي ثانية) يتوافق مع شاشة تحميل أو انتقال مشهد — تم استبعاده من عدّاد التقطيع الفعلي أثناء اللعب.",
         ),
         _ => BilingualText::new(
             "Frame rate stepped smoothly into a consistent lower pacing band (typical of menus, loading screens, VSync, or an intentional FPS cap). Note: Win32 foreground status does not prove active gameplay versus a lobby/menu.",

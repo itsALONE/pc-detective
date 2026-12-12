@@ -127,7 +127,7 @@ fn simple_view_defaults_to_implemented_tweaks_preserving_full_catalog() {
     let dir = std::env::temp_dir().join("pcdx_redesign_defaults");
     let state = OptimizerUiState::new_with_data_dir(dir);
     assert!(state.only_real_tweaks);
-    assert_eq!(state.catalog.len(), 145);
+    assert_eq!(state.catalog.len(), 170);
     assert!(state.selections.is_empty());
 }
 
@@ -373,9 +373,9 @@ fn headless_multi_resolution_bilingual_redesign_render_smoke() {
 fn all_16_optimizer_category_groups_cover_every_catalog_item_cleanly() {
     let dir = std::env::temp_dir().join("pcdx_exp_16_groups");
     let state = OptimizerUiState::new_with_data_dir(dir);
-    assert_eq!(state.catalog.len(), 145);
-    assert_eq!(PRODUCTION_REAL_TWEAK_ALLOWLIST.len(), 138);
-    assert_eq!(OptimizerCategoryGroup::ALL.len(), 16);
+    assert_eq!(state.catalog.len(), 170);
+    assert_eq!(PRODUCTION_REAL_TWEAK_ALLOWLIST.len(), 163);
+    assert_eq!(OptimizerCategoryGroup::ALL.len(), 17);
 
     for group in OptimizerCategoryGroup::ALL {
         assert!(!group.label_logical(Language::English).is_empty());

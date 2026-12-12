@@ -343,7 +343,7 @@ pub fn group_bursts(events: &[super::WindowsSystemEvent], window_ms: i64) -> Vec
         let e = &events[i];
         let key = (e.provider_name.clone(), e.event_id, e.channel.clone());
         if let Some(&g) = open.get(&key) {
-            if e.timestamp_unix_ms - groups[g].last_ms <= window_ms {
+            if e.timestamp_unix_ms.saturating_sub(groups[g].last_ms) <= window_ms {
                 groups[g].last_ms = e.timestamp_unix_ms;
                 groups[g].members.push(i);
                 continue;
@@ -512,13 +512,15 @@ fn extract_wer_dumps_from_text(text: &str, out: &mut Vec<(String, Option<i64>)>)
         if at_boundary {
             let prefix = &text[..end];
             let fname_start = prefix
-                .rfind(|c: char| {
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| {
                     matches!(
                         c,
                         '\\' | '/' | '\r' | '\n' | ';' | '|' | '[' | ']' | '"' | '\''
                     ) || c.is_whitespace()
                 })
-                .map(|i| i + 1)
+                .map(|(i, c)| i + c.len_utf8())
                 .unwrap_or(0);
             let fname = text[fname_start..end].trim();
             if !fname.is_empty() && !out.iter().any(|(existing, _)| eq(existing, fname)) {

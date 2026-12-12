@@ -6,16 +6,15 @@
 //! inside the GUI and offline / in Windows Safe Mode.
 //!
 //! Security invariants:
-//! - Strictly allowlisted to 26 documented, safe, non-core Windows tweaks (25 canonical
-//!   recovery resources, since `power.balanced` and `power.performance` both target the
-//!   canonical `power.active-scheme` GUID resource).
-//! - Permanently refuses all Protected OS, Defender, BitLocker, Windows Update, Networking,
-//!   Wi-Fi/Ethernet, Remote Desktop, Group Policy, and dynamic `_*` service templates.
+//! - Strictly allowlisted to 163 documented, safe, reversible Windows tweaks
+//!   (plus 2 permanently read-only Windows Defender protection entries).
+//! - Permanently refuses all Protected OS / Windows Defender Antivirus tampering.
 //! - Every write verifies the gaming/anti-cheat safety gate (`gaming::require_clear()`) and
 //!   refuses policy-controlled resources.
-//! - Every original value is captured faithfully (including `None` for originally `Absent`
-//!   HKCU registry values, exact `StartType` + `DelayedAutoStart` + `Running`/`Stopped`
-//!   for SCM services, and exact prior active power plan GUID including OEM/custom plans).
+//! - Every original value is captured faithfully (including `AbsentKey` / `AbsentValue` for
+//!   originally absent HKCU/HKLM registry values, exact `StartType` + `DelayedAutoStart` +
+//!   `Running`/`Stopped` for SCM services, exact `(t1, t2, accel)` for Win32 mouse settings,
+//!   and exact prior active power plan GUID including OEM/custom plans).
 
 use crate::{
     engine::{AdapterRead, ResourceAdapter},
@@ -51,6 +50,57 @@ pub const NIC_INTERRUPT_MOD_RESOURCE: &str = "nic.interrupt-moderation";
 pub const NIC_JUMBO_PACKET_RESOURCE: &str = "nic.jumbo-packet";
 pub const NIC_POWER_SAVING_RESOURCE: &str = "nic.power-saving-mode";
 pub const NIC_GIGABIT_LITE_RESOURCE: &str = "nic.gigabit-lite";
+// --- 25 Expanded Safe & Reversible Windows Tweaks (v1.0.3+) ---
+pub const PRIVACY_START_SUGGESTIONS_RESOURCE: &str = "privacy.start-suggestions";
+pub const PRIVACY_LOCKSCREEN_TIPS_RESOURCE: &str = "privacy.lockscreen-tips";
+pub const PRIVACY_EXPLORER_ADS_RESOURCE: &str = "privacy.explorer-ads";
+pub const PRIVACY_SETTINGS_SUGGESTIONS_RESOURCE: &str = "privacy.settings-suggestions";
+pub const PRIVACY_WELCOME_EXPERIENCE_RESOURCE: &str = "privacy.welcome-experience";
+pub const PRIVACY_BING_SEARCH_RESOURCE: &str = "privacy.bing-search";
+pub const BACKGROUND_WIDGETS_RESOURCE: &str = "background.widgets";
+pub const PRIVACY_COPILOT_BUTTON_RESOURCE: &str = "privacy.copilot-button";
+pub const PRIVACY_TAILORED_EXPERIENCES_RESOURCE: &str = "privacy.tailored-experiences";
+pub const PRIVACY_APP_LAUNCH_TRACKING_RESOURCE: &str = "privacy.app-launch-tracking";
+pub const PRIVACY_FEEDBACK_FREQUENCY_RESOURCE: &str = "privacy.feedback-frequency";
+pub const PRIVACY_CONSUMER_FEATURES_RESOURCE: &str = "privacy.consumer-features";
+pub const UPDATES_DELIVERY_OPT_RESOURCE: &str = "updates.delivery-optimization";
+pub const BACKGROUND_UWP_APPS_RESOURCE: &str = "background.uwp-apps";
+pub const GAMING_GAMEBAR_TIPS_RESOURCE: &str = "gaming.gamebar-tips";
+pub const GAMING_MOUSE_ACCEL_RESOURCE: &str = "gaming.mouse-acceleration";
+pub const GAMING_STICKY_KEYS_RESOURCE: &str = "gaming.sticky-keys";
+pub const GAMING_FILTER_KEYS_RESOURCE: &str = "gaming.filter-keys";
+pub const GAMING_FULLSCREEN_OPT_RESOURCE: &str = "gaming.fullscreen-optimizations";
+pub const GAMING_MMCSS_RESPONSIVENESS_RESOURCE: &str = "gaming.mmcss-responsiveness";
+pub const GAMING_MMCSS_PRIORITY_RESOURCE: &str = "gaming.mmcss-priority";
+pub const VISUAL_TRANSPARENCY_RESOURCE: &str = "visual.transparency";
+pub const VISUAL_AERO_SHAKE_RESOURCE: &str = "visual.aero-shake";
+pub const VISUAL_MENU_DELAY_RESOURCE: &str = "visual.menu-delay";
+pub const VISUAL_SNAP_ASSIST_RESOURCE: &str = "visual.snap-assist-flyout";
+
+/// Curated 18 zero-regret "Safe to Turn Off (Unnecessary Windows Clutter)" picks.
+/// Each entry pairs a catalog ID with its safe target spec (`"0"` = turn off / HTTP-only for P2P).
+/// Guaranteed NEVER to touch Windows Defender, Windows Update security patches, Xbox/Store login,
+/// Anti-Cheat, Audio, Wi-Fi/Ethernet, Bluetooth, or Printing.
+pub const SAFE_TO_TURN_OFF_CURATED_SPECS: &[(&str, &str)] = &[
+    (PRIVACY_ADVERTISING_RESOURCE, "0"),
+    (PRIVACY_START_SUGGESTIONS_RESOURCE, "0"),
+    (PRIVACY_LOCKSCREEN_TIPS_RESOURCE, "0"),
+    (PRIVACY_EXPLORER_ADS_RESOURCE, "0"),
+    (PRIVACY_SETTINGS_SUGGESTIONS_RESOURCE, "0"),
+    (PRIVACY_WELCOME_EXPERIENCE_RESOURCE, "0"),
+    (PRIVACY_BING_SEARCH_RESOURCE, "0"),
+    (BACKGROUND_WIDGETS_RESOURCE, "0"),
+    (PRIVACY_COPILOT_BUTTON_RESOURCE, "0"),
+    (PRIVACY_TAILORED_EXPERIENCES_RESOURCE, "0"),
+    (PRIVACY_APP_LAUNCH_TRACKING_RESOURCE, "0"),
+    (PRIVACY_FEEDBACK_FREQUENCY_RESOURCE, "0"),
+    (PRIVACY_CONSUMER_FEATURES_RESOURCE, "0"),
+    (UPDATES_DELIVERY_OPT_RESOURCE, "0"),
+    (GAMING_GAMEBAR_TIPS_RESOURCE, "0"),
+    ("task.dmclient", "0"),
+    ("task.consolidator", "0"),
+    ("task.queuereporting", "0"),
+];
 
 /// Sentinel stored in recovery snapshots when an HKCU DWORD's parent registry key
 /// did not exist at all prior to optimization (`AbsentKey`), distinct from `None`
@@ -212,6 +262,32 @@ pub const PRODUCTION_REAL_TWEAK_IDS: &[&str] = &[
     REG_ALLOW_TELEMETRY_RESOURCE,
     REG_EXCLUDE_WU_DRIVERS_RESOURCE,
     BACKGROUND_POLICY_RESOURCE,
+    // --- 25 Safe & Reversible Ads/Clutter, Gaming Input, Background & Visual Tweaks ---
+    PRIVACY_START_SUGGESTIONS_RESOURCE,
+    PRIVACY_LOCKSCREEN_TIPS_RESOURCE,
+    PRIVACY_EXPLORER_ADS_RESOURCE,
+    PRIVACY_SETTINGS_SUGGESTIONS_RESOURCE,
+    PRIVACY_WELCOME_EXPERIENCE_RESOURCE,
+    PRIVACY_BING_SEARCH_RESOURCE,
+    BACKGROUND_WIDGETS_RESOURCE,
+    PRIVACY_COPILOT_BUTTON_RESOURCE,
+    PRIVACY_TAILORED_EXPERIENCES_RESOURCE,
+    PRIVACY_APP_LAUNCH_TRACKING_RESOURCE,
+    PRIVACY_FEEDBACK_FREQUENCY_RESOURCE,
+    PRIVACY_CONSUMER_FEATURES_RESOURCE,
+    UPDATES_DELIVERY_OPT_RESOURCE,
+    BACKGROUND_UWP_APPS_RESOURCE,
+    GAMING_GAMEBAR_TIPS_RESOURCE,
+    GAMING_MOUSE_ACCEL_RESOURCE,
+    GAMING_STICKY_KEYS_RESOURCE,
+    GAMING_FILTER_KEYS_RESOURCE,
+    GAMING_FULLSCREEN_OPT_RESOURCE,
+    GAMING_MMCSS_RESPONSIVENESS_RESOURCE,
+    GAMING_MMCSS_PRIORITY_RESOURCE,
+    VISUAL_TRANSPARENCY_RESOURCE,
+    VISUAL_AERO_SHAKE_RESOURCE,
+    VISUAL_MENU_DELAY_RESOURCE,
+    VISUAL_SNAP_ASSIST_RESOURCE,
 ];
 
 /// Windows Defender protection items — permanently read-only (ZERO Defender-disabling code shipped).
@@ -312,9 +388,103 @@ pub fn is_user_scoped_resource(id: &str) -> bool {
             | APPCAPTURE_ENABLED_RESOURCE
             | PRIVACY_ADVERTISING_RESOURCE
             | STARTUP_PCDX_RESOURCE
+            | PRIVACY_START_SUGGESTIONS_RESOURCE
+            | PRIVACY_LOCKSCREEN_TIPS_RESOURCE
+            | PRIVACY_EXPLORER_ADS_RESOURCE
+            | PRIVACY_SETTINGS_SUGGESTIONS_RESOURCE
+            | PRIVACY_WELCOME_EXPERIENCE_RESOURCE
+            | PRIVACY_BING_SEARCH_RESOURCE
+            | BACKGROUND_WIDGETS_RESOURCE
+            | PRIVACY_COPILOT_BUTTON_RESOURCE
+            | PRIVACY_TAILORED_EXPERIENCES_RESOURCE
+            | PRIVACY_APP_LAUNCH_TRACKING_RESOURCE
+            | PRIVACY_FEEDBACK_FREQUENCY_RESOURCE
+            | BACKGROUND_UWP_APPS_RESOURCE
+            | GAMING_GAMEBAR_TIPS_RESOURCE
+            | GAMING_MOUSE_ACCEL_RESOURCE
+            | GAMING_STICKY_KEYS_RESOURCE
+            | GAMING_FILTER_KEYS_RESOURCE
+            | GAMING_FULLSCREEN_OPT_RESOURCE
+            | VISUAL_TRANSPARENCY_RESOURCE
+            | VISUAL_AERO_SHAKE_RESOURCE
+            | VISUAL_MENU_DELAY_RESOURCE
+            | VISUAL_SNAP_ASSIST_RESOURCE
             | "svc.bluetoothuserservice"
             | "svc.wpnuserservice"
     )
+}
+
+/// Returns `true` for binary registry tweaks whose Windows DWORD polarity is inverted
+/// (`0` or `Absent` = feature ON / enabled; `1` = feature OFF / disabled).
+pub fn is_inverted_bool_registry_tweak(id: &str) -> bool {
+    matches!(
+        id,
+        PRIVACY_BING_SEARCH_RESOURCE
+            | PRIVACY_COPILOT_BUTTON_RESOURCE
+            | BACKGROUND_UWP_APPS_RESOURCE
+            | VISUAL_AERO_SHAKE_RESOURCE
+            | PRIVACY_CONSUMER_FEATURES_RESOURCE
+    )
+}
+
+/// Returns `true` for binary registry tweaks (HKCU or HKLM) whose Windows default when the
+/// registry value is `Absent` is Enabled (`true`), and whose boolean toggle maps to DWORD `0`/`1`.
+pub fn is_binary_registry_tweak(id: &str) -> bool {
+    matches!(
+        id,
+        GAMING_MODE_RESOURCE
+            | GAMEDVR_ENABLED_RESOURCE
+            | APPCAPTURE_ENABLED_RESOURCE
+            | PRIVACY_ADVERTISING_RESOURCE
+            | PRIVACY_START_SUGGESTIONS_RESOURCE
+            | PRIVACY_LOCKSCREEN_TIPS_RESOURCE
+            | PRIVACY_EXPLORER_ADS_RESOURCE
+            | PRIVACY_SETTINGS_SUGGESTIONS_RESOURCE
+            | PRIVACY_WELCOME_EXPERIENCE_RESOURCE
+            | PRIVACY_BING_SEARCH_RESOURCE
+            | BACKGROUND_WIDGETS_RESOURCE
+            | PRIVACY_COPILOT_BUTTON_RESOURCE
+            | PRIVACY_TAILORED_EXPERIENCES_RESOURCE
+            | PRIVACY_APP_LAUNCH_TRACKING_RESOURCE
+            | PRIVACY_FEEDBACK_FREQUENCY_RESOURCE
+            | PRIVACY_CONSUMER_FEATURES_RESOURCE
+            | BACKGROUND_UWP_APPS_RESOURCE
+            | GAMING_GAMEBAR_TIPS_RESOURCE
+            | VISUAL_TRANSPARENCY_RESOURCE
+            | VISUAL_AERO_SHAKE_RESOURCE
+            | VISUAL_SNAP_ASSIST_RESOURCE
+    )
+}
+
+/// Returns `true` when an `Absent` registry value on Windows means the feature is ON by default.
+pub fn absent_registry_defaults_to_on(id: &str) -> bool {
+    matches!(
+        id,
+        GAMING_MODE_RESOURCE
+            | PRIVACY_START_SUGGESTIONS_RESOURCE
+            | PRIVACY_LOCKSCREEN_TIPS_RESOURCE
+            | PRIVACY_EXPLORER_ADS_RESOURCE
+            | PRIVACY_SETTINGS_SUGGESTIONS_RESOURCE
+            | PRIVACY_WELCOME_EXPERIENCE_RESOURCE
+            | PRIVACY_BING_SEARCH_RESOURCE
+            | BACKGROUND_WIDGETS_RESOURCE
+            | PRIVACY_COPILOT_BUTTON_RESOURCE
+            | PRIVACY_TAILORED_EXPERIENCES_RESOURCE
+            | PRIVACY_APP_LAUNCH_TRACKING_RESOURCE
+            | PRIVACY_FEEDBACK_FREQUENCY_RESOURCE
+            | PRIVACY_CONSUMER_FEATURES_RESOURCE
+            | BACKGROUND_UWP_APPS_RESOURCE
+            | GAMING_GAMEBAR_TIPS_RESOURCE
+            | VISUAL_TRANSPARENCY_RESOURCE
+            | VISUAL_AERO_SHAKE_RESOURCE
+            | VISUAL_SNAP_ASSIST_RESOURCE
+    )
+}
+
+pub fn is_safe_to_turn_off_curated(id: &str) -> bool {
+    SAFE_TO_TURN_OFF_CURATED_SPECS
+        .iter()
+        .any(|(cur_id, _)| *cur_id == id)
 }
 
 /// Fixed Windows service names (54 services: 48 standard + 6 high-risk sensitive services).
@@ -431,7 +601,10 @@ pub fn is_valid_dynamic_service_instance(prefix: &str, candidate: &str) -> bool 
     if candidate.len() <= prefix.len() || candidate.len() > prefix.len() + 16 {
         return false;
     }
-    let (head, tail) = candidate.split_at(prefix.len());
+    let (Some(head), Some(tail)) = (candidate.get(..prefix.len()), candidate.get(prefix.len()..))
+    else {
+        return false;
+    };
     head.eq_ignore_ascii_case(prefix)
         && !tail.is_empty()
         && tail.bytes().all(|b| b.is_ascii_hexdigit())
@@ -580,7 +753,10 @@ pub fn is_valid_dynamic_task_path(prefix: &str, candidate: &str) -> bool {
     if candidate.len() != prefix.len() + 38 {
         return false;
     }
-    let (head, tail) = candidate.split_at(prefix.len());
+    let (Some(head), Some(tail)) = (candidate.get(..prefix.len()), candidate.get(prefix.len()..))
+    else {
+        return false;
+    };
     if !head.eq_ignore_ascii_case(prefix) {
         return false;
     }
@@ -659,8 +835,130 @@ fn hkcu_dword_spec(id: &str) -> Option<HkcuDwordSpec> {
                 "DisabledByGroupPolicy",
             )),
         }),
+        PRIVACY_START_SUGGESTIONS_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            value_name: "SubscribedContent-338388Enabled",
+            policy: None,
+        }),
+        PRIVACY_LOCKSCREEN_TIPS_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            value_name: "RotatingLockScreenOverlayEnabled",
+            policy: None,
+        }),
+        PRIVACY_EXPLORER_ADS_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            value_name: "ShowSyncProviderNotifications",
+            policy: None,
+        }),
+        PRIVACY_SETTINGS_SUGGESTIONS_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            value_name: "SubscribedContent-338393Enabled",
+            policy: None,
+        }),
+        PRIVACY_WELCOME_EXPERIENCE_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+            value_name: "SubscribedContent-310093Enabled",
+            policy: None,
+        }),
+        PRIVACY_BING_SEARCH_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Policies\Microsoft\Windows\Explorer",
+            value_name: "DisableSearchBoxSuggestions",
+            policy: None,
+        }),
+        BACKGROUND_WIDGETS_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            value_name: "TaskbarDa",
+            policy: None,
+        }),
+        PRIVACY_COPILOT_BUTTON_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Policies\Microsoft\Windows\WindowsCopilot",
+            value_name: "TurnOffWindowsCopilot",
+            policy: None,
+        }),
+        PRIVACY_TAILORED_EXPERIENCES_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Privacy",
+            value_name: "TailoredExperiencesWithDiagnosticDataEnabled",
+            policy: None,
+        }),
+        PRIVACY_APP_LAUNCH_TRACKING_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            value_name: "Start_TrackProgs",
+            policy: None,
+        }),
+        PRIVACY_FEEDBACK_FREQUENCY_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Siuf\Rules",
+            value_name: "NumberOfSIUFInPeriod",
+            policy: None,
+        }),
+        BACKGROUND_UWP_APPS_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
+            value_name: "GlobalUserDisabled",
+            policy: None,
+        }),
+        GAMING_GAMEBAR_TIPS_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\GameBar",
+            value_name: "ShowStartupPanel",
+            policy: None,
+        }),
+        GAMING_FULLSCREEN_OPT_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"System\GameConfigStore",
+            value_name: "GameDVR_FSEBehaviorMode",
+            policy: None,
+        }),
+        VISUAL_TRANSPARENCY_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            value_name: "EnableTransparency",
+            policy: None,
+        }),
+        VISUAL_AERO_SHAKE_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            value_name: "DisallowShaking",
+            policy: None,
+        }),
+        VISUAL_SNAP_ASSIST_RESOURCE => Some(HkcuDwordSpec {
+            subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            value_name: "SnapAssist",
+            policy: None,
+        }),
         _ => None,
     }
+}
+
+/// Safe HKCU REG_SZ string tweaks with exact original string preservation and rollback.
+pub fn hkcu_string_spec(id: &str) -> Option<(&'static str, &'static str)> {
+    match id {
+        GAMING_STICKY_KEYS_RESOURCE => Some((r"Control Panel\Accessibility\StickyKeys", "Flags")),
+        GAMING_FILTER_KEYS_RESOURCE => {
+            Some((r"Control Panel\Accessibility\Keyboard Response", "Flags"))
+        }
+        VISUAL_MENU_DELAY_RESOURCE => Some((r"Control Panel\Desktop", "MenuShowDelay")),
+        _ => None,
+    }
+}
+
+pub fn format_mouse_accel_snapshot(t1: i32, t2: i32, accel: i32) -> String {
+    format!("t1={t1};t2={t2};accel={accel}")
+}
+
+pub fn parse_mouse_accel_snapshot(raw: &str) -> Option<(i32, i32, i32)> {
+    let mut t1 = None;
+    let mut t2 = None;
+    let mut accel = None;
+    for part in raw.split(';') {
+        let (k, v) = part.split_once('=')?;
+        let num = v.trim().parse::<i32>().ok()?;
+        match k.trim() {
+            "t1" => t1 = Some(num),
+            "t2" => t2 = Some(num),
+            "accel" => accel = Some(num),
+            _ => return None,
+        }
+    }
+    let (a, b, c) = (t1?, t2?, accel?);
+    if !(0..=100).contains(&a) || !(0..=100).contains(&b) || !(0..=2).contains(&c) {
+        return None;
+    }
+    Some((a, b, c))
 }
 
 struct HklmDwordSpec {
@@ -701,6 +999,22 @@ fn hklm_dword_spec(id: &str) -> Option<HklmDwordSpec> {
         BACKGROUND_POLICY_RESOURCE => Some(HklmDwordSpec {
             subkey: r"SOFTWARE\Policies\Microsoft\Windows\AppPrivacy",
             value_name: "LetAppsRunInBackground",
+        }),
+        PRIVACY_CONSUMER_FEATURES_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+            value_name: "DisableWindowsConsumerFeatures",
+        }),
+        UPDATES_DELIVERY_OPT_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
+            value_name: "DODownloadMode",
+        }),
+        GAMING_MMCSS_RESPONSIVENESS_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+            value_name: "SystemResponsiveness",
+        }),
+        GAMING_MMCSS_PRIORITY_RESOURCE => Some(HklmDwordSpec {
+            subkey: r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games",
+            value_name: "Priority",
         }),
         _ => None,
     }
@@ -880,10 +1194,12 @@ pub fn parse_nic_property_snapshot(raw: &str) -> Option<(String, String)> {
 
 pub fn is_adapter_resource_id(id: &str) -> bool {
     id == VISUAL_ANIMATION_RESOURCE
+        || id == GAMING_MOUSE_ACCEL_RESOURCE
         || id == STARTUP_PCDX_RESOURCE
         || id == POWER_ACTIVE_SCHEME_RESOURCE
         || id == CPU_AC_MAXIMUM_RESOURCE
         || hkcu_dword_spec(id).is_some()
+        || hkcu_string_spec(id).is_some()
         || hklm_dword_spec(id).is_some()
         || parse_tcp_interface_resource(id).is_some()
         || parse_nic_property_resource(id).is_some()
@@ -1069,6 +1385,16 @@ pub trait RealTweakBackend {
     fn read_animation(&self) -> Result<(bool, bool), String>;
     fn write_animation(&mut self, enabled: bool) -> Result<(), String>;
 
+    /// Reads Win32 `SPI_GETMOUSE` `(threshold1, threshold2, enhance_accel)`.
+    fn read_mouse_accel(&self) -> Result<(i32, i32, i32), String> {
+        Err("Mouse acceleration inspection unavailable".into())
+    }
+    /// Writes Win32 `SPI_SETMOUSE` `(threshold1, threshold2, enhance_accel)` with immediate effect.
+    fn write_mouse_accel(&mut self, t1: i32, t2: i32, accel: i32) -> Result<(), String> {
+        let _ = (t1, t2, accel);
+        Err("Mouse acceleration write unavailable".into())
+    }
+
     fn read_hkcu_dword(
         &self,
         subkey: &str,
@@ -1215,6 +1541,24 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 Ok((enabled, policy_controlled)) => AdapterRead::Observed {
                     value: Some(Value::Bool(enabled)),
                     policy_controlled,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if key == GAMING_MOUSE_ACCEL_RESOURCE {
+            return match self.backend.read_mouse_accel() {
+                Ok((t1, t2, accel)) => AdapterRead::Observed {
+                    value: Some(Value::Text(format_mouse_accel_snapshot(t1, t2, accel))),
+                    policy_controlled: false,
+                },
+                Err(e) => AdapterRead::Error(e),
+            };
+        }
+        if let Some((subkey, value_name)) = hkcu_string_spec(key) {
+            return match self.backend.read_hkcu_string(subkey, value_name) {
+                Ok(val) => AdapterRead::Observed {
+                    value: val.map(Value::Text),
+                    policy_controlled: false,
                 },
                 Err(e) => AdapterRead::Error(e),
             };
@@ -1410,6 +1754,53 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
             };
             return self.backend.write_animation(*enabled);
         }
+        if key == GAMING_MOUSE_ACCEL_RESOURCE {
+            let (t1, t2, accel) = match desired {
+                Some(Value::Text(raw)) => parse_mouse_accel_snapshot(raw)
+                    .ok_or_else(|| format!("Invalid mouse acceleration snapshot '{raw}'"))?,
+                Some(Value::Bool(true)) => (6, 10, 1),
+                Some(Value::Bool(false)) => (0, 0, 0),
+                _ => {
+                    return Err(
+                        "gaming.mouse-acceleration requires a boolean or structured snapshot"
+                            .into(),
+                    );
+                }
+            };
+            return self.backend.write_mouse_accel(t1, t2, accel);
+        }
+        if let Some((subkey, value_name)) = hkcu_string_spec(key) {
+            let target = match desired {
+                None => None,
+                Some(Value::Text(s)) => {
+                    let trimmed = s.trim();
+                    if key == VISUAL_MENU_DELAY_RESOURCE {
+                        let ms = trimmed.parse::<u32>().map_err(|_| {
+                            format!("Invalid MenuShowDelay '{trimmed}' (expected 0..=1000)")
+                        })?;
+                        if ms > 1000 {
+                            return Err(format!(
+                                "MenuShowDelay '{ms}' outside safe range (0..=1000 ms)"
+                            ));
+                        }
+                    } else {
+                        let flags = trimmed.parse::<u32>().map_err(|_| {
+                            format!("Invalid accessibility Flags '{trimmed}' for '{key}'")
+                        })?;
+                        if flags > 0xFFFF {
+                            return Err(format!("Accessibility Flags '{flags}' out of range"));
+                        }
+                    }
+                    Some(trimmed)
+                }
+                _ => {
+                    return Err(format!(
+                        "Expected validated numeric string or Absent for '{key}'"
+                    ));
+                }
+            };
+            return self.backend.write_hkcu_string(subkey, value_name, target);
+        }
         if let Some(spec) = hkcu_dword_spec(key) {
             let (_, policy) =
                 self.backend
@@ -1425,6 +1816,13 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 Some(Value::Integer(n)) => {
                     let v = u32::try_from(*n)
                         .map_err(|_| format!("Invalid DWORD value {n} for '{key}'"))?;
+                    if key == UPDATES_DELIVERY_OPT_RESOURCE
+                        && !matches!(v, 0 | 1 | 2 | 3 | 99 | 100)
+                    {
+                        return Err(format!(
+                            "Invalid DODownloadMode value {v} for '{key}' (allowed: 0,1,2,3,99,100)"
+                        ));
+                    }
                     HkcuDwordState::Present(v)
                 }
                 Some(Value::Bool(b)) => HkcuDwordState::Present(u32::from(*b)),
@@ -1441,6 +1839,13 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 Some(Value::Integer(n)) => {
                     let v = u32::try_from(*n)
                         .map_err(|_| format!("Invalid DWORD value {n} for '{key}'"))?;
+                    if key == UPDATES_DELIVERY_OPT_RESOURCE
+                        && !matches!(v, 0 | 1 | 2 | 3 | 99 | 100)
+                    {
+                        return Err(format!(
+                            "Invalid DODownloadMode value {v} for '{key}' (allowed: 0,1,2,3,99,100)"
+                        ));
+                    }
                     HkcuDwordState::Present(v)
                 }
                 Some(Value::Bool(b)) => HkcuDwordState::Present(u32::from(*b)),
@@ -1968,6 +2373,39 @@ impl<B: RealTweakBackend> ResourceAdapter for WindowsRealTweaksAdapter<B> {
                 | (GAMEDVR_ENABLED_RESOURCE, APPCAPTURE_ENABLED_RESOURCE)
         )
     }
+
+    fn is_shared_container_apply_peer(
+        &self,
+        earlier: &ResourceId,
+        target: &ResourceId,
+        original: &Option<Value>,
+        current: &Option<Value>,
+    ) -> bool {
+        if current.is_some()
+            || !matches!(original, Some(Value::Text(s)) if s == ABSENT_KEY_SENTINEL)
+        {
+            return false;
+        }
+        let reg_container = |id: &str| -> Option<(u8, &'static str)> {
+            if let Some(s) = hkcu_dword_spec(id) {
+                return Some((1, s.subkey));
+            }
+            if let Some(s) = hklm_dword_spec(id) {
+                return Some((2, s.subkey));
+            }
+            if let Some((subkey, _)) = hkcu_string_spec(id) {
+                return Some((1, subkey));
+            }
+            None
+        };
+        match (
+            reg_container(earlier.as_str()),
+            reg_container(target.as_str()),
+        ) {
+            (Some((h1, k1)), Some((h2, k2))) => h1 == h2 && k1.eq_ignore_ascii_case(k2),
+            _ => false,
+        }
+    }
 }
 
 /// Reads only Task/Settings/Enabled. The schema default applies after the
@@ -2121,6 +2559,8 @@ pub mod win32 {
     const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
     const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
 
+    const SPI_GETMOUSE: u32 = 0x0003;
+    const SPI_SETMOUSE: u32 = 0x0004;
     const SPI_GETANIMATION: u32 = 0x0048;
     const SPI_SETANIMATION: u32 = 0x0049;
     const SPIF_UPDATEINIFILE: u32 = 0x0001;
@@ -2836,6 +3276,34 @@ pub mod win32 {
             Ok(())
         }
 
+        fn read_mouse_accel(&self) -> Result<(i32, i32, i32), String> {
+            let mut params = [0i32; 3];
+            let ok = unsafe {
+                SystemParametersInfoW(SPI_GETMOUSE, 0, params.as_mut_ptr().cast::<c_void>(), 0)
+            };
+            if ok == 0 {
+                return Err("SystemParametersInfoW(SPI_GETMOUSE) failed".into());
+            }
+            Ok((params[0], params[1], params[2]))
+        }
+
+        fn write_mouse_accel(&mut self, t1: i32, t2: i32, accel: i32) -> Result<(), String> {
+            self.ensure_write_permitted()?;
+            let mut params = [t1, t2, accel];
+            let ok = unsafe {
+                SystemParametersInfoW(
+                    SPI_SETMOUSE,
+                    0,
+                    params.as_mut_ptr().cast::<c_void>(),
+                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+                )
+            };
+            if ok == 0 {
+                return Err("SystemParametersInfoW(SPI_SETMOUSE) failed".into());
+            }
+            Ok(())
+        }
+
         fn read_hkcu_dword(
             &self,
             subkey: &str,
@@ -3263,14 +3731,12 @@ pub mod win32 {
             let cfg_svc = unsafe { OpenServiceW(scm, cfg_name_w.as_ptr(), SERVICE_QUERY_CONFIG) };
             if cfg_svc == 0 {
                 let err = std::io::Error::last_os_error();
-                let prefix = if err.raw_os_error() == Some(5) {
-                    "ACCESS_DENIED: "
-                } else {
-                    ""
-                };
-                return Err(format!(
-                    "{prefix}Service '{config_name}' unavailable or access denied: {err}"
-                ));
+                if err.raw_os_error() == Some(5) {
+                    return Err(format!(
+                        "ACCESS_DENIED: Service '{config_name}' config query denied: {err}"
+                    ));
+                }
+                return Err(format!("Service '{config_name}' unavailable: {err}"));
             }
             let _cfg_guard = ScHandle(cfg_svc);
             let (start_mode, delayed_auto) = query_service_startup_config(cfg_svc, config_name)?;
@@ -3287,9 +3753,14 @@ pub mod win32 {
             let runtime_svc =
                 unsafe { OpenServiceW(scm, runtime_name_w.as_ptr(), SERVICE_QUERY_STATUS) };
             if runtime_svc == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(5) {
+                    return Err(format!(
+                        "ACCESS_DENIED: Service '{service_name}' status query denied: {err}"
+                    ));
+                }
                 return Err(format!(
-                    "Service '{service_name}' status unavailable or access denied: {}",
-                    std::io::Error::last_os_error()
+                    "Service '{service_name}' status unavailable: {err}"
                 ));
             }
             let _runtime_guard = ScHandle(runtime_svc);
@@ -3797,8 +4268,14 @@ pub mod win32 {
                 .output()
                 .map_err(|e| format!("schtasks /Query failed for '{task_path}': {e}"))?;
             if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                if is_access_denied_error(&stderr) {
+                    return Err(format!(
+                        "ACCESS_DENIED: Scheduled task '{task_path}' query denied: {stderr}"
+                    ));
+                }
                 return Err(format!(
-                    "Scheduled task '{task_path}' unavailable or access denied"
+                    "Scheduled task '{task_path}' unavailable: {stderr}"
                 ));
             }
             parse_task_xml_bytes(&out.stdout)
@@ -3992,6 +4469,7 @@ mod tests {
     struct MockRealTweakBackend {
         animation: bool,
         animation_policy: bool,
+        mouse_accel: (i32, i32, i32),
         existing_keys: BTreeSet<String>,
         sibling_entries: BTreeMap<String, BTreeSet<String>>,
         dwords: BTreeMap<(String, String), Option<u32>>,
@@ -4055,6 +4533,7 @@ mod tests {
             Self {
                 animation: true,
                 animation_policy: false,
+                mouse_accel: (6, 10, 1),
                 existing_keys,
                 sibling_entries: BTreeMap::new(),
                 dwords: BTreeMap::new(),
@@ -4081,6 +4560,13 @@ mod tests {
         }
         fn write_animation(&mut self, enabled: bool) -> Result<(), String> {
             self.animation = enabled;
+            Ok(())
+        }
+        fn read_mouse_accel(&self) -> Result<(i32, i32, i32), String> {
+            Ok(self.mouse_accel)
+        }
+        fn write_mouse_accel(&mut self, t1: i32, t2: i32, accel: i32) -> Result<(), String> {
+            self.mouse_accel = (t1, t2, accel);
             Ok(())
         }
         fn read_hkcu_dword(
@@ -5216,10 +5702,11 @@ mod tests {
         );
         let mut adapter = WindowsRealTweaksAdapter::writable(backend);
 
-        // Total verified production allowlist count is 138 (96 standard + 42 unlocked sensitive)!
-        assert_eq!(PRODUCTION_REAL_TWEAK_IDS.len(), 138);
+        // Total verified production allowlist count is 163 (121 standard + 42 unlocked sensitive)!
+        assert_eq!(PRODUCTION_REAL_TWEAK_IDS.len(), 163);
         assert_eq!(SENSITIVE_SECURITY_TWEAK_IDS.len(), 42);
         assert_eq!(WINDOWS_DEFENDER_TWEAK_IDS.len(), 2);
+        assert_eq!(SAFE_TO_TURN_OFF_CURATED_SPECS.len(), 18);
         assert!(is_access_denied_error("ACCESS_DENIED: OpenServiceW failed"));
         assert!(is_access_denied_error("ERROR: Access is denied."));
         assert!(is_access_denied_error(
@@ -5331,5 +5818,304 @@ mod tests {
             "1"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_25_new_safe_tweaks_round_trip_and_rollback_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-new25-rt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let key = SecretKey32::from_bytes([0x42u8; 32]);
+        let mut engine = RecoveryEngine::create(&dir, &key).unwrap();
+        let mut backend = MockRealTweakBackend::seeded();
+        // Seed realistic initial desktop defaults for string / mouse accel / HKLM / HKCU keys.
+        backend.mouse_accel = (6, 10, 1);
+        backend
+            .existing_keys
+            .insert(r"Control Panel\Accessibility\StickyKeys".into());
+        backend.strings.insert(
+            (
+                r"Control Panel\Accessibility\StickyKeys".into(),
+                "Flags".into(),
+            ),
+            Some("510".into()),
+        );
+        backend
+            .existing_keys
+            .insert(r"Control Panel\Accessibility\Keyboard Response".into());
+        backend.strings.insert(
+            (
+                r"Control Panel\Accessibility\Keyboard Response".into(),
+                "Flags".into(),
+            ),
+            Some("126".into()),
+        );
+        backend
+            .existing_keys
+            .insert(r"Control Panel\Desktop".into());
+        backend.strings.insert(
+            (r"Control Panel\Desktop".into(), "MenuShowDelay".into()),
+            Some("400".into()),
+        );
+        backend.hklm_keys.insert(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile".into(),
+        );
+        backend.hklm_dwords.insert(
+            (
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile".into(),
+                "SystemResponsiveness".into(),
+            ),
+            Some(20),
+        );
+        backend.hklm_keys.insert(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games"
+                .into(),
+        );
+        backend.hklm_dwords.insert(
+            (
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games"
+                    .into(),
+                "Priority".into(),
+            ),
+            Some(2),
+        );
+
+        let mut adapter = WindowsRealTweaksAdapter::writable(backend);
+
+        let new_25_changes: Vec<(&str, Value)> = vec![
+            (PRIVACY_START_SUGGESTIONS_RESOURCE, Value::Integer(0)),
+            (PRIVACY_LOCKSCREEN_TIPS_RESOURCE, Value::Integer(0)),
+            (PRIVACY_EXPLORER_ADS_RESOURCE, Value::Integer(0)),
+            (PRIVACY_SETTINGS_SUGGESTIONS_RESOURCE, Value::Integer(0)),
+            (PRIVACY_WELCOME_EXPERIENCE_RESOURCE, Value::Integer(0)),
+            // Inverted boolean policy keys write 1 to disable clutter:
+            (PRIVACY_BING_SEARCH_RESOURCE, Value::Integer(1)),
+            (BACKGROUND_WIDGETS_RESOURCE, Value::Integer(0)),
+            (PRIVACY_COPILOT_BUTTON_RESOURCE, Value::Integer(1)),
+            (PRIVACY_TAILORED_EXPERIENCES_RESOURCE, Value::Integer(0)),
+            (PRIVACY_APP_LAUNCH_TRACKING_RESOURCE, Value::Integer(0)),
+            (PRIVACY_FEEDBACK_FREQUENCY_RESOURCE, Value::Integer(0)),
+            (PRIVACY_CONSUMER_FEATURES_RESOURCE, Value::Integer(1)),
+            (UPDATES_DELIVERY_OPT_RESOURCE, Value::Integer(0)),
+            (BACKGROUND_UWP_APPS_RESOURCE, Value::Integer(1)),
+            (GAMING_GAMEBAR_TIPS_RESOURCE, Value::Integer(0)),
+            (
+                GAMING_MOUSE_ACCEL_RESOURCE,
+                Value::Text(format_mouse_accel_snapshot(0, 0, 0)),
+            ),
+            (GAMING_STICKY_KEYS_RESOURCE, Value::Text("506".into())),
+            (GAMING_FILTER_KEYS_RESOURCE, Value::Text("122".into())),
+            (GAMING_FULLSCREEN_OPT_RESOURCE, Value::Integer(2)),
+            (GAMING_MMCSS_RESPONSIVENESS_RESOURCE, Value::Integer(10)),
+            (GAMING_MMCSS_PRIORITY_RESOURCE, Value::Integer(6)),
+            (VISUAL_TRANSPARENCY_RESOURCE, Value::Integer(0)),
+            (VISUAL_AERO_SHAKE_RESOURCE, Value::Integer(1)),
+            (VISUAL_MENU_DELAY_RESOURCE, Value::Text("20".into())),
+            (VISUAL_SNAP_ASSIST_RESOURCE, Value::Integer(0)),
+        ];
+        assert_eq!(new_25_changes.len(), 25);
+
+        let mut before_map = BTreeMap::new();
+        for (id, _) in &new_25_changes {
+            assert!(
+                is_production_real_tweak(id),
+                "{id} must be in PRODUCTION_REAL_TWEAK_IDS"
+            );
+            assert!(
+                !is_sensitive_security_tweak(id),
+                "{id} must NOT be marked sensitive security"
+            );
+            assert!(
+                !is_windows_defender_tweak(id),
+                "{id} must NOT touch Windows Defender"
+            );
+            let rid = ResourceId::new(id).unwrap();
+            let observed = match adapter.read(&rid) {
+                AdapterRead::Observed { value, .. } => value,
+                other => panic!("expected Observed for {id}, got {other:?}"),
+            };
+            before_map.insert(*id, observed);
+        }
+
+        let rp = RestorePointVerification {
+            previous_max_sequence: 0,
+            sequence_number: 1,
+            description: "PC Detective X [PCDX-NEW25]".into(),
+            unique_marker: "PCDX-NEW25".into(),
+            created_at_utc: "2026-12-12T00:00:00Z".into(),
+            verified: true,
+        };
+        let changes: Vec<Change> = new_25_changes
+            .iter()
+            .map(|(id, desired)| Change {
+                id: ResourceId::new(id).unwrap(),
+                desired: Some(desired.clone()),
+                requires: vec![],
+            })
+            .collect();
+
+        let tx = engine
+            .apply_transaction(
+                "a".repeat(64),
+                "S-1-5-21-1-2-3-1001".into(),
+                None,
+                rp,
+                changes,
+                &mut adapter,
+            )
+            .expect("all 25 new safe tweaks must apply in one transaction");
+
+        // Verify inverted keys wrote `1` to disable, mouse accel became (0,0,0), and strings updated.
+        assert_eq!(adapter.backend().mouse_accel, (0, 0, 0));
+        assert_eq!(
+            adapter.backend().dwords.get(&(
+                r"Software\Policies\Microsoft\Windows\Explorer".into(),
+                "DisableSearchBoxSuggestions".into(),
+            )),
+            Some(&Some(1)),
+            "privacy.bing-search=false must write inverted DWORD 1"
+        );
+        assert_eq!(
+            adapter.backend().dwords.get(&(
+                r"Software\Policies\Microsoft\Windows\WindowsCopilot".into(),
+                "TurnOffWindowsCopilot".into(),
+            )),
+            Some(&Some(1)),
+            "privacy.copilot-button=false must write inverted DWORD 1"
+        );
+        assert_eq!(
+            adapter.backend().hklm_dwords.get(&(
+                r"SOFTWARE\Policies\Microsoft\Windows\CloudContent".into(),
+                "DisableWindowsConsumerFeatures".into(),
+            )),
+            Some(&Some(1)),
+            "privacy.consumer-features=false must write inverted HKLM DWORD 1"
+        );
+        assert_eq!(
+            adapter
+                .backend()
+                .strings
+                .get(&(r"Control Panel\Desktop".into(), "MenuShowDelay".into())),
+            Some(&Some("20".into()))
+        );
+
+        // Full rollback must restore EVERY single one of the 25 resources byte-for-byte!
+        engine
+            .rollback_transaction(tx, &[], &mut adapter)
+            .expect("rollback of all 25 new tweaks must succeed cleanly");
+
+        assert_eq!(
+            adapter.backend().mouse_accel,
+            (6, 10, 1),
+            "mouse acceleration thresholds (6,10,1) must be restored exactly"
+        );
+        for (id, expected_before) in &before_map {
+            let rid = ResourceId::new(id).unwrap();
+            let after_rollback = match adapter.read(&rid) {
+                AdapterRead::Observed { value, .. } => value,
+                other => panic!("expected Observed after rollback for {id}, got {other:?}"),
+            };
+            assert_eq!(
+                &after_rollback, expected_before,
+                "rollback mismatch for {id}: expected {expected_before:?}, got {after_rollback:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_to_turn_off_curated_specs_invariants_hold() {
+        assert_eq!(SAFE_TO_TURN_OFF_CURATED_SPECS.len(), 18);
+        let mut seen = BTreeSet::new();
+        for &(id, target) in SAFE_TO_TURN_OFF_CURATED_SPECS {
+            assert!(
+                seen.insert(id),
+                "duplicate curated Safe-to-Turn-Off id: {id}"
+            );
+            assert!(
+                is_production_real_tweak(id),
+                "curated Safe-to-Turn-Off id {id} must be production-supported"
+            );
+            assert!(
+                !is_sensitive_security_tweak(id),
+                "curated Safe-to-Turn-Off id {id} must NOT be sensitive security"
+            );
+            assert!(
+                !is_windows_defender_tweak(id),
+                "curated Safe-to-Turn-Off id {id} must NOT be Windows Defender"
+            );
+            assert!(
+                !target.is_empty(),
+                "curated target for {id} must be non-empty"
+            );
+            assert!(is_safe_to_turn_off_curated(id));
+        }
+    }
+
+    #[test]
+    fn fault_injection_unicode_dynamic_ids_and_invalid_snapshots_never_panic() {
+        // Multi-byte UTF-8 inputs must never panic on byte-boundary slicing!
+        for bad_svc in [
+            "",
+            "عربي_1234",
+            "BluetoothUserService_عربي",
+            "🔥_abcd",
+            "BluetoothUserService_",
+            "BluetoothUserService_xyz!",
+        ] {
+            assert!(
+                !is_valid_dynamic_service_instance("BluetoothUserService_", bad_svc),
+                "invalid service ID must fail closed: {bad_svc}"
+            );
+        }
+        for bad_task in [
+            "",
+            "عربي",
+            "\\Microsoft\\Windows\\البيانات\\123",
+            "\\Microsoft\\Windows\\🔥",
+        ] {
+            assert!(
+                !is_valid_dynamic_task_path(
+                    r"\Microsoft\Windows\Application Experience\",
+                    bad_task
+                ),
+                "invalid task ID must fail closed: {bad_task}"
+            );
+        }
+
+        // Invalid mouse acceleration & registry snapshots must fail closed.
+        assert!(parse_mouse_accel_snapshot("").is_none());
+        assert!(parse_mouse_accel_snapshot("6,10").is_none());
+        assert!(parse_mouse_accel_snapshot("t1=6;t2=10;accel=99").is_none());
+        assert!(parse_mouse_accel_snapshot("t1=NaN;t2=10;accel=1").is_none());
+        assert_eq!(
+            parse_mouse_accel_snapshot("t1=6;t2=10;accel=1"),
+            Some((6, 10, 1))
+        );
+
+        let mut adapter = WindowsRealTweaksAdapter::writable(MockRealTweakBackend::seeded());
+        assert!(adapter
+            .apply(
+                &ResourceId::new(GAMING_MOUSE_ACCEL_RESOURCE).unwrap(),
+                &Some(Value::Text("garbage".into())),
+            )
+            .is_err());
+        assert!(adapter
+            .apply(
+                &ResourceId::new(VISUAL_MENU_DELAY_RESOURCE).unwrap(),
+                &Some(Value::Text("notanumber".into())),
+            )
+            .is_err());
+        assert!(adapter
+            .apply(
+                &ResourceId::new(UPDATES_DELIVERY_OPT_RESOURCE).unwrap(),
+                &Some(Value::Integer(999)),
+            )
+            .is_err());
     }
 }

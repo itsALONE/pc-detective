@@ -438,9 +438,9 @@ fn phase4a_bilingual_labels_catalog_coverage_and_zero_auto_selection() {
     assert_eq!(app.active_area_for_test(), AppArea::Detective);
     assert_eq!(app.active_tab_for_test(), ScreenTab::CommandCenter);
 
-    // 2. All 145 definitions and 15 categories preserved with zero auto-selection!
+    // 2. All 170 definitions and 15 categories preserved with zero auto-selection!
     let opt = app.optimizer_ui_for_test();
-    assert_eq!(opt.catalog.len(), 145);
+    assert_eq!(opt.catalog.len(), 170);
     assert!(opt.selections.is_empty());
     assert!(!opt.is_scanning());
     assert!(!opt.is_probing_recovery());
@@ -531,7 +531,7 @@ fn phase4a_search_filters_selection_persistence_protected_blocking_and_simulatio
 
     let det = opt.detective.as_ref().unwrap();
     assert!(det.zero_writes_performed);
-    assert_eq!(det.total_definitions, 145);
+    assert_eq!(det.total_definitions, 170);
 
     // 2. Arabic & English search via pcdx_optimizer::cards.
     let scan = opt.scan.as_ref().unwrap();

@@ -3156,7 +3156,15 @@ impl PcDetectiveApp {
                     SeverityTone::Neutral
                 },
                 if let Some(f) = latest {
-                    format!("CPU {:.0}% | {} frames", f.cpu_total_pct, self.history.len())
+                    if lang == Language::Arabic {
+                        format!(
+                            "المعالج {:.0}% | {} عينة",
+                            f.cpu_total_pct,
+                            self.history.len()
+                        )
+                    } else {
+                        format!("CPU {:.0}% | {} frames", f.cpu_total_pct, self.history.len())
+                    }
                 } else {
                     tr_logical(lang, "Collecting samples...", "جارٍ جمع العينات...").to_owned()
                 },
@@ -3205,19 +3213,24 @@ impl PcDetectiveApp {
                     SeverityTone::Neutral
                 },
                 if let Some(f) = latest {
+                    let na = tr_logical(lang, "N/A", "غير متاح");
                     let u = f
                         .gpu
                         .utilization_pct
                         .value
                         .map(|v| format!("{v}%"))
-                        .unwrap_or_else(|| "N/A".into());
+                        .unwrap_or_else(|| na.to_owned());
                     let t = f
                         .gpu
                         .temperature_c
                         .value
                         .map(|v| format!("{v}°C"))
-                        .unwrap_or_else(|| "N/A".into());
-                    format!("GPU {u} | {t}")
+                        .unwrap_or_else(|| na.to_owned());
+                    if lang == Language::Arabic {
+                        format!("الرسوميات {u} | {t}")
+                    } else {
+                        format!("GPU {u} | {t}")
+                    }
                 } else {
                     tr_logical(lang, "Waiting for GPU sample", "بانتظار عينة الرسوميات").to_owned()
                 },
@@ -3245,10 +3258,17 @@ impl PcDetectiveApp {
                     let pct = (f.memory.in_use_physical_mb as f64
                         / f.memory.total_physical_mb.max(1) as f64)
                         * 100.0;
-                    format!(
-                        "RAM {pct:.0}% ({}/{})",
-                        f.memory.in_use_physical_mb, f.memory.total_physical_mb
-                    )
+                    if lang == Language::Arabic {
+                        format!(
+                            "الذاكرة {pct:.0}% ({}/{})",
+                            f.memory.in_use_physical_mb, f.memory.total_physical_mb
+                        )
+                    } else {
+                        format!(
+                            "RAM {pct:.0}% ({}/{})",
+                            f.memory.in_use_physical_mb, f.memory.total_physical_mb
+                        )
+                    }
                 } else {
                     tr_logical(lang, "Waiting for RAM sample", "بانتظار عينة الذاكرة").to_owned()
                 },
@@ -3524,6 +3544,35 @@ impl PcDetectiveApp {
                         lang,
                         "Verify event timestamps match an actual freeze/reboot before concluding a hardware fault.",
                         "تأكد من تطابق توقيت الحدث مع توقيت التجمد الفعلي قبل الاستنتاج بوجود عطل عتادي.",
+                    )
+                    .to_owned(),
+                    status_tone,
+                ),
+                ScreenTab::SettingsAndPerformance => (
+                    if self.settings.effective_safe_mode() {
+                        tr_logical(
+                            lang,
+                            "Safe Mode active — strict read-only monitoring",
+                            "الوضع الآمن نشط — مراقبة للقراءة فقط",
+                        )
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Settings configured and active",
+                            "الإعدادات مهيّأة ونشطة",
+                        )
+                    }
+                    .to_owned(),
+                    tr_logical(
+                        lang,
+                        "Configure language, system tray startup, automatic game FPS capture, CPU temperature sensor, and updates below.",
+                        "يمكنك ضبط اللغة والتشغيل الصامت في شريط النظام وتسجيل فريمات الألعاب التلقائي ومستشعر حرارة المعالج والتحديثات أدناه.",
+                    )
+                    .to_owned(),
+                    tr_logical(
+                        lang,
+                        "Switch to Advanced View in the top bar anytime to unlock raw technical controls and retention policies.",
+                        "بدّل إلى «العرض المتقدم» من الشريط العلوي في أي وقت لإظهار الخيارات التقنية المتقدمة وسياسات الاحتفاظ.",
                     )
                     .to_owned(),
                     status_tone,
@@ -4529,6 +4578,18 @@ impl PcDetectiveApp {
                 ));
             }
         }
+        if self.optimizer_ui.take_setup_thermal_sensor_succeeded() {
+            self.settings.native_cpu_temp_enabled = true;
+            self.settings.native_thermal_broker_enabled = true;
+            let _ = self
+                .channels
+                .cmd_tx
+                .try_send(CollectorCommand::UpdateSettings(self.settings.clone()));
+            let _ = self
+                .channels
+                .cmd_tx
+                .try_send(CollectorCommand::RefreshNativeCpuSensor);
+        }
         self.game_detective.etw_permission_state = self.etw_permission_state;
         self.game_detective.worker_verified_for_instant = self.optimizer_ui.is_worker_verified();
         self.game_detective.setup_monitoring_busy = self.optimizer_ui.is_recovery_busy();
@@ -5189,7 +5250,7 @@ impl PcDetectiveApp {
     fn render_command_center(&mut self, ui: &mut Ui) {
         use crate::ui::dashboard::{
             build_gaming_dashboard_snapshot, evaluate_gpu_dashboard_state,
-            evaluate_ram_dashboard_state, evaluate_ssd_dashboard_state,
+            evaluate_ram_dashboard_state, evaluate_ssd_drives_dashboard_state,
             render_compact_hardware_card, render_gaming_dashboard_card,
             render_network_dashboard_card, render_overview_health_header,
             select_top_priority_warning, CompactHardwareCardSpec, NetworkCardAction,
@@ -5234,7 +5295,7 @@ impl PcDetectiveApp {
         if let Some(latest) = self.history.back().cloned() {
             let mut next_tab: Option<ScreenTab> = None;
             let mut net_action = NetworkCardAction::default();
-            let action_txt = tr_logical(lang, "View Details →", "← عرض التفاصيل");
+            let action_txt = tr_logical(lang, "View Details →", "عرض التفاصيل ←");
 
             // --- 1. CPU CARD DATA ---
             let cpu_model = self
@@ -5673,9 +5734,7 @@ impl PcDetectiveApp {
             };
 
             // --- 4. SSD / STORAGE CARD DATA ---
-            let total_cap_gb: u64 = latest.storage_health.iter().map(|d| d.capacity_gb).sum();
-            let total_used_gb: u64 = latest.storage_health.iter().map(|d| d.used_gb).sum();
-            let total_avail_gb: u64 = latest.storage_health.iter().map(|d| d.available_gb).sum();
+            // Evaluate per-drive so a critically full C: drive is never masked by an empty D: drive.
             let any_smart_fail = latest
                 .storage_health
                 .iter()
@@ -5684,18 +5743,7 @@ impl PcDetectiveApp {
                 .storage_health
                 .iter()
                 .any(|d| d.predicted_failure.value == Some(false));
-            let first_temp = latest
-                .storage_health
-                .iter()
-                .find_map(|d| d.temperature_c.value);
-            let ssd_eval = evaluate_ssd_dashboard_state(
-                total_used_gb,
-                total_avail_gb,
-                total_cap_gb,
-                any_smart_fail,
-                any_smart_ok,
-                first_temp,
-            );
+            let ssd_eval = evaluate_ssd_drives_dashboard_state(&latest.storage_health);
             let ssd_model = match latest.storage_health.first() {
                 Some(d) => {
                     let clean = Self::sanitize_drive_model(&d.model, 0);
@@ -5714,7 +5762,7 @@ impl PcDetectiveApp {
                 None => tr_logical(lang, "Capacity N/A", "السعة غير متاحة").to_owned(),
             };
             let ssd_free_txt = if ssd_eval.has_capacity {
-                format!("{total_avail_gb} / {total_cap_gb} GB")
+                format!("{} / {} GB", ssd_eval.avail_gb, ssd_eval.capacity_gb)
             } else {
                 tr_logical(lang, "N/A", "غير متاح").to_owned()
             };
@@ -5902,12 +5950,12 @@ impl PcDetectiveApp {
                 rtl::card_scope(ui, lang, |ui| {
                     let oh = &latest.self_overhead;
                     rtl::row_wrapped(ui, lang, |ui| {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            SeverityTone::Ok,
-                            TextKey::CmdBlackBoxState.logical(lang),
-                        );
+                        let bb_label = if self.settings.view_mode.is_advanced() {
+                            TextKey::CmdBlackBoxState.logical(lang)
+                        } else {
+                            tr_logical(lang, "ACTIVE (Flight Recorder)", "نشط (مسجّل النظام)")
+                        };
+                        rtl::pill(ui, lang, SeverityTone::Ok, bb_label);
                         let overhead_line = if lang == Language::Arabic {
                             format!(
                                 "{}: {}  •  {}: {}  •  معالج التطبيق {:.2}%  •  الذاكرة {:.0} MB",
@@ -6182,34 +6230,21 @@ impl PcDetectiveApp {
                     rtl::checkbox(
                         ui,
                         lang,
-                        &mut self.live_show_cpu,
-                        TextKey::LiveSeriesCpu.logical(lang),
-                    );
-                    rtl::checkbox(
-                        ui,
-                        lang,
-                        &mut self.live_show_ram,
-                        TextKey::LiveSeriesRam.logical(lang),
-                    );
-                    rtl::checkbox(
-                        ui,
-                        lang,
-                        &mut self.live_show_gpu,
-                        TextKey::LiveSeriesGpu.logical(lang),
-                    );
-                    rtl::checkbox(
-                        ui,
-                        lang,
-                        &mut self.live_show_disk,
-                        TextKey::LiveSeriesDisk.logical(lang),
-                    );
-                    ui.separator();
-                    rtl::checkbox(
-                        ui,
-                        lang,
                         &mut self.live_auto_scroll,
                         TextKey::LiveAutoScroll.logical(lang),
                     );
+                    if !self.live_auto_scroll {
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(
+                                lang,
+                                "Pan & zoom unlocked — re-check Auto-scroll to follow live telemetry",
+                                "التكبير والتمرير الحر مفعّلان — أعد تفعيل التحريك التلقائي لمتابعة البث الحي",
+                            ),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
                 });
             });
         });
@@ -6371,77 +6406,83 @@ impl PcDetectiveApp {
         self.live_show_disk = !live_hidden.contains("live_disk");
         ui.add_space(4.0);
 
-        Plot::new("live_hardware_monitor_plot")
+        let mut live_plot = Plot::new("live_hardware_monitor_plot")
             .height(340.0)
             .include_y(0.0)
             .include_y(100.0)
-            .x_axis_formatter(|mark, _range| format_local_timestamp(mark.value))
-            .show(ui, |plot_ui| {
-                for (g_start, g_end) in &recording_gaps {
-                    let band = vec![
-                        [*g_start, 0.0],
-                        [*g_start, 100.0],
-                        [*g_end, 100.0],
-                        [*g_end, 0.0],
-                    ];
-                    plot_ui.polygon(
-                        Polygon::new(band)
-                            .name(rtl::visual_str(
-                                lang,
-                                TextKey::LiveRecordingGap.logical(lang),
-                            ))
-                            .fill_color(Color32::from_rgba_unmultiplied(251, 191, 36, 40)),
-                    );
-                }
+            .allow_drag(!self.live_auto_scroll)
+            .allow_scroll(!self.live_auto_scroll)
+            .allow_boxed_zoom(!self.live_auto_scroll)
+            .x_axis_formatter(|mark, _range| format_local_timestamp(mark.value));
+        if self.live_auto_scroll {
+            live_plot = live_plot.reset();
+        }
+        live_plot.show(ui, |plot_ui| {
+            for (g_start, g_end) in &recording_gaps {
+                let band = vec![
+                    [*g_start, 0.0],
+                    [*g_start, 100.0],
+                    [*g_end, 100.0],
+                    [*g_end, 0.0],
+                ];
+                plot_ui.polygon(
+                    Polygon::new(band)
+                        .name(rtl::visual_str(
+                            lang,
+                            TextKey::LiveRecordingGap.logical(lang),
+                        ))
+                        .fill_color(Color32::from_rgba_unmultiplied(251, 191, 36, 40)),
+                );
+            }
 
-                if self.live_show_cpu {
-                    for (idx, seg) in cpu_segs.into_iter().enumerate() {
-                        let line = Line::new(seg).color(Palette::ACCENT_CYAN).width(2.0);
-                        let line = if idx == 0 {
-                            line.name(rtl::visual_str(lang, TextKey::LiveSeriesCpu.logical(lang)))
-                        } else {
-                            line.name("")
-                        };
-                        plot_ui.line(line);
-                    }
+            if self.live_show_cpu {
+                for (idx, seg) in cpu_segs.into_iter().enumerate() {
+                    let line = Line::new(seg).color(Palette::ACCENT_CYAN).width(2.0);
+                    let line = if idx == 0 {
+                        line.name(rtl::visual_str(lang, TextKey::LiveSeriesCpu.logical(lang)))
+                    } else {
+                        line.name("")
+                    };
+                    plot_ui.line(line);
                 }
+            }
 
-                if self.live_show_ram {
-                    for (idx, seg) in ram_segs.into_iter().enumerate() {
-                        let line = Line::new(seg).color(Palette::ACCENT_VIOLET).width(2.0);
-                        let line = if idx == 0 {
-                            line.name(rtl::visual_str(lang, TextKey::LiveSeriesRam.logical(lang)))
-                        } else {
-                            line.name("")
-                        };
-                        plot_ui.line(line);
-                    }
+            if self.live_show_ram {
+                for (idx, seg) in ram_segs.into_iter().enumerate() {
+                    let line = Line::new(seg).color(Palette::ACCENT_VIOLET).width(2.0);
+                    let line = if idx == 0 {
+                        line.name(rtl::visual_str(lang, TextKey::LiveSeriesRam.logical(lang)))
+                    } else {
+                        line.name("")
+                    };
+                    plot_ui.line(line);
                 }
+            }
 
-                if self.live_show_gpu {
-                    for (idx, seg) in gpu_segs.into_iter().enumerate() {
-                        let line = Line::new(seg).color(Palette::ACCENT_EMERALD).width(2.0);
-                        let line = if idx == 0 {
-                            line.name(rtl::visual_str(lang, TextKey::LiveSeriesGpu.logical(lang)))
-                        } else {
-                            line.name("")
-                        };
-                        plot_ui.line(line);
-                    }
+            if self.live_show_gpu {
+                for (idx, seg) in gpu_segs.into_iter().enumerate() {
+                    let line = Line::new(seg).color(Palette::ACCENT_EMERALD).width(2.0);
+                    let line = if idx == 0 {
+                        line.name(rtl::visual_str(lang, TextKey::LiveSeriesGpu.logical(lang)))
+                    } else {
+                        line.name("")
+                    };
+                    plot_ui.line(line);
                 }
+            }
 
-                if self.live_show_disk {
-                    for (idx, seg) in disk_segs.into_iter().enumerate() {
-                        let line = Line::new(seg).color(Palette::ACCENT_AMBER).width(1.8);
-                        let line = if idx == 0 {
-                            line.name(rtl::visual_str(lang, TextKey::LiveSeriesDisk.logical(lang)))
-                        } else {
-                            line.name("")
-                        };
-                        plot_ui.line(line);
-                    }
+            if self.live_show_disk {
+                for (idx, seg) in disk_segs.into_iter().enumerate() {
+                    let line = Line::new(seg).color(Palette::ACCENT_AMBER).width(1.8);
+                    let line = if idx == 0 {
+                        line.name(rtl::visual_str(lang, TextKey::LiveSeriesDisk.logical(lang)))
+                    } else {
+                        line.name("")
+                    };
+                    plot_ui.line(line);
                 }
-            });
+            }
+        });
     }
 
     // ------------------------------------------------------------------------
@@ -6577,8 +6618,23 @@ impl PcDetectiveApp {
                 is_stale,
                 lang,
             );
+            let is_adv = self.settings.view_mode.is_advanced();
             let cpu_temp_note = if latest.cpu_temp_c.value.is_some() {
-                if latest.cpu_temp_c.source.contains("Thermal Broker") {
+                if !is_adv {
+                    if latest.cpu_temp_c.source.contains("HWiNFO") {
+                        tr_logical(
+                            lang,
+                            "Live CPU temperature is being read passively from HWiNFO64.",
+                            "تُقرأ حرارة المعالج المباشرة بشكل سلبي وآمن من HWiNFO64.",
+                        )
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Live CPU temperature active via signed PawnIO sensor (pauses automatically while gaming).",
+                            "قراءة حرارة المعالج المباشرة نشطة عبر مستشعر PawnIO الموقّع (تتوقف تلقائياً أثناء اللعب).",
+                        )
+                    }
+                } else if latest.cpu_temp_c.source.contains("Thermal Broker") {
                     tr_logical(
                         lang,
                         "Main UI runs as standard user (zero repeated UAC) • Verified Intel CPU Package DTS via demand-start PcdxThermalBroker (0x1A2 / 0x1B1 read-only, stops automatically on app exit or game launch).",
@@ -6609,27 +6665,37 @@ impl PcDetectiveApp {
                 match self.native_cpu_status.state {
                     NativeCpuSensorState::DisabledBySafeMode => tr_logical(
                         lang,
-                        "CPU temperature sensors are disabled while Safe Mode is active (strict OS-only telemetry).",
-                        "مستشعرات حرارة المعالج معطّلة أثناء تفعيل الوضع الآمن (قراءات نظام التشغيل فقط).",
+                        "CPU temperature sensors are disabled while Safe Mode is active.",
+                        "مستشعرات حرارة المعالج معطّلة أثناء تفعيل الوضع الآمن.",
                     ),
                     NativeCpuSensorState::HelperStarting => tr_logical(
                         lang,
-                        "Launching isolated read-only pcdx-sensor-helper.exe via Windows UAC while keeping PC Detective as a standard user...",
-                        "جارٍ تشغيل المساعد المعزول للقراءة فقط pcdx-sensor-helper.exe عبر UAC مع بقاء واجهة PC Detective كمستخدم قياسي...",
+                        "Starting native CPU temperature sensor (check Windows UAC prompt)…",
+                        "جارٍ تشغيل مستشعر حرارة المعالج الأصلي (تحقق من نافذة UAC)…",
                     ),
-                    NativeCpuSensorState::PausedForGameOrAntiCheat => tr_logical(
-                        lang,
-                        "Native thermal broker/helper is safely stopped while a game or anti-cheat is active. Note: stopping the broker pauses MSR reads cleanly, but does NOT unload PawnIO itself.",
-                        "تم إيقاف الوسيط/المساعد الحراري الأصلي بأمان أثناء تشغيل لعبة أو مضاد غش. تنبيه: إيقاف الوسيط يوقف قراءة MSR بنظافة، لكنه لا يُلغي تحميل PawnIO نفسه.",
-                    ),
+                    NativeCpuSensorState::PausedForGameOrAntiCheat => {
+                        if is_adv {
+                            tr_logical(
+                                lang,
+                                "Native thermal broker/helper is safely stopped while a game or anti-cheat is active. Note: stopping the broker pauses MSR reads cleanly, but does NOT unload PawnIO itself.",
+                                "تم إيقاف الوسيط/المساعد الحراري الأصلي بأمان أثناء تشغيل لعبة أو مضاد غش. تنبيه: إيقاف الوسيط يوقف قراءة MSR بنظافة، لكنه لا يُلغي تحميل PawnIO نفسه.",
+                            )
+                        } else {
+                            tr_logical(
+                                lang,
+                                "CPU temperature sensor is paused automatically while a game is running.",
+                                "توقفت قراءة حرارة المعالج مؤقتاً بأمان أثناء تشغيل اللعبة.",
+                            )
+                        }
+                    }
                     NativeCpuSensorState::AdminPrivilegeRequired
                         if self.native_cpu_status.broker_installed
                             && self.settings.allows_native_thermal_broker() =>
                     {
                         tr_logical(
                             lang,
-                            "Demand-start PcdxThermalBroker is authorized and reconnecting automatically (standard-user UI, zero repeated UAC).",
-                            "الوسيط التلقائي PcdxThermalBroker مُفوّض ويعيد الاتصال تلقائياً (الواجهة كمستخدم قياسي، بدون UAC متكرر).",
+                            "Reconnecting to the native CPU temperature sensor automatically…",
+                            "جارٍ إعادة الاتصال بمستشعر حرارة المعالج تلقائياً…",
                         )
                     }
                     NativeCpuSensorState::AdminPrivilegeRequired
@@ -6637,53 +6703,63 @@ impl PcDetectiveApp {
                     {
                         tr_logical(
                             lang,
-                            "PC Detective stays a standard user. Click below to launch the isolated read-only pcdx-sensor-helper.exe via normal Windows UAC (zero persistent service, stops automatically on exit or game launch).",
-                            "تبقى واجهة PC Detective كمستخدم قياسي. اضغط أدناه لتشغيل المساعد المعزول للقراءة فقط pcdx-sensor-helper.exe عبر UAC العادي (بدون أي خدمة دائمة، ويتوقف تلقائياً عند الإغلاق أو تشغيل لعبة).",
+                            "Signed PawnIO is ready. Click 'Enable Native CPU Temperature Now' below to activate live readings.",
+                            "تعريف PawnIO الموقّع جاهز. اضغط «تفعيل حرارة المعالج الآن» أدناه لبدء القراءة المباشرة.",
                         )
                     }
                     NativeCpuSensorState::AdminPrivilegeRequired => tr_logical(
                         lang,
-                        "Signed PawnIO is detected, but reading Intel DTS MSRs requires Administrator elevation (UAC). Stale or fake ACPI values are never shown.",
-                        "تم اكتشاف PawnIO الموقّع، لكن قراءة سجلّات Intel DTS تتطلب صلاحيات المسؤول (UAC). لا يتم عرض قيم ACPI وهمية أبداً.",
+                        "Signed PawnIO is detected. Click 'Enable Native CPU Temperature Now' below to finish one-time activation.",
+                        "تم اكتشاف PawnIO الموقّع. اضغط «تفعيل حرارة المعالج الآن» أدناه لإكمال التفعيل لمرة واحدة.",
                     ),
                     NativeCpuSensorState::DriverNotInstalled
                         if self.native_cpu_status.env.has_residual_stopped_driver =>
                     {
                         tr_logical(
                             lang,
-                            "PawnIO driver is currently stopped with only an inert residual DriverStore entry. Reinstall official PawnIO after gaming or remove the residual package cleanly.",
-                            "تعريف PawnIO متوقف حالياً ولا يوجد سوى أثر خامل في DriverStore. أعد التثبيت بعد اللعب أو أزل الأثر المتبقي بشكل نظيف.",
+                            "Signed PawnIO driver is stopped. Click 'Enable Native CPU Temperature Now' below to reactivate it cleanly.",
+                            "تعريف PawnIO متوقف حالياً. اضغط «تفعيل حرارة المعالج الآن» أدناه لإعادة تفعيله بنظافة.",
                         )
                     }
                     NativeCpuSensorState::DriverNotInstalled => match self.hwinfo_status.state {
                         HwinfoProviderState::StaleOrSessionExpired => tr_logical(
                             lang,
-                            "HWiNFO64 Shared Memory stopped updating (paused or 12-hour Free session limit reached). Re-enable Shared Memory or restart HWiNFO64; stale values are never shown.",
-                            "توقّف تحديث ذاكرة HWiNFO64 المشتركة (متوقف مؤقتاً أو انتهت مهلة 12 ساعة للنسخة المجانية). أعد تفعيل الذاكرة المشتركة أو شغّل HWiNFO64؛ لا يتم عرض قيم قديمة أبداً.",
+                            "HWiNFO64 Shared Memory stopped updating (paused or 12-hour Free session limit reached). Restart HWiNFO64 or click 'Enable Native CPU Temperature Now' below.",
+                            "توقّف تحديث ذاكرة HWiNFO64 المشتركة (متوقف مؤقتاً أو انتهت مهلة 12 ساعة للنسخة المجانية). أعد تشغيل HWiNFO64 أو اضغط «تفعيل حرارة المعالج الآن» أدناه.",
                         ),
                         _ => tr_logical(
                             lang,
-                            "CPU Package temperature is unavailable because the optional native driver (PawnIO) is not installed. Re-run Setup with 'Enable automatic native CPU temperature monitoring' checked (one-time UAC), or use HWiNFO64 Shared Memory. Fake ACPI values are never shown.",
-                            "حرارة حزمة المعالج غير متاحة لأن التعريف الاختياري (PawnIO) غير مثبّت. يمكنك إعادة تشغيل المثبّت مع تحديد «تفعيل المراقبة التلقائية لحرارة المعالج الأصلية» (UAC لمرة واحدة)، أو استخدام ذاكرة HWiNFO64 المشتركة. لا يتم عرض قيم ACPI وهمية أبداً.",
+                            "CPU temperature is unavailable because the optional native driver (PawnIO) is not installed. Click 'Enable Native CPU Temperature Now' below for one-time activation, or use HWiNFO64.",
+                            "حرارة المعالج غير متاحة لأن التعريف الاختياري (PawnIO) غير مثبّت. اضغط «تفعيل حرارة المعالج الآن» أدناه للتفعيل بضغطة واحدة، أو استخدم HWiNFO64.",
                         ),
                     },
                     NativeCpuSensorState::ModuleMissing => tr_logical(
                         lang,
-                        "Signed PawnIO is present, but verified IntelMSR.bin was not found in tools\\PawnIO\\modules\\.",
-                        "تعريف PawnIO موجود، لكن ملف الوحدة الموقّعة IntelMSR.bin غير موجود في tools\\PawnIO\\modules\\.",
+                        "Signed PawnIO is present, but the verified Intel temperature module is missing. Click 'Enable Native CPU Temperature Now' below to restore it.",
+                        "تعريف PawnIO موجود، لكن وحدة قراءة حرارة Intel غير موجودة. اضغط «تفعيل حرارة المعالج الآن» أدناه لاستعادتها.",
                     ),
-                    NativeCpuSensorState::UnsupportedCpu => tr_logical(
-                        lang,
-                        "Native Intel DTS requires a GenuineIntel CPU with CPUID.06H DTS. You can use optional read-only HWiNFO64 Shared Memory on non-Intel CPUs; fake ACPI values are never shown.",
-                        "يتطلب مستشعر Intel DTS الأصلي معالج Intel يدعم CPUID.06H DTS. على المعالجات الأخرى يمكنك استخدام ذاكرة HWiNFO64 المشتركة (للقراءة فقط)؛ لا يتم عرض قيم ACPI وهمية أبداً.",
-                    ),
+                    NativeCpuSensorState::UnsupportedCpu => {
+                        if is_adv {
+                            tr_logical(
+                                lang,
+                                "Native Intel DTS requires a GenuineIntel CPU with CPUID.06H DTS. You can use optional read-only HWiNFO64 Shared Memory on non-Intel CPUs; fake ACPI values are never shown.",
+                                "يتطلب مستشعر Intel DTS الأصلي معالج Intel يدعم CPUID.06H DTS. على المعالجات الأخرى يمكنك استخدام ذاكرة HWiNFO64 المشتركة (للقراءة فقط)؛ لا يتم عرض قيم ACPI وهمية أبداً.",
+                            )
+                        } else {
+                            tr_logical(
+                                lang,
+                                "The built-in native sensor currently supports Intel CPUs. On AMD or other CPUs, use HWiNFO64 below for live temperature.",
+                                "المستشعر الأصلي المدمج يدعم معالجات Intel حالياً. لمعالجات AMD أو غيرها، استخدم خيار HWiNFO64 أدناه لعرض الحرارة المباشرة.",
+                            )
+                        }
+                    }
                     NativeCpuSensorState::DisabledByUser
                         if self.hwinfo_status.state != HwinfoProviderState::Connected =>
                     {
                         tr_logical(
                             lang,
-                            "Native CPU temperature sensor is disabled in Settings. Re-enable it in Settings or use HWiNFO64 Shared Memory.",
-                            "مستشعر حرارة المعالج الأصلي معطّل من الإعدادات. يمكنك إعادة تفعيله في الإعدادات أو استخدام ذاكرة HWiNFO64 المشتركة.",
+                            "Native CPU temperature sensor is turned off. Click 'Enable Native CPU Temperature Now' below to turn it back on.",
+                            "مستشعر حرارة المعالج الأصلي متوقف حالياً. اضغط «تفعيل حرارة المعالج الآن» أدناه لإعادة تشغيله.",
                         )
                     }
                     NativeCpuSensorState::Error
@@ -6692,27 +6768,37 @@ impl PcDetectiveApp {
                     {
                         tr_logical(
                             lang,
-                            "Demand-start PcdxThermalBroker encountered an error or permission check failure. Open Settings and click Recheck Native Sensor, or re-run Setup if the service permissions changed.",
-                            "واجه الوسيط الحراري التلقائي PcdxThermalBroker خطأ أو رفضاً في التحقق من الصلاحيات. افتح الإعدادات واضغط «إعادة فحص المستشعر الأصلي»، أو أعد تشغيل المثبّت عند الحاجة.",
+                            "Native temperature service needs a permission refresh. Click 'Enable Native CPU Temperature Now' below to repair it in one click.",
+                            "تحتاج خدمة قراءة الحرارة إلى تحديث صلاحيات. اضغط «تفعيل حرارة المعالج الآن» أدناه لإصلاحها بضغطة واحدة.",
                         )
                     }
                     NativeCpuSensorState::Error => tr_logical(
                         lang,
-                        "Unable to read native Intel DTS temperature right now. Check Settings and click Recheck Native Sensor.",
-                        "تعذّرت قراءة حرارة Intel DTS الأصلية حالياً. راجع الإعدادات واضغط «إعادة فحص المستشعر الأصلي».",
+                        "Unable to read native CPU temperature right now. Click 'Enable Native CPU Temperature Now' or check Settings.",
+                        "تعذّرت قراءة حرارة المعالج الأصلية حالياً. اضغط «تفعيل حرارة المعالج الآن» أو راجع الإعدادات.",
                     ),
                     _ => match self.hwinfo_status.state {
                         HwinfoProviderState::StaleOrSessionExpired => tr_logical(
                             lang,
-                            "HWiNFO64 Shared Memory stopped updating (paused or 12-hour Free session limit reached). Re-enable Shared Memory or restart HWiNFO64; stale values are never shown.",
-                            "توقّف تحديث ذاكرة HWiNFO64 المشتركة (متوقف مؤقتاً أو انتهت مهلة 12 ساعة للنسخة المجانية). أعد تفعيل الذاكرة المشتركة أو شغّل HWiNFO64؛ لا يتم عرض قيم قديمة أبداً.",
+                            "HWiNFO64 Shared Memory stopped updating (paused or 12-hour Free session limit reached). Restart HWiNFO64 or enable the native sensor below.",
+                            "توقّف تحديث ذاكرة HWiNFO64 المشتركة (متوقف مؤقتاً أو انتهت مهلة 12 ساعة للنسخة المجانية). أعد تشغيل HWiNFO64 أو فعّل المستشعر الأصلي أدناه.",
                         ),
                         HwinfoProviderState::DisabledBySafeMode => tr_logical(
                             lang,
                             "HWiNFO64 Shared Memory CPU temperature is disabled while Safe Mode is active.",
                             "قراءة حرارة المعالج عبر ذاكرة HWiNFO64 معطّلة أثناء تفعيل الوضع الآمن.",
                         ),
-                        _ => TextKey::CpuSensorHonestyNote.logical(lang),
+                        _ => {
+                            if is_adv {
+                                TextKey::CpuSensorHonestyNote.logical(lang)
+                            } else {
+                                tr_logical(
+                                    lang,
+                                    "PC Detective never shows fake or guessed CPU temperatures. Enable a verified temperature source below.",
+                                    "لا يعرض PC Detective أبداً درجات حرارة وهمية أو تقديرية. فعّل مصدراً موثوقاً لحرارة المعالج أدناه.",
+                                )
+                            }
+                        }
                     },
                 }
             };
@@ -6741,6 +6827,18 @@ impl PcDetectiveApp {
                 );
             let can_stop_helper = self.native_cpu_status.helper_active
                 || self.native_cpu_status.state == NativeCpuSensorState::HelperStarting;
+            let safe_mode_now = self.settings.effective_safe_mode();
+            let thermal_setup_busy =
+                self.optimizer_ui.active_recovery_op() == Some("setup-thermal-sensor");
+            let recovery_any_busy = self.optimizer_ui.is_recovery_busy();
+            let thermal_feedback_owned = self
+                .optimizer_ui
+                .thermal_setup_feedback()
+                .map(|(en, ar, ok)| (en.to_owned(), ar.to_owned(), ok));
+            let hwinfo_installed_exe = self.hwinfo_status.install.exe_path.clone();
+            let mut trigger_enable_native_temp = false;
+            let mut launch_hwinfo_exe: Option<String> = None;
+            let mut jump_to_hwinfo_in_apps = false;
             let mut jump_to_cpu_temp_settings = false;
             if latest.cpu_temp_c.value.is_none() {
                 ui.add_space(10.0);
@@ -6764,7 +6862,7 @@ impl PcDetectiveApp {
                                     ui,
                                     lang,
                                     SeverityTone::Info,
-                                    tr_logical(lang, "Setup Guide", "دليل التفعيل"),
+                                    tr_logical(lang, "1-Click Activation", "تفعيل بضغطة واحدة"),
                                 );
                             });
                             ui.add_space(4.0);
@@ -6773,14 +6871,14 @@ impl PcDetectiveApp {
                                 lang,
                                 tr_logical(
                                     lang,
-                                    "Windows does not expose direct CPU package temperature to standard apps without an authorized sensor source. Choose either safe option below (fake ACPI values are never shown):",
-                                    "لا يتيح ويندوز قراءة حرارة حزمة المعالج مباشرة للبرامج العادية دون مصدر استشعار موثوق. اختر إحدى الطريقتين الآمنتين أدناه (لا تُعرض قيم ACPI وهمية أبداً):",
+                                    "Windows restricts direct CPU temperature access until you approve a verified sensor source. Activate live readings directly below — no reinstalling required:",
+                                    "يقيّد ويندوز قراءة حرارة المعالج المباشرة حتى توافق على مصدر استشعار موثوق. فعّل القراءة المباشرة أدناه بضغطة واحدة دون إعادة التثبيت:",
                                 ),
                                 Palette::TEXT_SECONDARY,
                             );
                             ui.add_space(8.0);
 
-                            let render_opt1 = |ui: &mut Ui| {
+                            let mut render_opt1 = |ui: &mut Ui| {
                                 subcard_frame(false).show(ui, |ui| {
                                     rtl::card_scope(ui, lang, |ui| {
                                         rtl::row_wrapped(ui, lang, |ui| {
@@ -6807,25 +6905,77 @@ impl PcDetectiveApp {
                                             lang,
                                             tr_logical(
                                                 lang,
-                                                "1. Re-run the PC Detective installer and check 'Enable automatic native CPU temperature monitoring' (one-time administrator approval).",
-                                                "1. أعد تشغيل مثبّت PC Detective وحدد خيار «تفعيل المراقبة التلقائية لحرارة المعالج الأصلية» (موافقة مسؤول لمرة واحدة).",
+                                                "Reads live CPU temperature directly with zero third-party apps running and pauses automatically whenever a game launches.",
+                                                "يقرأ حرارة المعالج الحقيقية مباشرة دون برامج خارجية، ويتوقف تلقائياً بمجرد تشغيل أي لعبة.",
                                             ),
-                                            Palette::TEXT_PRIMARY,
+                                            Palette::TEXT_SECONDARY,
                                         );
-                                        rtl::label_colored(
+                                        ui.add_space(8.0);
+                                        let btn_lbl = if thermal_setup_busy {
+                                            tr_logical(
+                                                lang,
+                                                "Activating CPU Temperature (check UAC)…",
+                                                "جارٍ تفعيل حرارة المعالج (تحقق من نافذة UAC)…",
+                                            )
+                                        } else {
+                                            tr_logical(
+                                                lang,
+                                                "Enable Native CPU Temperature Now",
+                                                "تفعيل حرارة المعالج الآن",
+                                            )
+                                        };
+                                        let can_click = !safe_mode_now
+                                            && !recovery_any_busy
+                                            && self.native_cpu_status.state
+                                                != NativeCpuSensorState::UnsupportedCpu;
+                                        if ui
+                                            .add_enabled_ui(can_click, |ui| {
+                                                rtl::btn_primary(
+                                                    ui,
+                                                    lang,
+                                                    btn_lbl,
+                                                    Some(tr_logical(
+                                                        lang,
+                                                        "One-time Windows UAC approval — installs signed PawnIO driver safely and enables live CPU temperature immediately",
+                                                        "موافقة مسؤول ويندوز (UAC) لمرة واحدة — يثبّت تعريف PawnIO الموقّع بأمان ويفعّل حرارة المعالج فوراً",
+                                                    )),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            trigger_enable_native_temp = true;
+                                        }
+                                        ui.add_space(3.0);
+                                        rtl::small(
                                             ui,
                                             lang,
                                             tr_logical(
                                                 lang,
-                                                "2. Reads live Intel DTS temperature directly with zero third-party apps and pauses automatically when a game starts.",
-                                                "2. يقرأ حرارة Intel DTS الحقيقية مباشرة دون برامج إضافية، ويتوقف تلقائياً بمجرد تشغيل أي لعبة.",
+                                                "One-time Windows UAC approval — installs signed PawnIO driver safely",
+                                                "موافقة مسؤول ويندوز (UAC) لمرة واحدة — يثبّت تعريف PawnIO الموقّع بأمان",
                                             ),
-                                            Palette::TEXT_SECONDARY,
+                                            Palette::TEXT_MUTED,
                                         );
+                                        if let Some((ref fb_en, ref fb_ar, fb_ok)) =
+                                            thermal_feedback_owned
+                                        {
+                                            ui.add_space(4.0);
+                                            rtl::small(
+                                                ui,
+                                                lang,
+                                                tr_logical(lang, fb_en, fb_ar),
+                                                if fb_ok {
+                                                    Palette::ACCENT_EMERALD
+                                                } else {
+                                                    Palette::ACCENT_AMBER
+                                                },
+                                            );
+                                        }
                                     });
                                 });
                             };
-                            let render_opt2 = |ui: &mut Ui| {
+                            let mut render_opt2 = |ui: &mut Ui| {
                                 subcard_frame(false).show(ui, |ui| {
                                     rtl::card_scope(ui, lang, |ui| {
                                         rtl::row_wrapped(ui, lang, |ui| {
@@ -6856,21 +7006,45 @@ impl PcDetectiveApp {
                                             lang,
                                             tr_logical(
                                                 lang,
-                                                "1. Open HWiNFO64 in 'Sensors-Only' mode and enable 'Shared Memory Support' in HWiNFO Settings.",
-                                                "1. افتح برنامج HWiNFO64 بوضع «الحساسات فقط» (Sensors-Only) وفعّل خيار «Shared Memory Support» في إعدادات HWiNFO.",
+                                                "Prefer not to install PawnIO? Open HWiNFO64 in Sensors-Only mode with Shared Memory enabled and leave it in the tray — PC Detective reads temperature passively.",
+                                                "تفضّل عدم تثبيت PawnIO؟ افتح HWiNFO64 بوضع الحساسات فقط مع تفعيل Shared Memory واتركه في شريط النظام ليقرأ PC Detective الحرارة تلقائياً.",
                                             ),
-                                            Palette::TEXT_PRIMARY,
+                                            Palette::TEXT_SECONDARY,
                                         );
-                                        rtl::label_colored(
+                                        ui.add_space(8.0);
+                                        if let Some(ref exe) = hwinfo_installed_exe {
+                                            if ui
+                                                .add_enabled_ui(!safe_mode_now, |ui| {
+                                                    rtl::btn_secondary(
+                                                        ui,
+                                                        lang,
+                                                        tr_logical(
+                                                            lang,
+                                                            "Launch Installed HWiNFO64",
+                                                            "تشغيل HWiNFO64 المثبّت",
+                                                        ),
+                                                        None,
+                                                    )
+                                                })
+                                                .inner
+                                                .clicked()
+                                            {
+                                                launch_hwinfo_exe = Some(exe.clone());
+                                            }
+                                        } else if rtl::btn_secondary(
                                             ui,
                                             lang,
                                             tr_logical(
                                                 lang,
-                                                "2. Leave HWiNFO64 minimized in the system tray — PC Detective connects passively and reads CPU temperature automatically.",
-                                                "2. اترك HWiNFO64 مصغّراً في شريط النظام — وسيتصل PC Detective تلقائياً ويقرأ حرارة المعالج مباشرة.",
+                                                "Install HWiNFO in Essential Apps",
+                                                "تثبيت HWiNFO من التطبيقات الأساسية",
                                             ),
-                                            Palette::TEXT_SECONDARY,
-                                        );
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            jump_to_hwinfo_in_apps = true;
+                                        }
                                     });
                                 });
                             };
@@ -6893,7 +7067,7 @@ impl PcDetectiveApp {
 
                             ui.add_space(10.0);
                             rtl::row_wrapped(ui, lang, |ui| {
-                                if rtl::btn_primary(
+                                if rtl::btn_secondary(
                                     ui,
                                     lang,
                                     tr_logical(
@@ -7100,6 +7274,40 @@ impl PcDetectiveApp {
                     };
                     rtl::label_colored(ui, lang, &msg, Palette::ACCENT_AMBER);
                 });
+            }
+            if trigger_enable_native_temp {
+                self.trigger_one_click_native_cpu_temp(safe_mode_now);
+            }
+            if let Some(exe_path) = launch_hwinfo_exe {
+                self.settings.hwinfo_cpu_temp_enabled = true;
+                match launch_installed_hwinfo_with_consent(
+                    std::path::Path::new(&exe_path),
+                    safe_mode_now,
+                ) {
+                    Ok(()) => {
+                        let _ = self
+                            .channels
+                            .cmd_tx
+                            .try_send(CollectorCommand::RefreshHwinfoSensor);
+                        self.hwinfo_launch_feedback = Some((
+                            tr_logical(
+                                lang,
+                                "HWiNFO64 launched. Once Shared Memory is enabled, CPU temperature connects automatically.",
+                                "تم تشغيل HWiNFO64. بمجرد تفعيل الذاكرة المشتركة ستظهر حرارة المعالج تلقائياً.",
+                            )
+                            .to_owned(),
+                            true,
+                        ));
+                    }
+                    Err(err) => {
+                        self.hwinfo_launch_feedback = Some((err, false));
+                    }
+                }
+            }
+            if jump_to_hwinfo_in_apps {
+                self.active_area = AppArea::EssentialApps;
+                self.essential_apps.category_filter = None;
+                self.essential_apps.search_query = "HWiNFO".to_owned();
             }
             if jump_to_cpu_temp_settings {
                 self.navigate_to_settings_section(SettingsFocusTarget::CpuTempSensor);
@@ -7600,12 +7808,16 @@ impl PcDetectiveApp {
                         ui.separator();
                         rtl::strong(ui, lang, &standby, standby_col);
                         ui.separator();
-                        rtl::small(
-                            ui,
-                            lang,
-                            TextKey::RamStandbyHint.logical(lang),
-                            Palette::TEXT_MUTED,
-                        );
+                        let standby_hint = if self.settings.view_mode.is_advanced() {
+                            TextKey::RamStandbyHint.logical(lang)
+                        } else {
+                            tr_logical(
+                                lang,
+                                "Clean file cache released automatically by Windows on demand — not a memory leak.",
+                                "ذاكرة تخزين مؤقت نظيفة يحررها ويندوز تلقائياً عند الحاجة وليست تسريباً للذاكرة.",
+                            )
+                        };
+                        rtl::small(ui, lang, standby_hint, Palette::TEXT_MUTED);
                     });
                 });
             });
@@ -8154,13 +8366,22 @@ impl PcDetectiveApp {
             );
             ui.add_space(4.0);
 
+            let storage_note = if self.settings.view_mode.is_advanced() {
+                TextKey::StorageTechNote.logical(lang)
+            } else {
+                tr_logical(
+                    lang,
+                    "PC Detective reads standard Windows drive health and temperature when supported, and never invents fake wear percentages.",
+                    "يقرأ PC Detective صحة الأقراص وحرارتها من ويندوز بشكل قياسي عند توفرها، ولا يخترع نسب تآكل وهمية أبداً.",
+                )
+            };
             if latest.storage_health.is_empty() {
                 rtl::empty_state(
                     ui,
                     lang,
                     SeverityTone::Neutral,
                     TextKey::StorageEmpty.logical(lang),
-                    TextKey::StorageTechNote.logical(lang),
+                    storage_note,
                 );
             } else {
                 let drv_cols = if ui.available_width() >= 540.0 && latest.storage_health.len() > 1 {
@@ -8251,35 +8472,22 @@ impl PcDetectiveApp {
                             rtl::hardware_gauge_card(ui, lang, &spec);
                         };
 
-                    if drv_cols == 2 && chunk.len() == 2 {
-                        let (c0, c1) = if lang == Language::Arabic {
-                            (1, 0)
-                        } else {
-                            (0, 1)
-                        };
-                        ui.columns(2, |cols| {
-                            render_drive_card(&mut cols[c0], &chunk[0], 0);
-                            render_drive_card(&mut cols[c1], &chunk[1], 1);
-                        });
-                    } else if latest.storage_health.len() == 1 && ui.available_width() >= 540.0 {
-                        let d = &chunk[0];
-                        let (c0, c1) = if lang == Language::Arabic {
-                            (1, 0)
-                        } else {
-                            (0, 1)
-                        };
-                        ui.columns(2, |cols| {
-                            render_drive_card(&mut cols[c0], d, 0);
-                            let smart_ui = &mut cols[c1];
-                            card_frame().show(smart_ui, |ui| {
+                    let render_smart_card =
+                        |ui: &mut Ui, d: &crate::windows::StorageSmartHealth| {
+                            let clean_model =
+                                Self::sanitize_drive_model(&d.model, d.drive_index as usize);
+                            card_frame().show(ui, |ui| {
                                 rtl::card_scope(ui, lang, |ui| {
                                     rtl::subheading(
                                         ui,
                                         lang,
-                                        tr_logical(
-                                            lang,
-                                            "SMART Health & Firmware Telemetry",
-                                            "صحة SMART وقراءات البرامج الثابتة",
+                                        &format!(
+                                            "{} — {clean_model}",
+                                            tr_logical(
+                                                lang,
+                                                "SMART Health & Firmware Telemetry",
+                                                "صحة SMART وقراءات البرامج الثابتة",
+                                            )
                                         ),
                                         Palette::ACCENT_CYAN,
                                     );
@@ -8332,10 +8540,39 @@ impl PcDetectiveApp {
                                     );
                                 });
                             });
+                        };
+
+                    if drv_cols == 2 && chunk.len() == 2 {
+                        let (c0, c1) = if lang == Language::Arabic {
+                            (1, 0)
+                        } else {
+                            (0, 1)
+                        };
+                        ui.columns(2, |cols| {
+                            render_drive_card(&mut cols[c0], &chunk[0], 0);
+                            render_drive_card(&mut cols[c1], &chunk[1], 1);
+                        });
+                        ui.add_space(6.0);
+                        ui.columns(2, |cols| {
+                            render_smart_card(&mut cols[c0], &chunk[0]);
+                            render_smart_card(&mut cols[c1], &chunk[1]);
+                        });
+                    } else if ui.available_width() >= 540.0 {
+                        let d = &chunk[0];
+                        let (c0, c1) = if lang == Language::Arabic {
+                            (1, 0)
+                        } else {
+                            (0, 1)
+                        };
+                        ui.columns(2, |cols| {
+                            render_drive_card(&mut cols[c0], d, 0);
+                            render_smart_card(&mut cols[c1], d);
                         });
                     } else {
                         for (slot, d) in chunk.iter().enumerate() {
                             render_drive_card(ui, d, slot);
+                            ui.add_space(4.0);
+                            render_smart_card(ui, d);
                         }
                     }
                     ui.add_space(6.0);
@@ -8345,12 +8582,7 @@ impl PcDetectiveApp {
             ui.add_space(6.0);
             subcard_frame(false).show(ui, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
-                    rtl::small(
-                        ui,
-                        lang,
-                        TextKey::StorageTechNote.logical(lang),
-                        Palette::TEXT_MUTED,
-                    );
+                    rtl::small(ui, lang, storage_note, Palette::TEXT_MUTED);
                 });
             });
         } else {
@@ -8392,12 +8624,16 @@ impl PcDetectiveApp {
                                     TextKey::FreezeRecordingState.logical(lang),
                                     Palette::TEXT_MUTED,
                                 );
-                                rtl::strong(
-                                    ui,
-                                    lang,
-                                    TextKey::CmdBlackBoxState.logical(lang),
-                                    Palette::ACCENT_EMERALD,
-                                );
+                                let bb_state_txt = if self.settings.view_mode.is_advanced() {
+                                    TextKey::CmdBlackBoxState.logical(lang)
+                                } else {
+                                    tr_logical(
+                                        lang,
+                                        "ACTIVE (Flight Recorder)",
+                                        "نشط (مسجّل النظام)",
+                                    )
+                                };
+                                rtl::strong(ui, lang, bb_state_txt, Palette::ACCENT_EMERALD);
                             });
                         });
                     };
@@ -8502,7 +8738,7 @@ impl PcDetectiveApp {
                 ui.add_space(6.0);
                 rtl::row_wrapped(ui, lang, |ui| {
                     if rtl::button(ui, lang, TextKey::BtnRunDeepScan.logical(lang)).clicked() {
-                        let _ = self.channels.cmd_tx.send(CollectorCommand::RunDeepScan);
+                        let _ = self.channels.cmd_tx.try_send(CollectorCommand::RunDeepScan);
                         self.status_banner = StatusBanner::custom(
                             SeverityTone::Info,
                             "Deep Scan initiated in background...",
@@ -8585,7 +8821,7 @@ impl PcDetectiveApp {
         });
         ui.add_space(4.0);
 
-        let q = self.crash_search.trim().to_ascii_lowercase();
+        let q = self.crash_search.trim().to_lowercase();
         let incidents: Vec<DiagnosticFinding> = self
             .findings
             .iter()
@@ -8593,23 +8829,53 @@ impl PcDetectiveApp {
                 if q.is_empty() {
                     return true;
                 }
-                f.title_en.to_ascii_lowercase().contains(&q)
-                    || f.title_ar.to_ascii_lowercase().contains(&q)
-                    || f.source.to_ascii_lowercase().contains(&q)
-                    || f.root_cause_explanation_en
-                        .to_ascii_lowercase()
-                        .contains(&q)
+                f.title_en.to_lowercase().contains(&q)
+                    || f.title_ar.to_lowercase().contains(&q)
+                    || f.source.to_lowercase().contains(&q)
+                    || f.root_cause_explanation_en.to_lowercase().contains(&q)
+                    || f.root_cause_explanation_ar.to_lowercase().contains(&q)
             })
             .cloned()
             .collect();
         if incidents.is_empty() {
-            rtl::empty_state(
-                ui,
-                lang,
-                SeverityTone::Ok,
-                TextKey::FreezeNoIncidents.logical(lang),
-                TextKey::CmdSystemCleanTitle.logical(lang),
-            );
+            if !q.is_empty() && !self.findings.is_empty() {
+                rtl::empty_state(
+                    ui,
+                    lang,
+                    SeverityTone::Neutral,
+                    tr_logical(
+                        lang,
+                        "No incidents match your search filter",
+                        "لا توجد حوادث مطابقة لفلتر البحث الحالي",
+                    ),
+                    tr_logical(
+                        lang,
+                        "Try a broader keyword or clear the search box to see all detected incidents.",
+                        "جرّب كلمة بحث أعم أو امسح حقل البحث لعرض جميع الحوادث المرصودة.",
+                    ),
+                );
+                ui.add_space(6.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Clear Search Filter", "مسح فلتر البحث"),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.crash_search.clear();
+                    }
+                });
+            } else {
+                rtl::empty_state(
+                    ui,
+                    lang,
+                    SeverityTone::Ok,
+                    TextKey::FreezeNoIncidents.logical(lang),
+                    TextKey::CmdSystemCleanTitle.logical(lang),
+                );
+            }
             return;
         }
 
@@ -9145,7 +9411,12 @@ impl PcDetectiveApp {
                             Language::English => &f.remediation_steps_en,
                             Language::Arabic => &f.remediation_steps_ar,
                         } {
-                            rtl::label(ui, lang, &format!("→ {step}"));
+                            let step_line = if lang == Language::Arabic {
+                                format!("← {step}")
+                            } else {
+                                format!("→ {step}")
+                            };
+                            rtl::label(ui, lang, &step_line);
                         }
                     }
 
@@ -9186,7 +9457,7 @@ impl PcDetectiveApp {
                 let _ = self
                     .channels
                     .cmd_tx
-                    .send(CollectorCommand::RefreshEventsAndInventory);
+                    .try_send(CollectorCommand::RefreshEventsAndInventory);
             }
         });
         ui.add_space(4.0);
@@ -9253,7 +9524,7 @@ impl PcDetectiveApp {
 
         ui.add_space(6.0);
 
-        let search_text = self.event_search.to_lowercase();
+        let search_text = self.event_search.trim().to_lowercase();
         let mut filtered_events: Vec<&WindowsSystemEvent> = self
             .events
             .iter()
@@ -9296,13 +9567,42 @@ impl PcDetectiveApp {
         }
 
         if filtered_events.is_empty() {
+            let has_active_filter = !self.event_search.trim().is_empty()
+                || self.event_channel_filter != "All"
+                || self.event_severity_filter != EventSeverityFilter::All;
             rtl::empty_state(
                 ui,
                 lang,
                 SeverityTone::Neutral,
                 TextKey::EventsEmpty.logical(lang),
-                "",
+                if has_active_filter {
+                    tr_logical(
+                        lang,
+                        "No loaded Windows events match the active channel, severity, or search filters.",
+                        "لا توجد أحداث ويندوز محمّلة تطابق فلاتر القناة أو الخطورة أو البحث الحالية.",
+                    )
+                } else {
+                    ""
+                },
             );
+            if has_active_filter {
+                ui.add_space(6.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Clear Filters", "مسح الفلاتر"),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.event_search.clear();
+                        self.event_channel_filter = "All".to_owned();
+                        self.event_severity_filter = EventSeverityFilter::All;
+                        self.event_page = 0;
+                    }
+                });
+            }
             return;
         }
 
@@ -9501,8 +9801,9 @@ impl PcDetectiveApp {
                                 } else {
                                     egui::Stroke::NONE
                                 };
-                                rtl::table_row_proportional(
+                                if rtl::table_row_proportional_clickable(
                                     ui,
+                                    ("win_event_row", e.record_id, row_idx),
                                     lang,
                                     &col_widths,
                                     fill,
@@ -9571,7 +9872,9 @@ impl PcDetectiveApp {
                                             rtl::small(ui, lang, &sum, Palette::TEXT_SECONDARY);
                                         }
                                     },
-                                );
+                                ) {
+                                    clicked_record_id = Some(e.record_id);
+                                }
                             }
                         });
                     if let Some(rid) = clicked_record_id {
@@ -10447,7 +10750,7 @@ impl PcDetectiveApp {
             color: Color32,
             segs: Vec<Vec<[f64; 2]>>,
             y_100: bool,
-            blackout_y: Option<f64>,
+            show_blackout: bool,
         }
 
         let plots = [
@@ -10459,7 +10762,7 @@ impl PcDetectiveApp {
                 color: Palette::ACCENT_CYAN,
                 segs: cpu_segs,
                 y_100: true,
-                blackout_y: Some(100.0),
+                show_blackout: true,
             },
             HistPlotSpec {
                 id: "hist_gpu_plot",
@@ -10469,7 +10772,7 @@ impl PcDetectiveApp {
                 color: Palette::ACCENT_EMERALD,
                 segs: gpu_segs,
                 y_100: true,
-                blackout_y: Some(100.0),
+                show_blackout: true,
             },
             HistPlotSpec {
                 id: "hist_ram_plot",
@@ -10479,7 +10782,7 @@ impl PcDetectiveApp {
                 color: Palette::ACCENT_VIOLET,
                 segs: ram_segs,
                 y_100: false,
-                blackout_y: None,
+                show_blackout: false,
             },
             HistPlotSpec {
                 id: "hist_commit_plot",
@@ -10489,7 +10792,7 @@ impl PcDetectiveApp {
                 color: Palette::ACCENT_AMBER,
                 segs: commit_segs,
                 y_100: false,
-                blackout_y: None,
+                show_blackout: false,
             },
             HistPlotSpec {
                 id: "hist_storage_plot",
@@ -10499,7 +10802,7 @@ impl PcDetectiveApp {
                 color: Palette::ACCENT_ROSE,
                 segs: disk_segs,
                 y_100: false,
-                blackout_y: Some(500.0),
+                show_blackout: true,
             },
         ];
 
@@ -10575,9 +10878,9 @@ impl PcDetectiveApp {
                                 .color(Palette::ACCENT_AMBER),
                         );
                     }
-                    if let (Some((a, b)), Some(max_y)) = (blackout, spec.blackout_y) {
+                    if let (Some((a, b)), true) = (blackout, spec.show_blackout) {
                         let band: PlotPoints =
-                            vec![[a, 0.0], [a, max_y], [b, max_y], [b, 0.0]].into();
+                            vec![[a, 0.0], [a, y_upper], [b, y_upper], [b, 0.0]].into();
                         plot_ui.polygon(
                             Polygon::new(band)
                                 .name(rtl::visual_str(
@@ -10691,11 +10994,15 @@ impl PcDetectiveApp {
                     if rtl::button_enabled(
                         ui,
                         lang,
-                        self.ai_result.is_none(),
+                        self.ai_result.is_none() && !self.ai_prompt.trim().is_empty(),
                         TextKey::AiAskButton.logical(lang),
                     )
                     .clicked()
                     {
+                        let trimmed_prompt = self.ai_prompt.trim();
+                        if trimmed_prompt.is_empty() {
+                            return;
+                        }
                         let summaries: Vec<String> = self
                             .findings
                             .iter()
@@ -10704,7 +11011,7 @@ impl PcDetectiveApp {
                             .collect();
                         let prompt = format!(
                             "Explain the evidence carefully without claiming confirmed root causes.\nUser question: {}\nObservations: {:?}\nDo not infer or repeat private identifiers that are not explicitly present in the observations.",
-                            self.ai_prompt, summaries
+                            trimmed_prompt, summaries
                         );
                         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                         self.ai_result = Some(crate::ai::request_explanation_checked(
@@ -13358,20 +13665,69 @@ impl PcDetectiveApp {
                             self.ping_error = None;
                         }
                     }
+                    let ping_btn_lbl = if self.ping_result_rx.is_some() {
+                        tr_logical(lang, "Pinging (4 probes)…", "جارٍ الاختبار (4 حزم)…")
+                    } else {
+                        tr_logical(lang, "Run 4-Probe Ping Now", "تشغيل اختبار Ping (4 حزم)")
+                    };
                     if ui
                         .add_enabled(
                             self.settings.allows_network_ping_test()
                                 && self.ping_result_rx.is_none(),
-                            egui::Button::new(rtl::visual_str(
-                                lang,
-                                tr_logical(lang, "Run 4-Probe Ping Now", "تشغيل اختبار Ping (4 حزم)"),
-                            )),
+                            egui::Button::new(rtl::visual_str(lang, ping_btn_lbl)),
                         )
                         .clicked()
                     {
                         self.trigger_opt_in_ping_test();
                     }
                 });
+                if let Some(ref err) = self.ping_error {
+                    ui.add_space(3.0);
+                    rtl::small(ui, lang, err, Palette::ACCENT_AMBER);
+                } else if let Some(res) = self.ping_history.back() {
+                    ui.add_space(3.0);
+                    let summary = if let Some(avg) = res.avg_rtt_ms {
+                        if lang == Language::Arabic {
+                            format!(
+                                "آخر نتيجة ({}): المتوسط {:.1} ms • حزم مستلمة {}/{} • فقدان {:.0}%",
+                                res.target_ip,
+                                avg,
+                                res.probes_received,
+                                res.probes_sent,
+                                res.packet_loss_pct
+                            )
+                        } else {
+                            format!(
+                                "Latest result ({}): Avg {:.1} ms • {}/{} replies • {:.0}% loss",
+                                res.target_ip,
+                                avg,
+                                res.probes_received,
+                                res.probes_sent,
+                                res.packet_loss_pct
+                            )
+                        }
+                    } else if lang == Language::Arabic {
+                        format!(
+                            "آخر نتيجة ({}): لا يوجد رد ({}/{} حزم، فقدان {:.0}%)",
+                            res.target_ip, res.probes_received, res.probes_sent, res.packet_loss_pct
+                        )
+                    } else {
+                        format!(
+                            "Latest result ({}): No reply ({}/{} received, {:.0}% loss)",
+                            res.target_ip, res.probes_received, res.probes_sent, res.packet_loss_pct
+                        )
+                    };
+                    rtl::small(
+                        ui,
+                        lang,
+                        &summary,
+                        if res.packet_loss_pct > 0.0 || res.avg_rtt_ms.is_none() {
+                            Palette::ACCENT_AMBER
+                        } else {
+                            Palette::ACCENT_EMERALD
+                        },
+                    );
+                }
                 rtl::small(
                     ui,
                     lang,
@@ -13573,6 +13929,7 @@ impl PcDetectiveApp {
                             CleanupTrigger::ManualExpired,
                             active_id.as_deref(),
                         );
+                        self.prune_deleted_session_ui_references();
                         let summary_msg = outcome.localized_summary(lang);
                         let ok = !outcome.blocked_by_pinned_or_policy;
                         self.settings_cleanup_feedback = Some((summary_msg, ok));
@@ -13597,16 +13954,7 @@ impl PcDetectiveApp {
                                 now_ms,
                                 active_id.as_deref(),
                             );
-                            if let Some(ref cur_view) = self.game_detective.viewed_saved_session {
-                                if !self
-                                    .session_store
-                                    .list_summaries()
-                                    .iter()
-                                    .any(|s| s.session_id == cur_view.summary.session_id)
-                                {
-                                    self.game_detective.viewed_saved_session = None;
-                                }
-                            }
+                            self.prune_deleted_session_ui_references();
                             self.settings_cleanup_feedback =
                                 Some((outcome.localized_summary(lang), true));
                         }
@@ -13661,12 +14009,109 @@ impl PcDetectiveApp {
         });
     }
 
+    fn prune_deleted_session_ui_references(&mut self) {
+        let remaining_ids: std::collections::HashSet<String> = self
+            .session_store
+            .list_summaries()
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        if let Some(ref cur_view) = self.game_detective.viewed_saved_session {
+            if !remaining_ids.contains(&cur_view.summary.session_id) {
+                self.game_detective.viewed_saved_session = None;
+            }
+        }
+        if let Some(ref a_id) = self.game_detective.compare_session_a_id {
+            if !remaining_ids.contains(a_id) {
+                self.game_detective.compare_session_a_id = None;
+            }
+        }
+        if let Some(ref b_id) = self.game_detective.compare_session_b_id {
+            if !remaining_ids.contains(b_id) {
+                self.game_detective.compare_session_b_id = None;
+            }
+        }
+        self.game_detective.session_async_loader.clear_all_cached();
+    }
+
+    fn trigger_one_click_native_cpu_temp(&mut self, safe_mode: bool) {
+        if safe_mode {
+            self.optimizer_ui.set_thermal_setup_feedback(
+                "CPU temperature setup is paused while Safe Mode is active.".into(),
+                "إعداد حرارة المعالج متوقف مؤقتاً أثناء تفعيل الوضع الآمن.".into(),
+                false,
+            );
+            return;
+        }
+        if self.native_cpu_status.state == NativeCpuSensorState::UnsupportedCpu {
+            self.optimizer_ui.set_thermal_setup_feedback(
+                "The built-in native sensor supports Intel CPUs only. Use HWiNFO64 Shared Memory below for AMD or other CPUs."
+                    .into(),
+                "المستشعر الأصلي يدعم معالجات Intel فقط حالياً. استخدم ذاكرة HWiNFO64 المشتركة أدناه لمعالجات AMD أو غيرها."
+                    .into(),
+                false,
+            );
+            return;
+        }
+        if self.native_cpu_status.broker_installed && self.native_cpu_status.env.service_running {
+            self.settings.native_cpu_temp_enabled = true;
+            self.settings.native_thermal_broker_enabled = true;
+            let _ = self
+                .channels
+                .cmd_tx
+                .try_send(CollectorCommand::UpdateSettings(self.settings.clone()));
+            let _ = self
+                .channels
+                .cmd_tx
+                .try_send(CollectorCommand::RefreshNativeCpuSensor);
+            self.optimizer_ui.set_thermal_setup_feedback(
+                "Native CPU temperature enabled — live temperature readings will appear in a moment."
+                    .into(),
+                "تم تفعيل حرارة المعالج المباشرة — ستظهر درجة الحرارة خلال لحظات.".into(),
+                true,
+            );
+            return;
+        }
+        if self.native_cpu_status.env.service_running
+            && self.native_cpu_status.helper_exe_available
+            && !self.optimizer_ui.is_worker_verified()
+        {
+            self.settings.native_cpu_temp_enabled = true;
+            let _ = self
+                .channels
+                .cmd_tx
+                .try_send(CollectorCommand::UpdateSettings(self.settings.clone()));
+            let _ = self
+                .channels
+                .cmd_tx
+                .try_send(CollectorCommand::StartNativeThermalHelper);
+            self.optimizer_ui.set_thermal_setup_feedback(
+                "Starting isolated thermal helper (check Windows UAC prompt)…".into(),
+                "جارٍ تشغيل مساعد الحرارة المعزول (تحقق من نافذة UAC)…".into(),
+                true,
+            );
+            return;
+        }
+        if self.optimizer_ui.is_worker_verified() {
+            self.optimizer_ui.launch_setup_thermal_sensor();
+        } else {
+            self.optimizer_ui.set_thermal_setup_feedback(
+                "One-click driver setup requires the installed PC Detective release in Program Files, or you can use HWiNFO64 Shared Memory below."
+                    .into(),
+                "التفعيل بضغطة واحدة يتطلب النسخة المثبّتة من PC Detective داخل Program Files، أو يمكنك استخدام HWiNFO64 أدناه."
+                    .into(),
+                false,
+            );
+        }
+    }
+
     fn render_settings_cpu_temp_setup_card(
         &mut self,
         ui: &mut Ui,
         lang: Language,
         safe_mode: bool,
     ) {
+        let is_adv = self.settings.view_mode.is_advanced();
         let now = std::time::Instant::now();
         let is_highlighted = self.settings_highlight_target
             == Some(SettingsFocusTarget::CpuTempSensor)
@@ -13729,13 +14174,13 @@ impl PcDetectiveApp {
                     lang,
                     tr_logical(
                         lang,
-                        "Enable live CPU Package temperature using either the native signed PawnIO sensor (Option 1 — Recommended) or HWiNFO64 Shared Memory (Option 2 — Zero-Driver Alternative).",
-                        "فعّل قراءة حرارة حزمة المعالج المباشرة عبر مستشعر PawnIO الأصلي الموقّع (الخيار 1 — موصى به) أو عبر ذاكرة HWiNFO64 المشتركة (الخيار 2 — بديل بدون تثبيت تعريف).",
+                        "Activate direct live CPU temperature with one click using signed PawnIO, or connect passively via HWiNFO64.",
+                        "فعّل قراءة حرارة المعالج المباشرة بضغطة واحدة عبر PawnIO الموقّع، أو اتصل بشكل سلبي عبر HWiNFO64.",
                     ),
                     Palette::TEXT_SECONDARY,
                 );
                 ui.add_space(8.0);
-                if ui.available_width() >= 1040.0 {
+                if is_adv && ui.available_width() >= 1040.0 {
                     ui.columns(2, |cols| {
                         if lang == Language::Arabic {
                             self.render_settings_native_cpu_temp_subcard(
@@ -13756,7 +14201,28 @@ impl PcDetectiveApp {
                 } else {
                     self.render_settings_native_cpu_temp_subcard(ui, lang, safe_mode);
                     ui.add_space(8.0);
-                    self.render_settings_hwinfo_subcard(ui, lang, safe_mode);
+                    if is_adv {
+                        self.render_settings_hwinfo_subcard(ui, lang, safe_mode);
+                    } else {
+                        let hwinfo_open = self.hwinfo_status.state
+                            == HwinfoProviderState::Connected
+                            || self.settings.hwinfo_cpu_temp_enabled;
+                        rtl::collapsing_section_colored(
+                            ui,
+                            lang,
+                            "settings_hwinfo_secondary_option",
+                            tr_logical(
+                                lang,
+                                "Alternative Option: HWiNFO64 Shared Memory (Zero-Driver)",
+                                "خيار بديل: ذاكرة HWiNFO64 المشتركة (بدون تثبيت تعريف)",
+                            ),
+                            Palette::TEXT_SECONDARY,
+                            hwinfo_open,
+                            |ui| {
+                                self.render_settings_hwinfo_subcard(ui, lang, safe_mode);
+                            },
+                        );
+                    }
                 }
             });
         });
@@ -13773,29 +14239,115 @@ impl PcDetectiveApp {
         lang: Language,
         safe_mode: bool,
     ) {
+        let is_adv = self.settings.view_mode.is_advanced();
         subcard_frame(false).show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
                     ui,
                     lang,
-                    tr_logical(
-                        lang,
-                        "Native CPU Package Sensor (Intel DTS via Signed PawnIO)",
-                        "مستشعر حرارة المعالج الأصلي (Intel DTS عبر PawnIO الموقّع)",
-                    ),
+                    if is_adv {
+                        tr_logical(
+                            lang,
+                            "Native CPU Package Sensor (Intel DTS via Signed PawnIO)",
+                            "مستشعر حرارة المعالج الأصلي (Intel DTS عبر PawnIO الموقّع)",
+                        )
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Native CPU Temperature (Signed PawnIO)",
+                            "حرارة المعالج الأصلية (تعريف PawnIO الموقّع)",
+                        )
+                    },
                     Palette::ACCENT_CYAN,
                 );
                 rtl::small(
                     ui,
                     lang,
-                    tr_logical(
-                        lang,
-                        "Reads real Intel CPU Package DTS registers (MSR 0x1A2 / 0x1B1) without HWiNFO64 using signed PawnIO v2.2.0 + IntelMSR.bin when explicitly approved (demand-start PcdxThermalBroker via one-time Setup UAC with zero repeated UAC, or isolated pcdx-sensor-helper). Never installs drivers silently and stays disabled in Safe Mode. Note: may conflict with strict kernel anti-cheat systems such as Riot Vanguard and FACEIT Anti-Cheat.",
-                        "يقرأ سجلّات حرارة حزمة Intel الحقيقية (MSR 0x1A2 / 0x1B1) بدون HWiNFO64 عبر PawnIO v2.2.0 و IntelMSR.bin الموقّعين بعد موافقتك الصريحة فقط (عبر الوسيط التلقائي PcdxThermalBroker عند الطلب بموافقة UAC لمرة واحدة في المثبّت وبدون UAC متكرر، أو عبر المساعد المعزول pcdx-sensor-helper). لا يثبّت أي تعريف بصمت ويتوقف تلقائياً في الوضع الآمن. ملاحظة: قد يتعارض مع مضادات الغش الصارمة على مستوى النواة مثل Riot Vanguard و FACEIT Anti-Cheat.",
-                    ),
+                    if is_adv {
+                        tr_logical(
+                            lang,
+                            "Reads real Intel CPU Package DTS registers (MSR 0x1A2 / 0x1B1) without HWiNFO64 using signed PawnIO v2.2.0 + IntelMSR.bin when explicitly approved (one-click in-app UAC setup installs demand-start PcdxThermalBroker with zero repeated UAC). Never installs drivers silently and stays disabled in Safe Mode. Note: may conflict with strict kernel anti-cheat systems such as Riot Vanguard and FACEIT Anti-Cheat.",
+                            "يقرأ سجلّات حرارة حزمة Intel الحقيقية (MSR 0x1A2 / 0x1B1) بدون HWiNFO64 عبر PawnIO v2.2.0 و IntelMSR.bin الموقّعين بعد موافقتك الصريحة فقط (تفعيل بضغطة واحدة عبر UAC لمرة واحدة بدون UAC متكرر). لا يثبّت أي تعريف بصمت ويتوقف تلقائياً في الوضع الآمن. ملاحظة: قد يتعارض مع مضادات الغش الصارمة على مستوى النواة مثل Riot Vanguard و FACEIT Anti-Cheat.",
+                        )
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Reads live CPU temperature directly with zero third-party apps. Never installs drivers silently, pauses automatically while gaming, and stays disabled in Safe Mode.",
+                            "يقرأ حرارة المعالج المباشرة دون برامج خارجية. لا يثبّت أي تعريف بالخفاء، ويتوقف تلقائياً أثناء اللعب وفي الوضع الآمن.",
+                        )
+                    },
                     Palette::TEXT_SECONDARY,
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+
+                // Prominent 1-click activation button whenever sensor is not live yet
+                let thermal_setup_busy =
+                    self.optimizer_ui.active_recovery_op() == Some("setup-thermal-sensor");
+                let recovery_any_busy = self.optimizer_ui.is_recovery_busy();
+                let show_one_click = self.native_cpu_status.state != NativeCpuSensorState::Connected
+                    && self.native_cpu_status.state != NativeCpuSensorState::UnsupportedCpu;
+                if show_one_click {
+                    let btn_lbl = if thermal_setup_busy {
+                        tr_logical(
+                            lang,
+                            "Activating CPU Temperature (check UAC)…",
+                            "جارٍ تفعيل حرارة المعالج (تحقق من نافذة UAC)…",
+                        )
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Enable Native CPU Temperature Now",
+                            "تفعيل حرارة المعالج الآن",
+                        )
+                    };
+                    if ui
+                        .add_enabled_ui(!safe_mode && !recovery_any_busy, |ui| {
+                            rtl::btn_primary(
+                                ui,
+                                lang,
+                                btn_lbl,
+                                Some(tr_logical(
+                                    lang,
+                                    "One-time Windows UAC approval — installs signed PawnIO driver safely",
+                                    "موافقة مسؤول ويندوز (UAC) لمرة واحدة — يثبّت تعريف PawnIO الموقّع بأمان",
+                                )),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.trigger_one_click_native_cpu_temp(safe_mode);
+                    }
+                    ui.add_space(2.0);
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "One-time Windows UAC approval — installs signed PawnIO driver safely",
+                            "موافقة مسؤول ويندوز (UAC) لمرة واحدة — يثبّت تعريف PawnIO الموقّع بأمان",
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                    if let Some((fb_en, fb_ar, fb_ok)) = self
+                        .optimizer_ui
+                        .thermal_setup_feedback()
+                        .map(|(e, a, ok)| (e.to_owned(), a.to_owned(), ok))
+                    {
+                        ui.add_space(3.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            tr_logical(lang, &fb_en, &fb_ar),
+                            if fb_ok {
+                                Palette::ACCENT_EMERALD
+                            } else {
+                                Palette::ACCENT_AMBER
+                            },
+                        );
+                    }
+                    ui.add_space(6.0);
+                }
 
                 rtl::checkbox_enabled(
                     ui,
@@ -13804,25 +14356,33 @@ impl PcDetectiveApp {
                     &mut self.settings.native_cpu_temp_enabled,
                     tr_logical(
                         lang,
-                        "Prefer native Intel DTS CPU Package sensor (PawnIO IntelMSR) when installed",
-                        "استخدام مستشعر حرارة المعالج الأصلي (PawnIO IntelMSR) أولاً عند توفره",
+                        "Use native CPU temperature sensor when available",
+                        "استخدام مستشعر حرارة المعالج الأصلي عند توفره",
                     ),
                 );
 
                 let (nat_badge_text, nat_badge_tone) = match self.native_cpu_status.state {
                     NativeCpuSensorState::Connected => {
-                        let lat_txt = self
-                            .native_cpu_status
-                            .last_read_latency_us
-                            .map(|u| format!(", {u}µs"))
-                            .unwrap_or_default();
                         let t_txt = self
                             .native_cpu_status
                             .sample
                             .as_ref()
-                            .map(|s| format!("{:.1}°C (TjMax {}°C{lat_txt})", s.temp_c, s.tj_max_c))
+                            .map(|s| {
+                                if is_adv {
+                                    let lat_txt = self
+                                        .native_cpu_status
+                                        .last_read_latency_us
+                                        .map(|u| format!(", {u}µs"))
+                                        .unwrap_or_default();
+                                    format!("{:.1}°C (TjMax {}°C{lat_txt})", s.temp_c, s.tj_max_c)
+                                } else {
+                                    format!("{:.1}°C", s.temp_c)
+                                }
+                            })
                             .unwrap_or_else(|| "Live".into());
-                        let mode_lbl = if self.native_cpu_status.broker_active {
+                        let mode_lbl = if !is_adv {
+                            tr_logical(lang, "Active", "نشط")
+                        } else if self.native_cpu_status.broker_active {
                             tr_logical(
                                 lang,
                                 "Thermal Broker Live (Zero UAC)",
@@ -13838,8 +14398,8 @@ impl PcDetectiveApp {
                     NativeCpuSensorState::HelperStarting => (
                         tr_logical(
                             lang,
-                            "Starting Isolated Thermal Helper...",
-                            "جارٍ تشغيل مساعد الحرارة المعزول...",
+                            "Starting Native Sensor…",
+                            "جارٍ تشغيل المستشعر الأصلي…",
                         )
                         .to_owned(),
                         SeverityTone::Info,
@@ -13847,8 +14407,8 @@ impl PcDetectiveApp {
                     NativeCpuSensorState::PausedForGameOrAntiCheat => (
                         tr_logical(
                             lang,
-                            "Paused Safely (Game / Anti-Cheat Active)",
-                            "متوقف مؤقتاً بأمان (لعبة أو مضاد غش نشط)",
+                            "Paused Safely (Game Active)",
+                            "متوقف مؤقتاً بأمان (لعبة نشطة)",
                         )
                         .to_owned(),
                         SeverityTone::Warn,
@@ -13866,8 +14426,8 @@ impl PcDetectiveApp {
                     (
                         tr_logical(
                             lang,
-                            "PawnIO Stopped (Residual DriverStore Entry)",
-                            "تعريف PawnIO متوقف (أثر متبقٍّ في DriverStore)",
+                            "PawnIO Stopped (Click Enable Above)",
+                            "تعريف PawnIO متوقف (اضغط التفعيل أعلاه)",
                         )
                         .to_owned(),
                         SeverityTone::Warn,
@@ -13875,17 +14435,17 @@ impl PcDetectiveApp {
                     NativeCpuSensorState::DriverNotInstalled => (
                         tr_logical(
                             lang,
-                            "Signed PawnIO Driver Not Installed (Approval Required)",
-                            "تعريف PawnIO الموقّع غير مثبّت (يتطلب موافقتك)",
+                            "Not Activated Yet (1-Click Setup Ready)",
+                            "غير مفعّل بعد (جاهز للتفعيل بضغطة واحدة)",
                         )
                         .to_owned(),
-                        SeverityTone::Warn,
+                        SeverityTone::Info,
                     ),
                     NativeCpuSensorState::ModuleMissing => (
                         tr_logical(
                             lang,
-                            "IntelMSR.bin Module Missing",
-                            "ملف الوحدة IntelMSR.bin غير موجود",
+                            "Sensor Module Missing (Click Enable Above)",
+                            "وحدة المستشعر مفقودة (اضغط التفعيل أعلاه)",
                         )
                         .to_owned(),
                         SeverityTone::Warn,
@@ -13896,20 +14456,14 @@ impl PcDetectiveApp {
                         {
                             tr_logical(
                                 lang,
-                                "Automatic Thermal Broker Reconnecting...",
-                                "جارٍ إعادة الاتصال بالوسيط الحراري التلقائي...",
-                            )
-                        } else if self.native_cpu_status.helper_exe_available {
-                            tr_logical(
-                                lang,
-                                "Ready — Isolated Helper Available (UAC Opt-In)",
-                                "جاهز — المساعد المعزول متاح (بموافقة UAC)",
+                                "Reconnecting Automatically…",
+                                "جارٍ إعادة الاتصال تلقائياً…",
                             )
                         } else {
                             tr_logical(
                                 lang,
-                                "Administrator UAC Required for MSR Access",
-                                "يتطلب صلاحيات المسؤول (UAC) لقراءة MSR",
+                                "Ready — Click Enable Above (One-Time UAC)",
+                                "جاهز — اضغط التفعيل أعلاه (موافقة UAC لمرة واحدة)",
                             )
                         }
                         .to_owned(),
@@ -13918,27 +14472,19 @@ impl PcDetectiveApp {
                     NativeCpuSensorState::UnsupportedCpu => (
                         tr_logical(
                             lang,
-                            "Non-Intel CPU / DTS Unsupported",
-                            "معالج غير Intel أو لا يدعم DTS",
+                            "Non-Intel CPU (Use HWiNFO64 Option)",
+                            "معالج غير Intel (استخدم خيار HWiNFO64)",
                         )
                         .to_owned(),
                         SeverityTone::Neutral,
                     ),
-                    NativeCpuSensorState::Error
-                        if self.native_cpu_status.broker_installed
-                            && self.settings.allows_native_thermal_broker() =>
-                    (
+                    NativeCpuSensorState::Error => (
                         tr_logical(
                             lang,
-                            "Thermal Broker Error (Check Settings)",
-                            "خطأ في الوسيط الحراري التلقائي",
+                            "Needs Refresh (Click Enable Above)",
+                            "يحتاج تحديثاً (اضغط التفعيل أعلاه)",
                         )
                         .to_owned(),
-                        SeverityTone::Warn,
-                    ),
-                    NativeCpuSensorState::Error => (
-                        tr_logical(lang, "Native Sensor Error", "خطأ في المستشعر الأصلي")
-                            .to_owned(),
                         SeverityTone::Warn,
                     ),
                 };
@@ -13946,7 +14492,7 @@ impl PcDetectiveApp {
                 ui.add_space(4.0);
                 rtl::row_wrapped(ui, lang, |ui| {
                     rtl::pill(ui, lang, nat_badge_tone, &nat_badge_text);
-                    if self.native_cpu_status.cpu_caps.supports_package_dts {
+                    if is_adv && self.native_cpu_status.cpu_caps.supports_package_dts {
                         rtl::small(
                             ui,
                             lang,
@@ -13960,7 +14506,8 @@ impl PcDetectiveApp {
                     }
                     let settings_broker_authorized = self.native_cpu_status.broker_installed
                         && self.settings.allows_native_thermal_broker();
-                    let can_start_helper = !safe_mode
+                    let can_start_helper = is_adv
+                        && !safe_mode
                         && self.settings.native_cpu_temp_enabled
                         && self.native_cpu_status.helper_exe_available
                         && !self.native_cpu_status.broker_active
@@ -13973,7 +14520,7 @@ impl PcDetectiveApp {
                     let can_stop_helper = self.native_cpu_status.helper_active
                         || self.native_cpu_status.state == NativeCpuSensorState::HelperStarting;
                     if can_start_helper
-                        && rtl::btn_primary(
+                        && rtl::btn_secondary(
                             ui,
                             lang,
                             tr_logical(
@@ -14007,7 +14554,7 @@ impl PcDetectiveApp {
                     if rtl::btn_secondary(
                         ui,
                         lang,
-                        tr_logical(lang, "Recheck Native Sensor", "إعادة فحص المستشعر الأصلي"),
+                        tr_logical(lang, "Recheck Sensor", "إعادة فحص الحساس"),
                         None,
                     )
                     .clicked()
@@ -14018,6 +14565,7 @@ impl PcDetectiveApp {
                             .try_send(CollectorCommand::RefreshNativeCpuSensor);
                     }
                 });
+
                 let localized_detail = match self.native_cpu_status.state {
                     NativeCpuSensorState::Connected if self.native_cpu_status.broker_active => {
                         tr_logical(
@@ -14062,27 +14610,8 @@ impl PcDetectiveApp {
                     {
                         tr_logical(
                             lang,
-                            "Isolated helper refused to start because PawnIO.sys, PawnIOLib.dll, or IntelMSR.bin failed SHA-256 / path verification. Reinstall official PawnIO v2.2.0 or verify bundle hashes.",
-                            "رفض المساعد المعزول التشغيل لأن PawnIO.sys أو PawnIOLib.dll أو IntelMSR.bin فشل في التحقق من SHA-256 أو المسار الموثوق. أعد تثبيت PawnIO v2.2.0 الرسمي أو تحقّق من سلامة الحزمة.",
-                        )
-                    }
-                    NativeCpuSensorState::AdminPrivilegeRequired
-                        if self.native_cpu_status.detail.contains("pipe or open PawnIO") =>
-                    {
-                        tr_logical(
-                            lang,
-                            "Isolated helper could not open PawnIO or bind its secure local pipe. Click Recheck Native Sensor after verifying PawnIO service is running.",
-                            "تعذّر على المساعد المعزول فتح تعريف PawnIO أو إنشاء القناة المحلية الموثّقة. تحقّق من تشغيل خدمة PawnIO ثم اضغط «إعادة فحص المستشعر الأصلي».",
-                        )
-                    }
-                    NativeCpuSensorState::AdminPrivilegeRequired
-                        if self.native_cpu_status.detail.contains("game or anti-cheat")
-                            || self.native_cpu_status.detail.contains("game/anti-cheat") =>
-                    {
-                        tr_logical(
-                            lang,
-                            "Isolated helper stopped automatically because an active game or anti-cheat was detected.",
-                            "توقف المساعد المعزول تلقائياً بسبب اكتشاف لعبة أو مضاد غش نشط.",
+                            "Isolated helper refused to start because PawnIO.sys, PawnIOLib.dll, or IntelMSR.bin failed SHA-256 / path verification. Click 'Enable Native CPU Temperature Now' to reinstall verified files.",
+                            "رفض المساعد المعزول التشغيل لأن PawnIO.sys أو PawnIOLib.dll أو IntelMSR.bin فشل في التحقق من SHA-256. اضغط «تفعيل حرارة المعالج الآن» لإعادة التثبيت الموثّق.",
                         )
                     }
                     NativeCpuSensorState::AdminPrivilegeRequired
@@ -14091,42 +14620,24 @@ impl PcDetectiveApp {
                     {
                         tr_logical(
                             lang,
-                            "Demand-start PcdxThermalBroker is authorized and reconnecting automatically with zero UAC prompts. Use Recheck Native Sensor if needed.",
-                            "الوسيط التلقائي PcdxThermalBroker مُفوّض ويعيد الاتصال تلقائياً بدون نوافذ UAC. يمكنك الضغط على «إعادة فحص المستشعر الأصلي» عند الحاجة.",
-                        )
-                    }
-                    NativeCpuSensorState::AdminPrivilegeRequired
-                        if self.native_cpu_status.helper_exe_available =>
-                    {
-                        tr_logical(
-                            lang,
-                            "Signed PawnIO is active. Keep the main UI as a standard user and click 'Start Native Thermal Helper (UAC)' to launch the isolated read-only helper on demand (no permanent service, no ACL weakening).",
-                            "تعريف PawnIO الموقّع نشط. أبقِ الواجهة كمستخدم قياسي واضغط «تشغيل مساعد الحرارة الأصلي (UAC)» لتشغيل المساعد المعزول للقراءة فقط عند الطلب (بدون خدمة دائمة وبدون إضعاف الصلاحيات).",
+                            "Demand-start PcdxThermalBroker is authorized and reconnecting automatically with zero UAC prompts. Use Recheck Sensor if needed.",
+                            "الوسيط التلقائي PcdxThermalBroker مُفوّض ويعيد الاتصال تلقائياً بدون نوافذ UAC. يمكنك الضغط على «إعادة فحص الحساس» عند الحاجة.",
                         )
                     }
                     NativeCpuSensorState::AdminPrivilegeRequired => tr_logical(
                         lang,
-                        "PawnIO device SDDL restricts access to Administrators/SYSTEM. Place pcdx-sensor-helper.exe alongside pc-detective-x.exe for split-privilege standard-user mode.",
-                        "صلاحيات جهاز PawnIO مقصورة أمنياً على المسؤولين والنظام. ضع pcdx-sensor-helper.exe بجانب pc-detective-x.exe لتشغيل وضع فصل الصلاحيات للمستخدم القياسي.",
+                        "Signed PawnIO requires one-time demand-start broker registration so the standard-user GUI can read CPU temperature with zero repeated UAC.",
+                        "يتطلب PawnIO تسجيل الوسيط التلقائي لمرة واحدة حتى تقرأ الواجهة حرارة المعالج بدون نوافذ UAC متكررة.",
                     ),
-                    NativeCpuSensorState::DriverNotInstalled
-                        if self.native_cpu_status.env.has_residual_stopped_driver =>
-                    {
-                        tr_logical(
-                            lang,
-                            "PawnIO service is currently stopped with only an inert residual DriverStore entry (not loaded). Reinstall official PawnIO v2.2.0 after closing games, or clean the residual package via the official rollback script.",
-                            "خدمة PawnIO متوقفة حالياً ويوجد أثر خامل فقط في DriverStore (غير محمّل في النواة). يمكنك إعادة تثبيت PawnIO v2.2.0 الرسمي بعد إغلاق الألعاب، أو تنظيف الأثر المتبقي عبر سكربت الإزالة الرسمي.",
-                        )
-                    }
                     NativeCpuSensorState::DriverNotInstalled => tr_logical(
                         lang,
-                        "Signed PawnIO v2.2.0 is not installed. Explicit user authorization is required before any driver setup; PC Detective never installs drivers silently.",
-                        "تعريف PawnIO v2.2.0 الموقّع غير مثبّت. يتطلب التثبيت موافقتك الصريحة؛ لا يثبّت PC Detective أي تعريف في الخلفية أبداً.",
+                        "Signed PawnIO v2.2.0 is not installed yet. Click 'Enable Native CPU Temperature Now' above for explicit one-time UAC activation; PC Detective never installs drivers silently.",
+                        "تعريف PawnIO v2.2.0 الموقّع غير مثبّت بعد. اضغط «تفعيل حرارة المعالج الآن» أعلاه للتفعيل الصريح عبر UAC لمرة واحدة؛ لا يثبّت PC Detective أي تعريف في الخلفية أبداً.",
                     ),
                     NativeCpuSensorState::ModuleMissing => tr_logical(
                         lang,
-                        "Signed PawnIO is detected, but verified IntelMSR.bin (v0.2.12) was not found in tools\\PawnIO\\modules\\.",
-                        "تم اكتشاف تعريف PawnIO، لكن ملف الوحدة الموقّعة IntelMSR.bin (v0.2.12) غير موجود في المسار tools\\PawnIO\\modules\\.",
+                        "Signed PawnIO is detected, but verified IntelMSR.bin (v0.2.12) needs to be staged. Click 'Enable Native CPU Temperature Now' above.",
+                        "تم اكتشاف تعريف PawnIO، لكن ملف الوحدة الموقّعة IntelMSR.bin يحتاج تهيئة. اضغط «تفعيل حرارة المعالج الآن» أعلاه.",
                     ),
                     NativeCpuSensorState::DisabledBySafeMode => tr_logical(
                         lang,
@@ -14148,8 +14659,8 @@ impl PcDetectiveApp {
                     {
                         tr_logical(
                             lang,
-                            "PcdxThermalBroker service start permission was denied by Windows SCM. Re-run Setup with the optional thermal broker checkbox checked (one-time UAC) to restore least-privilege service permissions.",
-                            "تم رفض إذن تشغيل خدمة الوسيط الحراري PcdxThermalBroker من نظام ويندوز. أعد تشغيل المثبّت مع تحديد خيار الوسيط التلقائي (UAC لمرة واحدة) لاستعادة أذونات الخدمة.",
+                            "Thermal broker service start permission was denied by Windows SCM. Click 'Enable Native CPU Temperature Now' above to restore least-privilege service permissions.",
+                            "تم رفض إذن تشغيل خدمة الوسيط الحراري من نظام ويندوز. اضغط «تفعيل حرارة المعالج الآن» أعلاه لاستعادة أذونات الخدمة.",
                         )
                     }
                     NativeCpuSensorState::Error
@@ -14157,8 +14668,8 @@ impl PcDetectiveApp {
                     {
                         tr_logical(
                             lang,
-                            "Security check rejected an unexpected broker pipe server PID mismatch. Close other tools and click Recheck Native Sensor.",
-                            "رفض التحقق الأمني اتصال قناة الوسيط لاختلاف معرّف العملية (PID). أغلق الأدوات الأخرى ثم اضغط «إعادة فحص المستشعر الأصلي».",
+                            "Security check rejected an unexpected broker pipe server PID mismatch. Close other tools and click Recheck Sensor.",
+                            "رفض التحقق الأمني اتصال قناة الوسيط لاختلاف معرّف العملية (PID). أغلق الأدوات الأخرى ثم اضغط «إعادة فحص الحساس».",
                         )
                     }
                     NativeCpuSensorState::Error
@@ -14166,58 +14677,74 @@ impl PcDetectiveApp {
                     {
                         tr_logical(
                             lang,
-                            "Thermal broker returned an implausible out-of-range temperature reading and disconnected safely. Click Recheck Native Sensor to verify PawnIO and IntelMSR.bin.",
-                            "أعاد الوسيط الحراري قراءة غير منطقية خارج النطاق وتم فصله بأمان. اضغط «إعادة فحص المستشعر الأصلي» للتحقق من PawnIO و IntelMSR.bin.",
+                            "Thermal broker returned an implausible out-of-range temperature reading and disconnected safely. Click Recheck Sensor.",
+                            "أعاد الوسيط الحراري قراءة غير منطقية خارج النطاق وتم فصله بأمان. اضغط «إعادة فحص الحساس».",
                         )
                     }
                     NativeCpuSensorState::Error => tr_logical(
                         lang,
-                        "Unable to read native Intel DTS sensor; check PawnIO installation and try Recheck.",
-                        "تعذّرت قراءة مستشعر Intel DTS الأصلي؛ تحقّق من حالة PawnIO ثم اضغط «إعادة فحص المستشعر الأصلي».",
+                        "Unable to read native CPU temperature sensor right now. Click 'Enable Native CPU Temperature Now' or Recheck Sensor.",
+                        "تعذّرت قراءة مستشعر حرارة المعالج الأصلي حالياً. اضغط «تفعيل حرارة المعالج الآن» أو «إعادة فحص الحساس».",
                     ),
                 };
-                ui.add_space(3.0);
-                rtl::small(ui, lang, localized_detail, Palette::TEXT_MUTED);
-                if self.native_cpu_status.broker_installed
-                    || self.settings.native_thermal_broker_enabled
-                {
-                    ui.add_space(4.0);
-                    rtl::checkbox_enabled(
-                        ui,
-                        lang,
-                        !safe_mode && self.settings.native_cpu_temp_enabled,
-                        &mut self.settings.native_thermal_broker_enabled,
-                        tr_logical(
+
+                let render_tech_details = |ui: &mut Ui, settings: &mut AppSettings, broker_installed: bool| {
+                    rtl::small(ui, lang, localized_detail, Palette::TEXT_MUTED);
+                    if broker_installed || settings.native_thermal_broker_enabled {
+                        ui.add_space(4.0);
+                        rtl::checkbox_enabled(
+                            ui,
                             lang,
-                            "Automatic Demand-Start Thermal Broker (zero repeated UAC; stops when app exits or game starts)",
-                            "الوسيط الحراري التلقائي عند الطلب (بدون UAC متكرر؛ يتوقف عند إغلاق التطبيق أو بدء أي لعبة)",
-                        ),
-                    );
-                    if self.settings.native_thermal_broker_enabled
-                        && !self.native_cpu_status.broker_installed
-                    {
+                            !safe_mode && settings.native_cpu_temp_enabled,
+                            &mut settings.native_thermal_broker_enabled,
+                            tr_logical(
+                                lang,
+                                "Automatic Demand-Start Thermal Broker (zero repeated UAC; stops when app exits or game starts)",
+                                "الوسيط الحراري التلقائي عند الطلب (بدون UAC متكرر؛ يتوقف عند إغلاق التطبيق أو بدء أي لعبة)",
+                            ),
+                        );
+                        if settings.native_thermal_broker_enabled && !broker_installed {
+                            ui.add_space(2.0);
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(
+                                    lang,
+                                    "Note: Automatic broker preference is enabled, but the broker service is not yet installed. Click 'Enable Native CPU Temperature Now' above to install it in one click.",
+                                    "تنبيه: خيار الوسيط التلقائي مفعّل، لكن الخدمة غير مثبّتة بعد. اضغط «تفعيل حرارة المعالج الآن» أعلاه لتثبيتها بضغطة واحدة.",
+                                ),
+                                Palette::ACCENT_AMBER,
+                            );
+                        }
                         ui.add_space(2.0);
                         rtl::small(
                             ui,
                             lang,
                             tr_logical(
                                 lang,
-                                "Note: Automatic broker preference is enabled in settings, but PcdxThermalBroker is not currently installed on this PC. Re-run Setup with the optional checkbox checked (one-time UAC) or uncheck this option.",
-                                "تنبيه: خيار الوسيط التلقائي مفعّل في الإعدادات، لكن خدمة PcdxThermalBroker غير مثبّتة حالياً على هذا الجهاز. أعد تشغيل المثبّت مع تحديد الخيار الاختياري (UAC لمرة واحدة) أو أزل التحديد عن هذا الخيار.",
+                                "Anti-cheat note: Stopping or disabling PcdxThermalBroker pauses MSR reads immediately, but does NOT unload PawnIO or guarantee anti-cheat compatibility while PawnIO remains installed.",
+                                "تنبيه مضادات الغش: إيقاف أو تعطيل PcdxThermalBroker يوقف قراءة MSR فوراً، لكنه لا يُلغي تحميل PawnIO ولا يضمن التوافق مع جميع مضادات الغش طالما بقي PawnIO مثبّتاً.",
                             ),
-                            Palette::ACCENT_AMBER,
+                            Palette::TEXT_MUTED,
                         );
                     }
-                    ui.add_space(2.0);
-                    rtl::small(
+                };
+
+                ui.add_space(3.0);
+                let broker_installed_now = self.native_cpu_status.broker_installed;
+                if is_adv {
+                    render_tech_details(ui, &mut self.settings, broker_installed_now);
+                } else {
+                    rtl::collapsing_section_colored(
                         ui,
                         lang,
-                        tr_logical(
-                            lang,
-                            "Anti-cheat note: Stopping or disabling PcdxThermalBroker pauses MSR reads immediately, but does NOT unload PawnIO or guarantee anti-cheat compatibility while PawnIO remains installed.",
-                            "تنبيه مضادات الغش: إيقاف أو تعطيل PcdxThermalBroker يوقف قراءة MSR فوراً، لكنه لا يُلغي تحميل PawnIO ولا يضمن التوافق مع جميع مضادات الغش طالما بقي PawnIO مثبّتاً.",
-                        ),
+                        "settings_native_cpu_tech_details",
+                        tr_logical(lang, "Technical details", "التفاصيل التقنية"),
                         Palette::TEXT_MUTED,
+                        false,
+                        |ui| {
+                            render_tech_details(ui, &mut self.settings, broker_installed_now);
+                        },
                     );
                 }
             });
@@ -14225,6 +14752,7 @@ impl PcDetectiveApp {
     }
 
     fn render_settings_hwinfo_subcard(&mut self, ui: &mut Ui, lang: Language, safe_mode: bool) {
+        let is_adv = self.settings.view_mode.is_advanced();
         subcard_frame(false).show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
                 rtl::subheading(
@@ -14240,11 +14768,19 @@ impl PcDetectiveApp {
                 rtl::small(
                     ui,
                     lang,
-                    tr_logical(
-                        lang,
-                        "Reads verified CPU Package temperature passively via HWiNFO64 Shared Memory (read-only FILE_MAP_READ). Never bundles HWiNFO, never loads kernel drivers, never substitutes motherboard/ACPI temps, and automatically reconnects if HWiNFO restarts.",
-                        "يقرأ حرارة حزمة المعالج الحقيقية بشكل سلبي من ذاكرة HWiNFO64 المشتركة (للقراءة فقط FILE_MAP_READ). لا يدمج ملفات HWiNFO ولا يحمّل تعريفات نواة ولا يستبدل حرارة اللوحة أو ACPI، ويعيد الاتصال تلقائياً عند إعادة تشغيل HWiNFO.",
-                    ),
+                    if is_adv {
+                        tr_logical(
+                            lang,
+                            "Reads verified CPU Package temperature passively via HWiNFO64 Shared Memory (read-only FILE_MAP_READ). Never bundles HWiNFO, never loads kernel drivers, never substitutes motherboard/ACPI temps, and automatically reconnects if HWiNFO restarts.",
+                            "يقرأ حرارة حزمة المعالج الحقيقية بشكل سلبي من ذاكرة HWiNFO64 المشتركة (للقراءة فقط FILE_MAP_READ). لا يدمج ملفات HWiNFO ولا يحمّل تعريفات نواة ولا يستبدل حرارة اللوحة أو ACPI، ويعيد الاتصال تلقائياً عند إعادة تشغيل HWiNFO.",
+                        )
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Reads CPU temperature passively from HWiNFO64 when running in the tray with Shared Memory enabled — zero extra drivers installed by PC Detective.",
+                            "يقرأ حرارة المعالج بشكل سلبي من HWiNFO64 أثناء عمله في شريط النظام مع تفعيل الذاكرة المشتركة — بدون تثبيت أي تعريف إضافي.",
+                        )
+                    },
                     Palette::TEXT_SECONDARY,
                 );
                 ui.add_space(4.0);

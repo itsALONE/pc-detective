@@ -814,6 +814,10 @@ fn build_events_item(
 }
 
 fn build_optimizer_targets_item(scan: Option<&Scan>, catalog: Option<&Catalog>) -> HealthCheckItem {
+    let total_targets = catalog
+        .map(BTreeMap::len)
+        .or_else(|| pcdx_optimizer::catalog::catalog().ok().map(|c| c.len()))
+        .unwrap_or(0);
     let (Some(s), Some(c)) = (scan, catalog) else {
         return HealthCheckItem {
             id: "health.optimizer_targets".into(),
@@ -821,10 +825,12 @@ fn build_optimizer_targets_item(scan: Option<&Scan>, catalog: Option<&Catalog>) 
             severity: HealthSeverity::Advisory,
             title_en: "Optimizer Read-Only Scan Not Yet Loaded".into(),
             title_ar: "لم يُحمّل فحص أهداف المحسّن للقراءة فقط بعد".into(),
-            detail_en:
-                "Run 'Refresh System State' in Optimizer to inspect all 145 catalog targets.".into(),
-            detail_ar: "اضغط «تحديث حالة النظام» في المحسّن لفحص جميع الأهداف الـ 145 للقراءة فقط."
-                .into(),
+            detail_en: format!(
+                "Run 'Refresh System State' in Optimizer to inspect all {total_targets} catalog targets."
+            ),
+            detail_ar: format!(
+                "اضغط «تحديث حالة النظام» في المحسّن لفحص جميع الأهداف الـ {total_targets} للقراءة فقط."
+            ),
             recommendation_en: "Trigger a single-shot read-only scan from the Optimizer toolbar."
                 .into(),
             recommendation_ar: "شغّل فحصاً واحداً للقراءة فقط من شريط أدوات المحسّن.".into(),

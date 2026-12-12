@@ -792,7 +792,7 @@ pub fn parse_event_xml_in_channel(xml: &str, channel: &str) -> Option<WindowsSys
     let mut data = BTreeMap::new();
     loop {
         match reader.read_event() {
-            Ok(Event::Start(ref tag)) | Ok(Event::Empty(ref tag)) => {
+            Ok(Event::Start(ref tag)) => {
                 current = String::from_utf8_lossy(tag.name().as_ref()).into_owned();
                 match current.as_str() {
                     "Provider" => {
@@ -810,6 +810,33 @@ pub fn parse_event_xml_in_channel(xml: &str, channel: &str) -> Option<WindowsSys
                     }
                     _ => {}
                 }
+            }
+            Ok(Event::Empty(ref tag)) => {
+                // Self-closing elements never emit Event::End; clear `current` & `data_name`
+                // immediately so subsequent text nodes are never misattributed.
+                let tag_name_q = tag.name();
+                let tag_name = String::from_utf8_lossy(tag_name_q.as_ref());
+                match tag_name.as_ref() {
+                    "Provider" => {
+                        provider = xml_attr(tag, b"Name").unwrap_or_default();
+                        provider_guid = xml_attr(tag, b"Guid");
+                    }
+                    "TimeCreated" => {
+                        timestamp = xml_attr(tag, b"SystemTime")
+                            .and_then(|x| chrono::DateTime::parse_from_rfc3339(&x).ok())
+                            .map(|d| d.timestamp_millis())
+                    }
+                    "Data" => {
+                        let key = xml_attr(tag, b"Name")
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| format!("Data{data_pos}"));
+                        data_pos += 1;
+                        data.entry(key).or_default();
+                    }
+                    _ => {}
+                }
+                current.clear();
+                data_name = None;
             }
             Ok(Event::Text(ref txt)) => {
                 let value = txt.unescape().ok()?.into_owned();

@@ -127,9 +127,9 @@ fn phase4b_gui_preserves_15_diagnostic_tabs_and_wires_profiles_subview() {
         Some(OptimizerSubView::Profiles)
     );
 
-    // Optimizer starts with 3 optional editable example profiles and zero auto-selected tweaks.
+    // Optimizer starts with 4 optional editable example profiles (incl. Safe to Turn Off) and zero auto-selected tweaks.
     let opt = app.optimizer_ui_mut_for_test();
-    assert_eq!(opt.profiles.library.profiles.len(), 3);
+    assert_eq!(opt.profiles.library.profiles.len(), 4);
     assert!(opt.selections.is_empty());
 
     // Capture baseline, export, validate import review, and load into Dry Run preview without auto-apply.

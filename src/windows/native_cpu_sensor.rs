@@ -1534,7 +1534,7 @@ impl NativeCpuTempProvider {
                                         std::time::Instant::now()
                                             + std::time::Duration::from_secs(15),
                                     );
-                                    let detail = "Demand-start broker permission denied (check PcdxThermalBroker SDDL / re-run Setup).".to_string();
+                                    let detail = "Demand-start broker permission denied (click 'Enable Native CPU Temperature Now' to repair service permissions).".to_string();
                                     self.last_helper_notice = Some(detail.clone());
                                     if !self.env.process_is_elevated {
                                         return NativeCpuPollResult {

@@ -44,8 +44,8 @@ pub const MAX_EXPORT_BYTES: usize = 128 * 1024;
 pub const MAX_STORE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of profiles stored in the library.
 pub const MAX_PROFILES: usize = 128;
-/// Maximum tweak entries per profile (matches the catalog ceiling).
-pub const MAX_ENTRIES_PER_PROFILE: usize = 145;
+/// Maximum tweak entries per profile (accommodates the full expanded catalog cleanly).
+pub const MAX_ENTRIES_PER_PROFILE: usize = 256;
 pub const MAX_NAME_LEN: usize = 80;
 pub const MAX_DESCRIPTION_LEN: usize = 400;
 pub const MAX_COMPAT_NOTE_LEN: usize = 240;
@@ -789,7 +789,7 @@ pub fn default_example_profiles(now_utc: &str) -> Vec<OptimizerProfile> {
             schema_version: PROFILE_SCHEMA_VERSION,
             catalog_version: CATALOG_VERSION,
             created_at_utc: ts.clone(),
-            updated_at_utc: ts,
+            updated_at_utc: ts.clone(),
             entries: vec![
                 ProfileTweakEntry {
                     id: "power.balanced".to_string(),
@@ -809,6 +809,43 @@ pub fn default_example_profiles(now_utc: &str) -> Vec<OptimizerProfile> {
                 max_windows_build: None,
                 target_edition: Some("Windows 10/11 Client".to_string()),
                 note: Some("Example preset: conservative everyday desktop reference for preview only.".to_string()),
+            },
+        },
+        OptimizerProfile {
+            id: "example.safe-to-turn-off".to_string(),
+            name: "Safe to Turn Off (Unnecessary Clutter)".to_string(),
+            description: "Curated zero-regret preset disabling Windows ads, pop-up tips, Bing Start search, Widgets, Copilot clutter, and telemetry nags without touching games, Defender, Xbox, or Windows Updates. Does not guarantee higher FPS; never auto-applied."
+                .to_string(),
+            origin: ProfileOrigin::ExamplePreset,
+            read_only_baseline: false,
+            schema_version: PROFILE_SCHEMA_VERSION,
+            catalog_version: CATALOG_VERSION,
+            created_at_utc: ts.clone(),
+            updated_at_utc: ts,
+            entries: vec![
+                ProfileTweakEntry { id: "background.widgets".to_string(), desired: false },
+                ProfileTweakEntry { id: "gaming.gamebar-tips".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.advertising".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.app-launch-tracking".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.bing-search".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.consumer-features".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.copilot-button".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.explorer-ads".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.feedback-frequency".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.lockscreen-tips".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.settings-suggestions".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.start-suggestions".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.tailored-experiences".to_string(), desired: false },
+                ProfileTweakEntry { id: "privacy.welcome-experience".to_string(), desired: false },
+                ProfileTweakEntry { id: "task.consolidator".to_string(), desired: false },
+                ProfileTweakEntry { id: "task.dmclient".to_string(), desired: false },
+                ProfileTweakEntry { id: "task.queuereporting".to_string(), desired: false },
+            ],
+            compatibility: ProfileCompatibilityMeta {
+                min_windows_build: Some(19045),
+                max_windows_build: None,
+                target_edition: Some("Windows 10/11 Client".to_string()),
+                note: Some("Safe zero-regret clutter cleanup — 100% reversible via Recovery.".to_string()),
             },
         },
     ]

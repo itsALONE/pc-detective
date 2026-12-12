@@ -228,7 +228,7 @@ mod native {
                     .map(i16::from_le_bytes)
                     .map(|v| v as i32);
                 match (valid, value) {
-                    (true, Some(v)) if (-20..=130).contains(&v) => SourcedMetric::available(
+                    (true, Some(v)) if (1..=130).contains(&v) => SourcedMetric::available(
                         v,
                         "IOCTL_STORAGE_QUERY_PROPERTY: StorageDeviceTemperatureProperty",
                     ),

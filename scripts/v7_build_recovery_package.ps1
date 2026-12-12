@@ -53,7 +53,7 @@ try {
         }
         if (!$passed) {throw "No verified test count in $log"}
         $counts[$crate] = @{passed=$passed;ignored=$ignored}
-        $targets = if ($crate -eq 'root') { @('--bin','pc-detective-x') } else { @('--bins') }
+        $targets = if ($crate -eq 'root') { @('--bin','pc-detective-x','--bin','pcdx-thermal-broker') } else { @('--bins') }
         $null = Invoke-CargoStep (@('build','--release') + $locked + $targets) "build-$crate"
         if ($crate -eq 'recovery') {
             $binaries['pcdx-emergency-recovery.exe'] = 'recovery/target/release/pcdx-emergency-recovery.exe'
@@ -64,6 +64,7 @@ try {
             $env:PCDX_WORKER_SHA256 = (Get-FileHash $binaries['pcdx-optimizer-worker.exe']).Hash
         } else {
             $binaries['pc-detective-x.exe'] = 'target/release/pc-detective-x.exe'
+            $binaries['pcdx-thermal-broker.exe'] = 'target/release/pcdx-thermal-broker.exe'
         }
     }
     $base = Join-Path $root 'dist/V7_VM_ACCEPTANCE_PACKAGE'

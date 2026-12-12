@@ -345,22 +345,27 @@ impl SavedGameSessionRecord {
             AnalysisScope::FocusedGameplay => self
                 .focused_summary
                 .as_ref()
+                .filter(|s| s.frame_count > 0)
                 .map(|_| AnalysisScope::FocusedGameplay),
             AnalysisScope::GameplayOnly => self
                 .gameplay_summary
                 .as_ref()
+                .filter(|s| s.frame_count > 0)
                 .map(|_| AnalysisScope::GameplayOnly),
             AnalysisScope::FullSession => self
                 .full_summary
                 .as_ref()
+                .filter(|s| s.frame_count > 0)
                 .map(|_| AnalysisScope::FullSession),
             AnalysisScope::CompareBoth => self
                 .focused_summary
                 .as_ref()
+                .filter(|s| s.frame_count > 0)
                 .map(|_| AnalysisScope::FocusedGameplay)
                 .or_else(|| {
                     self.full_summary
                         .as_ref()
+                        .filter(|s| s.frame_count > 0)
                         .map(|_| AnalysisScope::FullSession)
                 }),
         }
@@ -846,7 +851,7 @@ pub fn downsample_frame_samples(samples: &[FrameSample], max_points: usize) -> V
         if start < end {
             chosen_indices.insert(start);
             let mut peak_idx = start;
-            let mut peak_ft = samples[start].frame_time_ms;
+            let mut peak_ft = f64::NEG_INFINITY;
             for (offset, s) in samples[start..end].iter().enumerate() {
                 if s.frame_time_ms.is_finite() && s.frame_time_ms > peak_ft {
                     peak_ft = s.frame_time_ms;
@@ -907,10 +912,10 @@ pub fn downsample_telemetry_frames(
                     .enumerate()
                     .filter(|(idx, f)| {
                         !picked.contains(idx)
-                            && f.timestamp_unix_ms >= ts + win_lo
-                            && f.timestamp_unix_ms <= ts + win_hi
+                            && f.timestamp_unix_ms >= ts.saturating_add(win_lo)
+                            && f.timestamp_unix_ms <= ts.saturating_add(win_hi)
                     })
-                    .min_by_key(|(_, f)| (f.timestamp_unix_ms - ts).abs())
+                    .min_by_key(|(_, f)| f.timestamp_unix_ms.abs_diff(ts))
                 {
                     picked.insert(best_idx);
                 }
@@ -923,7 +928,7 @@ pub fn downsample_telemetry_frames(
             if !picked.contains(&idx)
                 && priority_timestamps_ms
                     .iter()
-                    .any(|&ts| (f.timestamp_unix_ms - ts).abs() <= 10_000)
+                    .any(|&ts| f.timestamp_unix_ms.abs_diff(ts) <= 10_000)
             {
                 picked.insert(idx);
             }
@@ -954,6 +959,7 @@ pub fn compute_session_telemetry_aggregate(frames: &[TelemetryFrame]) -> Session
     }
 
     let mut cpu_util_sum = 0.0_f64;
+    let mut cpu_util_cnt = 0usize;
     let mut cpu_temp_sum = 0.0_f64;
     let mut cpu_temp_cnt = 0usize;
     let mut gpu_util_sum = 0.0_f64;
@@ -967,6 +973,7 @@ pub fn compute_session_telemetry_aggregate(frames: &[TelemetryFrame]) -> Session
     for f in frames {
         if f.cpu_total_pct.is_finite() {
             cpu_util_sum += f.cpu_total_pct as f64;
+            cpu_util_cnt += 1;
             agg.cpu_util_max_pct = Some(
                 agg.cpu_util_max_pct
                     .map_or(f.cpu_total_pct, |m| m.max(f.cpu_total_pct)),
@@ -1010,7 +1017,9 @@ pub fn compute_session_telemetry_aggregate(frames: &[TelemetryFrame]) -> Session
         }
     }
 
-    agg.cpu_util_avg_pct = Some(cpu_util_sum / frames.len() as f64);
+    if cpu_util_cnt > 0 {
+        agg.cpu_util_avg_pct = Some(cpu_util_sum / cpu_util_cnt as f64);
+    }
     if cpu_temp_cnt > 0 {
         agg.has_cpu_temp = true;
         agg.cpu_temp_avg_c = Some(cpu_temp_sum / cpu_temp_cnt as f64);
@@ -1442,10 +1451,16 @@ impl GameSessionStore {
 
     fn load_and_reconcile_manifest(&mut self, now_ms: i64) -> io::Result<()> {
         self.corrupted_notices.clear();
+        const MAX_INDEX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
         let index_path = self.root_dir.join(INDEX_FILE_NAME);
         let mut manifest = if index_path.exists() {
             match validate_managed_child_path(&self.root_dir, INDEX_FILE_NAME)
                 .ok()
+                .filter(|p| {
+                    fs::symlink_metadata(p)
+                        .map(|m| m.len() <= MAX_INDEX_MANIFEST_BYTES)
+                        .unwrap_or(false)
+                })
                 .and_then(|p| fs::read_to_string(p).ok())
                 .and_then(|txt| serde_json::from_str::<SavedSessionIndexManifest>(&txt).ok())
             {
@@ -1514,6 +1529,21 @@ impl GameSessionStore {
                     reconciled.push(entry);
                     continue;
                 }
+            }
+
+            // Reject oversized files BEFORE allocating memory via `fs::read`.
+            if file_len > MAX_SAVED_SESSION_PAYLOAD_BYTES.saturating_add(28) {
+                self.corrupted_notices.push(CorruptedSessionNotice {
+                    file_name: file_name.clone(),
+                    session_id_hint: file_name.strip_suffix(".pcdxs").map(ToOwned::to_owned),
+                    reason: SessionLoadFailure::CorruptedPayload(
+                        "Session container exceeds maximum permitted 64 MiB payload size"
+                            .to_owned(),
+                    )
+                    .localized_message(Language::English),
+                    schema_mismatch: false,
+                });
+                continue;
             }
 
             // Full load for interrupted `Recording` sessions, unindexed files, or metric upgrades
@@ -1930,6 +1960,20 @@ impl GameSessionStore {
         }
         let file_name = format!("{session_id}.{SESSION_FILE_EXTENSION}");
         let safe_path = validate_managed_child_path(root_dir, &file_name)?;
+        match fs::symlink_metadata(&safe_path) {
+            Ok(meta) => {
+                if meta.len() > MAX_SAVED_SESSION_PAYLOAD_BYTES.saturating_add(28) {
+                    return Err(SessionLoadFailure::CorruptedPayload(
+                        "Session container exceeds maximum permitted 64 MiB payload size"
+                            .to_owned(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(SessionLoadFailure::NotFound(file_name));
+            }
+            Err(e) => return Err(SessionLoadFailure::IoError(e.to_string())),
+        }
         match fs::read(&safe_path) {
             Ok(bytes) => {
                 let mut rec = decode_session_container(&bytes)?;
@@ -1961,13 +2005,15 @@ impl GameSessionStore {
         self.entries[pos].pinned_at_unix_ms = if pinned { Some(now_ms) } else { None };
 
         // Also update inside `.pcdxs` file so index & payload stay self-contained on rebuild!
+        let canonical_file_name = format!("{session_id}.{SESSION_FILE_EXTENSION}");
         if let Ok(mut rec) = self.load_session(session_id) {
+            rec.summary.file_name = canonical_file_name.clone();
             rec.summary.pinned = pinned;
             rec.summary.pinned_at_unix_ms = self.entries[pos].pinned_at_unix_ms;
             if let Ok(encoded) = encode_session_container(&rec) {
                 rec.summary.file_size_bytes = encoded.len() as u64;
                 self.entries[pos].file_size_bytes = encoded.len() as u64;
-                let _ = write_atomic_bytes(&self.root_dir, &rec.summary.file_name, &encoded);
+                let _ = write_atomic_bytes(&self.root_dir, &canonical_file_name, &encoded);
             }
         }
         let _ = self.save_manifest_atomic(None);
@@ -2734,13 +2780,14 @@ pub fn compare_saved_sessions(
                     ComparisonDeltaTone::Neutral
                 }
             }
-            "stutter_count" | "stutters_per_min" => {
-                let eps = if key == "stutters_per_min" { 0.25 } else { 0.5 };
+            "stutter_count" | "stutters_per_min" | "stutter_freq" => {
+                let is_rate = matches!(key, "stutters_per_min" | "stutter_freq");
+                let eps = if is_rate { 0.25 } else { 0.5 };
                 if d.abs() < eps {
                     ComparisonDeltaTone::Neutral
                 } else if d < 0.0 {
                     ComparisonDeltaTone::Improved
-                } else if key == "stutters_per_min" && d >= 2.0 && !durations_differ_markedly {
+                } else if is_rate && d >= 2.0 && !durations_differ_markedly {
                     ComparisonDeltaTone::CriticalRegression
                 } else {
                     ComparisonDeltaTone::AmberWarning
@@ -3607,20 +3654,20 @@ pub fn compute_v614_spikes_view_read_only(
     active_sum: &FrameStatsSummary,
     disk_samples: &[DiskLatencySample],
 ) -> Vec<CorrelatedFrameSpike> {
-    let base_empty_or_truncated = record.correlated_spikes.is_empty()
-        || (active_sum.spikes.len() > record.correlated_spikes.len()
-            && !active_sum.spikes.is_empty());
-    let mut spikes = if !base_empty_or_truncated {
+    if active_sum.spikes.is_empty() {
+        return Vec::new();
+    }
+    let scope_matches_saved = !record.correlated_spikes.is_empty()
+        && record.correlated_spikes.len() == active_sum.spikes.len();
+    let mut spikes = if scope_matches_saved {
         record.correlated_spikes.clone()
-    } else if !active_sum.spikes.is_empty() {
+    } else {
         correlate_spikes_with_telemetry(
             &active_sum.spikes,
             &record.telemetry_frames,
             record.capture_anchor_unix_ms,
             &record.session.identity,
         )
-    } else {
-        record.correlated_spikes.clone()
     };
     if !disk_samples.is_empty() {
         let mut dummy_eps = Vec::new();

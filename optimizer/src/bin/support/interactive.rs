@@ -8,18 +8,21 @@ use pcdx_recovery::{
     },
     real_adapters::{
         dynamic_service_prefix_for_resource, dynamic_task_prefix_for_resource,
-        format_dynamic_task_snapshot, format_nic_property_snapshot, is_access_denied_error,
-        is_any_production_service, is_production_real_tweak, is_sensitive_security_tweak,
-        is_user_scoped_resource, parse_nic_property_resource, parse_tcp_interface_resource,
-        service_name_for_resource, task_path_for_resource, ServiceRuntimeState, ServiceSnapshot,
-        ServiceStartMode, WindowsRealTweaksAdapter, APPCAPTURE_ENABLED_RESOURCE,
-        BACKGROUND_POLICY_RESOURCE, CPU_AC_MAXIMUM_RESOURCE, GAMEDVR_ENABLED_RESOURCE,
-        GAMING_MODE_RESOURCE, POWER_ACTIVE_SCHEME_RESOURCE, POWER_BALANCED_GUID, POWER_BALANCED_ID,
-        POWER_PERFORMANCE_GUID, POWER_PERFORMANCE_ID, PRIVACY_ADVERTISING_RESOURCE,
+        format_dynamic_task_snapshot, format_mouse_accel_snapshot, format_nic_property_snapshot,
+        is_access_denied_error, is_any_production_service, is_binary_registry_tweak,
+        is_inverted_bool_registry_tweak, is_production_real_tweak, is_sensitive_security_tweak,
+        is_user_scoped_resource, parse_mouse_accel_snapshot, parse_nic_property_resource,
+        parse_tcp_interface_resource, service_name_for_resource, task_path_for_resource,
+        ServiceRuntimeState, ServiceSnapshot, ServiceStartMode, WindowsRealTweaksAdapter,
+        APPCAPTURE_ENABLED_RESOURCE, BACKGROUND_POLICY_RESOURCE, CPU_AC_MAXIMUM_RESOURCE,
+        GAMEDVR_ENABLED_RESOURCE, GAMING_FILTER_KEYS_RESOURCE, GAMING_FULLSCREEN_OPT_RESOURCE,
+        GAMING_MMCSS_PRIORITY_RESOURCE, GAMING_MMCSS_RESPONSIVENESS_RESOURCE,
+        GAMING_MOUSE_ACCEL_RESOURCE, GAMING_STICKY_KEYS_RESOURCE, POWER_ACTIVE_SCHEME_RESOURCE,
+        POWER_BALANCED_GUID, POWER_BALANCED_ID, POWER_PERFORMANCE_GUID, POWER_PERFORMANCE_ID,
         REG_ALLOW_GAMEDVR_RESOURCE, REG_ALLOW_TELEMETRY_RESOURCE, REG_ENABLE_PREFETCHER_RESOURCE,
         REG_EXCLUDE_WU_DRIVERS_RESOURCE, REG_NETWORK_THROTTLING_RESOURCE,
         REG_POWER_THROTTLING_OFF_RESOURCE, REG_WIN32_PRIORITY_RESOURCE, STARTUP_PCDX_RESOURCE,
-        VISUAL_ANIMATION_RESOURCE,
+        UPDATES_DELIVERY_OPT_RESOURCE, VISUAL_ANIMATION_RESOURCE, VISUAL_MENU_DELAY_RESOURCE,
     },
     restore_point::{create_verified_restore_point, RestorePointBackend},
     Change, ResourceId, Value,
@@ -339,8 +342,10 @@ enum ApplyTarget {
         delayed_auto: bool,
         stop_if_running: bool,
     },
-    /// Validated HKLM/CPU integer value (`None` = delete/restore absent default).
+    /// Validated HKLM/HKCU/CPU integer value (`None` = delete/restore absent default).
     IntegerOrAbsent(Option<u32>),
+    /// Validated HKCU REG_SZ string value (`None` = delete/restore absent default).
+    StringOrAbsent(Option<String>),
     /// Driver-validated `(registry_keyword, registry_value)` for an explicitly selected NIC GUID.
     NicProperty {
         keyword: String,
@@ -512,9 +517,72 @@ fn parse_hklm_or_cpu_target(id: &str, raw: &str) -> Result<ApplyTarget, String> 
             }
             n
         }
+        GAMING_FULLSCREEN_OPT_RESOURCE => match lower.as_str() {
+            "0" | "enabled" | "on" => 0,
+            "2" | "disabled" | "off" => 2,
+            "absent" | "default" => return Ok(ApplyTarget::IntegerOrAbsent(None)),
+            _ => {
+                return Err(format!(
+                    "Invalid Fullscreen Optimizations target '{raw}' (allowed: 0, 2, absent)"
+                ));
+            }
+        },
+        UPDATES_DELIVERY_OPT_RESOURCE => match lower.as_str() {
+            "0" | "http" | "http-only" | "off" | "disabled" => 0,
+            "1" | "lan" => 1,
+            "absent" | "default" => return Ok(ApplyTarget::IntegerOrAbsent(None)),
+            _ => {
+                return Err(format!(
+                    "Invalid Delivery Optimization DODownloadMode target '{raw}' (allowed: 0, 1, absent)"
+                ));
+            }
+        },
+        GAMING_MMCSS_RESPONSIVENESS_RESOURCE => match lower.as_str() {
+            "10" | "gaming" => 10,
+            "20" | "default" => 20,
+            "absent" => return Ok(ApplyTarget::IntegerOrAbsent(None)),
+            _ => {
+                return Err(format!(
+                    "Invalid MMCSS SystemResponsiveness target '{raw}' (allowed: 10, 20, absent)"
+                ));
+            }
+        },
+        GAMING_MMCSS_PRIORITY_RESOURCE => match lower.as_str() {
+            "2" | "default" => 2,
+            "6" | "high" | "gaming" => 6,
+            "absent" => return Ok(ApplyTarget::IntegerOrAbsent(None)),
+            _ => {
+                return Err(format!(
+                    "Invalid MMCSS Games Priority target '{raw}' (allowed: 2, 6, absent)"
+                ));
+            }
+        },
         _ => return Err(format!("Unsupported multi-state tweak '{id}'")),
     };
     Ok(ApplyTarget::IntegerOrAbsent(Some(val)))
+}
+
+fn parse_menu_delay_target(raw: &str) -> Result<ApplyTarget, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "absent" || lower == "delete" {
+        return Ok(ApplyTarget::StringOrAbsent(None));
+    }
+    let ms = match lower.as_str() {
+        "default" => 400u32,
+        "snappy" => 20u32,
+        "instant" => 0u32,
+        other => other
+            .trim_end_matches("ms")
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("Invalid MenuShowDelay '{raw}' (allowed: 0..=1000, absent)"))?,
+    };
+    if ms > 1000 {
+        return Err(format!(
+            "MenuShowDelay '{ms}' outside safe range (0..=1000 ms)"
+        ));
+    }
+    Ok(ApplyTarget::StringOrAbsent(Some(ms.to_string())))
 }
 
 fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, ApplyTarget>, String> {
@@ -602,8 +670,14 @@ fn parse_apply_spec(spec: &str) -> Result<BTreeMap<String, ApplyTarget>, String>
                 | REG_EXCLUDE_WU_DRIVERS_RESOURCE
                 | BACKGROUND_POLICY_RESOURCE
                 | CPU_AC_MAXIMUM_RESOURCE
+                | GAMING_FULLSCREEN_OPT_RESOURCE
+                | UPDATES_DELIVERY_OPT_RESOURCE
+                | GAMING_MMCSS_RESPONSIVENESS_RESOURCE
+                | GAMING_MMCSS_PRIORITY_RESOURCE
         ) {
             parse_hklm_or_cpu_target(id, val)?
+        } else if id == VISUAL_MENU_DELAY_RESOURCE {
+            parse_menu_delay_target(val)?
         } else {
             let desired = match val {
                 "1" | "true" => true,
@@ -998,6 +1072,9 @@ fn execute(args: &[String]) -> Result<String, String> {
         });
         return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
     }
+    if op == "setup-thermal-sensor" && store == "recovery" {
+        return setup_native_cpu_thermal_sensor(&self_exe);
+    }
     if op == "apply" && store == "recovery" {
         let selections = parse_apply_spec(tx)?;
         if !dir.exists() || !dir.join(pcdx_recovery::keystore::KEY_FILE_NAME).exists() {
@@ -1109,9 +1186,10 @@ fn execute(args: &[String]) -> Result<String, String> {
                 "tx_ids": outcome.tx_ids,
                 "applied_count": outcome.applied_resources.len(),
                 "blocked_count": outcome.access_denied_items.len(),
-                "failed_count": 0,
+                "failed_count": outcome.failed_items.len(),
                 "resources": outcome.applied_resources,
                 "access_denied_items": outcome.access_denied_items,
+                "failed_items": outcome.failed_items,
                 "restore_point_sequence": rp_seq,
                 "restore_point_description": rp_desc,
             });
@@ -1457,11 +1535,18 @@ struct AccessDeniedItem {
     reason_ar: &'static str,
 }
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+struct FailedApplyItem {
+    id: String,
+    reason: String,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ApplyBatchOutcome {
     tx_ids: Vec<u64>,
     applied_resources: Vec<String>,
     access_denied_items: Vec<AccessDeniedItem>,
+    failed_items: Vec<FailedApplyItem>,
 }
 
 fn access_denied_record(id: &str) -> AccessDeniedItem {
@@ -1496,6 +1581,7 @@ fn execute_apply_batch_with_access_denied_isolation(
         tx_ids: Vec::new(),
         applied_resources: Vec::new(),
         access_denied_items: Vec::new(),
+        failed_items: Vec::new(),
     };
     outcome.access_denied_items.append(&mut access_denied_items);
 
@@ -1560,11 +1646,419 @@ fn execute_apply_batch_with_access_denied_isolation(
                     .access_denied_items
                     .push(access_denied_record(&res_id));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                // Clean up any half-opened Applying transaction for this sensitive item so the
+                // journal stays consistent. If earlier TXs already committed in this batch,
+                // record the partial failure in `outcome.failed_items` instead of discarding
+                // committed TX IDs and desynchronizing the GUI/Recovery state!
+                for (tx_id, state) in engine.transactions() {
+                    if tx_id > before_max_tx && state == pcdx_recovery::TransactionState::Applying {
+                        let _ = engine.rollback_transaction(tx_id, &[], adapter);
+                    }
+                }
+                if outcome.tx_ids.is_empty() {
+                    return Err(e.to_string());
+                }
+                outcome.failed_items.push(FailedApplyItem {
+                    id: res_id,
+                    reason: e.to_string(),
+                });
+            }
         }
     }
 
     Ok(outcome)
+}
+
+#[cfg(windows)]
+fn setup_native_cpu_thermal_sensor(self_exe: &std::path::Path) -> Result<String, String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const PAWNIO_V220_SETUP_SHA256: &str =
+        "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032";
+    const PAWNIO_V220_SETUP_URL: &str =
+        "https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe";
+    const PAWNIO_V220_INTEL_MSR_SHA256: &str =
+        "30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12";
+    const THERMAL_BROKER_SERVICE_NAME: &str = "PcdxThermalBroker";
+    const THERMAL_BROKER_DISPLAY_NAME: &str = "PC DETECTIVE X Read-Only Thermal Broker (On-Demand)";
+    const THERMAL_BROKER_SDDL: &str =
+        "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;RPWPLC;;;IU)";
+
+    fn assert_no_reparse_in_chain(path: &Path) -> Result<(), String> {
+        let mut cur = Some(path);
+        while let Some(p) = cur {
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(format!(
+                        "Security check aborted: symbolic link or junction detected at '{}'.\nإيقاف أمني: تم رصد رابط رمزي في المسار '{}'.",
+                        p.display(),
+                        p.display()
+                    ));
+                }
+            }
+            cur = p.parent();
+        }
+        Ok(())
+    }
+
+    fn file_sha256_hex(path: &Path) -> Result<String, String> {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+        Ok(pcdx_recovery::crypto::sha256_hex(&bytes))
+    }
+
+    fn run_hidden_exe(exe: &Path, args: &[&str]) -> Result<(i32, String, String), String> {
+        let out = std::process::Command::new(exe)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to execute '{}': {e}", exe.display()))?;
+        let code = out.status.code().unwrap_or(-1);
+        Ok((
+            code,
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
+
+    fn lock_admin_only_path(icacls: &Path, path: &Path, is_dir: bool) -> Result<(), String> {
+        let path_s = path.to_string_lossy();
+        let grant_sy = if is_dir {
+            "*S-1-5-18:(OI)(CI)F"
+        } else {
+            "*S-1-5-18:F"
+        };
+        let grant_ba = if is_dir {
+            "*S-1-5-32-544:(OI)(CI)F"
+        } else {
+            "*S-1-5-32-544:F"
+        };
+        let (code, _, err) = run_hidden_exe(
+            icacls,
+            &[
+                path_s.as_ref(),
+                "/inheritance:r",
+                "/grant:r",
+                grant_sy,
+                "/grant:r",
+                grant_ba,
+            ],
+        )?;
+        if code != 0 {
+            return Err(format!(
+                "ACL hardening failed on '{}' (exit {code}): {}",
+                path.display(),
+                err.trim()
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_pawnio_driver_binary(system_root: &Path) -> bool {
+        if system_root.join(r"System32\drivers\PawnIO.sys").is_file() {
+            return true;
+        }
+        // Official PawnIO v2.2.0 installs as a DIRID 13 driver inside DriverStore\FileRepository.
+        let repo = system_root.join(r"System32\DriverStore\FileRepository");
+        if let Ok(entries) = std::fs::read_dir(&repo) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("pawnio.inf_") && entry.path().join("PawnIO.sys").is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_intel_host_cpu() -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::__cpuid;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::__cpuid;
+            let leaf0 = __cpuid(0);
+            let mut vendor = [0u8; 12];
+            vendor[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+            vendor[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+            vendor[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+            &vendor == b"GenuineIntel"
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
+    fn is_pawnio_running(sc_exe: &Path, system_root: &Path) -> bool {
+        if !has_pawnio_driver_binary(system_root) {
+            return false;
+        }
+        run_hidden_exe(sc_exe, &["query", "PawnIO"])
+            .map(|(code, out, _)| code == 0 && out.to_ascii_uppercase().contains("RUNNING"))
+            .unwrap_or(false)
+    }
+
+    if !is_intel_host_cpu() {
+        return Err(
+            "Native Intel MSR thermal sensor requires an Intel CPU. On AMD CPUs, use HWiNFO64 Shared Memory in Settings.\nمستشعر حرارة المعالج المدمج (Intel MSR) مخصّص لمعالجات Intel فقط. لمعالجات AMD، استخدم HWiNFO64 Shared Memory من الإعدادات."
+                .into(),
+        );
+    }
+
+    let system_root = PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or("Windows SystemRoot environment variable missing")?,
+    );
+    let program_files = PathBuf::from(
+        std::env::var_os("ProgramFiles")
+            .ok_or("Windows ProgramFiles environment variable missing")?,
+    );
+    let program_data =
+        PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()));
+    let sc_exe = system_root.join(r"System32\sc.exe");
+    let icacls_exe = system_root.join(r"System32\icacls.exe");
+    let install_dir = self_exe
+        .parent()
+        .ok_or("Unable to resolve PC Detective installation directory")?;
+
+    let pawnio_pre_existing = is_pawnio_running(&sc_exe, &system_root);
+    let mut pawnio_installed = pawnio_pre_existing;
+
+    if !pawnio_pre_existing {
+        let mut nonce = [0u8; 8];
+        pcdx_recovery::crypto::fill_random(&mut nonce).map_err(|e| e.to_string())?;
+        let nonce_hex = pcdx_recovery::crypto::sha256_hex(&nonce);
+        let vault_dir = system_root
+            .join("Temp")
+            .join(format!("PCDX_PawnIO_{}", &nonce_hex[..16]));
+        assert_no_reparse_in_chain(&vault_dir)?;
+        std::fs::create_dir_all(&vault_dir)
+            .map_err(|e| format!("Failed creating admin staging vault: {e}"))?;
+        if let Err(e) = lock_admin_only_path(&icacls_exe, &vault_dir, true) {
+            let _ = std::fs::remove_dir_all(&vault_dir);
+            return Err(e);
+        }
+
+        let vault_setup = vault_dir.join("PawnIO_setup.exe");
+        let bundled_setup = install_dir.join(r"tools\PawnIO\PawnIO_setup.exe");
+        let stage_res: Result<(), String> = (|| {
+            if bundled_setup.is_file() {
+                assert_no_reparse_in_chain(&bundled_setup)?;
+                std::fs::copy(&bundled_setup, &vault_setup)
+                    .map_err(|e| format!("Failed copying bundled PawnIO_setup.exe: {e}"))?;
+            } else {
+                let dest_s = vault_setup.to_string_lossy().replace('\'', "''");
+                let dl_script = format!(
+                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                     Invoke-WebRequest -Uri '{PAWNIO_V220_SETUP_URL}' -OutFile '{dest_s}' -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 45"
+                );
+                let out = pcdx_recovery::gaming::background_powershell()?
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &dl_script])
+                    .output()
+                    .map_err(|e| {
+                        format!("Failed downloading official signed PawnIO v2.2.0: {e}")
+                    })?;
+                if !out.status.success() || !vault_setup.is_file() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!(
+                        "Could not download official signed PawnIO v2.2.0 (check your internet connection): {}\nتعذّر تنزيل تعريف PawnIO v2.2.0 الموقّع الرسمي (تحقّق من اتصالك بالإنترنت).",
+                        stderr.trim()
+                    ));
+                }
+            }
+
+            lock_admin_only_path(&icacls_exe, &vault_setup, false)?;
+            assert_no_reparse_in_chain(&vault_setup)?;
+            let actual_hash = file_sha256_hex(&vault_setup)?;
+            if !actual_hash.eq_ignore_ascii_case(PAWNIO_V220_SETUP_SHA256) {
+                return Err(format!(
+                    "Security abort: PawnIO_setup.exe SHA-256 verification failed ({actual_hash}). Installation stopped cleanly.\nإيقاف أمني: فشل التحقق من بصمة SHA-256 لملف PawnIO_setup.exe. تم إيقاف التثبيت بأمان."
+                ));
+            }
+            Ok(())
+        })();
+
+        if let Err(e) = stage_res {
+            let _ = std::fs::remove_dir_all(&vault_dir);
+            return Err(e);
+        }
+
+        let install_run = run_hidden_exe(&vault_setup, &["-install", "-silent"]);
+        let _ = std::fs::remove_dir_all(&vault_dir);
+        let (code, _, stderr) = install_run?;
+        if code == 3010 {
+            let out = serde_json::json!({
+                "mode": "setup-thermal-sensor",
+                "pawnio_installed": true,
+                "pawnio_pre_existing": false,
+                "broker_installed": false,
+                "reboot_required": true,
+                "activated_live": false,
+            });
+            return serde_json::to_string_pretty(&out).map_err(|e| e.to_string());
+        }
+        if code != 0 {
+            return Err(format!(
+                "Signed PawnIO installer exited with code {code}: {}\nفشل تثبيت تعريف PawnIO الموقّع برمز خروج {code}.",
+                stderr.trim()
+            ));
+        }
+
+        for _ in 0..4 {
+            if is_pawnio_running(&sc_exe, &system_root) {
+                pawnio_installed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if !pawnio_installed {
+            return Err(
+                "PawnIO setup finished, but the PawnIO driver service is not running yet. Restart Windows once and try again.\nانتهى تثبيت PawnIO لكن خدمة التعريف لم تعمل بعد. أعد تشغيل ويندوز مرة واحدة ثم أعد المحاولة."
+                    .into(),
+            );
+        }
+    }
+
+    let mut broker_installed = false;
+    let broker_src = install_dir.join("pcdx-thermal-broker.exe");
+    let msr_src = install_dir.join(r"tools\PawnIO\modules\IntelMSR.bin");
+    if broker_src.is_file() && msr_src.is_file() {
+        assert_no_reparse_in_chain(&broker_src)?;
+        assert_no_reparse_in_chain(&msr_src)?;
+
+        let msr_hash = file_sha256_hex(&msr_src)?;
+        if !msr_hash.eq_ignore_ascii_case(PAWNIO_V220_INTEL_MSR_SHA256) {
+            return Err(
+                "Security abort: IntelMSR.bin SHA-256 verification failed.\nإيقاف أمني: فشل التحقق من بصمة ملف IntelMSR.bin."
+                    .into(),
+            );
+        }
+        let broker_src_hash = file_sha256_hex(&broker_src)?;
+        if let Some(pinned_broker) = option_env!("PCDX_THERMAL_BROKER_SHA256") {
+            if !broker_src_hash.eq_ignore_ascii_case(pinned_broker) {
+                return Err(
+                    "Security abort: pcdx-thermal-broker.exe SHA-256 mismatch.\nإيقاف أمني: فشل التحقق من بصمة الوسيط الحراري."
+                        .into(),
+                );
+            }
+        }
+
+        let broker_dir = program_files.join("PC Detective X Thermal Broker");
+        let target_exe = broker_dir.join("pcdx-thermal-broker.exe");
+        let target_mod_dir = broker_dir.join(r"tools\PawnIO\modules");
+        let target_mod = target_mod_dir.join("IntelMSR.bin");
+
+        assert_no_reparse_in_chain(&broker_dir)?;
+        assert_no_reparse_in_chain(&target_mod_dir)?;
+
+        let existing_svc = run_hidden_exe(&sc_exe, &["query", THERMAL_BROKER_SERVICE_NAME])
+            .map(|(code, _, _)| code == 0)
+            .unwrap_or(false);
+        if existing_svc {
+            let _ = run_hidden_exe(&sc_exe, &["stop", THERMAL_BROKER_SERVICE_NAME]);
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+
+        std::fs::create_dir_all(&target_mod_dir)
+            .map_err(|e| format!("Failed creating thermal broker directory: {e}"))?;
+        lock_admin_only_path(&icacls_exe, &broker_dir, true)?;
+        std::fs::copy(&broker_src, &target_exe)
+            .map_err(|e| format!("Failed installing thermal broker executable: {e}"))?;
+        std::fs::copy(&msr_src, &target_mod)
+            .map_err(|e| format!("Failed installing IntelMSR.bin module: {e}"))?;
+        lock_admin_only_path(&icacls_exe, &broker_dir, true)?;
+        lock_admin_only_path(&icacls_exe, &target_exe, false)?;
+        lock_admin_only_path(&icacls_exe, &target_mod, false)?;
+
+        // Zero-TOCTOU post-lock SHA-256 verification before SCM registration
+        if !file_sha256_hex(&target_exe)?.eq_ignore_ascii_case(&broker_src_hash) {
+            return Err("Security abort: post-lock thermal broker digest mismatch.".into());
+        }
+        if !file_sha256_hex(&target_mod)?.eq_ignore_ascii_case(PAWNIO_V220_INTEL_MSR_SHA256) {
+            return Err("Security abort: post-lock IntelMSR.bin digest mismatch.".into());
+        }
+
+        let expected_image_path = format!("\"{}\" --service", target_exe.display());
+        let sc_verb = if existing_svc { "config" } else { "create" };
+        let (sc_code, _, sc_err) = run_hidden_exe(
+            &sc_exe,
+            &[
+                sc_verb,
+                THERMAL_BROKER_SERVICE_NAME,
+                "binPath=",
+                &expected_image_path,
+                "start=",
+                "demand",
+                "DisplayName=",
+                THERMAL_BROKER_DISPLAY_NAME,
+            ],
+        )?;
+        if sc_code != 0 {
+            return Err(format!(
+                "Failed registering demand-start thermal broker (sc {sc_verb} exit {sc_code}): {}",
+                sc_err.trim()
+            ));
+        }
+        let (sid_code, _, _) = run_hidden_exe(
+            &sc_exe,
+            &["sidtype", THERMAL_BROKER_SERVICE_NAME, "unrestricted"],
+        )?;
+        let (priv_code, _, _) = run_hidden_exe(
+            &sc_exe,
+            &[
+                "privs",
+                THERMAL_BROKER_SERVICE_NAME,
+                "SeChangeNotifyPrivilege",
+            ],
+        )?;
+        let (sd_code, _, _) = run_hidden_exe(
+            &sc_exe,
+            &["sdset", THERMAL_BROKER_SERVICE_NAME, THERMAL_BROKER_SDDL],
+        )?;
+        if sid_code != 0 || priv_code != 0 || sd_code != 0 {
+            return Err(format!(
+                "Failed hardening thermal broker permissions (sid={sid_code}, priv={priv_code}, sd={sd_code})."
+            ));
+        }
+        broker_installed = true;
+
+        // Write ownership receipt so future uninstalls protect any pre-existing PawnIO
+        let audit_dir = program_data.join("PCDetectiveX_Audit");
+        if std::fs::create_dir_all(&audit_dir).is_ok() {
+            let receipt_path = audit_dir.join("broker_install_receipt.json");
+            if !receipt_path.exists() {
+                let receipt = serde_json::json!({
+                    "pawnio_owned_by_pcdx": !pawnio_pre_existing,
+                    "broker_service": THERMAL_BROKER_SERVICE_NAME,
+                    "source": "in_app_setup_thermal_sensor",
+                });
+                if let Ok(text) = serde_json::to_string_pretty(&receipt) {
+                    let _ = std::fs::write(&receipt_path, text);
+                }
+            }
+        }
+    }
+
+    let out = serde_json::json!({
+        "mode": "setup-thermal-sensor",
+        "pawnio_installed": pawnio_installed,
+        "pawnio_pre_existing": pawnio_pre_existing,
+        "broker_installed": broker_installed,
+        "reboot_required": false,
+        "activated_live": pawnio_installed && broker_installed,
+    });
+    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+fn setup_native_cpu_thermal_sensor(_self_exe: &std::path::Path) -> Result<String, String> {
+    Err("Native CPU temperature sensor setup is Windows-only".into())
 }
 
 #[cfg(test)]
@@ -1685,17 +2179,62 @@ fn plan_apply_changes_with_denied(
                 &path,
                 *desired_on,
             )))
+        } else if is_binary_registry_tweak(id) {
+            let ApplyTarget::Bool(desired_on) = target else {
+                return Err(format!("Expected boolean target for '{id}'"));
+            };
+            let reg_bit = if is_inverted_bool_registry_tweak(id) {
+                !*desired_on
+            } else {
+                *desired_on
+            };
+            Some(Value::Integer(i64::from(reg_bit)))
+        } else if id == GAMING_MOUSE_ACCEL_RESOURCE {
+            let ApplyTarget::Bool(desired_on) = target else {
+                return Err("Expected boolean target for gaming.mouse-acceleration".into());
+            };
+            if let Some(Value::Text(cur_snap)) = &current_val {
+                if let Some((_, _, cur_accel)) = parse_mouse_accel_snapshot(cur_snap) {
+                    if (cur_accel != 0) == *desired_on {
+                        continue;
+                    }
+                }
+            }
+            Some(Value::Text(if *desired_on {
+                format_mouse_accel_snapshot(6, 10, 1)
+            } else {
+                format_mouse_accel_snapshot(0, 0, 0)
+            }))
         } else if matches!(
             id.as_str(),
-            GAMING_MODE_RESOURCE
-                | GAMEDVR_ENABLED_RESOURCE
-                | APPCAPTURE_ENABLED_RESOURCE
-                | PRIVACY_ADVERTISING_RESOURCE
+            GAMING_STICKY_KEYS_RESOURCE | GAMING_FILTER_KEYS_RESOURCE
         ) {
             let ApplyTarget::Bool(desired_on) = target else {
                 return Err(format!("Expected boolean target for '{id}'"));
             };
-            Some(Value::Integer(i64::from(*desired_on)))
+            let default_flags: u32 = if id == GAMING_STICKY_KEYS_RESOURCE {
+                510
+            } else {
+                126
+            };
+            let cur_flags = match &current_val {
+                Some(Value::Text(s)) => s.trim().parse::<u32>().unwrap_or(default_flags),
+                _ => default_flags,
+            };
+            if ((cur_flags & 0x4) != 0) == *desired_on {
+                continue;
+            }
+            let next_flags = if *desired_on {
+                cur_flags | 0x4
+            } else {
+                cur_flags & !0x5
+            };
+            Some(Value::Text(next_flags.to_string()))
+        } else if id == VISUAL_MENU_DELAY_RESOURCE {
+            let ApplyTarget::StringOrAbsent(opt_s) = target else {
+                return Err("Expected string/absent target for visual.menu-delay".into());
+            };
+            opt_s.clone().map(Value::Text)
         } else if id == STARTUP_PCDX_RESOURCE {
             let ApplyTarget::Bool(desired_on) = target else {
                 return Err("Expected boolean target for startup.pcdx".into());
@@ -1716,6 +2255,10 @@ fn plan_apply_changes_with_denied(
                 | REG_EXCLUDE_WU_DRIVERS_RESOURCE
                 | BACKGROUND_POLICY_RESOURCE
                 | CPU_AC_MAXIMUM_RESOURCE
+                | GAMING_FULLSCREEN_OPT_RESOURCE
+                | UPDATES_DELIVERY_OPT_RESOURCE
+                | GAMING_MMCSS_RESPONSIVENESS_RESOURCE
+                | GAMING_MMCSS_PRIORITY_RESOURCE
         ) || parse_tcp_interface_resource(id).is_some()
         {
             let ApplyTarget::IntegerOrAbsent(opt_u32) = target else {
@@ -1798,16 +2341,30 @@ fn plan_apply_changes_with_denied(
     }
 
     // Attach explicit `requires` edges between coupled services when BOTH dependent and parent
-    // are in the same transaction: dependent stops/disables FIRST -> parent stops/disables AFTER
-    // (so rollback reverses cleanly: parent starts/enables FIRST -> dependent AFTER!).
+    // are in the same transaction:
+    // - Disabling/stopping: dependent stops/disables FIRST -> parent AFTER (rollback reverses cleanly).
+    // - Re-enabling: parent enables FIRST -> dependent AFTER (rollback reverses cleanly).
     for &(dep_id, parent_id) in SERVICE_DEPENDENCY_EDGES {
         let dep_in_batch = changes.iter().any(|c| c.id.as_str() == dep_id);
         let parent_in_batch = changes.iter().any(|c| c.id.as_str() == parent_id);
         if dep_in_batch && parent_in_batch {
-            let dep_rid = ResourceId::new(dep_id).map_err(|e| e.to_string())?;
-            if let Some(parent_change) = changes.iter_mut().find(|c| c.id.as_str() == parent_id) {
-                if !parent_change.requires.contains(&dep_rid) {
-                    parent_change.requires.push(dep_rid);
+            let parent_disabling = selections
+                .get(parent_id)
+                .is_some_and(ApplyTarget::disables_or_stops_service);
+            if parent_disabling {
+                let dep_rid = ResourceId::new(dep_id).map_err(|e| e.to_string())?;
+                if let Some(parent_change) = changes.iter_mut().find(|c| c.id.as_str() == parent_id)
+                {
+                    if !parent_change.requires.contains(&dep_rid) {
+                        parent_change.requires.push(dep_rid);
+                    }
+                }
+            } else {
+                let parent_rid = ResourceId::new(parent_id).map_err(|e| e.to_string())?;
+                if let Some(dep_change) = changes.iter_mut().find(|c| c.id.as_str() == dep_id) {
+                    if !dep_change.requires.contains(&parent_rid) {
+                        dep_change.requires.push(parent_rid);
+                    }
                 }
             }
         }
@@ -1906,18 +2463,32 @@ fn read_uncontrolled_resource(
 }
 
 fn order_apply_changes(changes: &mut [Change]) {
+    let is_service_re_enabling = |c: &Change| -> bool {
+        match &c.desired {
+            Some(Value::Text(raw)) => ServiceSnapshot::parse(raw).is_some_and(|snap| {
+                snap.start_mode != pcdx_recovery::real_adapters::ServiceStartMode::Disabled
+                    && snap.runtime != pcdx_recovery::real_adapters::ServiceRuntimeState::Stopped
+            }),
+            _ => false,
+        }
+    };
     changes.sort_by_key(|c| {
         let id = c.id.as_str();
+        let is_dep = SERVICE_DEPENDENCY_EDGES.iter().any(|&(dep, _)| dep == id);
+        let is_parent = SERVICE_DEPENDENCY_EDGES
+            .iter()
+            .any(|&(_, parent)| parent == id);
+        let re_enabling = is_service_re_enabling(c);
         let priority: u8 = if id == GAMEDVR_ENABLED_RESOURCE {
             0
         } else if id == POWER_ACTIVE_SCHEME_RESOURCE
-            || SERVICE_DEPENDENCY_EDGES.iter().any(|&(dep, _)| dep == id)
+            || (is_dep && !re_enabling)
+            || (is_parent && re_enabling)
         {
             1
         } else if id == CPU_AC_MAXIMUM_RESOURCE
-            || SERVICE_DEPENDENCY_EDGES
-                .iter()
-                .any(|&(_, parent)| parent == id)
+            || (is_parent && !re_enabling)
+            || (is_dep && re_enabling)
         {
             3
         } else if id == APPCAPTURE_ENABLED_RESOURCE {
@@ -2479,5 +3050,199 @@ mod tests {
             changes[1].requires,
             vec![ResourceId::new(POWER_ACTIVE_SCHEME_RESOURCE).unwrap()]
         );
+    }
+
+    #[test]
+    fn parse_apply_spec_covers_all_25_new_tweaks_and_all_18_safe_to_turn_off_picks() {
+        let new_25_specs = [
+            "privacy.start-suggestions=0",
+            "privacy.lockscreen-tips=0",
+            "privacy.explorer-ads=0",
+            "privacy.settings-suggestions=0",
+            "privacy.welcome-experience=0",
+            "privacy.bing-search=0",
+            "background.widgets=0",
+            "privacy.copilot-button=0",
+            "privacy.tailored-experiences=0",
+            "privacy.app-launch-tracking=0",
+            "privacy.feedback-frequency=0",
+            "privacy.consumer-features=0",
+            "updates.delivery-optimization=0",
+            "background.uwp-apps=0",
+            "gaming.gamebar-tips=0",
+            "gaming.mouse-acceleration=0",
+            "gaming.sticky-keys=0",
+            "gaming.filter-keys=0",
+            "gaming.fullscreen-optimizations=2",
+            "gaming.mmcss-responsiveness=10",
+            "gaming.mmcss-priority=6",
+            "visual.transparency=0",
+            "visual.aero-shake=0",
+            "visual.menu-delay=20",
+            "visual.snap-assist-flyout=0",
+        ];
+        assert_eq!(new_25_specs.len(), 25);
+        for spec in new_25_specs {
+            let expected_id = spec.split_once('=').unwrap().0;
+            let parsed = parse_apply_spec(spec)
+                .unwrap_or_else(|e| panic!("parse_apply_spec failed for {spec}: {e}"));
+            assert!(
+                parsed.contains_key(expected_id),
+                "parsed map missing key {expected_id}: {parsed:?}"
+            );
+            assert!(
+                pcdx_recovery::real_adapters::is_production_real_tweak(expected_id),
+                "{expected_id} must be production-supported"
+            );
+        }
+
+        // Verify every single curated Safe-to-Turn-Off spec parses cleanly!
+        for &(id, target) in pcdx_recovery::real_adapters::SAFE_TO_TURN_OFF_CURATED_SPECS {
+            let spec = format!("{id}={target}");
+            let parsed = parse_apply_spec(&spec)
+                .unwrap_or_else(|e| panic!("Safe-to-Turn-Off spec {spec} failed to parse: {e}"));
+            assert!(parsed.contains_key(id), "missing {id} in {parsed:?}");
+        }
+
+        // Fault injection: out-of-range / malformed specs must fail closed.
+        for invalid in [
+            "updates.delivery-optimization=99",
+            "gaming.fullscreen-optimizations=7",
+            "gaming.mmcss-responsiveness=500",
+            "gaming.mmcss-priority=99",
+            "visual.menu-delay=99999",
+            "visual.menu-delay=abc",
+            "privacy.start-suggestions=maybe",
+        ] {
+            assert!(
+                parse_apply_spec(invalid).is_err(),
+                "invalid spec must fail closed: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn service_dependency_order_reverses_when_re_enabling_services() {
+        let mut enable_changes = vec![
+            Change {
+                id: ResourceId::new("svc.btagservice").unwrap(),
+                desired: Some(Value::Text(
+                    ServiceSnapshot {
+                        start_mode: pcdx_recovery::real_adapters::ServiceStartMode::Manual,
+                        delayed_auto: false,
+                        runtime: pcdx_recovery::real_adapters::ServiceRuntimeState::Running,
+                    }
+                    .to_snapshot_string(),
+                )),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new("svc.bthserv").unwrap(),
+                desired: Some(Value::Text(
+                    ServiceSnapshot {
+                        start_mode: pcdx_recovery::real_adapters::ServiceStartMode::Manual,
+                        delayed_auto: false,
+                        runtime: pcdx_recovery::real_adapters::ServiceRuntimeState::Running,
+                    }
+                    .to_snapshot_string(),
+                )),
+                requires: vec![],
+            },
+        ];
+        order_apply_changes(&mut enable_changes);
+        assert_eq!(
+            enable_changes[0].id.as_str(),
+            "svc.bthserv",
+            "when re-enabling, parent dependency svc.bthserv must start BEFORE dependent svc.btagservice"
+        );
+        assert_eq!(enable_changes[1].id.as_str(), "svc.btagservice");
+    }
+
+    #[test]
+    fn sensitive_partial_batch_failure_preserves_already_committed_tx_ids() {
+        struct PartialSensitiveAdapter {
+            anim: bool,
+        }
+        impl ResourceAdapter for PartialSensitiveAdapter {
+            fn read(&self, id: &ResourceId) -> AdapterRead {
+                match id.as_str() {
+                    VISUAL_ANIMATION_RESOURCE => AdapterRead::Observed {
+                        value: Some(Value::Bool(self.anim)),
+                        policy_controlled: false,
+                    },
+                    _ => AdapterRead::Observed {
+                        value: Some(Value::Text("present:0".into())),
+                        policy_controlled: false,
+                    },
+                }
+            }
+            fn apply(&mut self, id: &ResourceId, target: &Option<Value>) -> Result<(), String> {
+                match id.as_str() {
+                    VISUAL_ANIMATION_RESOURCE => {
+                        self.anim = matches!(target, Some(Value::Bool(true)));
+                        Ok(())
+                    }
+                    _ => Err("simulated transient write failure on sensitive tweak".into()),
+                }
+            }
+            fn verify(&self, id: &ResourceId, desired: &Option<Value>) -> Result<bool, String> {
+                match self.read(id) {
+                    AdapterRead::Observed { value, .. } => Ok(&value == desired),
+                    _ => Ok(false),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx_partial_sens_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut engine = RecoveryEngine::create(&dir, &SecretKey32::from_bytes([8u8; 32])).unwrap();
+        let rp = RestorePointVerification {
+            verified: true,
+            sequence_number: 99,
+            previous_max_sequence: 98,
+            unique_marker: "m2".into(),
+            description: "pcdx-test m2".into(),
+            created_at_utc: "2026-12-12T00:00:00Z".into(),
+        };
+        let changes = vec![
+            Change {
+                id: ResourceId::new(VISUAL_ANIMATION_RESOURCE).unwrap(),
+                desired: Some(Value::Bool(false)),
+                requires: vec![],
+            },
+            Change {
+                id: ResourceId::new(pcdx_recovery::real_adapters::SENSITIVE_SECURITY_TWEAK_IDS[0])
+                    .unwrap(),
+                desired: Some(Value::Text("present:1".into())),
+                requires: vec![],
+            },
+        ];
+        let mut adapter = PartialSensitiveAdapter { anim: true };
+        let outcome = execute_apply_batch_with_access_denied_isolation(
+            &mut engine,
+            changes,
+            Vec::new(),
+            "S-1-5-21-1-2-3-1001",
+            "S-1-5-21-1-2-3-1001",
+            &rp,
+            &mut adapter,
+        )
+        .expect("partial sensitive failure must preserve earlier committed standard tx");
+
+        assert_eq!(outcome.applied_resources, vec![VISUAL_ANIMATION_RESOURCE]);
+        assert_eq!(outcome.tx_ids.len(), 1);
+        assert_eq!(outcome.failed_items.len(), 1);
+        assert!(!adapter.anim);
+        engine
+            .rollback_transaction(outcome.tx_ids[0], &[], &mut adapter)
+            .expect("earlier committed tx must still be rollback-able");
+        assert!(adapter.anim);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

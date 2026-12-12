@@ -183,6 +183,11 @@ pub fn render_essential_apps_screen(
     active_games: &[String],
 ) {
     let is_ar = lang == Language::Arabic;
+    state.safe_mode_locked = safe_mode;
+    if safe_mode {
+        state.pending_gaming_warning_confirm = false;
+        state.pending_delete_confirm_id = None;
+    }
 
     if !state.scan_requested_once && !state.disable_auto_scan_for_test && !safe_mode {
         state.trigger_scan();
@@ -301,21 +306,25 @@ pub fn render_essential_apps_screen(
                     );
                     ui.add_space(6.0);
                     rtl::row_wrapped(ui, lang, |ui| {
-                        if rtl::btn_primary(
-                            ui,
-                            lang,
-                            tr_logical(
-                                lang,
-                                "Open Microsoft Store (App Installer)",
-                                "فتح متجر Microsoft (App Installer)",
-                            ),
-                            Some(tr_logical(
-                                lang,
-                                "Opens Microsoft Store directly to the official Windows App Installer page",
-                                "يفتح متجر Microsoft مباشرة على صفحة App Installer الرسمية",
-                            )),
-                        )
-                        .clicked()
+                        if ui
+                            .add_enabled_ui(!safe_mode, |ui| {
+                                rtl::btn_primary(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Open Microsoft Store (App Installer)",
+                                        "فتح متجر Microsoft (App Installer)",
+                                    ),
+                                    Some(tr_logical(
+                                        lang,
+                                        "Opens Microsoft Store directly to the official Windows App Installer page",
+                                        "يفتح متجر Microsoft مباشرة على صفحة App Installer الرسمية",
+                                    )),
+                                )
+                            })
+                            .inner
+                            .clicked()
                         {
                             match open_microsoft_store_app_installer() {
                                 Ok(()) => state.store_open_error = None,
@@ -327,13 +336,18 @@ pub fn render_essential_apps_screen(
                                 }
                             }
                         }
-                        if rtl::btn_secondary(
-                            ui,
-                            lang,
-                            tr_logical(lang, "Retry winget Check", "إعادة فحص winget"),
-                            None,
-                        )
-                        .clicked()
+                        let can_retry_scan = !safe_mode && !state.is_scanning();
+                        if ui
+                            .add_enabled_ui(can_retry_scan, |ui| {
+                                rtl::btn_secondary(
+                                    ui,
+                                    lang,
+                                    tr_logical(lang, "Retry winget Check", "إعادة فحص winget"),
+                                    None,
+                                )
+                            })
+                            .inner
+                            .clicked()
                         {
                             state.trigger_scan();
                         }
@@ -704,8 +718,8 @@ pub fn render_essential_apps_screen(
                     );
                 }
 
-                // Explicit Gaming Safety Gate Confirmation Prompt
-                if state.pending_gaming_warning_confirm && !busy {
+                // Explicit Gaming Safety Gate Confirmation Prompt (strictly blocked in Safe Mode)
+                if state.pending_gaming_warning_confirm && !busy && !safe_mode {
                     ui.add_space(8.0);
                     subcard_frame(true)
                         .stroke(Stroke::new(1.4, Palette::ACCENT_AMBER))
@@ -893,7 +907,9 @@ fn render_delete_confirmation_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size(egui::vec2(450.0, 0.0))
+        .default_width(450.0)
+        .min_width(450.0)
+        .max_width(450.0)
         .frame(
             egui::Frame::window(&ctx.style())
                 .fill(Color32::from_rgb(20, 17, 32))

@@ -60,18 +60,22 @@ fn category_tone(cat: SpikeEvidenceCategory) -> SeverityTone {
 }
 
 pub fn format_spike_timestamp(spike: &CorrelatedFrameSpike, anchor_ms: Option<i64>) -> String {
-    if let Some(ms) = spike
-        .estimated_unix_ms
-        .or_else(|| anchor_ms.map(|a| a + (spike.spike.time_s * 1000.0).round() as i64))
-    {
+    let time_s = if spike.spike.time_s.is_finite() {
+        spike.spike.time_s
+    } else {
+        0.0
+    };
+    if let Some(ms) = spike.estimated_unix_ms.or_else(|| {
+        anchor_ms.map(|a| crate::diagnostics::game_perf::anchor_plus_seconds_ms(a, time_s))
+    }) {
         if let Some(utc) = chrono::DateTime::from_timestamp_millis(ms) {
             let local_str = chrono::DateTime::<chrono::Local>::from(utc)
                 .format("%H:%M:%S")
                 .to_string();
-            return format!("t+{:.2}s · {local_str}", spike.spike.time_s);
+            return format!("t+{:.2}s · {local_str}", time_s);
         }
     }
-    format!("t+{:.2}s", spike.spike.time_s)
+    format!("t+{:.2}s", time_s)
 }
 
 /// Builds lightweight, virtual-scroll-ready metadata rows (`O(N)` with zero heavy allocations)
@@ -957,7 +961,7 @@ fn render_selected_spike_inspector(
                         ui,
                         lang,
                         pos > 0,
-                        tr_logical(lang, "◀ Prev Spike", "السابق ▶"),
+                        tr_logical(lang, "◀ Prev Spike", "▶ السابق"),
                     )
                     .clicked()
                     {
@@ -967,7 +971,7 @@ fn render_selected_spike_inspector(
                         ui,
                         lang,
                         pos + 1 < visible_rows.len(),
-                        tr_logical(lang, "Next Spike ▶", "◀ التالي"),
+                        tr_logical(lang, "Next Spike ▶", "التالي ◀"),
                     )
                     .clicked()
                     {

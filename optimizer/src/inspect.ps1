@@ -30,7 +30,7 @@ function Probe($name, [scriptblock]$read) {
         $scan[$name] = @{status=$status;rows=@()}
     }
 }
-function Read-Value($target, $binary, $reportAbsent = $false) {
+function Read-Value($target, $binary, $reportAbsent = $false, $invertedBinary = $false, $stringMode = '') {
     $path,$name = $target.Split('|',2)
     try {
         $key = Get-Item -LiteralPath $path -ErrorAction Stop
@@ -43,9 +43,19 @@ function Read-Value($target, $binary, $reportAbsent = $false) {
     }
     if ($key.GetValueNames() -contains $name) {
         $v = $key.GetValue($name)
+        $kind = $key.GetValueKind($name)
         $enabled = $null
-        if ($binary -and $key.GetValueKind($name) -eq 'DWord' -and $v -in 0,1) { $enabled = [bool]$v }
-        Row $target "$($key.GetValueKind($name)) $v" $enabled
+        if ($binary -and $kind -eq 'DWord' -and $v -in 0,1) {
+            $enabled = if ($invertedBinary) { -not [bool]$v } else { [bool]$v }
+        } elseif ($stringMode -eq 'mouse-accel' -and $kind -eq 'String') {
+            $enabled = ([string]$v).Trim() -ne '0'
+        } elseif ($stringMode -eq 'a11y-flags' -and $kind -eq 'String') {
+            $parsed = 0
+            if ([int]::TryParse(([string]$v).Trim(), [ref]$parsed)) {
+                $enabled = (($parsed -band 4) -ne 0)
+            }
+        }
+        Row $target "$kind $v" $enabled
     } elseif ($reportAbsent -or $target -in 'HKCU:\Software\Microsoft\GameBar|AutoGameModeEnabled','HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR|AppCaptureEnabled','HKCU:\System\GameConfigStore|GameDVR_Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR|AllowGameDVR','HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo|Enabled','HKLM:\SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo|DisabledByGroupPolicy') {
         Row $target 'Absent' $null
     }
@@ -187,9 +197,12 @@ Probe 'adapters-detailed' {
 }
 foreach ($q in $queries) {
     if ($q.source -eq 'Registry') {
-        $binary = $q.id -in 'reg.gamedvr-enabled','reg.appcaptureenabled','reg.allowgamedvr','gaming.mode','privacy.advertising','reg.excludewudriversinqualityupdate'
-        $typedDword = $q.id -in 'reg.networkthrottlingindex','reg.powerthrottlingoff','reg.win32priorityseparation','reg.enableprefetcher','reg.allowgamedvr','reg.allowtelemetry','reg.excludewudriversinqualityupdate','background.policy'
-        Probe $q.id { Read-Value $q.target $binary $typedDword }
+        $invertedBinary = $q.id -in 'privacy.bing-search','privacy.copilot-button','background.uwp-apps','visual.aero-shake','privacy.consumer-features'
+        $straightBinary = $q.id -in 'reg.gamedvr-enabled','reg.appcaptureenabled','reg.allowgamedvr','gaming.mode','privacy.advertising','reg.excludewudriversinqualityupdate','privacy.start-suggestions','privacy.lockscreen-tips','privacy.explorer-ads','privacy.settings-suggestions','privacy.welcome-experience','background.widgets','privacy.tailored-experiences','privacy.app-launch-tracking','privacy.feedback-frequency','gaming.gamebar-tips','visual.transparency','visual.snap-assist-flyout'
+        $binary = $straightBinary -or $invertedBinary
+        $stringMode = if ($q.id -eq 'gaming.mouse-acceleration') { 'mouse-accel' } elseif ($q.id -in 'gaming.sticky-keys','gaming.filter-keys') { 'a11y-flags' } else { '' }
+        $reportAbsent = $binary -or ($stringMode -ne '') -or ($q.id -in 'reg.networkthrottlingindex','reg.powerthrottlingoff','reg.win32priorityseparation','reg.enableprefetcher','reg.allowgamedvr','reg.allowtelemetry','reg.excludewudriversinqualityupdate','background.policy','updates.delivery-optimization','gaming.fullscreen-optimizations','gaming.mmcss-responsiveness','gaming.mmcss-priority','visual.menu-delay')
+        Probe $q.id { Read-Value $q.target $binary $reportAbsent $invertedBinary $stringMode }
     }
     if ($q.source -eq 'Tcp') {
         Probe $q.id { Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces' | ForEach-Object {

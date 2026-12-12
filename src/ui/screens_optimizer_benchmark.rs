@@ -124,8 +124,13 @@ impl OptimizerBenchmarkUiState {
         let (library, store_warning) = store.load();
         let selected_baseline_ids: BTreeSet<String> =
             library.baseline_session_ids.iter().cloned().collect();
+        let initial_stage = if library.system_before.is_none() {
+            SeriesStage::Before
+        } else {
+            SeriesStage::After
+        };
         Self {
-            stage: SeriesStage::After,
+            stage: initial_stage,
             workload: library
                 .system_before
                 .as_ref()
@@ -320,6 +325,15 @@ impl OptimizerBenchmarkUiState {
                     .as_ref()
                     .and_then(|s| s.boot_utc.as_deref())
             });
+        // If the user explicitly reset Auto Baseline (clearing `auto_idle_before`) and no prior
+        // boot baseline remains, capture a fresh settled baseline into `auto_idle_before` instead
+        // of stalling Auto-Best-Idle permanently.
+        if prior_boot.is_none() && self.library.auto_idle_before.is_none() {
+            let mut next = self.library.clone();
+            next.auto_idle_before = Some(candidate);
+            self.save_library(next);
+            return true;
+        }
         if !is_boot_strictly_later(prior_boot, candidate.boot_utc.as_deref()) {
             return false;
         }
@@ -2574,6 +2588,12 @@ fn render_manual_system_snapshot_card(
 ) {
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
+            let stage = if state.benchmark.library.system_before.is_none() {
+                state.benchmark.stage = SeriesStage::Before;
+                SeriesStage::Before
+            } else {
+                state.benchmark.stage
+            };
             rtl::row_wrapped(ui, lang, |ui| {
                 rtl::strong(
                     ui,
@@ -2585,15 +2605,29 @@ fn render_manual_system_snapshot_card(
                     ),
                     Palette::TEXT_PRIMARY,
                 );
-                for stage in [SeriesStage::Before, SeriesStage::After, SeriesStage::Rebooted, SeriesStage::Restored] {
-                    let label = stage.label(lang);
-                    if rtl::segmented_option(ui,lang,label,stage == state.benchmark.stage,true,None,None).clicked() {
-                        state.benchmark.stage = stage;
+                for opt_stage in [
+                    SeriesStage::Before,
+                    SeriesStage::After,
+                    SeriesStage::Rebooted,
+                    SeriesStage::Restored,
+                ] {
+                    let label = opt_stage.label(lang);
+                    if rtl::segmented_option(
+                        ui,
+                        lang,
+                        label,
+                        opt_stage == stage,
+                        true,
+                        None,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        state.benchmark.stage = opt_stage;
                         state.benchmark.settling = None;
                     }
                 }
             });
-            let stage = if state.benchmark.library.system_before.is_none() { SeriesStage::Before } else { state.benchmark.stage };
             rtl::row_wrapped(ui, lang, |ui| {
                 rtl::small(ui, lang, tr_logical(lang,"Workload / open apps", "الحمل والبرامج المفتوحة"), Palette::TEXT_SECONDARY);
                 ui.add(TextEdit::singleline(&mut state.benchmark.workload).char_limit(200));

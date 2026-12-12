@@ -40,10 +40,10 @@
 #define MyAppName "PC Detective X"
 #define MyAppDisplayName "PC Detective"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.0.3"
 #endif
 #ifndef MyVersionInfoVersion
-  #define MyVersionInfoVersion "1.0.1.0"
+  #define MyVersionInfoVersion "1.0.3.0"
 #endif
 #define MyAppPublisher "PC Detective X Systems Engineering"
 #define MyAppExeName "pc-detective-x.exe"
@@ -170,6 +170,8 @@ Source: "{#StageDir}\scripts\game_safety.ps1"; DestDir: "{app}\scripts"; Flags: 
 Source: "{#StageDir}\tools\PresentMon\PresentMon-2.6.0-x64.exe"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion
 Source: "{#StageDir}\tools\PresentMon\LICENSE.txt"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion
 Source: "{#StageDir}\tools\PresentMon\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}\tools\PresentMon"; Flags: ignoreversion
+Source: "{#StageDir}\pcdx-thermal-broker.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\tools\PawnIO\modules\IntelMSR.bin"; DestDir: "{app}\tools\PawnIO\modules"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\docs\V7_ARCHITECTURE_AR.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "{#StageDir}\docs\V7_INSTALLER_AND_SECURITY_AUDIT.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "{#StageDir}\docs\V7_USER_GUIDE_AND_TROUBLESHOOTING_AR_EN.md"; DestDir: "{app}\docs"; Flags: ignoreversion

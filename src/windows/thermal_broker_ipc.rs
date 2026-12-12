@@ -919,12 +919,17 @@ pub fn query_broker_service_state() -> BrokerServiceState {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let Ok(svc) = (unsafe { OpenServiceW(scm, PCWSTR(svc_w.as_ptr()), SERVICE_QUERY_STATUS) })
-    else {
-        unsafe {
-            let _ = CloseServiceHandle(scm);
+    let svc = match unsafe { OpenServiceW(scm, PCWSTR(svc_w.as_ptr()), SERVICE_QUERY_STATUS) } {
+        Ok(s) => s,
+        Err(e) => {
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            if e.code().0 as u32 == 0x8007_0005 {
+                return BrokerServiceState::Other(5);
+            }
+            return BrokerServiceState::NotInstalled;
         }
-        return BrokerServiceState::NotInstalled;
     };
 
     let mut ssp = SERVICE_STATUS_PROCESS::default();
@@ -966,7 +971,7 @@ fn start_demand_broker_service_and_wait_pid(timeout_ms: u64) -> Result<u32, Ther
     use windows::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, StartServiceW,
         SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
-        SERVICE_START, SERVICE_STATUS_PROCESS,
+        SERVICE_START, SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
     };
 
     let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
@@ -1009,6 +1014,7 @@ fn start_demand_broker_service_and_wait_pid(timeout_ms: u64) -> Result<u32, Ther
     let started = Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
     let mut running_pid = None;
+    let mut stopped_early = false;
     while started.elapsed() < timeout {
         let mut ssp = SERVICE_STATUS_PROCESS::default();
         let mut needed = 0u32;
@@ -1020,11 +1026,17 @@ fn start_demand_broker_service_and_wait_pid(timeout_ms: u64) -> Result<u32, Ther
         };
         if unsafe { QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed) }
             .is_ok()
-            && ssp.dwCurrentState == SERVICE_RUNNING
-            && ssp.dwProcessId != 0
         {
-            running_pid = Some(ssp.dwProcessId);
-            break;
+            if ssp.dwCurrentState == SERVICE_RUNNING && ssp.dwProcessId != 0 {
+                running_pid = Some(ssp.dwProcessId);
+                break;
+            }
+            if ssp.dwCurrentState == SERVICE_STOPPED
+                && started.elapsed() >= Duration::from_millis(160)
+            {
+                stopped_early = true;
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -1032,6 +1044,12 @@ fn start_demand_broker_service_and_wait_pid(timeout_ms: u64) -> Result<u32, Ther
     unsafe {
         let _ = CloseServiceHandle(svc);
         let _ = CloseServiceHandle(scm);
+    }
+
+    if stopped_early {
+        return Err(ThermalBrokerError::StartFailed(
+            "PcdxThermalBroker stopped immediately during startup (likely active gaming gate or PawnIO unavailable)".into(),
+        ));
     }
 
     running_pid.ok_or_else(|| {

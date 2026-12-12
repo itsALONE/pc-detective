@@ -75,7 +75,7 @@ fn inventory_covers_each_supplied_identity_once() {
             count
         )
     }
-    assert_eq!(c.len(), 145);
+    assert_eq!(c.len(), 170);
 }
 #[test]
 fn translations_and_hidden_details_search() {
@@ -616,9 +616,9 @@ fn tweak_detective_preserves_evidence_sources_and_local_findings() {
 
     let report = investigate(&c, &s);
     assert!(report.zero_writes_performed);
-    assert_eq!(report.total_definitions, 145);
+    assert_eq!(report.total_definitions, 170);
     assert_eq!(report.reference_definitions, 132);
-    assert_eq!(report.additional_definitions, 13);
+    assert_eq!(report.additional_definitions, 38);
     assert!(report
         .findings
         .iter()

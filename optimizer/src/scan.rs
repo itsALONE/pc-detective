@@ -173,6 +173,10 @@ pub fn observe(d: &Definition, s: &Scan) -> Observation {
             | "reg.allowtelemetry"
             | "reg.excludewudriversinqualityupdate"
             | "background.policy"
+            | "privacy.bing-search"
+            | "privacy.copilot-button"
+            | "privacy.consumer-features"
+            | "updates.delivery-optimization"
     );
     let policy = (!is_direct_writable_policy_key && d.target.contains("\\Policies\\"))
         || (matches!(

@@ -308,16 +308,27 @@ pub fn is_genuine_cpu_sensor_name(sensor_orig: &str) -> bool {
     //   "CPU [#0]: Intel Core i9-14900KF: DTS"
     //   "CPU [#0]: Intel Core i9-14900KF: Enhanced"
     //   "CPU [#0]: AMD Ryzen 9 7950X3D"
-    // Check explicit CPU prefix first, while still blocking any non-CPU tokens like GPU/ACPI/Motherboard.
+    //   "CPU [#0]: AMD Ryzen 5 5600G with Radeon Graphics" (AMD APU — must NOT be rejected by "radeon"!)
+    //   "CPU [#0]: Intel Core Ultra 7 155H w/ Intel Arc Graphics"
+    let has_explicit_cpu_prefix =
+        lower.starts_with("cpu [#") || lower.starts_with("cpu:") || lower.starts_with("cpu ");
     for bad in EXCLUDED_FAMILIES {
         if lower.contains(bad) {
-            return false;
+            // Allow genuine AMD/Intel APU CPU sensors whose marketing name includes integrated
+            // Radeon / Intel Arc graphics, as long as the header explicitly starts with `CPU [#` / `CPU:`.
+            let is_igpu_suffix_on_cpu_header = has_explicit_cpu_prefix
+                && matches!(*bad, "radeon" | "amd radeon" | "intel arc")
+                && (lower.contains("ryzen")
+                    || lower.contains("athlon")
+                    || lower.contains("intel core")
+                    || lower.contains("intel(r) core"));
+            if !is_igpu_suffix_on_cpu_header {
+                return false;
+            }
         }
     }
 
-    lower.starts_with("cpu [#")
-        || lower.starts_with("cpu:")
-        || lower.starts_with("cpu ")
+    has_explicit_cpu_prefix
         || lower.contains("intel core")
         || lower.contains("intel(r) core")
         || lower.contains("intel xeon")

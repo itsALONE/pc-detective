@@ -208,6 +208,58 @@ impl AnalysisScope {
     }
 }
 
+/// Minimum realistic rendered gameplay frame time (ms). Frames shorter than 0.85 ms (~1,176 FPS)
+/// occur from uncapped menus/splash screens or duplicate PresentMon packets and must not corrupt
+/// `Max FPS` (e.g., `6743 FPS`) or collapse the rolling stutter baseline.
+pub const MIN_REALISTIC_GAMEPLAY_FRAME_TIME_MS: f64 = 0.85;
+/// Lower bound for numerically valid frame times (ms) accepted into statistics (`0.01 ms` = 100,000 FPS)
+/// so extreme subnormal values like `1e-308` cannot overflow `1000.0 / ft` to `f64::INFINITY`.
+pub const MIN_VALID_FRAME_TIME_MS: f64 = 0.01;
+/// Upper bound for numerically valid frame times (ms) (`60 s`) so corrupted `1e308` samples cannot
+/// overflow cumulative sums or produce `NaN` / `Infinity` durations.
+pub const MAX_VALID_FRAME_TIME_MS: f64 = 60_000.0;
+/// Extreme isolated frame-time stall threshold (ms) indicative of loading screens, shader-cache
+/// freezes, or scene transitions (e.g. `1235.5 ms`) rather than active gameplay micro-stutters.
+pub const LOADING_SCREEN_FREEZE_MS: f64 = 500.0;
+
+/// Returns `true` when `ft_ms` is finite and within numerically valid frame-time bounds (`0.01..=60,000 ms`).
+#[inline]
+pub fn is_valid_frame_time_ms(ft_ms: f64) -> bool {
+    ft_ms.is_finite() && (MIN_VALID_FRAME_TIME_MS..=MAX_VALID_FRAME_TIME_MS).contains(&ft_ms)
+}
+
+/// Converts a relative frame offset in seconds to signed milliseconds without `i64` overflow or `NaN` UB.
+#[inline]
+pub fn seconds_to_ms_saturated(seconds: f64) -> i64 {
+    if !seconds.is_finite() {
+        return 0;
+    }
+    let ms = (seconds * 1000.0).round();
+    if !ms.is_finite() {
+        return 0;
+    }
+    ms.clamp(-86_400_000_000.0, 86_400_000_000.0) as i64
+}
+
+/// Adds a relative offset in seconds to a Unix millisecond anchor using saturating arithmetic.
+#[inline]
+pub fn anchor_plus_seconds_ms(anchor_ms: i64, seconds: f64) -> i64 {
+    anchor_ms.saturating_add(seconds_to_ms_saturated(seconds))
+}
+
+/// Returns `true` when `ft_ms` is an unrealistically short sub-millisecond uncapped-menu or
+/// duplicate-present burst (`< 0.85 ms`, i.e., `> ~1176 FPS`).
+#[inline]
+pub fn is_uncapped_menu_burst_frame(ft_ms: f64) -> bool {
+    ft_ms.is_finite() && ft_ms > 0.0 && ft_ms < MIN_REALISTIC_GAMEPLAY_FRAME_TIME_MS
+}
+
+/// Returns `true` when `ft_ms` is an extreme loading-screen / scene-transition stall (`>= 500 ms`).
+#[inline]
+pub fn is_loading_screen_freeze_frame(ft_ms: f64) -> bool {
+    ft_ms.is_finite() && ft_ms >= LOADING_SCREEN_FREEZE_MS
+}
+
 /// Default cooldown window (seconds) excluded at the start of a gameplay segment so alt-tab / focus
 /// transition jitter does not pollute real gameplay metrics.
 pub const DEFAULT_GAMEPLAY_TRANSITION_COOLDOWN_S: f64 = 3.0;
@@ -519,7 +571,7 @@ impl FocusTimeline {
             let anchor = self.capture_anchor_unix_ms.unwrap_or(0);
             if self.transitions.len() < Self::MAX_TRANSITIONS {
                 self.transitions.push(FocusTransitionEvent {
-                    timestamp_unix_ms: anchor + (time_s * 1000.0).round() as i64,
+                    timestamp_unix_ms: anchor_plus_seconds_ms(anchor, time_s),
                     relative_time_s: Some(time_s),
                     from_state: prev,
                     to_state,
@@ -541,6 +593,17 @@ impl FocusTimeline {
 
     /// Classifies a sample at relative time `time_s` (seconds from capture start).
     pub fn classify_sample_time(&self, time_s: f64) -> GameFocusState {
+        self.classify_sample_time_with_duration(time_s, 0.0)
+    }
+
+    /// Classifies a sample starting at `time_s` and spanning `frame_time_ms` ms so a long
+    /// stall occurring right as Alt+Tab / window focus change begins is attributed to
+    /// `TransitionCooldown` even when the stall duration exceeds `pre_transition_buffer_s`.
+    pub fn classify_sample_time_with_duration(
+        &self,
+        time_s: f64,
+        frame_time_ms: f64,
+    ) -> GameFocusState {
         let pre_buf = if self.pre_transition_buffer_s > 0.0 {
             self.pre_transition_buffer_s
         } else {
@@ -551,6 +614,12 @@ impl FocusTimeline {
         } else {
             DEFAULT_FOCUS_TRANSITION_COOLDOWN_S
         });
+        let span_s = if frame_time_ms.is_finite() && frame_time_ms > 0.0 {
+            (frame_time_ms / 1000.0).min(5.0)
+        } else {
+            0.0
+        };
+        let end_s = time_s + span_s;
 
         for tr in &self.transitions {
             let Some(tr_s) = tr.relative_time_s else {
@@ -561,7 +630,9 @@ impl FocusTimeline {
                 GameFocusState::Background => post_cd.min(0.65),
                 _ => post_cd,
             };
-            if time_s >= (tr_s - pre_buf) && time_s <= (tr_s + after_cd) {
+            let win_start = tr_s - pre_buf;
+            let win_end = tr_s + after_cd;
+            if end_s >= win_start && time_s <= win_end {
                 return GameFocusState::TransitionCooldown;
             }
         }
@@ -584,7 +655,7 @@ impl FocusTimeline {
             return;
         }
         for s in samples {
-            let st = self.classify_sample_time(s.time_s);
+            let st = self.classify_sample_time_with_duration(s.time_s, s.frame_time_ms);
             if st != GameFocusState::Unknown || !self.intervals.is_empty() {
                 s.focus_state = st;
             }
@@ -601,11 +672,16 @@ pub struct FocusFilterResult {
     pub excluded_background_time_s: f64,
     pub unknown_focus_frames: usize,
     pub excluded_unknown_time_s: f64,
+    pub loading_frames_excluded: usize,
+    pub excluded_loading_time_s: f64,
+    pub uncapped_menu_frames_excluded: usize,
 }
 
 /// Filters `samples` to Focused Gameplay by excluding Background and TransitionCooldown frames
-/// (plus Unknown frames whenever active focus tracking is present, while keeping offline CSV fallback
-/// intact when no focus timeline exists), returning kept frames and exact excluded counts/durations.
+/// (plus Unknown frames whenever active focus tracking is present, uncapped menu/duplicate burst
+/// frames `< 0.85 ms`, and contextual loading-screen hangs: `>= 2,000 ms` pauses or `>= 500 ms`
+/// freezes clustered with other loading stalls, uncapped menu bursts, or swap-chain transitions,
+/// while preserving genuine standalone mid-gameplay hitches and offline CSV fallback).
 pub fn filter_focused_gameplay_samples(
     samples: &[FrameSample],
     timeline: Option<&FocusTimeline>,
@@ -614,7 +690,45 @@ pub fn filter_focused_gameplay_samples(
     let mut out = FocusFilterResult::default();
     let use_manual = manual_window.filter(|w| w.active);
     let has_active_tracking = timeline.is_some_and(|tl| tl.has_verified_focus_tracking());
-    for s in samples {
+
+    // Pre-collect timestamps of loading-screen context markers (other >=500ms freezes or <0.85ms
+    // uncapped menu bursts) so genuine multi-pause loading screens and menu->load transitions are
+    // filtered cleanly without hiding an isolated mid-gameplay freeze (e.g., 1204.5 ms in a match).
+    const LOADING_CLUSTER_WINDOW_S: f64 = 5.0;
+    const HARD_LOADING_FREEZE_MS: f64 = 2000.0;
+    let mut menu_burst_times: Vec<f64> = Vec::new();
+    let mut freeze_times: Vec<(usize, f64)> = Vec::new();
+    for (idx, s) in samples.iter().enumerate() {
+        if is_uncapped_menu_burst_frame(s.frame_time_ms) {
+            menu_burst_times.push(s.time_s);
+        } else if is_loading_screen_freeze_frame(s.frame_time_ms) {
+            freeze_times.push((idx, s.time_s));
+        }
+    }
+    let is_contextual_loading_freeze = |idx: usize, s: &FrameSample| -> bool {
+        if !is_loading_screen_freeze_frame(s.frame_time_ms) {
+            return false;
+        }
+        if s.frame_time_ms >= HARD_LOADING_FREEZE_MS {
+            return true;
+        }
+        let t = s.time_s;
+        if menu_burst_times
+            .iter()
+            .any(|&mt| (mt - t).abs() <= LOADING_CLUSTER_WINDOW_S)
+        {
+            return true;
+        }
+        if freeze_times
+            .iter()
+            .any(|&(fi, ft)| fi != idx && (ft - t).abs() <= LOADING_CLUSTER_WINDOW_S)
+        {
+            return true;
+        }
+        false
+    };
+
+    for (idx, s) in samples.iter().enumerate() {
         let dt_s = if s.frame_time_ms.is_finite() && s.frame_time_ms > 0.0 {
             s.frame_time_ms / 1000.0
         } else {
@@ -638,13 +752,14 @@ pub fn filter_focused_gameplay_samples(
 
         let resolved_state = match s.focus_state {
             GameFocusState::Unknown => timeline
-                .map(|tl| tl.classify_sample_time(s.time_s))
+                .map(|tl| tl.classify_sample_time_with_duration(s.time_s, s.frame_time_ms))
                 .unwrap_or(GameFocusState::Unknown),
             explicit => {
                 // Re-check timeline transitions and background intervals so late-detected
                 // focus-loss frames and the post-Alt+Tab grace window are ALWAYS excluded.
                 if let Some(tl) = timeline {
-                    let classified = tl.classify_sample_time(s.time_s);
+                    let classified =
+                        tl.classify_sample_time_with_duration(s.time_s, s.frame_time_ms);
                     if matches!(
                         classified,
                         GameFocusState::TransitionCooldown | GameFocusState::Background
@@ -669,14 +784,26 @@ pub fn filter_focused_gameplay_samples(
                 out.excluded_background_time_s += dt_s;
             }
             GameFocusState::Foreground => {
-                let mut cloned = s.clone();
-                cloned.focus_state = GameFocusState::Foreground;
-                out.kept_samples.push(cloned);
+                if is_uncapped_menu_burst_frame(s.frame_time_ms) {
+                    out.uncapped_menu_frames_excluded += 1;
+                } else if is_contextual_loading_freeze(idx, s) {
+                    out.loading_frames_excluded += 1;
+                    out.excluded_loading_time_s += dt_s;
+                } else {
+                    let mut cloned = s.clone();
+                    cloned.focus_state = GameFocusState::Foreground;
+                    out.kept_samples.push(cloned);
+                }
             }
             GameFocusState::Unknown => {
                 out.unknown_focus_frames += 1;
                 if has_active_tracking {
                     out.excluded_unknown_time_s += dt_s;
+                } else if is_uncapped_menu_burst_frame(s.frame_time_ms) {
+                    out.uncapped_menu_frames_excluded += 1;
+                } else if is_contextual_loading_freeze(idx, s) {
+                    out.loading_frames_excluded += 1;
+                    out.excluded_loading_time_s += dt_s;
                 } else {
                     out.kept_samples.push(s.clone());
                 }
@@ -704,7 +831,14 @@ pub fn filter_gameplay_segment_samples_with_duration(
                 continue;
             }
         }
-        if s.time_s < cooldown_end {
+        if s.time_s < cooldown_end
+            || matches!(
+                s.focus_state,
+                GameFocusState::Background | GameFocusState::TransitionCooldown
+            )
+            || is_uncapped_menu_burst_frame(s.frame_time_ms)
+            || is_loading_screen_freeze_frame(s.frame_time_ms)
+        {
             transition_excluded += 1;
             if s.frame_time_ms.is_finite() && s.frame_time_ms > 0.0 {
                 excluded_s += s.frame_time_ms / 1000.0;
@@ -854,17 +988,19 @@ pub enum StutterClassification {
     FocusTransitionHitch,
     BackgroundFpsCap,
     StableLowFpsPacing,
+    LoadingOrSceneTransition,
     SustainedFpsDegradation,
     #[default]
     InsufficientEvidence,
 }
 
 impl StutterClassification {
-    pub const ALL: [StutterClassification; 6] = [
+    pub const ALL: [StutterClassification; 7] = [
         StutterClassification::ConfirmedFocusedGameplayStutter,
         StutterClassification::FocusTransitionHitch,
         StutterClassification::BackgroundFpsCap,
         StutterClassification::StableLowFpsPacing,
+        StutterClassification::LoadingOrSceneTransition,
         StutterClassification::SustainedFpsDegradation,
         StutterClassification::InsufficientEvidence,
     ];
@@ -902,6 +1038,12 @@ impl StutterClassification {
             }
             (StutterClassification::StableLowFpsPacing, Language::Arabic) => {
                 "وتيرة إطارات منخفضة مستقرة (قائمة / سقف ثابت)"
+            }
+            (StutterClassification::LoadingOrSceneTransition, Language::English) => {
+                "Loading screen / scene transition freeze"
+            }
+            (StutterClassification::LoadingOrSceneTransition, Language::Arabic) => {
+                "تجمّد شاشة تحميل / انتقال مشهد"
             }
             (StutterClassification::SustainedFpsDegradation, Language::English) => {
                 "Sustained FPS degradation during focused gameplay"
@@ -941,6 +1083,12 @@ impl StutterClassification {
             }
             (StutterClassification::StableLowFpsPacing, Language::Arabic) => {
                 "وتيرة إطارات منخفضة لكنها منتظمة ومستقرة (مثل قائمة أو سقف 30/60 FPS) دون تقطيع متذبذب."
+            }
+            (StutterClassification::LoadingOrSceneTransition, Language::English) => {
+                "Isolated multi-hundred-millisecond freeze (>= 500 ms) typical of a loading screen, level stream, or scene switch — excluded from active gameplay stutter counts."
+            }
+            (StutterClassification::LoadingOrSceneTransition, Language::Arabic) => {
+                "تجمّد معزول طويل (>= 500 مللي ثانية) معتاد أثناء شاشات التحميل أو تبديل المشاهد — مستبعد من عدّاد تقطيع اللعب الفعلي."
             }
             (StutterClassification::SustainedFpsDegradation, Language::English) => {
                 "Prolonged FPS drop against the rolling focused gameplay baseline over multiple consecutive frames."
@@ -1019,9 +1167,17 @@ pub struct FrameStatsSummary {
     #[serde(default)]
     pub slow_frames_over_50ms: usize,
     pub stutter_spike_count: usize,
-    /// Clustered adaptive stutter episodes (prevents slow lobbies from causing false stutters).
+    /// True when `stutter_spike_count` exceeded the retained `spikes` memory cap (1,200);
+    /// `stutter_spike_count` always reflects the true total, while `spikes` holds the worst 1,200.
+    #[serde(default)]
+    pub stutter_spikes_capped: bool,
+    /// Clustered adaptive stutter episodes (true session total; prevents slow lobbies from causing false stutters).
     #[serde(default)]
     pub stutter_episode_count: usize,
+    /// True when `stutter_episode_count` exceeded the retained `stutter_episodes` memory cap (400);
+    /// `stutter_episode_count` and `confirmed_focused_stutter_count` always hold the true totals.
+    #[serde(default)]
+    pub stutter_episodes_capped: bool,
     #[serde(default)]
     pub stutter_episodes: Vec<StutterEpisode>,
     #[serde(default)]
@@ -1030,6 +1186,8 @@ pub struct FrameStatsSummary {
     pub focus_transition_hitch_count: usize,
     #[serde(default)]
     pub background_cap_episode_count: usize,
+    #[serde(default)]
+    pub loading_transition_episode_count: usize,
     #[serde(default)]
     pub overall_stutter_classification: StutterClassification,
     #[serde(default)]
@@ -1046,6 +1204,14 @@ pub struct FrameStatsSummary {
     pub unknown_focus_frames_excluded: usize,
     #[serde(default)]
     pub excluded_unknown_time_s: f64,
+    /// Extreme loading-screen / scene-transition freeze frames (`>= 500 ms`) excluded from Focused Gameplay.
+    #[serde(default)]
+    pub loading_frames_excluded: usize,
+    #[serde(default)]
+    pub excluded_loading_time_s: f64,
+    /// Sub-millisecond uncapped menu / duplicate-present burst frames (`< 0.85 ms`) excluded from Focused Gameplay.
+    #[serde(default)]
+    pub uncapped_menu_frames_excluded: usize,
     /// `Some(count)` ONLY when the capture source actually contains a `Dropped` column.
     pub verified_display_drop_count: Option<usize>,
     #[serde(default)]
@@ -1155,30 +1321,42 @@ impl FrameStatsSummary {
                 _ => format!("{n} نوبة مؤكدة"),
             }
         };
+        let cap_note_en = if self.stutter_episodes_capped {
+            format!(" (top {} detailed)", self.stutter_episodes.len())
+        } else {
+            String::new()
+        };
+        let cap_note_ar = if self.stutter_episodes_capped {
+            format!(" (تفاصيل أشد {})", self.stutter_episodes.len())
+        } else {
+            String::new()
+        };
         match (scope, non_gp, lang) {
             (AnalysisScope::FocusedGameplay, 0, Language::Arabic)
-            | (AnalysisScope::GameplayOnly, 0, Language::Arabic) => ar_confirmed_only(confirmed),
+            | (AnalysisScope::GameplayOnly, 0, Language::Arabic) => {
+                format!("{}{cap_note_ar}", ar_confirmed_only(confirmed))
+            }
             (AnalysisScope::FocusedGameplay, 0, Language::English)
             | (AnalysisScope::GameplayOnly, 0, Language::English) => {
-                format!("{confirmed} confirmed")
+                format!("{confirmed} confirmed{cap_note_en}")
             }
             (AnalysisScope::FocusedGameplay, n, Language::Arabic)
             | (AnalysisScope::GameplayOnly, n, Language::Arabic) => {
-                format!("{confirmed} مؤكدة (\u{2066}+{n}\u{2069} تحول وتيرة / غير تقطيع)")
+                format!("{confirmed} مؤكدة{cap_note_ar} (\u{2066}+{n}\u{2069} تحميل/وتيرة)")
             }
             (AnalysisScope::FocusedGameplay, n, Language::English)
             | (AnalysisScope::GameplayOnly, n, Language::English) => {
-                format!("{confirmed} confirmed (+{n} cadence shift)")
+                format!("{confirmed} confirmed{cap_note_en} (+{n} loading/cadence)")
             }
-            (_, 0, Language::Arabic) => ar_confirmed_only(confirmed),
-            (_, 0, Language::English) => format!("{confirmed} confirmed"),
+            (_, 0, Language::Arabic) => format!("{}{cap_note_ar}", ar_confirmed_only(confirmed)),
+            (_, 0, Language::English) => format!("{confirmed} confirmed{cap_note_en}"),
             (_, n, Language::Arabic) => {
                 format!(
-                    "{confirmed} أثناء اللعب (\u{2066}+{n}\u{2069} خلفية/انتقال، الإجمالي {total})"
+                    "{confirmed} أثناء اللعب{cap_note_ar} (\u{2066}+{n}\u{2069} خلفية/انتقال، الإجمالي {total})"
                 )
             }
             (_, n, Language::English) => {
-                format!("{confirmed} gameplay (+{n} bg/transition, {total} total)")
+                format!("{confirmed} gameplay{cap_note_en} (+{n} bg/transition, {total} total)")
             }
         }
     }
@@ -1486,6 +1664,7 @@ impl FrameStatsSummary {
 pub struct SwapChainFilterState {
     pub primary_swap_chain: Option<String>,
     last_primary_time_s: f64,
+    last_failover_time_s: Option<f64>,
     distinct_chains: HashSet<String>,
     pending_switch_chain: Option<String>,
     pending_switch_count: usize,
@@ -1495,6 +1674,13 @@ pub struct SwapChainFilterState {
 impl SwapChainFilterState {
     pub fn distinct_count(&self) -> usize {
         self.distinct_chains.len()
+    }
+
+    /// Returns `true` within 2.0 seconds after a primary swap-chain recreation / failover
+    /// (e.g. fullscreen/borderless switch or loading-screen swap-chain handoff).
+    pub fn in_failover_cooldown(&self, time_s: f64) -> bool {
+        self.last_failover_time_s
+            .is_some_and(|t0| time_s >= t0 && (time_s - t0) <= 2.0)
     }
 
     pub fn accept(&mut self, swap_chain: Option<&str>, time_s: f64) -> bool {
@@ -1527,6 +1713,7 @@ impl SwapChainFilterState {
                     if self.pending_switch_count >= 3 {
                         self.primary_swap_chain = Some(addr.to_owned());
                         self.last_primary_time_s = time_s;
+                        self.last_failover_time_s = Some(time_s);
                         self.pending_switch_chain = None;
                         self.pending_switch_count = 0;
                         true
@@ -1809,7 +1996,7 @@ impl PresentMonFrameCapture {
             let Ok(ft_ms) = ft_str.parse::<f64>() else {
                 continue;
             };
-            if !ft_ms.is_finite() || ft_ms <= 0.0 || ft_ms > 60_000.0 {
+            if !is_valid_frame_time_ms(ft_ms) {
                 continue;
             }
 
@@ -2086,12 +2273,17 @@ pub fn summarize_frames_with_thresholds(
 ) -> FrameStatsSummary {
     let valid_samples: Vec<&FrameSample> = samples
         .iter()
-        .filter(|s| s.frame_time_ms.is_finite() && s.frame_time_ms > 0.0)
+        .filter(|s| is_valid_frame_time_ms(s.frame_time_ms))
         .collect();
     let n = valid_samples.len();
     if n == 0 {
+        let safe_min_spike = if thresholds.min_spike_ms.is_finite() {
+            thresholds.min_spike_ms.clamp(8.0, 500.0)
+        } else {
+            33.34
+        };
         return FrameStatsSummary {
-            effective_spike_threshold_ms: thresholds.min_spike_ms.clamp(8.0, 500.0),
+            effective_spike_threshold_ms: safe_min_spike,
             verified_display_drop_count: if has_dropped_column { Some(0) } else { None },
             pacing_regime: FramePacingRegime::InsufficientData,
             ..Default::default()
@@ -2134,7 +2326,11 @@ pub fn summarize_frames_with_thresholds(
     let mut sorted_ft: Vec<f64> = valid_samples.iter().map(|s| s.frame_time_ms).collect();
     sorted_ft.sort_by(|a, b| a.total_cmp(b));
 
-    let min_ft = sorted_ft[0];
+    let min_ft = sorted_ft
+        .iter()
+        .copied()
+        .find(|&ft| !is_uncapped_menu_burst_frame(ft))
+        .unwrap_or(sorted_ft[0]);
     let max_ft = sorted_ft[sorted_ft.len() - 1];
     let median_ft = percentile_sorted(&sorted_ft, 0.50);
     let p95_ft = percentile_sorted(&sorted_ft, 0.95);
@@ -2164,9 +2360,19 @@ pub fn summarize_frames_with_thresholds(
     let mut dropped_count = 0usize;
     let mut distinct_chains: HashSet<&str> = HashSet::new();
     let mut primary_chain: Option<String> = None;
+    let mut uncapped_menu_count = 0usize;
+    let mut loading_freeze_count = 0usize;
+    let mut loading_freeze_time_s = 0.0_f64;
+    let mut spike_tracker = AdaptiveStutterTracker::default();
 
     for &s in &valid_samples {
         let ft = s.frame_time_ms;
+        if is_uncapped_menu_burst_frame(ft) {
+            uncapped_menu_count += 1;
+        } else if is_loading_screen_freeze_frame(ft) {
+            loading_freeze_count += 1;
+            loading_freeze_time_s += ft / 1000.0;
+        }
         if ft < 8.0 {
             histogram.under_8_ms += 1;
         } else if ft <= 16.7 {
@@ -2199,31 +2405,32 @@ pub fn summarize_frames_with_thresholds(
                 distinct_chains.insert(sc);
             }
         }
-        if ft >= spike_threshold_ms {
+        let rolling_baseline = spike_tracker.local_baseline_ms().unwrap_or(median_ft);
+        let adaptive_spike_thresh = sanitized_fixed_spike_threshold(rolling_baseline, thresholds);
+        spike_tracker.feed(s, thresholds);
+        if !is_uncapped_menu_burst_frame(ft)
+            && !is_loading_screen_freeze_frame(ft)
+            && ft >= adaptive_spike_thresh
+        {
             spikes.push(FrameSpikeEvent {
                 time_s: s.time_s,
                 frame_time_ms: ft,
-                baseline_ms: median_ft,
+                baseline_ms: rolling_baseline,
                 verified_dropped: s.dropped,
                 focus_state: s.focus_state,
             });
         }
     }
 
-    let stutter_episodes = analyze_adaptive_stutter_episodes(samples, thresholds);
+    spike_tracker.finish();
+    let stutter_episode_count = spike_tracker.total_episode_count;
+    let confirmed_focused_stutter_count = spike_tracker.total_confirmed_focused_count;
+    let focus_transition_hitch_count = spike_tracker.total_focus_transition_count;
+    let background_cap_episode_count = spike_tracker.total_background_cap_count;
+    let loading_transition_episode_count = spike_tracker.total_loading_transition_count;
+    let stutter_episodes = spike_tracker.completed_episodes;
+    let stutter_episodes_capped = stutter_episode_count > stutter_episodes.len();
     let pacing_regime = classify_frame_pacing_regime(n, median_ft, p95_ft, &stutter_episodes);
-    let confirmed_focused_stutter_count = stutter_episodes
-        .iter()
-        .filter(|e| e.classification.is_confirmed_gameplay_stutter())
-        .count();
-    let focus_transition_hitch_count = stutter_episodes
-        .iter()
-        .filter(|e| e.classification == StutterClassification::FocusTransitionHitch)
-        .count();
-    let background_cap_episode_count = stutter_episodes
-        .iter()
-        .filter(|e| e.classification == StutterClassification::BackgroundFpsCap)
-        .count();
     let overall_stutter_classification =
         classify_overall_stutter(n, pacing_regime, &stutter_episodes);
 
@@ -2232,6 +2439,14 @@ pub fn summarize_frames_with_thresholds(
     } else {
         None
     };
+
+    let total_spike_count = spikes.len();
+    let stutter_spikes_capped = total_spike_count > StreamingFrameAggregator::MAX_SPIKES;
+    if stutter_spikes_capped {
+        spikes.sort_by(|a, b| b.frame_time_ms.total_cmp(&a.frame_time_ms));
+        spikes.truncate(StreamingFrameAggregator::MAX_SPIKES);
+        spikes.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+    }
 
     FrameStatsSummary {
         frame_count: n,
@@ -2254,12 +2469,15 @@ pub fn summarize_frames_with_thresholds(
         slow_frames_over_16_7ms: slow_16,
         slow_frames_over_33_3ms: slow_33,
         slow_frames_over_50ms: slow_50,
-        stutter_spike_count: spikes.len(),
-        stutter_episode_count: stutter_episodes.len(),
+        stutter_spike_count: total_spike_count,
+        stutter_spikes_capped,
+        stutter_episode_count,
+        stutter_episodes_capped,
         stutter_episodes,
         confirmed_focused_stutter_count,
         focus_transition_hitch_count,
         background_cap_episode_count,
+        loading_transition_episode_count,
         overall_stutter_classification,
         pacing_regime,
         transition_frames_excluded: 0,
@@ -2268,6 +2486,9 @@ pub fn summarize_frames_with_thresholds(
         excluded_background_time_s: 0.0,
         unknown_focus_frames_excluded: 0,
         excluded_unknown_time_s: 0.0,
+        loading_frames_excluded: loading_freeze_count,
+        excluded_loading_time_s: loading_freeze_time_s,
+        uncapped_menu_frames_excluded: uncapped_menu_count,
         verified_display_drop_count: if has_dropped_column {
             Some(dropped_count)
         } else {
@@ -2414,6 +2635,11 @@ struct AdaptiveStutterTracker {
     open_cluster: Option<OpenEpisodeCluster>,
     completed_episodes: Vec<StutterEpisode>,
     next_episode_id: usize,
+    total_episode_count: usize,
+    total_confirmed_focused_count: usize,
+    total_focus_transition_count: usize,
+    total_background_cap_count: usize,
+    total_loading_transition_count: usize,
 }
 
 impl AdaptiveStutterTracker {
@@ -2488,7 +2714,10 @@ impl AdaptiveStutterTracker {
 
     fn feed(&mut self, sample: &FrameSample, thresholds: FrameSpikeThresholds) {
         let ft = sample.frame_time_ms;
-        if !ft.is_finite() || ft <= 0.0 {
+        if !is_valid_frame_time_ms(ft)
+            || !sample.time_s.is_finite()
+            || is_uncapped_menu_burst_frame(ft)
+        {
             return;
         }
 
@@ -2658,11 +2887,12 @@ impl AdaptiveStutterTracker {
         } else {
             0.0
         };
-        let drop_ratio_pct = if baseline_fps > 0.0 {
-            ((baseline_fps - min_fps) / baseline_fps * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
+        let drop_ratio_pct =
+            if baseline_fps.is_finite() && baseline_fps > 0.0 && min_fps.is_finite() {
+                ((baseline_fps - min_fps) / baseline_fps * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
 
         let kind = if cluster.slow_frame_count == 1 {
             StutterEpisodeKind::SingleSevereHitch
@@ -2693,7 +2923,13 @@ impl AdaptiveStutterTracker {
                 GameFocusState::TransitionCooldown => StutterClassification::FocusTransitionHitch,
                 GameFocusState::Background => StutterClassification::BackgroundFpsCap,
                 GameFocusState::Foreground | GameFocusState::Unknown => {
-                    if kind == StutterEpisodeKind::SustainedFpsDrop && cluster.slow_frame_count >= 5
+                    if is_loading_screen_freeze_frame(cluster.peak_frame_time_ms)
+                        && cluster.slow_frame_count <= 2
+                        && cluster.local_baseline_ms <= 35.0
+                    {
+                        StutterClassification::LoadingOrSceneTransition
+                    } else if kind == StutterEpisodeKind::SustainedFpsDrop
+                        && cluster.slow_frame_count >= 5
                     {
                         StutterClassification::SustainedFpsDegradation
                     } else {
@@ -2704,10 +2940,27 @@ impl AdaptiveStutterTracker {
         };
 
         self.next_episode_id += 1;
+        self.total_episode_count += 1;
+        if classification.is_confirmed_gameplay_stutter() {
+            self.total_confirmed_focused_count += 1;
+        } else {
+            match classification {
+                StutterClassification::FocusTransitionHitch => {
+                    self.total_focus_transition_count += 1;
+                }
+                StutterClassification::BackgroundFpsCap => {
+                    self.total_background_cap_count += 1;
+                }
+                StutterClassification::LoadingOrSceneTransition => {
+                    self.total_loading_transition_count += 1;
+                }
+                _ => {}
+            }
+        }
         let ep = StutterEpisode {
             episode_id: self.next_episode_id,
             start_time_s: cluster.start_time_s,
-            end_time_s: cluster.last_time_s,
+            end_time_s: cluster.last_time_s.max(cluster.start_time_s),
             duration_ms: cluster.duration_ms,
             local_baseline_ms: cluster.local_baseline_ms,
             local_baseline_fps: baseline_fps,
@@ -2734,7 +2987,10 @@ impl AdaptiveStutterTracker {
                         .then_with(|| a.peak_frame_time_ms.total_cmp(&b.peak_frame_time_ms))
                 })
         {
-            if ep.severity >= lowest.severity && ep.peak_frame_time_ms > lowest.peak_frame_time_ms {
+            if ep.severity > lowest.severity
+                || (ep.severity == lowest.severity
+                    && ep.peak_frame_time_ms > lowest.peak_frame_time_ms)
+            {
                 self.completed_episodes[idx] = ep;
                 self.completed_episodes
                     .sort_by(|a, b| a.start_time_s.total_cmp(&b.start_time_s));
@@ -2769,6 +3025,7 @@ pub struct StreamingFrameAggregator {
     frame_count: usize,
     total_ft_ms: f64,
     min_ft_ms: f64,
+    realistic_min_ft_ms: Option<f64>,
     max_ft_ms: f64,
     histogram: FrameTimeHistogram,
     slow_frames_over_16_7ms: usize,
@@ -2785,6 +3042,9 @@ pub struct StreamingFrameAggregator {
     excluded_background_time_s: f64,
     unknown_focus_frames_excluded: usize,
     excluded_unknown_time_s: f64,
+    loading_frames_excluded: usize,
+    excluded_loading_time_s: f64,
+    uncapped_menu_frames_excluded: usize,
     trailing_frames: VecDeque<(f64, f64)>,
     bin_counts: Vec<u32>,
     bin_sums_ms: Vec<f64>,
@@ -2792,6 +3052,7 @@ pub struct StreamingFrameAggregator {
     frames_since_median_refresh: u32,
     tracker: AdaptiveStutterTracker,
     spikes: Vec<FrameSpikeEvent>,
+    total_spike_count: usize,
 }
 
 impl StreamingFrameAggregator {
@@ -2843,6 +3104,17 @@ impl StreamingFrameAggregator {
         }
     }
 
+    pub fn record_loading_excluded(&mut self, count: usize, duration_s: f64) {
+        self.loading_frames_excluded += count;
+        if duration_s.is_finite() && duration_s > 0.0 {
+            self.excluded_loading_time_s += duration_s;
+        }
+    }
+
+    pub fn record_uncapped_menu_excluded(&mut self, count: usize) {
+        self.uncapped_menu_frames_excluded += count;
+    }
+
     fn ensure_bins(&mut self) {
         if self.bin_counts.is_empty() {
             self.bin_counts = vec![0; Self::TOTAL_BINS];
@@ -2887,7 +3159,7 @@ impl StreamingFrameAggregator {
         thresholds: FrameSpikeThresholds,
     ) {
         let ft = sample.frame_time_ms;
-        if !ft.is_finite() || ft <= 0.0 {
+        if !is_valid_frame_time_ms(ft) {
             return;
         }
         self.ensure_bins();
@@ -2900,6 +3172,12 @@ impl StreamingFrameAggregator {
         } else {
             self.min_ft_ms = self.min_ft_ms.min(ft);
             self.max_ft_ms = self.max_ft_ms.max(ft);
+        }
+        if is_uncapped_menu_burst_frame(ft) {
+            self.uncapped_menu_frames_excluded += 1;
+        } else {
+            self.realistic_min_ft_ms =
+                Some(self.realistic_min_ft_ms.map_or(ft, |prev| prev.min(ft)));
         }
         self.frame_count += 1;
         self.total_ft_ms += ft;
@@ -2945,19 +3223,25 @@ impl StreamingFrameAggregator {
         }
         self.trailing_frames.push_back((sample.time_s, ft));
 
+        // Capture rolling baseline BEFORE feeding so isolated spike detection compares against
+        // the current local gameplay/menu cadence (avoiding 30 FPS menus flooding 1,200 fake spikes).
+        let rolling_before = self.tracker.local_baseline_ms();
         self.tracker.feed(sample, thresholds);
 
-        // Refresh P50 baseline every 64 frames after initial warmup instead of scanning all
-        // 3,801 histogram bins on every single frame (preserves spike detection accuracy).
+        // Refresh cumulative P50 fallback every 64 frames after initial warmup.
         if self.frame_count <= 128 || self.frames_since_median_refresh >= 64 {
             self.cached_median_ft_ms = self.percentile(0.50);
             self.frames_since_median_refresh = 0;
         } else {
             self.frames_since_median_refresh = self.frames_since_median_refresh.saturating_add(1);
         }
-        let local_med = self.cached_median_ft_ms;
+        let local_med = rolling_before.unwrap_or(self.cached_median_ft_ms);
         let spike_thresh = sanitized_fixed_spike_threshold(local_med, thresholds);
-        if ft >= spike_thresh {
+        if !is_uncapped_menu_burst_frame(ft)
+            && !is_loading_screen_freeze_frame(ft)
+            && ft >= spike_thresh
+        {
+            self.total_spike_count += 1;
             let ev = FrameSpikeEvent {
                 time_s: sample.time_s,
                 frame_time_ms: ft,
@@ -3042,8 +3326,13 @@ impl StreamingFrameAggregator {
     pub fn summary(&self, thresholds: FrameSpikeThresholds) -> FrameStatsSummary {
         let n = self.frame_count;
         if n == 0 {
+            let safe_min_spike = if thresholds.min_spike_ms.is_finite() {
+                thresholds.min_spike_ms.clamp(8.0, 500.0)
+            } else {
+                33.34
+            };
             return FrameStatsSummary {
-                effective_spike_threshold_ms: thresholds.min_spike_ms.clamp(8.0, 500.0),
+                effective_spike_threshold_ms: safe_min_spike,
                 verified_display_drop_count: if self.has_dropped_column {
                     Some(0)
                 } else {
@@ -3056,6 +3345,9 @@ impl StreamingFrameAggregator {
                 excluded_background_time_s: self.excluded_background_time_s,
                 unknown_focus_frames_excluded: self.unknown_focus_frames_excluded,
                 excluded_unknown_time_s: self.excluded_unknown_time_s,
+                loading_frames_excluded: self.loading_frames_excluded,
+                excluded_loading_time_s: self.excluded_loading_time_s,
+                uncapped_menu_frames_excluded: self.uncapped_menu_frames_excluded,
                 overall_stutter_classification: StutterClassification::InsufficientEvidence,
                 pacing_regime: FramePacingRegime::InsufficientData,
                 ..Default::default()
@@ -3112,26 +3404,21 @@ impl StreamingFrameAggregator {
 
         let mut tracker_clone = self.tracker.clone();
         tracker_clone.finish();
+        let total_episode_count = tracker_clone.total_episode_count;
+        let confirmed_focused_stutter_count = tracker_clone.total_confirmed_focused_count;
+        let focus_transition_hitch_count = tracker_clone.total_focus_transition_count;
+        let background_cap_episode_count = tracker_clone.total_background_cap_count;
+        let loading_transition_episode_count = tracker_clone.total_loading_transition_count;
         let episodes = tracker_clone.completed_episodes;
+        let stutter_episodes_capped = total_episode_count > episodes.len();
         let pacing_regime = classify_frame_pacing_regime(n, median_ft, p95_ft, &episodes);
-        let confirmed_focused_stutter_count = episodes
-            .iter()
-            .filter(|e| e.classification.is_confirmed_gameplay_stutter())
-            .count();
-        let focus_transition_hitch_count = episodes
-            .iter()
-            .filter(|e| e.classification == StutterClassification::FocusTransitionHitch)
-            .count();
-        let background_cap_episode_count = episodes
-            .iter()
-            .filter(|e| e.classification == StutterClassification::BackgroundFpsCap)
-            .count();
         let overall_stutter_classification = classify_overall_stutter(n, pacing_regime, &episodes);
         let displayed_avg_fps = if self.has_dropped_column && duration_s > 0.0 {
             Some((n.saturating_sub(self.verified_display_drop_count) as f64) / duration_s)
         } else {
             None
         };
+        let eff_min_ft = self.realistic_min_ft_ms.unwrap_or(self.min_ft_ms);
 
         FrameStatsSummary {
             frame_count: n,
@@ -3144,8 +3431,8 @@ impl StreamingFrameAggregator {
             } else {
                 0.0
             },
-            max_fps: if self.min_ft_ms > 0.0 {
-                1000.0 / self.min_ft_ms
+            max_fps: if eff_min_ft > 0.0 {
+                1000.0 / eff_min_ft
             } else {
                 0.0
             },
@@ -3162,12 +3449,15 @@ impl StreamingFrameAggregator {
             slow_frames_over_16_7ms: self.slow_frames_over_16_7ms,
             slow_frames_over_33_3ms: self.slow_frames_over_33_3ms,
             slow_frames_over_50ms: self.slow_frames_over_50ms,
-            stutter_spike_count: self.spikes.len(),
-            stutter_episode_count: episodes.len(),
+            stutter_spike_count: self.total_spike_count,
+            stutter_spikes_capped: self.total_spike_count > self.spikes.len(),
+            stutter_episode_count: total_episode_count,
+            stutter_episodes_capped,
             stutter_episodes: episodes,
             confirmed_focused_stutter_count,
             focus_transition_hitch_count,
             background_cap_episode_count,
+            loading_transition_episode_count,
             overall_stutter_classification,
             pacing_regime,
             transition_frames_excluded: self.transition_frames_excluded,
@@ -3176,6 +3466,9 @@ impl StreamingFrameAggregator {
             excluded_background_time_s: self.excluded_background_time_s,
             unknown_focus_frames_excluded: self.unknown_focus_frames_excluded,
             excluded_unknown_time_s: self.excluded_unknown_time_s,
+            loading_frames_excluded: self.loading_frames_excluded,
+            excluded_loading_time_s: self.excluded_loading_time_s,
+            uncapped_menu_frames_excluded: self.uncapped_menu_frames_excluded,
             verified_display_drop_count: if self.has_dropped_column {
                 Some(self.verified_display_drop_count)
             } else {
@@ -3339,9 +3632,19 @@ pub fn correlate_spikes_with_telemetry(
     capture_start_unix_ms: Option<i64>,
     identity: &TrackedGameIdentity,
 ) -> Vec<CorrelatedFrameSpike> {
-    spikes
-        .iter()
-        .take(1200)
+    // When > 1,200 spikes exist, correlate the 1,200 most severe spikes (re-sorted chronologically)
+    // instead of silently truncating to the first 1,200 early-session entries.
+    let selected: Vec<&FrameSpikeEvent> = if spikes.len() <= 1200 {
+        spikes.iter().collect()
+    } else {
+        let mut by_severity: Vec<&FrameSpikeEvent> = spikes.iter().collect();
+        by_severity.sort_by(|a, b| b.frame_time_ms.total_cmp(&a.frame_time_ms));
+        by_severity.truncate(1200);
+        by_severity.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+        by_severity
+    };
+    selected
+        .into_iter()
         .map(|spike| {
             let Some(anchor_ms) = capture_start_unix_ms else {
                 return CorrelatedFrameSpike {
@@ -3352,16 +3655,16 @@ pub fn correlate_spikes_with_telemetry(
                     cause_candidate: StutterCauseCandidate::InsufficientEvidence,
                 };
             };
-            let ts_ms = anchor_ms + (spike.time_s * 1000.0).round() as i64;
+            let ts_ms = anchor_plus_seconds_ms(anchor_ms, spike.time_s);
             let mut nearby: Vec<&TelemetryFrame> = frames
                 .iter()
-                .filter(|f| (f.timestamp_unix_ms - ts_ms).abs() <= 2_500)
+                .filter(|f| f.timestamp_unix_ms.abs_diff(ts_ms) <= 2_500)
                 .collect();
             if nearby.is_empty() {
                 if let Some(nearest) = frames
                     .iter()
-                    .filter(|f| (f.timestamp_unix_ms - ts_ms).abs() <= 5_000)
-                    .min_by_key(|f| (f.timestamp_unix_ms - ts_ms).abs())
+                    .filter(|f| f.timestamp_unix_ms.abs_diff(ts_ms) <= 5_000)
+                    .min_by_key(|f| f.timestamp_unix_ms.abs_diff(ts_ms))
                 {
                     nearby.push(nearest);
                 }
@@ -3476,16 +3779,16 @@ pub fn correlate_episodes_with_telemetry_and_events(
                 };
             };
 
-            let start_ms = anchor_ms + (ep.start_time_s * 1000.0).round() as i64;
-            let end_ms = anchor_ms + (ep.end_time_s * 1000.0).round() as i64;
-            let mid_ms = start_ms + (end_ms - start_ms) / 2;
+            let start_ms = anchor_plus_seconds_ms(anchor_ms, ep.start_time_s);
+            let end_ms = anchor_plus_seconds_ms(anchor_ms, ep.end_time_s);
+            let mid_ms = start_ms.saturating_add(end_ms.saturating_sub(start_ms) / 2);
 
-            let before_start = start_ms - 5_000;
-            let before_end = start_ms - 500;
-            let during_start = start_ms - 1_500;
-            let during_end = end_ms + 1_500;
-            let after_start = end_ms + 500;
-            let after_end = end_ms + 5_000;
+            let before_start = start_ms.saturating_sub(5_000);
+            let before_end = start_ms.saturating_sub(500);
+            let during_start = start_ms.saturating_sub(1_500);
+            let during_end = end_ms.saturating_add(1_500);
+            let after_start = end_ms.saturating_add(500);
+            let after_end = end_ms.saturating_add(5_000);
 
             let before_frames: Vec<&TelemetryFrame> = frames
                 .iter()
@@ -8655,7 +8958,7 @@ pub fn detect_batch_frametime_anomalies(
             continue;
         }
         let ft = s.frame_time_ms;
-        if ft.is_finite() && ft >= cutoff {
+        if is_valid_frame_time_ms(ft) && s.time_s.is_finite() && ft >= cutoff {
             first_t = first_t.min(s.time_s);
             last_t = last_t.max(s.time_s);
             peak_ft = peak_ft.max(ft);
@@ -8706,9 +9009,10 @@ impl RollingEventWindowTracker {
     /// Seeds up to `DEFAULT_PRE_EVENT_WINDOW_MS` (15s) of immediately preceding hardware telemetry
     /// when a game launches so early launch stutters or crashes still capture a pre-event baseline.
     pub fn seed_pre_launch_telemetry(&mut self, history: &[TelemetryFrame], session_start_ms: i64) {
-        let min_ts = session_start_ms - DEFAULT_PRE_EVENT_WINDOW_MS;
+        let min_ts = session_start_ms.saturating_sub(DEFAULT_PRE_EVENT_WINDOW_MS);
+        let max_ts = session_start_ms.saturating_add(1_000);
         for f in history {
-            if f.timestamp_unix_ms >= min_ts && f.timestamp_unix_ms <= session_start_ms + 1_000 {
+            if f.timestamp_unix_ms >= min_ts && f.timestamp_unix_ms <= max_ts {
                 self.observe_telemetry_frame(f);
             }
         }
@@ -8727,7 +9031,7 @@ impl RollingEventWindowTracker {
         } else {
             self.rolling_telemetry.push_back(frame.clone());
         }
-        let keep_since = ts - (DEFAULT_PRE_EVENT_WINDOW_MS + 5_000);
+        let keep_since = ts.saturating_sub(DEFAULT_PRE_EVENT_WINDOW_MS + 5_000);
         while self
             .rolling_telemetry
             .front()
@@ -8768,8 +9072,8 @@ impl RollingEventWindowTracker {
     ) {
         let start_ms = event_start_ms.min(event_end_ms);
         let end_ms = event_start_ms.max(event_end_ms);
-        let pre_start_ms = start_ms - DEFAULT_PRE_EVENT_WINDOW_MS;
-        let post_end_ms = end_ms + DEFAULT_POST_EVENT_WINDOW_MS;
+        let pre_start_ms = start_ms.saturating_sub(DEFAULT_PRE_EVENT_WINDOW_MS);
+        let post_end_ms = end_ms.saturating_add(DEFAULT_POST_EVENT_WINDOW_MS);
 
         if let Some(existing) = self
             .windows
@@ -8778,8 +9082,10 @@ impl RollingEventWindowTracker {
         {
             existing.start_ms = existing.start_ms.min(start_ms);
             existing.end_ms = existing.end_ms.max(end_ms);
-            existing.pre_start_ms = existing.start_ms - DEFAULT_PRE_EVENT_WINDOW_MS;
-            existing.post_end_ms = existing.end_ms + DEFAULT_POST_EVENT_WINDOW_MS;
+            existing.pre_start_ms = existing
+                .start_ms
+                .saturating_sub(DEFAULT_PRE_EVENT_WINDOW_MS);
+            existing.post_end_ms = existing.end_ms.saturating_add(DEFAULT_POST_EVENT_WINDOW_MS);
             if let Some(p) = peak_frame_time_ms {
                 existing.peak_frame_time_ms =
                     Some(existing.peak_frame_time_ms.map_or(p, |cur| cur.max(p)));
@@ -8822,14 +9128,21 @@ impl RollingEventWindowTracker {
         thresholds: FrameSpikeThresholds,
     ) -> Option<BatchFrametimeAnomaly> {
         for s in samples {
-            self.rolling_samples.push_back(s.clone());
+            if s.time_s.is_finite() && is_valid_frame_time_ms(s.frame_time_ms) {
+                self.rolling_samples.push_back(s.clone());
+            }
         }
-        let newest_t = self.rolling_samples.back().map(|s| s.time_s).unwrap_or(0.0);
+        let newest_t = self
+            .rolling_samples
+            .back()
+            .map(|s| s.time_s)
+            .filter(|t| t.is_finite())
+            .unwrap_or(0.0);
         let cutoff_t = newest_t - 25.0;
         while self
             .rolling_samples
             .front()
-            .is_some_and(|s| s.time_s < cutoff_t)
+            .is_some_and(|s| !s.time_s.is_finite() || s.time_s < cutoff_t)
             || self.rolling_samples.len() > MAX_ROLLING_PRE_SAMPLES
         {
             self.rolling_samples.pop_front();
@@ -8838,12 +9151,15 @@ impl RollingEventWindowTracker {
         // Continue pinning post-event samples for active relative windows
         let anchor_ref = anchor_ms.unwrap_or(now_ms);
         let has_rel_window = self.windows.iter().any(|w| {
-            let sample_end_ms = anchor_ref + (newest_t * 1000.0).round() as i64;
-            sample_end_ms <= w.post_end_ms + 2_000
+            let sample_end_ms = anchor_plus_seconds_ms(anchor_ref, newest_t);
+            sample_end_ms <= w.post_end_ms.saturating_add(2_000)
         });
         if has_rel_window {
             for s in samples {
-                let s_ms = anchor_ref + (s.time_s * 1000.0).round() as i64;
+                if !s.time_s.is_finite() {
+                    continue;
+                }
+                let s_ms = anchor_plus_seconds_ms(anchor_ref, s.time_s);
                 if self
                     .windows
                     .iter()
@@ -8857,8 +9173,8 @@ impl RollingEventWindowTracker {
         let anomaly = detect_batch_frametime_anomalies(samples, baseline_median_ms, thresholds)?;
         let (ev_start_ms, ev_end_ms) = if let Some(a_ms) = anchor_ms {
             (
-                a_ms + (anomaly.first_time_s * 1000.0).round() as i64,
-                a_ms + (anomaly.last_time_s * 1000.0).round() as i64,
+                anchor_plus_seconds_ms(a_ms, anomaly.first_time_s),
+                anchor_plus_seconds_ms(a_ms, anomaly.last_time_s),
             )
         } else {
             (now_ms, now_ms)
