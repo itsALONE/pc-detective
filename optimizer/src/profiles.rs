@@ -694,161 +694,48 @@ impl ProfileLibrary {
     }
 }
 
-/// Optional editable example profiles (Competitive Gaming, Streaming & Gaming, Daily Use).
+/// Single built-in editable preset (`Safe to Turn Off (Unnecessary Clutter)` — 18 safe settings).
 /// Never auto-applied and never claiming guaranteed performance gains.
 pub fn default_example_profiles(now_utc: &str) -> Vec<OptimizerProfile> {
     let ts = now_utc.to_string();
-    vec![
-        OptimizerProfile {
-            id: "example.competitive-gaming".to_string(),
-            name: "Competitive Gaming (Example)".to_string(),
-            description: "Optional editable example profile for Dry Run review focusing on reduced visual/background distractions. Does not guarantee higher FPS or lower latency; never auto-applied."
-                .to_string(),
-            origin: ProfileOrigin::ExamplePreset,
-            read_only_baseline: false,
-            schema_version: PROFILE_SCHEMA_VERSION,
-            catalog_version: CATALOG_VERSION,
-            created_at_utc: ts.clone(),
-            updated_at_utc: ts.clone(),
-            entries: vec![
-                ProfileTweakEntry {
-                    id: "power.balanced".to_string(),
-                    desired: false,
-                },
-                ProfileTweakEntry {
-                    id: "power.performance".to_string(),
-                    desired: true,
-                },
-                ProfileTweakEntry {
-                    id: "reg.appcaptureenabled".to_string(),
-                    desired: false,
-                },
-                ProfileTweakEntry {
-                    id: "reg.gamedvr-enabled".to_string(),
-                    desired: false,
-                },
-                ProfileTweakEntry {
-                    id: "task.dmclient".to_string(),
-                    desired: false,
-                },
-                ProfileTweakEntry {
-                    id: "visual.animation".to_string(),
-                    desired: false,
-                },
-            ],
-            compatibility: ProfileCompatibilityMeta {
-                min_windows_build: Some(19045),
-                max_windows_build: None,
-                target_edition: Some("Windows 10/11 Client".to_string()),
-                note: Some("Example preset: review compatibility and Dry Run issues before any future use.".to_string()),
-            },
+    vec![OptimizerProfile {
+        id: "example.safe-to-turn-off".to_string(),
+        name: "Safe to Turn Off (Unnecessary Clutter)".to_string(),
+        description: "Curated zero-regret preset disabling Windows ads, pop-up tips, Bing Start search, Widgets, Copilot clutter, telemetry nags, and P2P update sharing without touching games, Defender, Xbox, or Windows Updates. Does not guarantee higher FPS; never auto-applied."
+            .to_string(),
+        origin: ProfileOrigin::ExamplePreset,
+        read_only_baseline: false,
+        schema_version: PROFILE_SCHEMA_VERSION,
+        catalog_version: CATALOG_VERSION,
+        created_at_utc: ts.clone(),
+        updated_at_utc: ts,
+        entries: vec![
+            ProfileTweakEntry { id: "background.widgets".to_string(), desired: false },
+            ProfileTweakEntry { id: "gaming.gamebar-tips".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.advertising".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.app-launch-tracking".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.bing-search".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.consumer-features".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.copilot-button".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.explorer-ads".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.feedback-frequency".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.lockscreen-tips".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.settings-suggestions".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.start-suggestions".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.tailored-experiences".to_string(), desired: false },
+            ProfileTweakEntry { id: "privacy.welcome-experience".to_string(), desired: false },
+            ProfileTweakEntry { id: "task.consolidator".to_string(), desired: false },
+            ProfileTweakEntry { id: "task.dmclient".to_string(), desired: false },
+            ProfileTweakEntry { id: "task.queuereporting".to_string(), desired: false },
+            ProfileTweakEntry { id: "updates.delivery-optimization".to_string(), desired: false },
+        ],
+        compatibility: ProfileCompatibilityMeta {
+            min_windows_build: Some(19045),
+            max_windows_build: None,
+            target_edition: Some("Windows 10/11 Client".to_string()),
+            note: Some("Safe zero-regret clutter cleanup — 100% reversible via Recovery.".to_string()),
         },
-        OptimizerProfile {
-            id: "example.streaming-gaming".to_string(),
-            name: "Streaming & Gaming (Example)".to_string(),
-            description: "Optional editable example profile pairing Balanced power with disabled optional prompts for Dry Run review. Does not guarantee better performance; never auto-applied."
-                .to_string(),
-            origin: ProfileOrigin::ExamplePreset,
-            read_only_baseline: false,
-            schema_version: PROFILE_SCHEMA_VERSION,
-            catalog_version: CATALOG_VERSION,
-            created_at_utc: ts.clone(),
-            updated_at_utc: ts.clone(),
-            entries: vec![
-                ProfileTweakEntry {
-                    id: "power.balanced".to_string(),
-                    desired: true,
-                },
-                ProfileTweakEntry {
-                    id: "privacy.advertising".to_string(),
-                    desired: false,
-                },
-                ProfileTweakEntry {
-                    id: "reg.gamedvr-enabled".to_string(),
-                    desired: false,
-                },
-                ProfileTweakEntry {
-                    id: "visual.animation".to_string(),
-                    desired: false,
-                },
-            ],
-            compatibility: ProfileCompatibilityMeta {
-                min_windows_build: Some(19045),
-                max_windows_build: None,
-                target_edition: Some("Windows 10/11 Client".to_string()),
-                note: Some("Example preset: keeps Balanced power plan while testing optional visual/capture settings.".to_string()),
-            },
-        },
-        OptimizerProfile {
-            id: "example.daily-use".to_string(),
-            name: "Daily Use (Example)".to_string(),
-            description: "Optional editable example profile keeping standard window animations and Balanced power for everyday review. Does not guarantee performance changes; never auto-applied."
-                .to_string(),
-            origin: ProfileOrigin::ExamplePreset,
-            read_only_baseline: false,
-            schema_version: PROFILE_SCHEMA_VERSION,
-            catalog_version: CATALOG_VERSION,
-            created_at_utc: ts.clone(),
-            updated_at_utc: ts.clone(),
-            entries: vec![
-                ProfileTweakEntry {
-                    id: "power.balanced".to_string(),
-                    desired: true,
-                },
-                ProfileTweakEntry {
-                    id: "privacy.advertising".to_string(),
-                    desired: false,
-                },
-                ProfileTweakEntry {
-                    id: "visual.animation".to_string(),
-                    desired: true,
-                },
-            ],
-            compatibility: ProfileCompatibilityMeta {
-                min_windows_build: Some(19045),
-                max_windows_build: None,
-                target_edition: Some("Windows 10/11 Client".to_string()),
-                note: Some("Example preset: conservative everyday desktop reference for preview only.".to_string()),
-            },
-        },
-        OptimizerProfile {
-            id: "example.safe-to-turn-off".to_string(),
-            name: "Safe to Turn Off (Unnecessary Clutter)".to_string(),
-            description: "Curated zero-regret preset disabling Windows ads, pop-up tips, Bing Start search, Widgets, Copilot clutter, and telemetry nags without touching games, Defender, Xbox, or Windows Updates. Does not guarantee higher FPS; never auto-applied."
-                .to_string(),
-            origin: ProfileOrigin::ExamplePreset,
-            read_only_baseline: false,
-            schema_version: PROFILE_SCHEMA_VERSION,
-            catalog_version: CATALOG_VERSION,
-            created_at_utc: ts.clone(),
-            updated_at_utc: ts,
-            entries: vec![
-                ProfileTweakEntry { id: "background.widgets".to_string(), desired: false },
-                ProfileTweakEntry { id: "gaming.gamebar-tips".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.advertising".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.app-launch-tracking".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.bing-search".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.consumer-features".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.copilot-button".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.explorer-ads".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.feedback-frequency".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.lockscreen-tips".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.settings-suggestions".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.start-suggestions".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.tailored-experiences".to_string(), desired: false },
-                ProfileTweakEntry { id: "privacy.welcome-experience".to_string(), desired: false },
-                ProfileTweakEntry { id: "task.consolidator".to_string(), desired: false },
-                ProfileTweakEntry { id: "task.dmclient".to_string(), desired: false },
-                ProfileTweakEntry { id: "task.queuereporting".to_string(), desired: false },
-            ],
-            compatibility: ProfileCompatibilityMeta {
-                min_windows_build: Some(19045),
-                max_windows_build: None,
-                target_edition: Some("Windows 10/11 Client".to_string()),
-                note: Some("Safe zero-regret clutter cleanup — 100% reversible via Recovery.".to_string()),
-            },
-        },
-    ]
+    }]
 }
 
 /// Compare two profiles side-by-side against the catalog.

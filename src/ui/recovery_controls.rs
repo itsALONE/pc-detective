@@ -1115,6 +1115,15 @@ impl Controls {
         }
     }
 
+    pub(super) fn set_preview_recovery_state(&mut self, worker_ok: bool, ready: bool) {
+        self.worker_boundary = Some(if worker_ok {
+            Ok(())
+        } else {
+            Err("portable-preview".into())
+        });
+        self.prepared_in_session = worker_ok && ready;
+    }
+
     pub(super) fn verified_recovery_ready_utc(&self) -> Option<&str> {
         self.verified_recovery_ready_utc.as_deref()
     }
@@ -1571,20 +1580,25 @@ impl Controls {
         let (state_kind, explanation) = self.ui_state(host, lang);
         let highlight_prepare = pending_count > 0 && !ready && !busy;
 
-        let panel_stroke = match state_kind {
-            RecoveryUiState::Ready | RecoveryUiState::Restored => {
-                egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(16, 185, 129, 130))
-            }
-            RecoveryUiState::Failed => {
-                egui::Stroke::new(1.2, Color32::from_rgba_unmultiplied(239, 68, 68, 170))
-            }
-            _ if highlight_prepare => egui::Stroke::new(1.4, Palette::ACCENT_AMBER),
-            _ => egui::Stroke::new(1.0, Palette::BORDER_SUBTLE),
-        };
-        let panel_fill = if highlight_prepare {
-            Color32::from_rgb(24, 20, 30)
+        let is_green = ready || matches!(state_kind, RecoveryUiState::Restored);
+        let is_busy_state = matches!(
+            state_kind,
+            RecoveryUiState::Preparing | RecoveryUiState::Restoring
+        );
+
+        let panel_stroke = if is_green {
+            egui::Stroke::new(1.5, Palette::ACCENT_EMERALD)
+        } else if is_busy_state {
+            egui::Stroke::new(1.2, Palette::ACCENT_PURPLE_SOFT)
         } else {
+            egui::Stroke::new(1.6, Palette::ACCENT_ROSE)
+        };
+        let panel_fill = if is_green {
+            Color32::from_rgb(13, 27, 24)
+        } else if is_busy_state {
             Palette::BG_CARD
+        } else {
+            Color32::from_rgb(33, 15, 22)
         };
 
         card_frame()
@@ -1593,65 +1607,77 @@ impl Controls {
             .inner_margin(egui::Margin::symmetric(12.0, 9.0))
             .show(ui, |ui| {
                 rtl::card_scope(ui, lang, |ui| {
-                    // Row 1: Compact status + primary recovery actions + expandable Advanced Recovery toggle
+                    // Row 1: Unmistakable Red (Not Ready) -> Green (Safety Backup Ready) header + subtle Advanced toggle
                     rtl::row_wrapped(ui, lang, |ui| {
                         rtl::strong(
                             ui,
                             lang,
-                            tr_logical(lang, "Recovery", "الاسترداد"),
+                            tr_logical(lang, "Safety Backup", "نسخة الأمان"),
                             Palette::TEXT_PRIMARY,
                         );
-                        rtl::pill(ui, lang, state_kind.tone(), state_kind.label_logical(lang));
+                        if is_green {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Ok,
+                                tr_logical(lang, "Safety Backup Ready", "نسخة الأمان جاهزة"),
+                            );
+                        } else if is_busy_state {
+                            rtl::pill(ui, lang, state_kind.tone(), state_kind.label_logical(lang));
+                        } else {
+                            rtl::pill(
+                                ui,
+                                lang,
+                                SeverityTone::Critical,
+                                tr_logical(lang, "Not Ready", "غير جاهز"),
+                            );
+                        }
 
                         ui.add_enabled_ui(!busy && self.confirm.is_none(), |ui| {
                             let prepare_disabled_reason = tr_logical(
                                 lang,
-                                "Install PC Detective into Program Files to enable protected recovery.",
-                                "ثبّت PC Detective في Program Files لتفعيل الاسترداد المحمي.",
+                                "Install PC Detective into Program Files to enable protected safety backup.",
+                                "ثبّت PC Detective في Program Files لتفعيل نسخة الأمان المحمية.",
                             );
-                            // Show Prepare Recovery prominently ONLY when preparation is still needed.
-                            // Once verified Ready, Re-verify Recovery lives cleanly inside Advanced.
                             if !ready {
                                 let prepare_tip = tr_logical(
                                     lang,
-                                    "Initializes encrypted recovery storage and verifies Windows System Protection (requires UAC; does not consume restore-point quota).",
-                                    "يهيّئ مخزن الاسترداد المشفّر ويتحقق من حماية النظام في ويندوز (يتطلب UAC دون استهلاك حصة نقاط الاستعادة).",
+                                    "Creates an encrypted safety backup and verifies Windows System Protection so you can undo any change safely (requires UAC).",
+                                    "ينشئ نسخة أمان مشفّرة ويتحقق من حماية النظام في ويندوز حتى تقدر ترجّع أي تعديل بأمان (يتطلب UAC).",
                                 );
                                 let prep_resp = rtl::button_styled_with_min_width(
                                     ui,
                                     lang,
-                                    ButtonVariant::Primary,
-                                    tr_logical(lang, "Prepare Recovery", "تهيئة الاسترداد"),
-                                    highlight_prepare,
+                                    ButtonVariant::Destructive,
+                                    tr_logical(
+                                        lang,
+                                        "Step 1: Prepare Safety Backup (Required First)",
+                                        "الخطوة 1: تجهيز نسخة الأمان (مطلوب أولاً)",
+                                    ),
+                                    true,
                                     self.worker_verified(),
                                     Some(prepare_tip),
                                     Some(prepare_disabled_reason),
-                                    Some(142.0),
+                                    Some(256.0),
                                 );
-                                if highlight_prepare
-                                    && self.worker_verified()
-                                    && ui.is_rect_visible(prep_resp.rect)
-                                {
+                                if self.worker_verified() && ui.is_rect_visible(prep_resp.rect) {
                                     ui.painter().rect_stroke(
                                         prep_resp.rect.expand(1.5),
-                                        egui::Rounding::same(9.5),
-                                        egui::Stroke::new(1.5, Palette::ACCENT_AMBER),
+                                        egui::Rounding::same(9.0),
+                                        egui::Stroke::new(
+                                            1.4,
+                                            Color32::from_rgba_unmultiplied(239, 68, 68, 175),
+                                        ),
                                     );
                                 }
                                 if prep_resp.clicked() {
                                     self.start_with_arg("prepare", "recovery", "0".into());
                                 }
-                            }
-
-                            if rtl::button_styled_with_min_width(
+                            } else if rtl::button_styled_with_min_width(
                                 ui,
                                 lang,
-                                if ready {
-                                    ButtonVariant::Primary
-                                } else {
-                                    ButtonVariant::Secondary
-                                },
-                                tr_logical(lang, "Restore All Settings", "استعادة جميع الإعدادات"),
+                                ButtonVariant::Secondary,
+                                tr_logical(lang, "Restore All Settings", "استرجاع كل الإعدادات"),
                                 false,
                                 self.worker_verified(),
                                 Some(tr_logical(
@@ -1660,7 +1686,7 @@ impl Controls {
                                     "يعيد فقط إعدادات ويندوز الأصلية التي سجّلها PC Detective (وليس إعادة ضبط المصنع لويندوز).",
                                 )),
                                 Some(prepare_disabled_reason),
-                                Some(146.0),
+                                Some(154.0),
                             )
                             .clicked()
                             {
@@ -1670,9 +1696,9 @@ impl Controls {
                         });
 
                         let adv_label = if self.advanced_open {
-                            tr_logical(lang, "Advanced -", "متقدم -")
+                            tr_logical(lang, "Advanced ▲", "متقدم ▲")
                         } else {
-                            tr_logical(lang, "Advanced +", "متقدم +")
+                            tr_logical(lang, "Advanced ▼", "متقدم ▼")
                         };
                         if rtl::button_styled_with_min_width(
                             ui,
@@ -1687,7 +1713,7 @@ impl Controls {
                                 "التراجع عن آخر تغيير، إعادة التحقق، نقاط الاستعادة، السجل المحمي، والاسترداد الطارئ.",
                             )),
                             None,
-                            Some(104.0),
+                            Some(96.0),
                         )
                         .clicked()
                         {
@@ -1695,42 +1721,64 @@ impl Controls {
                         }
                     });
 
-                    // Concise 1-line plain-language status explanation
+                    // Concise 1-line plain-language status subtitle
                     ui.add_space(4.0);
+                    let subtitle_text = if !ready
+                        && !busy
+                        && !matches!(
+                            state_kind,
+                            RecoveryUiState::Failed | RecoveryUiState::Unavailable
+                        ) {
+                        tr_logical(
+                            lang,
+                            "Creates a safety backup so you can undo any change safely.",
+                            "ينشئ نقطة أمان عشان تقدر ترجّع أي تعديل بأمان.",
+                        )
+                        .to_owned()
+                    } else if is_green && !adv_view {
+                        tr_logical(
+                            lang,
+                            "All optimizations are unlocked. You can restore your original settings anytime.",
+                            "كل التحسينات مفتوحة الآن. يمكنك استرجاع إعداداتك الأصلية في أي وقت.",
+                        )
+                        .to_owned()
+                    } else {
+                        explanation.clone()
+                    };
                     rtl::small(
                         ui,
                         lang,
-                        &explanation,
+                        &subtitle_text,
                         match state_kind {
                             RecoveryUiState::Failed => Palette::ACCENT_ROSE,
                             RecoveryUiState::Ready | RecoveryUiState::Restored => {
-                                Palette::TEXT_SECONDARY
+                                Color32::from_rgb(167, 243, 208)
                             }
                             _ => Palette::TEXT_SECONDARY,
                         },
                     );
 
-                    // Recovery-First Single Inline Warning (never repetitive modal popups!)
+                    // Recovery-First Single Inline Warning when pending selections exist while not ready
                     if highlight_prepare {
                         ui.add_space(6.0);
                         subcard_frame(false)
-                            .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 20))
+                            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
                             .stroke(egui::Stroke::new(
                                 1.0,
-                                Color32::from_rgba_unmultiplied(245, 158, 11, 130),
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 150),
                             ))
                             .show(ui, |ui| {
                                 rtl::card_scope(ui, lang, |ui| {
                                     let warn_msg = if lang == Language::Arabic {
                                         format!(
-                                            "هيّئ الاسترداد قبل تطبيق التغييرات — تم حفظ اختياراتك ({pending_count}) وسيتم تفعيل زر «تطبيق التغييرات» فور جاهزية الاسترداد."
+                                            "اضغط «الخطوة 1: تجهيز نسخة الأمان» أولاً — تم حفظ اختياراتك ({pending_count}) وسيتم فتح التعديلات فور جاهزية نسخة الأمان."
                                         )
                                     } else {
                                         format!(
-                                            "Prepare Recovery before applying changes — your {pending_count} pending selection(s) are preserved, and Apply Changes will unlock as soon as recovery is ready."
+                                            "Complete Step 1 (Safety Backup) first — your {pending_count} pending selection(s) are preserved and will unlock as soon as Safety Backup is ready."
                                         )
                                     };
-                                    rtl::small(ui, lang, &warn_msg, Palette::ACCENT_AMBER);
+                                    rtl::small(ui, lang, &warn_msg, Palette::ACCENT_ROSE);
                                 });
                             });
                     }

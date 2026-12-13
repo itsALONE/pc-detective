@@ -59,6 +59,11 @@ impl OptimizerHealthUiState {
             match rx.try_recv() {
                 Ok(snap) => {
                     self.history_state.history.push(snap.clone());
+                    let max_len = crate::diagnostics::v7_health_check::MAX_SAVED_HEALTH_HISTORY;
+                    if self.history_state.history.len() > max_len {
+                        let drop_n = self.history_state.history.len() - max_len;
+                        self.history_state.history.drain(0..drop_n);
+                    }
                     self.latest_snapshot = Some(snap);
                     self.pending_rx = None;
                     let _ = self.store.save(&self.history_state);

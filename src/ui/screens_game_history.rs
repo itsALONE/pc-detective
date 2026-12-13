@@ -19,9 +19,9 @@ use crate::ui::screens_game::{
     render_crash_classification_card_inner, render_hardware_only_session_charts_with_frames,
     render_hero_fps_kpis, render_incident_timeline_card, render_live_frame_plots,
     render_session_summary_card, render_stutter_diagnosis_summary_card,
-    render_stutter_episodes_table_and_inspector, stutter_classification_tone,
-    CachedSavedStutterView, EpisodeExplorerUiStateMut, GameDetectiveState, GameSubPage,
-    LiveFramePlotCfg, SpikeExplorerUiStateMut,
+    render_stutter_episodes_table_and_inspector, simple_stutter_status_label,
+    stutter_classification_tone, CachedSavedStutterView, EpisodeExplorerUiStateMut,
+    GameDetectiveState, GameSubPage, LiveFramePlotCfg, SpikeExplorerUiStateMut,
 };
 use crate::ui::theme::{
     card_frame, responsive_cols, status_strip_frame, subcard_frame, ButtonVariant, Palette,
@@ -352,128 +352,188 @@ pub(crate) fn render_session_mode_banner(
     let mut request_compare = false;
     let mut toggle_pin: Option<bool> = None;
 
+    let simple_view = !settings.view_mode.is_advanced();
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
-            rtl::row_wrapped(ui, lang, |ui| {
-                rtl::pill(
-                    ui,
-                    lang,
-                    SeverityTone::Warn,
-                    tr_logical(
-                        lang,
-                        "SAVED SESSION (READ-ONLY ARCHIVE)",
-                        "جلسة محفوظة (أرشيف للقراءة فقط)",
-                    ),
-                );
-                let friendly = crate::ui::app_names::resolve_friendly_app_name(
-                    s.exe_path.as_deref(),
-                    &s.game_name,
-                );
-                crate::ui::icons::draw_process_icon(
-                    ui,
-                    s.exe_path.as_deref(),
-                    &s.game_name,
-                    true,
-                    20.0,
-                );
-                crate::ui::app_names::render_friendly_name_inline(
-                    ui,
-                    lang,
-                    &friendly,
-                    Palette::ACCENT_CYAN,
-                );
-                rtl::pill(ui, lang, status_tone(s.status), s.status.label(lang));
-                rtl::pill(
-                    ui,
-                    lang,
-                    SeverityTone::Info,
-                    &format_local_datetime_short(s.started_at_unix_ms),
-                );
-                rtl::pill(
-                    ui,
-                    lang,
-                    SeverityTone::Neutral,
-                    &format_duration_hms(s.duration_ms),
-                );
-                if s.pinned {
+            let friendly = crate::ui::app_names::resolve_friendly_app_name(
+                s.exe_path.as_deref(),
+                &s.game_name,
+            );
+            if simple_view {
+                let total_secs = s.duration_ms / 1000;
+                let short_dur = if total_secs >= 3600 {
+                    format!("{}h {}m", total_secs / 3600, (total_secs % 3600) / 60)
+                } else if total_secs >= 60 {
+                    format!("{}m", total_secs / 60)
+                } else {
+                    format!("{total_secs}s")
+                };
+                let title_line = if lang == Language::Arabic {
+                    format!(
+                        "لعبة مسجلة: {} · \u{2066}{short_dur}\u{2069}",
+                        friendly.display_name
+                    )
+                } else {
+                    format!("Recorded Game: {} · {short_dur}", friendly.display_name)
+                };
+                rtl::row_wrapped(ui, lang, |ui| {
+                    crate::ui::icons::draw_process_icon(
+                        ui,
+                        s.exe_path.as_deref(),
+                        &s.game_name,
+                        true,
+                        20.0,
+                    );
+                    rtl::strong(ui, lang, &title_line, Palette::ACCENT_CYAN);
                     rtl::pill(
                         ui,
                         lang,
                         SeverityTone::Info,
-                        tr_logical(lang, "Pinned", "مثبتة"),
+                        tr_logical(lang, "Recorded Archive", "أرشيف مسجل"),
                     );
-                }
-                if live_running {
+                    if rtl::btn_primary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Back to Live", "العودة للمباشر"),
+                        Some(tr_logical(
+                            lang,
+                            "Return to live FPS and game monitoring",
+                            "العودة إلى المراقبة المباشرة للفريمات",
+                        )),
+                    )
+                    .clicked()
+                    {
+                        request_return_live = true;
+                    }
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Saved Sessions", "الجلسات المحفوظة"),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        request_go_history = true;
+                    }
+                });
+            } else {
+                rtl::row_wrapped(ui, lang, |ui| {
                     rtl::pill(
                         ui,
                         lang,
-                        SeverityTone::Ok,
+                        SeverityTone::Warn,
                         tr_logical(
                             lang,
-                            "Live capture running in background",
-                            "المراقبة الحية مستمرة بالخلفية",
+                            "SAVED SESSION (READ-ONLY ARCHIVE)",
+                            "جلسة محفوظة (أرشيف للقراءة فقط)",
                         ),
                     );
-                }
-            });
-
-            ui.add_space(4.0);
-            rtl::row_wrapped(ui, lang, |ui| {
-                if rtl::btn_primary(
-                    ui,
-                    lang,
-                    tr_logical(lang, "Return to Live Session", "العودة للجلسة الحية"),
-                    Some(tr_logical(
+                    crate::ui::icons::draw_process_icon(
+                        ui,
+                        s.exe_path.as_deref(),
+                        &s.game_name,
+                        true,
+                        20.0,
+                    );
+                    crate::ui::app_names::render_friendly_name_inline(
+                        ui,
                         lang,
-                        "Close read-only historical viewer and return to active live view",
-                        "إغلاق عرض الأرشيف والعودة لوضع الجلسة الحية",
-                    )),
-                )
-                .clicked()
-                {
-                    request_return_live = true;
-                }
-                if rtl::btn_secondary(
-                    ui,
-                    lang,
-                    tr_logical(lang, "Saved Sessions", "الجلسات المحفوظة"),
-                    None,
-                )
-                .clicked()
-                {
-                    request_go_history = true;
-                }
-                if session_store.is_some() {
-                    let pin_lbl = if s.pinned {
-                        tr_logical(lang, "Unpin Session", "إلغاء التثبيت")
-                    } else {
-                        tr_logical(lang, "Pin (Keep)", "تثبيت (حفظ دائم)")
-                    };
-                    if rtl::btn_secondary(ui, lang, pin_lbl, None).clicked() {
-                        toggle_pin = Some(!s.pinned);
+                        &friendly,
+                        Palette::ACCENT_CYAN,
+                    );
+                    rtl::pill(ui, lang, status_tone(s.status), s.status.label(lang));
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Info,
+                        &format_local_datetime_short(s.started_at_unix_ms),
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Neutral,
+                        &format_duration_hms(s.duration_ms),
+                    );
+                    if s.pinned {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Info,
+                            tr_logical(lang, "Pinned", "مثبتة"),
+                        );
                     }
-                }
-                if rtl::btn_secondary(
-                    ui,
-                    lang,
-                    tr_logical(lang, "Compare This Session", "مقارنة هذه الجلسة"),
-                    None,
-                )
-                .clicked()
-                {
-                    request_compare = true;
-                }
-                rtl::small(
-                    ui,
-                    lang,
-                    tr_logical(
+                    if live_running {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Ok,
+                            tr_logical(
+                                lang,
+                                "Live capture running in background",
+                                "المراقبة الحية مستمرة بالخلفية",
+                            ),
+                        );
+                    }
+                });
+
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    if rtl::btn_primary(
+                        ui,
                         lang,
-                        "Historical archive is read-only and never merges with running processes.",
-                        "سجل الأرشيف للقراءة فقط ولا يختلط أبداً مع العمليات قيد التشغيل.",
-                    ),
-                    Palette::TEXT_MUTED,
-                );
-            });
+                        tr_logical(lang, "Return to Live Session", "العودة للجلسة الحية"),
+                        Some(tr_logical(
+                            lang,
+                            "Close read-only historical viewer and return to active live view",
+                            "إغلاق عرض الأرشيف والعودة لوضع الجلسة الحية",
+                        )),
+                    )
+                    .clicked()
+                    {
+                        request_return_live = true;
+                    }
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Saved Sessions", "الجلسات المحفوظة"),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        request_go_history = true;
+                    }
+                    if session_store.is_some() {
+                        let pin_lbl = if s.pinned {
+                            tr_logical(lang, "Unpin Session", "إلغاء التثبيت")
+                        } else {
+                            tr_logical(lang, "Pin (Keep)", "تثبيت (حفظ دائم)")
+                        };
+                        if rtl::btn_secondary(ui, lang, pin_lbl, None).clicked() {
+                            toggle_pin = Some(!s.pinned);
+                        }
+                    }
+                    if rtl::btn_secondary(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Compare This Session", "مقارنة هذه الجلسة"),
+                        None,
+                    )
+                    .clicked()
+                    {
+                        request_compare = true;
+                    }
+                    rtl::small(
+                        ui,
+                        lang,
+                        tr_logical(
+                            lang,
+                            "Historical archive is read-only and never merges with running processes.",
+                            "سجل الأرشيف للقراءة فقط ولا يختلط أبداً مع العمليات قيد التشغيل.",
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                });
+            }
         });
     });
     ui.add_space(8.0);
@@ -1648,6 +1708,7 @@ pub(crate) fn render_subpage_session_history(
         let active_id = state.active_persist_session_id.as_deref();
         match store.delete_session(&id, active_id) {
             Ok(_) => {
+                state.session_async_loader.evict_cached(&id);
                 if state
                     .viewed_saved_session
                     .as_ref()
@@ -1655,13 +1716,25 @@ pub(crate) fn render_subpage_session_history(
                 {
                     state.viewed_saved_session = None;
                 }
+                if state.history_selected_id.as_deref() == Some(id.as_str()) {
+                    state.history_selected_id = None;
+                }
                 if state.compare_session_a_id.as_deref() == Some(id.as_str()) {
                     state.compare_session_a_id = None;
                     state.compare_loaded_a = None;
+                    state.compare_result_cache = None;
                 }
                 if state.compare_session_b_id.as_deref() == Some(id.as_str()) {
                     state.compare_session_b_id = None;
                     state.compare_loaded_b = None;
+                    state.compare_result_cache = None;
+                }
+                if state
+                    .compare_result_cache
+                    .as_ref()
+                    .is_some_and(|c| c.key.session_a_id == id || c.key.session_b_id == id)
+                {
+                    state.compare_result_cache = None;
                 }
                 state.history_action_banner = Some((
                     tr_logical(lang, "Saved session deleted.", "تم حذف الجلسة المحفوظة.")
@@ -2692,51 +2765,60 @@ fn render_saved_fps_monitor(
 ) {
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
+            let simple_view = !view_mode.is_advanced();
             rtl::row_wrapped(ui, lang, |ui| {
                 rtl::subheading(
                     ui,
                     lang,
-                    tr_logical(
-                        lang,
-                        "Saved Session FPS & Frame-Time History (Read-Only)",
-                        "سجل معدل الإطارات وزمن الإطار للجلسة المحفوظة (للقراءة فقط)",
-                    ),
+                    if simple_view {
+                        tr_logical(lang, "Recorded FPS History", "سجل الفريمات المسجل")
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Saved Session FPS & Frame-Time History (Read-Only)",
+                            "سجل معدل الإطارات وزمن الإطار للجلسة المحفوظة (للقراءة فقط)",
+                        )
+                    },
                     Palette::ACCENT_CYAN,
                 );
-                rtl::pill(ui, lang, SeverityTone::Info, &record.summary.capture_source_label);
-            });
-            ui.add_space(4.0);
-            rtl::row_wrapped(ui, lang, |ui| {
-                rtl::small(ui, lang, tr_logical(lang, "Scope:", "النطاق:"), Palette::TEXT_MUTED);
-                for scope in [
-                    AnalysisScope::FocusedGameplay,
-                    AnalysisScope::GameplayOnly,
-                    AnalysisScope::FullSession,
-                ] {
-                    let available = record.resolved_scope_exact(scope).is_some();
-                    if rtl::button_styled(
-                        ui,
-                        lang,
-                        ButtonVariant::Secondary,
-                        scope.label(lang),
-                        state.saved_viewer_scope == scope,
-                        available,
-                        None,
-                        Some(tr_logical(
-                            lang,
-                            "Scope unavailable in this saved session",
-                            "هذا النطاق غير متوفر في الجلسة المحفوظة",
-                        )),
-                    )
-                    .clicked()
-                    {
-                        state.saved_viewer_scope = scope;
-                        state.saved_viewer_spike_idx = None;
-                        state.saved_viewer_episode_idx = None;
-                        state.saved_viewer_episode_id = None;
-                    }
+                if !simple_view {
+                    rtl::pill(ui, lang, SeverityTone::Info, &record.summary.capture_source_label);
                 }
             });
+            if !simple_view {
+                ui.add_space(4.0);
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::small(ui, lang, tr_logical(lang, "Scope:", "النطاق:"), Palette::TEXT_MUTED);
+                    for scope in [
+                        AnalysisScope::FocusedGameplay,
+                        AnalysisScope::GameplayOnly,
+                        AnalysisScope::FullSession,
+                    ] {
+                        let available = record.resolved_scope_exact(scope).is_some();
+                        if rtl::button_styled(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            scope.label(lang),
+                            state.saved_viewer_scope == scope,
+                            available,
+                            None,
+                            Some(tr_logical(
+                                lang,
+                                "Scope unavailable in this saved session",
+                                "هذا النطاق غير متوفر في الجلسة المحفوظة",
+                            )),
+                        )
+                        .clicked()
+                        {
+                            state.saved_viewer_scope = scope;
+                            state.saved_viewer_spike_idx = None;
+                            state.saved_viewer_episode_idx = None;
+                            state.saved_viewer_episode_id = None;
+                        }
+                    }
+                });
+            }
             ui.add_space(6.0);
 
             if let Some((eff_scope, active_sum)) = select_saved_summary(record, state.saved_viewer_scope) {
@@ -2823,10 +2905,14 @@ fn render_saved_fps_monitor(
                     lang,
                     view_mode,
                     &plain_diag,
-                    Some((
-                        "Recorded Session Interpretation (Read-Only Archive)",
-                        "التفسير التشخيصي للجلسة المسجلة (أرشيف للقراءة فقط)",
-                    )),
+                    Some(if simple_view {
+                        ("Recorded Session Interpretation", "ملخص الجلسة المسجلة")
+                    } else {
+                        (
+                            "Recorded Session Interpretation (Read-Only Archive)",
+                            "التفسير التشخيصي للجلسة المسجلة (أرشيف للقراءة فقط)",
+                        )
+                    }),
                 );
                 ui.add_space(8.0);
                 if !record.plot_samples.is_empty() {
@@ -2888,7 +2974,7 @@ fn render_saved_fps_monitor(
                 );
             }
 
-            if !record.methodology_notes.is_empty() {
+            if !simple_view && !record.methodology_notes.is_empty() {
                 ui.add_space(6.0);
                 for note in &record.methodology_notes {
                     rtl::small(ui, lang, note, Palette::TEXT_MUTED);
@@ -2952,43 +3038,45 @@ fn render_saved_gameplay_and_stutters(
         );
     }
 
-    card_frame().show(ui, |ui| {
-        rtl::card_scope(ui, lang, |ui| {
-            rtl::row_wrapped(ui, lang, |ui| {
-                rtl::subheading(
-                    ui,
-                    lang,
-                    tr_logical(
+    let simple_view = !view_mode.is_advanced();
+
+    if !simple_view {
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
                         lang,
-                        "Saved Session Stutters & Pacing Analysis",
-                        "تحليل التقطيع والوتيرة للجلسة المحفوظة",
+                        tr_logical(
+                            lang,
+                            "Saved Session Stutters & Pacing Analysis",
+                            "تحليل التقطيع والوتيرة للجلسة المحفوظة",
+                        ),
+                        Palette::ACCENT_CYAN,
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        pacing_regime_tone(active_sum.pacing_regime),
+                        active_sum.pacing_regime.label(lang),
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        stutter_classification_tone(active_sum.overall_stutter_classification),
+                        active_sum.overall_stutter_classification.label(lang),
+                    );
+                });
+                ui.add_space(4.0);
+                rtl::label(
+                    ui,
+                    lang,
+                    &active_sum.plain_stutter_narrative(
+                        eff_scope != AnalysisScope::FullSession,
+                        &matched_episodes,
+                        lang,
                     ),
-                    Palette::ACCENT_CYAN,
                 );
-                rtl::pill(
-                    ui,
-                    lang,
-                    pacing_regime_tone(active_sum.pacing_regime),
-                    active_sum.pacing_regime.label(lang),
-                );
-                rtl::pill(
-                    ui,
-                    lang,
-                    stutter_classification_tone(active_sum.overall_stutter_classification),
-                    active_sum.overall_stutter_classification.label(lang),
-                );
-            });
-            ui.add_space(4.0);
-            rtl::label(
-                ui,
-                lang,
-                &active_sum.plain_stutter_narrative(
-                    eff_scope != AnalysisScope::FullSession,
-                    &matched_episodes,
-                    lang,
-                ),
-            );
-            if view_mode.is_advanced() {
                 ui.add_space(2.0);
                 rtl::small(
                     ui,
@@ -3001,12 +3089,35 @@ fn render_saved_gameplay_and_stutters(
                     ),
                     Palette::TEXT_MUTED,
                 );
-            }
+            });
         });
-    });
+        ui.add_space(8.0);
+    } else {
+        card_frame().show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::subheading(
+                        ui,
+                        lang,
+                        tr_logical(lang, "Recorded Stutters", "التقطيع في الجلسة المسجلة"),
+                        Palette::ACCENT_CYAN,
+                    );
+                    rtl::pill(
+                        ui,
+                        lang,
+                        stutter_classification_tone(active_sum.overall_stutter_classification),
+                        simple_stutter_status_label(
+                            active_sum.overall_stutter_classification,
+                            lang,
+                        ),
+                    );
+                });
+            });
+        });
+        ui.add_space(8.0);
+    }
 
-    ui.add_space(8.0);
-    render_stutter_diagnosis_summary_card(ui, &diag_summary, lang);
+    render_stutter_diagnosis_summary_card(ui, &diag_summary, lang, simple_view);
 
     ui.add_space(8.0);
     let mut ui_mut = EpisodeExplorerUiStateMut {
@@ -3025,92 +3136,95 @@ fn render_saved_gameplay_and_stutters(
         record.capture_anchor_unix_ms,
         &mut ui_mut,
         lang,
+        simple_view,
     );
 
-    let manual_status_txt = match record.gameplay_summary.as_ref() {
-        Some(mg) if mg.frame_count > 0 && mg.avg_fps.is_finite() => {
-            if lang == Language::Arabic {
-                format!(
-                    "المقطع اليدوي المسجل: {:.1} FPS ({} إطار · {:.1} ث)",
-                    mg.avg_fps, mg.frame_count, mg.duration_s
-                )
-            } else {
-                format!(
-                    "Manual Gameplay Segment: {:.1} FPS ({} frames · {:.1}s)",
-                    mg.avg_fps, mg.frame_count, mg.duration_s
-                )
+    if !simple_view {
+        let manual_status_txt = match record.gameplay_summary.as_ref() {
+            Some(mg) if mg.frame_count > 0 && mg.avg_fps.is_finite() => {
+                if lang == Language::Arabic {
+                    format!(
+                        "المقطع اليدوي المسجل: {:.1} FPS ({} إطار · {:.1} ث)",
+                        mg.avg_fps, mg.frame_count, mg.duration_s
+                    )
+                } else {
+                    format!(
+                        "Manual Gameplay Segment: {:.1} FPS ({} frames · {:.1}s)",
+                        mg.avg_fps, mg.frame_count, mg.duration_s
+                    )
+                }
             }
-        }
-        Some(_) => tr_logical(
-            lang,
-            "Manual Gameplay Segment: N/A — Zero valid frames",
-            "المقطع اليدوي: غير متاح — صفر إطارات صالحة",
-        )
-        .to_owned(),
-        None => tr_logical(
-            lang,
-            "Manual Gameplay Segment: N/A — Manual gameplay segment not recorded",
-            "المقطع اليدوي: غير متاح — لم يُسجّل مقطع لعب يدوي",
-        )
-        .to_owned(),
-    };
-    ui.add_space(4.0);
-    rtl::small(ui, lang, &manual_status_txt, Palette::TEXT_MUTED);
+            Some(_) => tr_logical(
+                lang,
+                "Manual Gameplay Segment: N/A — Zero valid frames",
+                "المقطع اليدوي: غير متاح — صفر إطارات صالحة",
+            )
+            .to_owned(),
+            None => tr_logical(
+                lang,
+                "Manual Gameplay Segment: N/A — Manual gameplay segment not recorded",
+                "المقطع اليدوي: غير متاح — لم يُسجّل مقطع لعب يدوي",
+            )
+            .to_owned(),
+        };
+        ui.add_space(4.0);
+        rtl::small(ui, lang, &manual_status_txt, Palette::TEXT_MUTED);
 
-    if let Some(ep) = state
-        .saved_viewer_episode_idx
-        .and_then(|idx| active_sum.stutter_episodes.get(idx))
-        .or_else(|| {
-            state.saved_viewer_episode_id.and_then(|id| {
-                active_sum
-                    .stutter_episodes
-                    .iter()
-                    .find(|e| e.episode_id == id)
+        if let Some(ep) = state
+            .saved_viewer_episode_idx
+            .and_then(|idx| active_sum.stutter_episodes.get(idx))
+            .or_else(|| {
+                state.saved_viewer_episode_id.and_then(|id| {
+                    active_sum
+                        .stutter_episodes
+                        .iter()
+                        .find(|e| e.episode_id == id)
+                })
             })
-        })
-    {
-        ui.add_space(6.0);
-        let ep_key = episode_feedback_key(ep.episode_id, ep.start_time_s);
-        crate::ui::spike_explorer::render_user_feedback_strip(
+        {
+            ui.add_space(6.0);
+            let ep_key = episode_feedback_key(ep.episode_id, ep.start_time_s);
+            crate::ui::spike_explorer::render_user_feedback_strip(
+                ui,
+                &ep_key,
+                &format!("User-Reported Experience — Episode #{}", ep.episode_id),
+                &format!("تقييم المستخدم — النوبة #{}", ep.episode_id),
+                Some(record.summary.session_id.as_str()),
+                saved_feedback,
+                &mut state.pending_feedback_writes,
+                lang,
+            );
+        }
+
+        ui.add_space(8.0);
+        let mut sp_ui = SpikeExplorerUiStateMut {
+            selected_idx: &mut state.saved_viewer_spike_idx,
+            sort: &mut state.saved_spike_sort,
+            filter: &mut state.saved_spike_filter,
+            expanded: &mut state.saved_spike_table_expanded,
+            inspector_collapsed: &mut state.saved_spike_inspector_collapsed,
+            pending_feedback: &mut state.pending_feedback_writes,
+        };
+        crate::ui::spike_explorer::render_frame_time_spike_explorer(
             ui,
-            &ep_key,
-            &format!("User-Reported Experience — Episode #{}", ep.episode_id),
-            &format!("تقييم المستخدم — النوبة #{}", ep.episode_id),
+            active_sum,
+            &correlated_spikes,
+            &matched_episodes,
+            &record.telemetry_frames,
+            disk_samples,
+            &record.plot_samples,
+            events,
+            &record.session.identity,
+            record.gameplay_segment.as_ref(),
+            record.capture_anchor_unix_ms,
+            false,
+            true,
             Some(record.summary.session_id.as_str()),
             saved_feedback,
-            &mut state.pending_feedback_writes,
+            &mut sp_ui,
             lang,
         );
     }
-
-    ui.add_space(8.0);
-    let mut sp_ui = SpikeExplorerUiStateMut {
-        selected_idx: &mut state.saved_viewer_spike_idx,
-        sort: &mut state.saved_spike_sort,
-        filter: &mut state.saved_spike_filter,
-        expanded: &mut state.saved_spike_table_expanded,
-        inspector_collapsed: &mut state.saved_spike_inspector_collapsed,
-        pending_feedback: &mut state.pending_feedback_writes,
-    };
-    crate::ui::spike_explorer::render_frame_time_spike_explorer(
-        ui,
-        active_sum,
-        &correlated_spikes,
-        &matched_episodes,
-        &record.telemetry_frames,
-        disk_samples,
-        &record.plot_samples,
-        events,
-        &record.session.identity,
-        record.gameplay_segment.as_ref(),
-        record.capture_anchor_unix_ms,
-        false,
-        true,
-        Some(record.summary.session_id.as_str()),
-        saved_feedback,
-        &mut sp_ui,
-        lang,
-    );
 }
 
 fn render_saved_hardware_correlation(

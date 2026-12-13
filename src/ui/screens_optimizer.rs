@@ -240,12 +240,451 @@ pub fn category_label_logical(cat: Category, lang: Language) -> &'static str {
     }
 }
 
-/// Complete 17-category organization for the comprehensive V7 Optimizer UI (including the curated
-/// `SafeToTurnOff` clutter-cleanup category). Every catalog item is cleanly reachable.
+/// Curated top high-impact, 100% safe & reversible tweaks for Simple View's `Biggest Impact` tab.
+/// Ordered logically in adjacent pairs so related cards sit side-by-side (Power/CPU → MMCSS →
+/// Core Gaming & Capture → Background → Mouse & Keyboard Input → Visual Snappiness).
+/// Never includes High-Risk security/policy tweaks or Defender settings.
+pub const BIGGEST_IMPACT_TWEAK_SPECS: &[(&str, &str)] = &[
+    // Power & CPU scheduling
+    ("power.performance", "1"),
+    ("reg.powerthrottlingoff", "1"),
+    ("gaming.mmcss-priority", "6"),
+    ("gaming.mmcss-responsiveness", "10"),
+    // Core gaming & capture
+    ("gaming.mode", "1"),
+    ("reg.gamedvr-enabled", "0"),
+    ("reg.appcaptureenabled", "0"),
+    ("background.uwp-apps", "0"),
+    // Gaming input (Mouse + Sticky/Filter Keys together)
+    ("gaming.mouse-acceleration", "0"),
+    ("gaming.sticky-keys", "0"),
+    ("gaming.filter-keys", "0"),
+    // Visual snappiness
+    ("visual.animation", "0"),
+    ("visual.transparency", "0"),
+    ("visual.menu-delay", "20"),
+];
+
+pub fn is_biggest_impact_curated(id: &str) -> bool {
+    BIGGEST_IMPACT_TWEAK_SPECS.iter().any(|&(k, _)| k == id)
+}
+
+/// Clean, consumer-friendly safety tier badge rendered on every tweak card in Simple View
+/// (`Safe` green / `Caution` amber / `Advanced` red) so users see all tweaks transparently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TweakSafetyTier {
+    Safe,
+    Caution,
+    Advanced,
+}
+
+impl TweakSafetyTier {
+    pub fn for_definition(def: &Definition) -> Self {
+        let id = def.id.as_str();
+        if is_high_risk_tweak_hidden_in_simple_view(def) {
+            Self::Advanced
+        } else if is_higher_impact_service(id)
+            || is_hardware_validation_required(id)
+            || is_any_production_service(id)
+            || matches!(
+                id,
+                REG_WIN32_PRIORITY_RESOURCE
+                    | REG_NETWORK_THROTTLING_RESOURCE
+                    | REG_ENABLE_PREFETCHER_RESOURCE
+                    | CPU_AC_MAXIMUM_RESOURCE
+                    | "features.xps"
+            )
+            || (def.category == Category::Tasks && !is_safe_to_turn_off_curated(id))
+        {
+            Self::Caution
+        } else {
+            Self::Safe
+        }
+    }
+
+    pub const fn badge_logical(self, lang: Language) -> (&'static str, SeverityTone) {
+        match (self, lang) {
+            (Self::Safe, Language::English) => ("Safe", SeverityTone::Ok),
+            (Self::Safe, Language::Arabic) => ("آمن", SeverityTone::Ok),
+            (Self::Caution, Language::English) => ("Caution", SeverityTone::Warn),
+            (Self::Caution, Language::Arabic) => ("حذر", SeverityTone::Warn),
+            (Self::Advanced, Language::English) => ("Advanced", SeverityTone::Critical),
+            (Self::Advanced, Language::Arabic) => ("متقدم", SeverityTone::Critical),
+        }
+    }
+}
+
+/// Clean, grouped hardware & system categories shown in a dedicated tidy bar in Simple View
+/// so CPU, GPU, Gaming, Memory/Storage, Network, Privacy, Windows, and Services are 1 click away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SimpleCategoryFilter {
+    #[default]
+    All,
+    Gaming,
+    CpuPower,
+    GpuNvidia,
+    MemoryStorage,
+    Network,
+    PrivacyClutter,
+    WindowsBackground,
+    ServicesSystem,
+}
+
+impl SimpleCategoryFilter {
+    pub const ALL: [Self; 9] = [
+        Self::All,
+        Self::Gaming,
+        Self::CpuPower,
+        Self::GpuNvidia,
+        Self::MemoryStorage,
+        Self::Network,
+        Self::PrivacyClutter,
+        Self::WindowsBackground,
+        Self::ServicesSystem,
+    ];
+
+    pub const fn label_logical(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::English) => "All Categories",
+            (Self::All, Language::Arabic) => "كل الفئات",
+            (Self::Gaming, Language::English) => "Gaming",
+            (Self::Gaming, Language::Arabic) => "الألعاب",
+            (Self::CpuPower, Language::English) => "CPU & Power",
+            (Self::CpuPower, Language::Arabic) => "المعالج والطاقة",
+            (Self::GpuNvidia, Language::English) => "GPU & NVIDIA",
+            (Self::GpuNvidia, Language::Arabic) => "كرت الشاشة و NVIDIA",
+            (Self::MemoryStorage, Language::English) => "Memory & Storage",
+            (Self::MemoryStorage, Language::Arabic) => "الذاكرة والتخزين",
+            (Self::Network, Language::English) => "Network",
+            (Self::Network, Language::Arabic) => "الشبكة",
+            (Self::PrivacyClutter, Language::English) => "Privacy & Clutter",
+            (Self::PrivacyClutter, Language::Arabic) => "الخصوصية والإعلانات",
+            (Self::WindowsBackground, Language::English) => "Windows & Background",
+            (Self::WindowsBackground, Language::Arabic) => "ويندوز والخلفية",
+            (Self::ServicesSystem, Language::English) => "Services & System",
+            (Self::ServicesSystem, Language::Arabic) => "الخدمات والنظام",
+        }
+    }
+
+    pub fn from_arg(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" | "all-categories" => Some(Self::All),
+            "gaming" => Some(Self::Gaming),
+            "cpu" | "power" | "cpu-power" => Some(Self::CpuPower),
+            "gpu" | "nvidia" | "gpu-nvidia" => Some(Self::GpuNvidia),
+            "memory" | "storage" | "memory-storage" => Some(Self::MemoryStorage),
+            "network" => Some(Self::Network),
+            "privacy" | "clutter" | "privacy-clutter" => Some(Self::PrivacyClutter),
+            "windows" | "background" | "windows-background" => Some(Self::WindowsBackground),
+            "services" | "system" | "services-system" => Some(Self::ServicesSystem),
+            _ => None,
+        }
+    }
+
+    pub fn matches_definition(self, def: &Definition) -> bool {
+        let id = def.id.as_str();
+        match self {
+            Self::All => true,
+            Self::Gaming => {
+                def.category == Category::Gaming
+                    || matches!(
+                        id,
+                        "svc.xblauthmanager"
+                            | "svc.xblgamesave"
+                            | "svc.xboxgipsvc"
+                            | "svc.xboxnetapisvc"
+                    )
+            }
+            Self::CpuPower => {
+                matches!(def.category, Category::CPU | Category::Power)
+                    || matches!(
+                        id,
+                        GAMING_MMCSS_PRIORITY_RESOURCE
+                            | GAMING_MMCSS_RESPONSIVENESS_RESOURCE
+                            | "task.analyzesystem"
+                    )
+            }
+            Self::GpuNvidia => {
+                def.category == Category::GPU
+                    || matches!(
+                        id,
+                        "svc.nvdisplay-containerlocalsystem"
+                            | GAMING_FULLSCREEN_OPT_RESOURCE
+                            | REG_EXCLUDE_WU_DRIVERS_RESOURCE
+                            | "visual.transparency"
+                            | "visual.animation"
+                    )
+            }
+            Self::MemoryStorage => {
+                matches!(def.category, Category::Memory | Category::Storage)
+                    || matches!(
+                        id,
+                        "svc.sysmain"
+                            | "svc.pcasvc"
+                            | "svc.wsearch"
+                            | "svc.cscservice"
+                            | "svc.trkwks"
+                            | "svc.bdesvc"
+                            | "task.hybriddrivecacheprepopulate"
+                            | "task.hybriddrivecacherebalance"
+                            | "task.background-synchronization"
+                            | "task.logon-synchronization"
+                            | "task.storage-tiers-optimization"
+                            | "task.runfullmemorydiagnostic"
+                            | "task.proxy"
+                            | "task.microsoft-windows-diskdiagnosticdatacollector"
+                            | "task.microsoft-windows-diskdiagnosticresolver"
+                    )
+            }
+            Self::Network => {
+                def.category == Category::Network
+                    || id == UPDATES_DELIVERY_OPT_RESOURCE
+                    || matches!(
+                        id,
+                        "svc.wlansvc"
+                            | "svc.wwansvc"
+                            | "svc.dusmsvc"
+                            | "svc.ssdpsrv"
+                            | "svc.nettcpportsharing"
+                            | "svc.lanmanserver"
+                            | "svc.rasman"
+                            | "svc.remoteaccess"
+                            | "svc.tapisrv"
+                    )
+            }
+            Self::PrivacyClutter => {
+                def.category == Category::Privacy
+                    || is_safe_to_turn_off_curated(id)
+                    || matches!(
+                        id,
+                        "svc.diagtrack"
+                            | "svc.dmwappushservice"
+                            | "svc.wersvc"
+                            | "task.dmclient"
+                            | "task.dmclientonscenariodownload"
+                            | "task.consolidator"
+                            | "task.usbceip"
+                            | "task.sqm-tasks"
+                            | "task.queuereporting"
+                            | "task.microsoft-compatibility-appraiser"
+                            | "task.marebackup"
+                            | "task.programdataupdater"
+                    )
+            }
+            Self::WindowsBackground => {
+                matches!(
+                    def.category,
+                    Category::Visual
+                        | Category::Background
+                        | Category::Startup
+                        | Category::Updates
+                        | Category::Features
+                ) || matches!(
+                    id,
+                    "svc.wpnuserservice"
+                        | "svc.mapsbroker"
+                        | "svc.wmpnetworksvc"
+                        | "svc.retaildemo"
+                        | "svc.uhssvc"
+                        | "task.startupapptask"
+                        | "task.pre-staged-app-cleanup"
+                        | "task.uninstallation"
+                        | "task.machinecore"
+                        | "task.machineua"
+                        | "task.mapstoasttask"
+                        | "task.mapsupdatetask"
+                        | "task.hiveuploadtask"
+                        | "task.property-definition-sync"
+                        | "task.winsat"
+                        | "task.wakeupandcontinueupdates"
+                        | "task.wakeupandscanforupdates"
+                        | "task.runupdatenotificationmgr"
+                        | "task.reboot-ac"
+                        | "task.reboot-battery"
+                        | "task.schedule-maintenance-work"
+                        | "task.schedule-wake-to-work"
+                        | "task.schedule-work"
+                        | "task.performremediation"
+                )
+            }
+            Self::ServicesSystem => {
+                matches!(def.category, Category::Services | Category::Tasks)
+            }
+        }
+    }
+}
+
+/// Deterministic logical sort key so related tweaks always stay grouped side-by-side
+/// (Power/CPU + MMCSS → Core Gaming & Capture → GPU & Display/Visual → Mouse/Sticky/Filter Keys
+/// → Privacy & Ads → Background & Updates → Memory & Storage → Network → Services → Tasks)
+/// instead of being scrambled alphabetically by raw internal ID.
+pub(crate) fn tweak_logical_sort_key(def: &Definition) -> (u8, u16, &str) {
+    let id = def.id.as_str();
+    let tier = if has_production_adapter(id) {
+        0u8
+    } else if is_simulation_rehearsal_supported(id) {
+        1u8
+    } else if def.class == Class::Informational {
+        2u8
+    } else {
+        3u8
+    };
+
+    let rank: u16 = match id {
+        // 1. Power & CPU scheduling (immediately beside Unified Power Plan)
+        "power.performance" => 10,
+        "power.balanced" => 11,
+        REG_POWER_THROTTLING_OFF_RESOURCE => 12,
+        CPU_AC_MAXIMUM_RESOURCE => 13,
+        REG_WIN32_PRIORITY_RESOURCE => 14,
+        GAMING_MMCSS_PRIORITY_RESOURCE => 15,
+        GAMING_MMCSS_RESPONSIVENESS_RESOURCE => 16,
+        "task.analyzesystem" => 17,
+
+        // 2. Core Gaming & Capture
+        "gaming.mode" => 20,
+        "reg.gamedvr-enabled" => 21,
+        "reg.appcaptureenabled" => 22,
+        "gaming.gamebar-tips" => 23,
+        REG_ALLOW_GAMEDVR_RESOURCE => 24,
+
+        // 3. GPU, Display & Visual Snappiness
+        "svc.nvdisplay-containerlocalsystem" => 30,
+        GAMING_FULLSCREEN_OPT_RESOURCE => 31,
+        REG_EXCLUDE_WU_DRIVERS_RESOURCE => 32,
+        "visual.animation" => 33,
+        "visual.transparency" => 34,
+        VISUAL_MENU_DELAY_RESOURCE => 35,
+        "visual.aero-shake" => 36,
+        "visual.snap-assist-flyout" => 37,
+        "gpu.preference" => 38,
+
+        // 4. Gaming Input (Mouse Acceleration + Sticky Keys + Filter Keys together!)
+        GAMING_MOUSE_ACCEL_RESOURCE => 40,
+        GAMING_STICKY_KEYS_RESOURCE => 41,
+        GAMING_FILTER_KEYS_RESOURCE => 42,
+
+        // 5. Privacy, Ads & Windows Clutter (grouped cleanly together)
+        "privacy.advertising" => 50,
+        "privacy.start-suggestions" => 51,
+        "privacy.lockscreen-tips" => 52,
+        "privacy.explorer-ads" => 53,
+        "privacy.settings-suggestions" => 54,
+        "privacy.welcome-experience" => 55,
+        "privacy.bing-search" => 56,
+        "background.widgets" => 57,
+        "privacy.copilot-button" => 58,
+        "privacy.consumer-features" => 59,
+        "privacy.tailored-experiences" => 60,
+        "privacy.app-launch-tracking" => 61,
+        "privacy.feedback-frequency" => 62,
+        REG_ALLOW_TELEMETRY_RESOURCE => 63,
+
+        // 6. Background Apps, Updates & Startup
+        "background.uwp-apps" => 70,
+        BACKGROUND_POLICY_RESOURCE => 71,
+        UPDATES_DELIVERY_OPT_RESOURCE => 72,
+        "startup.pcdx" => 73,
+
+        // 7. Memory & Storage
+        REG_ENABLE_PREFETCHER_RESOURCE => 80,
+        "svc.sysmain" => 81,
+        "svc.wsearch" => 82,
+        "svc.pcasvc" => 83,
+        "svc.cscservice" => 84,
+        "svc.trkwks" => 85,
+        "memory.pagefile" => 86,
+        "storage.trim" => 87,
+
+        // 8. Network & Latency (TCP + NIC driver properties grouped cleanly together)
+        REG_NETWORK_THROTTLING_RESOURCE => 90,
+        TCP_NODELAY_RESOURCE => 91,
+        TCP_ACK_FREQUENCY_RESOURCE => 92,
+        _ if id.starts_with("nic.") => 93,
+        "network.rss" => 94,
+
+        // 9. Windows Features
+        "features.xps" => 100,
+
+        // 10. Windows Services grouped by role (Telemetry -> Xbox -> Bluetooth -> Network/Remote -> Misc -> Sensitive)
+        "svc.diagtrack" | "svc.dmwappushservice" | "svc.wersvc" => 110,
+        "svc.xblauthmanager" | "svc.xblgamesave" | "svc.xboxgipsvc" | "svc.xboxnetapisvc" => 115,
+        "svc.bthserv" | "svc.btagservice" | "svc.bthavctpsvc" | "svc.bluetoothuserservice" => 120,
+        "svc.wlansvc"
+        | "svc.wwansvc"
+        | "svc.dusmsvc"
+        | "svc.ssdpsrv"
+        | "svc.nettcpportsharing"
+        | "svc.lanmanserver"
+        | "svc.rasman"
+        | "svc.remoteaccess"
+        | "svc.tapisrv" => 125,
+        "svc.termservice" | "svc.sessionenv" | "svc.umrdpservice" | "svc.remoteregistry"
+        | "svc.ssh-agent" => 130,
+        _ if def.category == Category::Services && !is_sensitive_security_tweak(id) => 140,
+        _ if def.category == Category::Services => 150,
+
+        // 11. Scheduled Tasks (curated safe telemetry tasks first, then general, then sensitive)
+        "task.dmclient" | "task.consolidator" | "task.queuereporting" => 160,
+        "task.dmclientonscenariodownload"
+        | "task.usbceip"
+        | "task.sqm-tasks"
+        | "task.microsoft-compatibility-appraiser"
+        | "task.marebackup"
+        | "task.programdataupdater" => 165,
+        _ if def.category == Category::Tasks && !is_sensitive_security_tweak(id) => 170,
+        _ if def.category == Category::Tasks => 180,
+        _ => 190,
+    };
+
+    (tier, rank, id)
+}
+
+/// Plain-language inline prompt shown whenever optimizations are locked pending Step 1 Safety Backup.
+pub(crate) fn recovery_lock_prompt_logical(lang: Language) -> &'static str {
+    tr_logical(
+        lang,
+        "Complete Step 1 (Safety Backup) above first to unlock optimizations.",
+        "اضغط على «تجهيز نسخة الأمان» بالأعلى أولاً لفتح التعديلات.",
+    )
+}
+
+/// Compact crimson banner pointing straight up to the red Step 1 Safety Backup button.
+pub(crate) fn render_recovery_lock_banner(ui: &mut Ui, lang: Language) {
+    subcard_frame(false)
+        .fill(Color32::from_rgb(36, 16, 23))
+        .stroke(egui::Stroke::new(
+            1.2,
+            Color32::from_rgba_unmultiplied(239, 68, 68, 170),
+        ))
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    rtl::pill(
+                        ui,
+                        lang,
+                        SeverityTone::Critical,
+                        tr_logical(lang, "Locked", "مقفل"),
+                    );
+                    rtl::strong(
+                        ui,
+                        lang,
+                        recovery_lock_prompt_logical(lang),
+                        Color32::from_rgb(254, 202, 202),
+                    );
+                });
+            });
+        });
+}
+
+/// Complete 18-category organization for the comprehensive V7 Optimizer UI (including the curated
+/// `BiggestImpact` and `SafeToTurnOff` categories). Every catalog item is cleanly reachable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OptimizerCategoryGroup {
     #[default]
     All,
+    BiggestImpact,
     SafeToTurnOff,
     Gaming,
     Services,
@@ -265,8 +704,9 @@ pub enum OptimizerCategoryGroup {
 }
 
 impl OptimizerCategoryGroup {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::All,
+        Self::BiggestImpact,
         Self::SafeToTurnOff,
         Self::Gaming,
         Self::Services,
@@ -285,12 +725,29 @@ impl OptimizerCategoryGroup {
         Self::SecurityProtection,
     ];
 
+    /// Clean 3-tab Simple View navigation: `All Tweaks` FIRST (default), then `Safe to Turn Off`, then `Biggest Impact`.
+    pub const SIMPLE_TABS: [Self; 3] = [Self::All, Self::SafeToTurnOff, Self::BiggestImpact];
+
+    pub const fn simple_tab_label_logical(self, lang: Language) -> &'static str {
+        match (self, lang) {
+            (Self::All, Language::English) => "All Tweaks",
+            (Self::All, Language::Arabic) => "كل التعديلات",
+            (Self::SafeToTurnOff, Language::English) => "Safe to Turn Off",
+            (Self::SafeToTurnOff, Language::Arabic) => "أشياء تطفيها بأمان",
+            (Self::BiggestImpact, Language::English) => "Biggest Impact",
+            (Self::BiggestImpact, Language::Arabic) => "أكبر فرق بالأداء",
+            _ => self.label_logical(lang),
+        }
+    }
+
     pub const fn label_logical(self, lang: Language) -> &'static str {
         match (self, lang) {
             (Self::All, Language::English) => "All Tweaks",
             (Self::All, Language::Arabic) => "كل التحسينات",
+            (Self::BiggestImpact, Language::English) => "Biggest Impact",
+            (Self::BiggestImpact, Language::Arabic) => "أكبر فرق بالأداء",
             (Self::SafeToTurnOff, Language::English) => "Safe to Turn Off",
-            (Self::SafeToTurnOff, Language::Arabic) => "أفضل ما يُمكن إيقافه",
+            (Self::SafeToTurnOff, Language::Arabic) => "أشياء تطفيها بأمان",
             (Self::Gaming, Language::English) => "Gaming",
             (Self::Gaming, Language::Arabic) => "الألعاب",
             (Self::Services, Language::English) => "Services",
@@ -327,6 +784,9 @@ impl OptimizerCategoryGroup {
     pub fn from_arg(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "all" | "all-tweaks" => Some(Self::All),
+            "biggest-impact" | "biggest" | "impact" | "top" | "recommended" => {
+                Some(Self::BiggestImpact)
+            }
             "safe" | "safe-to-turn-off" | "safe-picks" | "clutter" | "turn-off" => {
                 Some(Self::SafeToTurnOff)
             }
@@ -355,6 +815,9 @@ impl OptimizerCategoryGroup {
         if self == Self::All {
             return true;
         }
+        if self == Self::BiggestImpact {
+            return is_biggest_impact_curated(id);
+        }
         if self == Self::SafeToTurnOff {
             return is_safe_to_turn_off_curated(id);
         }
@@ -371,7 +834,11 @@ impl OptimizerCategoryGroup {
             return false;
         }
         match self {
-            Self::All | Self::SafeToTurnOff | Self::WindowsDefender | Self::SecurityProtection => {
+            Self::All
+            | Self::BiggestImpact
+            | Self::SafeToTurnOff
+            | Self::WindowsDefender
+            | Self::SecurityProtection => {
                 unreachable!()
             }
             Self::Gaming => {
@@ -2438,6 +2905,8 @@ pub struct OptimizerUiState {
     pub catalog: Catalog,
     pub sub_view: OptimizerSubView,
     pub group_filter: OptimizerCategoryGroup,
+    /// Clean hardware/system category filter used in Simple View below the 3 main tabs.
+    pub simple_category_filter: SimpleCategoryFilter,
     pub category_filter: Option<Category>,
     pub class_filter: Option<Class>,
     pub status_filter: Option<Status>,
@@ -2535,6 +3004,7 @@ impl OptimizerUiState {
             catalog: cat,
             sub_view: OptimizerSubView::Tweaks,
             group_filter: OptimizerCategoryGroup::All,
+            simple_category_filter: SimpleCategoryFilter::All,
             category_filter: None,
             class_filter: None,
             status_filter: None,
@@ -2601,6 +3071,27 @@ impl OptimizerUiState {
     pub fn is_live_recovery_ready(&self) -> bool {
         self.live_recovery
             .is_recovery_ready(self.host_recovery_status.as_ref())
+    }
+
+    /// Hard Mandatory Recovery Gate: UI tweak toggles, preset batch buttons, profile apply,
+    /// and `Apply Changes` stay strictly locked until Step 1 (Safety Backup) is ready (Green).
+    pub fn can_mutate_tweaks_in_ui(&self) -> bool {
+        self.is_live_recovery_ready()
+    }
+
+    pub fn set_recovery_ready_for_test(&mut self, ready: bool) {
+        self.live_recovery.set_preview_recovery_state(true, ready);
+    }
+
+    pub fn set_preview_recovery_state(&mut self, worker_ok: bool, ready: bool) {
+        self.live_recovery
+            .set_preview_recovery_state(worker_ok, ready);
+        if std::env::var("PCDX_SCREENSHOT_BMP")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            self.recovery_probe_requested_once = true;
+        }
     }
 
     pub fn seed_verified_ready_from_settings(&mut self, ts_opt: Option<&str>) {
@@ -2839,6 +3330,9 @@ impl OptimizerUiState {
         profile: &pcdx_optimizer::profiles::OptimizerProfile,
         lang: Language,
     ) -> Result<(), String> {
+        if !self.can_mutate_tweaks_in_ui() {
+            return Err(recovery_lock_prompt_logical(lang).into());
+        }
         if !self.selections.is_empty()
             || !self.typed_selections.is_empty()
             || self.live_recovery.is_busy()
@@ -2917,6 +3411,24 @@ impl OptimizerUiState {
                 )
             };
             let def = self.catalog.get(id).ok_or_else(unavailable)?;
+            if id == UPDATES_DELIVERY_OPT_RESOURCE {
+                if !has_production_adapter(id) || !pcdx_optimizer::scan::supported(def, scan) {
+                    return Err(unavailable());
+                }
+                let obs = pcdx_optimizer::scan::observe(def, scan);
+                if obs.status != Status::Known {
+                    return Err(unavailable());
+                }
+                typed.insert(
+                    id.clone(),
+                    if entry.desired {
+                        "absent".into()
+                    } else {
+                        "0".into()
+                    },
+                );
+                continue;
+            }
             if !has_production_adapter(id)
                 || is_multi_state_tweak(id)
                 || !pcdx_optimizer::scan::supported(def, scan)
@@ -3268,6 +3780,109 @@ impl OptimizerUiState {
             .count()
     }
 
+    /// Stages all applicable items from the curated `Biggest Impact` list into `selections` /
+    /// `typed_selections` without modifying Windows until the user clicks `Apply Changes`.
+    pub fn stage_all_biggest_impact_picks(&mut self) -> usize {
+        self.confirm_apply_live = false;
+        let mut staged = 0usize;
+        for &(id, spec) in BIGGEST_IMPACT_TWEAK_SPECS {
+            if id == "power.performance" {
+                let can_stage_perf = self.scan.as_ref().is_none_or(|scan| {
+                    PowerSchemes::from_scan(scan).is_ok_and(|p| {
+                        p.contains_scheme(power_scheme::PERFORMANCE)
+                            && !p.active().eq_ignore_ascii_case(power_scheme::PERFORMANCE)
+                    })
+                });
+                if can_stage_perf {
+                    self.select_power_plan("power.performance");
+                    staged += 1;
+                }
+                continue;
+            }
+            if is_multi_state_tweak(id) {
+                let skip_or_noop = if let Some(scan) = self.scan.as_ref() {
+                    if self.is_typed_selection_noop(id, spec) {
+                        Some(true)
+                    } else if let Some(def) = self.catalog.get(id) {
+                        let obs = pcdx_optimizer::scan::observe(def, scan);
+                        (obs.status != Status::Known).then_some(false)
+                    } else {
+                        Some(false)
+                    }
+                } else if !self.catalog.contains_key(id) {
+                    Some(false)
+                } else {
+                    None
+                };
+                match skip_or_noop {
+                    Some(true) => {
+                        self.typed_selections.remove(id);
+                        continue;
+                    }
+                    Some(false) => continue,
+                    None => {}
+                }
+                self.selections.remove(id);
+                self.typed_selections.insert(id.to_owned(), spec.to_owned());
+                staged += 1;
+            } else {
+                let want = spec == "1";
+                let skip_or_already = if let Some(def) = self.catalog.get(id) {
+                    if let Some(scan) = self.scan.as_ref() {
+                        let obs = pcdx_optimizer::scan::observe(def, scan);
+                        if !tweak_card_can_toggle(def, &obs, scan) {
+                            Some(false)
+                        } else if verified_explicit_bool(def, &obs, scan) == Some(want) {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(false)
+                };
+                match skip_or_already {
+                    Some(true) => {
+                        self.selections.remove(id);
+                        continue;
+                    }
+                    Some(false) => continue,
+                    None => {}
+                }
+                self.typed_selections.remove(id);
+                self.selections.insert(id.to_owned(), want);
+                staged += 1;
+            }
+        }
+        staged
+    }
+
+    pub fn clear_biggest_impact_picks(&mut self) {
+        self.confirm_apply_live = false;
+        for &(id, _) in BIGGEST_IMPACT_TWEAK_SPECS {
+            self.selections.remove(id);
+            self.typed_selections.remove(id);
+        }
+    }
+
+    pub fn count_staged_biggest_impact_picks(&self) -> usize {
+        BIGGEST_IMPACT_TWEAK_SPECS
+            .iter()
+            .filter(|&&(id, spec)| {
+                if id == "power.performance" {
+                    self.selections.get(id) == Some(&true)
+                } else if is_multi_state_tweak(id) {
+                    self.typed_selections.get(id).map(String::as_str) == Some(spec)
+                        && !self.is_typed_selection_noop(id, spec)
+                } else {
+                    self.selections.get(id) == Some(&(spec == "1"))
+                }
+            })
+            .count()
+    }
+
     /// Computes linked OS settings that the worker will auto-include so the confirmation dialog
     /// discloses them transparently before UAC (matches `plan_apply_changes` in `interactive.rs`).
     pub fn dependent_auto_included_changes(staged: &[(String, bool)]) -> Vec<(String, bool)> {
@@ -3338,11 +3953,12 @@ impl OptimizerUiState {
     }
 
     /// Trigger a single-shot read-only host recovery status probe (never creates restore points).
+    /// Preserves the last verified worker boundary while the refresh probe is in flight so
+    /// Recovery status and tweak controls never momentarily flicker back to Red/Locked.
     pub fn trigger_async_recovery_probe(&mut self) {
         if self.pending_recovery_rx.is_some() {
             return;
         }
-        self.live_recovery.set_worker_boundary(None);
         self.recovery_probe_requested_once = true;
         let (tx, rx) = crossbeam_channel::bounded(1);
         let spawned = std::thread::Builder::new()
@@ -4304,6 +4920,101 @@ pub(super) fn plain_tweak_title(def: &Definition, lang: Language) -> &str {
     }
 }
 
+/// View-aware card title: strips developer acronyms (`EcoQoS`, `MMCSS`) in Simple View so
+/// non-technical users immediately understand each card while preserving exact technical titles
+/// in Advanced View.
+pub(super) fn plain_tweak_title_for_view(def: &Definition, lang: Language, adv_view: bool) -> &str {
+    if !adv_view {
+        match (def.id.as_str(), lang) {
+            (REG_POWER_THROTTLING_OFF_RESOURCE, Language::English) => {
+                return "Background Power Throttling";
+            }
+            (REG_POWER_THROTTLING_OFF_RESOURCE, Language::Arabic) => {
+                return "تقييد طاقة المعالج للخلفية";
+            }
+            (GAMING_MMCSS_PRIORITY_RESOURCE, Language::English) => {
+                return "Game CPU Scheduling Priority";
+            }
+            (GAMING_MMCSS_PRIORITY_RESOURCE, Language::Arabic) => {
+                return "أولوية المعالج للألعاب";
+            }
+            (GAMING_MMCSS_RESPONSIVENESS_RESOURCE, Language::English) => {
+                return "Background CPU Reserve for Games";
+            }
+            (GAMING_MMCSS_RESPONSIVENESS_RESOURCE, Language::Arabic) => {
+                return "حصة المعالج المحجوزة للخلفية";
+            }
+            _ => {}
+        }
+    }
+    plain_tweak_title(def, lang)
+}
+
+/// View-aware 1-line summary: replaces internal scheduler/graphics jargon (`Windows thread
+/// quantum length`, `DXGI`, `Acrylic/Mica`, `Multi-state selector`, `Hardware validation required`)
+/// in Simple View while preserving exact technical summaries in Advanced View.
+fn plain_tweak_summary_for_view<'a>(
+    def: &Definition,
+    guidance: &'a EverydayTweakGuidance,
+    lang: Language,
+    adv_view: bool,
+) -> &'a str {
+    if !adv_view {
+        match (def.id.as_str(), lang) {
+            (REG_WIN32_PRIORITY_RESOURCE, Language::English) => {
+                return "Controls how much CPU focus Windows gives to your active game or window.";
+            }
+            (REG_WIN32_PRIORITY_RESOURCE, Language::Arabic) => {
+                return "يتحكم في مقدار أولوية المعالج التي يمنحها ويندوز للعبة أو النافذة المفتوحة أمامك.";
+            }
+            (GAMING_MMCSS_PRIORITY_RESOURCE, Language::English) => {
+                return "Gives running games higher CPU priority over background apps (Default vs High).";
+            }
+            (GAMING_MMCSS_PRIORITY_RESOURCE, Language::Arabic) => {
+                return "يمنح الألعاب أولوية أعلى في المعالج مقارنة ببرامج الخلفية (افتراضي مقابل عالٍ).";
+            }
+            (GAMING_MMCSS_RESPONSIVENESS_RESOURCE, Language::English) => {
+                return "Reduces CPU time Windows reserves for low-priority background tasks while gaming (20% vs 10%).";
+            }
+            (GAMING_MMCSS_RESPONSIVENESS_RESOURCE, Language::Arabic) => {
+                return "يقلل نسبة وقت المعالج المحجوزة لمهام الخلفية أثناء اللعب (20% افتراضي مقابل 10% للألعاب).";
+            }
+            (GAMING_FULLSCREEN_OPT_RESOURCE, Language::English) => {
+                return "Controls Windows fullscreen mode for games (modern DX12 games work best on Default).";
+            }
+            (GAMING_FULLSCREEN_OPT_RESOURCE, Language::Arabic) => {
+                return "يتحكم في وضع ملء الشاشة للألعاب (الألعاب الحديثة تعمل بأفضل أداء على الافتراضي).";
+            }
+            ("visual.transparency", Language::English) => {
+                return "Turns off glass blur effects on the taskbar and windows to save minor GPU work.";
+            }
+            ("visual.transparency", Language::Arabic) => {
+                return "يوقف تأثيرات الضبابية الزجاجية على شريط المهام والنوافذ لتخفيف عبء الواجهة.";
+            }
+            (REG_ENABLE_PREFETCHER_RESOURCE, Language::English) => {
+                return "Controls whether Windows preloads common apps and boot files in the background.";
+            }
+            (REG_ENABLE_PREFETCHER_RESOURCE, Language::Arabic) => {
+                return "يتحكم في التحميل المسبق للتطبيقات الشائعة وملفات الإقلاع في الخلفية.";
+            }
+            (TCP_NODELAY_RESOURCE, Language::English) => {
+                return "Sends small network packets immediately without waiting to bundle them (for one chosen adapter).";
+            }
+            (TCP_NODELAY_RESOURCE, Language::Arabic) => {
+                return "يرسل حزم الشبكة الصغيرة فوراً بدون تأخير التجميع على محوّل الشبكة المحدد.";
+            }
+            (TCP_ACK_FREQUENCY_RESOURCE, Language::English) => {
+                return "Controls how quickly your chosen network adapter sends packet acknowledgements.";
+            }
+            (TCP_ACK_FREQUENCY_RESOURCE, Language::Arabic) => {
+                return "يتحكم في سرعة إرسال تأكيدات استلام الحزم على محوّل الشبكة المحدد.";
+            }
+            _ => {}
+        }
+    }
+    &guidance.summary
+}
+
 fn protected_observation_label(def: &Definition, obs: &Observation, lang: Language) -> String {
     use pcdx_optimizer::catalog::Source;
     if !matches!(obs.status, Status::Known | Status::PolicyControlled) {
@@ -4889,6 +5600,8 @@ fn render_safe_to_turn_off_section(
 ) {
     let total_picks = SAFE_TO_TURN_OFF_CURATED_SPECS.len();
     let staged_picks = state.count_staged_safe_to_turn_off_picks();
+    let recovery_unlocked = state.can_mutate_tweaks_in_ui();
+    let lock_reason = recovery_lock_prompt_logical(lang);
     let gaming_active = state
         .hardware
         .as_ref()
@@ -4974,13 +5687,13 @@ fn render_safe_to_turn_off_section(
                         ButtonVariant::Primary,
                         &select_lbl,
                         false,
-                        true,
+                        recovery_unlocked,
                         Some(tr_logical(
                             lang,
                             "Stages all safe clutter items for Dry Run & Review — nothing is changed until you confirm and click Apply Changes.",
                             "يحدّد جميع العناصر الآمنة للمعاينة والمراجعة — لا يتم تعديل أي شيء في ويندوز حتى تراجع وتضغط «تطبيق التغييرات».",
                         )),
-                        None,
+                        Some(lock_reason),
                         Some(170.0),
                     )
                     .clicked()
@@ -5177,9 +5890,9 @@ fn render_safe_to_turn_off_section(
                                                     },
                                                     btn_lbl,
                                                     is_staged,
-                                                    true,
+                                                    recovery_unlocked,
                                                     None,
-                                                    None,
+                                                    Some(lock_reason),
                                                     Some(74.0),
                                                 )
                                                 .clicked()
@@ -5271,6 +5984,149 @@ fn render_safe_to_turn_off_section(
     }
 }
 
+/// Single sleek 2-button action row for Simple View (`Biggest Impact` & `Safe to Turn Off`)
+/// directly above the 2-column tweak cards — zero giant nested box or 4-button clutter.
+fn render_simple_curated_action_bar(
+    ui: &mut Ui,
+    state: &mut OptimizerUiState,
+    lang: Language,
+    group: OptimizerCategoryGroup,
+) {
+    let recovery_unlocked = state.can_mutate_tweaks_in_ui();
+    let lock_reason = recovery_lock_prompt_logical(lang);
+    let gaming_active = state
+        .hardware
+        .as_ref()
+        .and_then(|h| h.gaming_active)
+        .unwrap_or(false);
+    let can_live_revert = recovery_unlocked
+        && !state.live_recovery.is_busy()
+        && !gaming_active
+        && !state.host_safe_mode;
+
+    let is_safe_tab = group == OptimizerCategoryGroup::SafeToTurnOff;
+    let total_picks = if is_safe_tab {
+        SAFE_TO_TURN_OFF_CURATED_SPECS.len()
+    } else {
+        BIGGEST_IMPACT_TWEAK_SPECS.len()
+    };
+    let staged_picks = if is_safe_tab {
+        state.count_staged_safe_to_turn_off_picks()
+    } else {
+        state.count_staged_biggest_impact_picks()
+    };
+
+    let mut primary_clicked = false;
+    let mut restore_clicked = false;
+
+    subcard_frame(false)
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            rtl::card_scope(ui, lang, |ui| {
+                rtl::row_wrapped(ui, lang, |ui| {
+                    let primary_lbl = if is_safe_tab {
+                        if lang == Language::Arabic {
+                            format!("تحديد الكل ({total_picks})")
+                        } else {
+                            format!("Turn Off All ({total_picks})")
+                        }
+                    } else if lang == Language::Arabic {
+                        format!("تحديد الكل ({total_picks})")
+                    } else {
+                        format!("Select All ({total_picks})")
+                    };
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Primary,
+                        &primary_lbl,
+                        false,
+                        recovery_unlocked,
+                        Some(tr_logical(
+                            lang,
+                            "Stages all recommended items below — nothing changes until you click Apply Changes.",
+                            "يحدّد جميع الخيارات الموصى بها أدناه — لا يتغيّر شيء حتى تضغط «تطبيق التغييرات».",
+                        )),
+                        Some(lock_reason),
+                        Some(152.0),
+                    )
+                    .clicked()
+                    {
+                        primary_clicked = true;
+                    }
+
+                    if rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        tr_logical(lang, "Restore All", "استرجاع الكل"),
+                        false,
+                        can_live_revert,
+                        Some(tr_logical(
+                            lang,
+                            "Restores all PC Detective changes back to your original Windows settings.",
+                            "يسترجع جميع التعديلات إلى إعدادات ويندوز الأصلية.",
+                        )),
+                        Some(if !recovery_unlocked {
+                            lock_reason
+                        } else {
+                            tr_logical(
+                                lang,
+                                "Unavailable while a game is active or recovery is busy.",
+                                "غير متاح أثناء تشغيل لعبة أو انشغال الاسترداد.",
+                            )
+                        }),
+                        Some(114.0),
+                    )
+                    .clicked()
+                    {
+                        restore_clicked = true;
+                    }
+
+                    if staged_picks > 0 {
+                        let staged_lbl = if lang == Language::Arabic {
+                            format!("محدّد: {staged_picks}")
+                        } else {
+                            format!("Selected: {staged_picks}")
+                        };
+                        rtl::pill(ui, lang, SeverityTone::Info, &staged_lbl);
+                    }
+
+                    let hint = if is_safe_tab {
+                        tr_logical(
+                            lang,
+                            "Ads, suggestions, Bing search, Widgets, Copilot button & P2P sharing — safe to turn off.",
+                            "إعلانات، اقتراحات، بحث Bing، الأدوات المصغّرة، زر Copilot ومشاركة التحديثات — آمنة للإيقاف.",
+                        )
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Top safe tweaks for gaming responsiveness, smoother FPS pacing, and faster UI.",
+                            "أهم التحسينات الآمنة لاستجابة الألعاب وثبات الفريمات وسرعة الواجهة.",
+                        )
+                    };
+                    rtl::small(ui, lang, hint, Palette::TEXT_MUTED);
+                });
+            });
+        });
+
+    if primary_clicked {
+        if is_safe_tab {
+            state.stage_all_safe_to_turn_off_picks();
+        } else {
+            state.stage_all_biggest_impact_picks();
+        }
+    }
+    if restore_clicked {
+        if is_safe_tab {
+            state.clear_safe_to_turn_off_picks();
+        } else {
+            state.clear_biggest_impact_picks();
+        }
+        state.live_recovery.launch_restore_all();
+    }
+}
+
 fn render_tweaks_subview(
     ui: &mut Ui,
     state: &mut OptimizerUiState,
@@ -5278,12 +6134,17 @@ fn render_tweaks_subview(
     host: &OptimizerHostContext<'_>,
 ) {
     let adv_view = host.view_mode == UiViewMode::Advanced;
-    // Simple View shows all 96 implemented production tweaks (plus Protected items when
-    // the user selects the Security & Protection category); Advanced View adds Full Catalog (145).
+    let recovery_unlocked = state.can_mutate_tweaks_in_ui();
+    // Simple View shows curated safe reversible tweaks; Advanced View adds all categories + Full Catalog.
     let show_real_only = !adv_view || state.only_real_tweaks;
     let prod_count = PRODUCTION_REAL_TWEAK_ALLOWLIST.len();
 
-    // 1. Single Search Bar + Single Compact 15-Category Filter Strip
+    // Ensure Simple View never flickers the Advanced-only Security & Protection banner/filter
+    if !adv_view && state.group_filter == OptimizerCategoryGroup::SecurityProtection {
+        state.group_filter = OptimizerCategoryGroup::All;
+    }
+
+    // 1. Clean Search Bar + Tabs (3 crisp tabs + tidy hardware Category bar in Simple View; full 18-category wall in Advanced View)
     card_frame()
         .inner_margin(egui::Margin::symmetric(12.0, 9.0))
         .show(ui, |ui| {
@@ -5298,14 +6159,10 @@ fn render_tweaks_subview(
                                 "ابحث بالاسم أو الخدمة أو المعرّف…",
                             )
                         } else {
-                            tr_logical(
-                                lang,
-                                "Search Windows optimizations…",
-                                "ابحث في تحسينات ويندوز…",
-                            )
+                            tr_logical(lang, "Search tweaks…", "ابحث في التعديلات…")
                         },
                     );
-                    let search_w = ui.available_width().clamp(240.0, 320.0);
+                    let search_w = ui.available_width().clamp(220.0, 290.0);
                     ui.add_sized(
                         [search_w, 28.0],
                         TextEdit::singleline(&mut state.search_query).hint_text(hint),
@@ -5327,7 +6184,30 @@ fn render_tweaks_subview(
                         state.search_query.clear();
                     }
 
-                    if adv_view {
+                    if !adv_view {
+                        // Simple View: 3 clean primary tabs in logical order (`All Tweaks` FIRST!)
+                        for group in OptimizerCategoryGroup::SIMPLE_TABS {
+                            let active =
+                                state.category_filter.is_none() && state.group_filter == group;
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Tab,
+                                group.simple_tab_label_logical(lang),
+                                active,
+                                true,
+                                None,
+                                None,
+                                Some(124.0),
+                            )
+                            .clicked()
+                            {
+                                state.group_filter = group;
+                                state.simple_category_filter = SimpleCategoryFilter::All;
+                                state.category_filter = None;
+                            }
+                        }
+                    } else {
                         ui.separator();
                         let impl_lbl = if lang == Language::Arabic {
                             format!("المنفّذة فعلياً ({prod_count})")
@@ -5393,59 +6273,106 @@ fn render_tweaks_subview(
                     }
                 });
 
-                ui.add_space(6.0);
-
-                // Ensure Simple View never flickers the Advanced-only Security & Protection banner/filter
-                if !adv_view && state.group_filter == OptimizerCategoryGroup::SecurityProtection {
-                    state.group_filter = OptimizerCategoryGroup::All;
+                if !adv_view {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(5.0);
+                    // Dedicated tidy Category bar cleanly separated below main tabs
+                    // (1-click access to Gaming, CPU & Power, GPU & NVIDIA, Memory & Storage, Network, etc.)
+                    ui.scope(|ui| {
+                        ui.spacing_mut().button_padding.x = 6.5;
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        rtl::row_wrapped(ui, lang, |ui| {
+                            rtl::small(
+                                ui,
+                                lang,
+                                tr_logical(lang, "Category:", "الفئة:"),
+                                Palette::TEXT_MUTED,
+                            );
+                            for cat in SimpleCategoryFilter::ALL {
+                                let active = state.category_filter.is_none()
+                                    && state.group_filter == OptimizerCategoryGroup::All
+                                    && state.simple_category_filter == cat;
+                                if rtl::button_styled_with_min_width(
+                                    ui,
+                                    lang,
+                                    ButtonVariant::Secondary,
+                                    cat.label_logical(lang),
+                                    active,
+                                    true,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    state.group_filter = OptimizerCategoryGroup::All;
+                                    state.simple_category_filter = cat;
+                                    state.category_filter = None;
+                                }
+                            }
+                        });
+                    });
+                } else {
+                    ui.add_space(6.0);
+                    // Full 18-category technical chip wall (Advanced View ONLY!)
+                    rtl::row_wrapped(ui, lang, |ui| {
+                        for group in OptimizerCategoryGroup::ALL {
+                            let active =
+                                state.category_filter.is_none() && state.group_filter == group;
+                            if rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                group.label_logical(lang),
+                                active,
+                                true,
+                                None,
+                                None,
+                                Some(64.0),
+                            )
+                            .clicked()
+                            {
+                                state.group_filter = group;
+                                state.category_filter = None;
+                            }
+                        }
+                    });
                 }
-
-                // Compact Category Filter Chips covering every domain cleanly
-                // (Hide High-Risk Security & Protection chip in Simple View for beginner safety)
-                rtl::row_wrapped(ui, lang, |ui| {
-                    for group in OptimizerCategoryGroup::ALL {
-                        if !adv_view && group == OptimizerCategoryGroup::SecurityProtection {
-                            continue;
-                        }
-                        let active = state.category_filter.is_none() && state.group_filter == group;
-                        if rtl::button_styled_with_min_width(
-                            ui,
-                            lang,
-                            ButtonVariant::Secondary,
-                            group.label_logical(lang),
-                            active,
-                            true,
-                            None,
-                            None,
-                            Some(64.0),
-                        )
-                        .clicked()
-                        {
-                            state.group_filter = group;
-                            state.category_filter = None;
-                        }
-                    }
-                });
             });
         });
 
     ui.add_space(8.0);
 
-    // Featured Curated Preset Section: "Safe to Turn Off (Unnecessary Windows Clutter)"
-    // Prominently visible in BOTH Simple View and Advanced View!
-    if state.search_query.trim().is_empty()
-        && state.category_filter.is_none()
-        && matches!(
-            state.group_filter,
-            OptimizerCategoryGroup::All | OptimizerCategoryGroup::SafeToTurnOff
-        )
-    {
-        render_safe_to_turn_off_section(ui, state, lang, adv_view);
+    // Mandatory Recovery Gate inline lock banner whenever Step 1 Safety Backup is not ready
+    if !recovery_unlocked {
+        render_recovery_lock_banner(ui, lang);
         ui.add_space(8.0);
     }
 
-    // Explicit Network Adapter Selector (shown whenever viewing Network category)
-    if state.group_filter == OptimizerCategoryGroup::Network {
+    // Simple View: Single clean 2-button action row for Biggest Impact & Safe to Turn Off (no giant nested green box!)
+    // Advanced View: Full curated Safe to Turn Off section.
+    if state.search_query.trim().is_empty() && state.category_filter.is_none() {
+        if !adv_view {
+            if matches!(
+                state.group_filter,
+                OptimizerCategoryGroup::BiggestImpact | OptimizerCategoryGroup::SafeToTurnOff
+            ) {
+                render_simple_curated_action_bar(ui, state, lang, state.group_filter);
+                ui.add_space(8.0);
+            }
+        } else if state.group_filter == OptimizerCategoryGroup::SafeToTurnOff {
+            render_safe_to_turn_off_section(ui, state, lang, adv_view);
+            ui.add_space(8.0);
+        }
+    }
+
+    // Explicit Network Adapter Selector (shown whenever viewing Network category in Simple or Advanced View)
+    let viewing_network_cat = state.group_filter == OptimizerCategoryGroup::Network
+        || (!adv_view
+            && state.group_filter == OptimizerCategoryGroup::All
+            && state.simple_category_filter == SimpleCategoryFilter::Network);
+    if viewing_network_cat {
         render_network_adapter_selector_card(ui, state, lang);
         ui.add_space(8.0);
     }
@@ -5552,8 +6479,19 @@ fn render_tweaks_subview(
 
     let viewing_defender_group = state.group_filter == OptimizerCategoryGroup::WindowsDefender;
     let viewing_security_group = state.group_filter == OptimizerCategoryGroup::SecurityProtection;
-    if state.category_filter.is_none() {
+    let simple_search_all = !adv_view && !state.search_query.trim().is_empty();
+    if state.category_filter.is_none() && !simple_search_all {
         rows.retain(|c| state.group_filter.matches_definition(c.definition));
+        if !adv_view
+            && state.group_filter == OptimizerCategoryGroup::All
+            && state.simple_category_filter != SimpleCategoryFilter::All
+        {
+            rows.retain(|c| {
+                state
+                    .simple_category_filter
+                    .matches_definition(c.definition)
+            });
+        }
     }
     if !adv_view && state.group_filter == OptimizerCategoryGroup::SecurityProtection {
         state.group_filter = OptimizerCategoryGroup::All;
@@ -5561,19 +6499,18 @@ fn render_tweaks_subview(
     if show_real_only && !viewing_defender_group {
         rows.retain(|c| has_production_adapter(&c.definition.id));
     }
-    if !adv_view && !viewing_defender_group {
-        rows.retain(|c| tweak_visible_in_view_mode(c.definition, host.view_mode, false));
-    }
+    // Simple View shows ALL tweaks transparently (with Safe/Caution/Advanced badges & High-Risk confirmation modal)
+    // instead of hiding older/sensitive tweaks.
     if !state.search_query.trim().is_empty() {
         rows.retain(|c| matches_tweak_search(c.definition, &state.search_query));
     }
 
-    // Hide `Unavailable` ("component not installed on this PC") cards by default in Simple View
-    // (and in Advanced View unless `Show Unavailable` is toggled on), never while initial Checking… runs.
-    let hide_unavailable = state.scan.is_some()
-        && !state.is_scanning()
-        && !viewing_defender_group
-        && (!adv_view || !state.show_unavailable);
+    // Hide `Unavailable` ("component not installed on this PC") cards once a completed host scan
+    // exists (never during the very first cold-start scan when `state.scan.is_none()`), and KEEP
+    // filtering consistently during subsequent background refreshes so the visible tweak count
+    // never jumps (e.g. 141 -> 162 -> 141) after Prepare Recovery or Apply Changes!
+    let hide_unavailable =
+        state.scan.is_some() && !viewing_defender_group && (!adv_view || !state.show_unavailable);
     if hide_unavailable {
         rows.retain(|c| {
             !is_tweak_unavailable_on_host(c.definition, &c.observed, state.scan.as_ref(), lang)
@@ -5584,10 +6521,19 @@ fn render_tweaks_subview(
     let q_lower = state.search_query.trim().to_ascii_lowercase();
     let power_matches_group = if let Some(cat) = state.category_filter {
         cat == Category::Power
+    } else if simple_search_all {
+        true
+    } else if !adv_view && state.group_filter == OptimizerCategoryGroup::All {
+        matches!(
+            state.simple_category_filter,
+            SimpleCategoryFilter::All | SimpleCategoryFilter::CpuPower
+        )
     } else {
         matches!(
             state.group_filter,
-            OptimizerCategoryGroup::All | OptimizerCategoryGroup::CpuPower
+            OptimizerCategoryGroup::All
+                | OptimizerCategoryGroup::BiggestImpact
+                | OptimizerCategoryGroup::CpuPower
         )
     };
     let power_matches_query = q_lower.is_empty()
@@ -5599,7 +6545,6 @@ fn render_tweaks_subview(
             )
         });
     let power_available = state.scan.is_none()
-        || state.is_scanning()
         || state
             .scan
             .as_ref()
@@ -5616,37 +6561,25 @@ fn render_tweaks_subview(
         )
     });
 
-    rows.sort_by_key(|c| {
-        let tier = if has_production_adapter(&c.definition.id) {
-            if is_hardware_validation_required(&c.definition.id) {
-                1u8
-            } else {
-                0u8
-            }
-        } else if is_simulation_rehearsal_supported(&c.definition.id) {
-            2u8
-        } else if c.definition.class == Class::Informational {
-            3u8
-        } else {
-            4u8
-        };
-        let cat_ord = match c.definition.category {
-            Category::Gaming => 0u8,
-            Category::Power => 1,
-            Category::CPU => 2,
-            Category::Visual => 3,
-            Category::Network => 4,
-            Category::Storage => 5,
-            Category::Memory => 6,
-            Category::GPU => 7,
-            Category::Services => 8,
-            Category::Tasks => 9,
-            Category::Privacy => 10,
-            Category::Startup => 11,
-            _ => 12,
-        };
-        (tier, cat_ord, c.definition.id.as_str())
-    });
+    if state.group_filter == OptimizerCategoryGroup::BiggestImpact && !simple_search_all {
+        rows.sort_by_key(|c| {
+            let pos = BIGGEST_IMPACT_TWEAK_SPECS
+                .iter()
+                .position(|&(id, _)| id == c.definition.id)
+                .unwrap_or(usize::MAX);
+            (pos, c.definition.id.as_str())
+        });
+    } else if state.group_filter == OptimizerCategoryGroup::SafeToTurnOff && !simple_search_all {
+        rows.sort_by_key(|c| {
+            let pos = SAFE_TO_TURN_OFF_CURATED_SPECS
+                .iter()
+                .position(|&(id, _)| id == c.definition.id)
+                .unwrap_or(usize::MAX);
+            (pos, c.definition.id.as_str())
+        });
+    } else {
+        rows.sort_by_key(|c| tweak_logical_sort_key(c.definition));
+    }
 
     let mut display_cards: Vec<DisplayCard<'_>> = Vec::with_capacity(rows.len() + 1);
     if include_unified_power {
@@ -5688,18 +6621,31 @@ fn render_tweaks_subview(
         }
     } else if show_real_only {
         if !adv_view {
-            if lang == Language::Arabic {
-                format!(
-                    "التحسينات الآمنة المتاحة: {} بطاقة ({} إعداد قابل للاسترداد • التعديلات عالية الخطورة مخفية في العرض المبسط)",
-                    display_cards.len(),
-                    implemented_count
-                )
+            if state.group_filter == OptimizerCategoryGroup::SafeToTurnOff {
+                if lang == Language::Arabic {
+                    format!("{} تعديل آمن للإيقاف", display_cards.len())
+                } else {
+                    format!("{} safe tweaks to turn off", display_cards.len())
+                }
+            } else if state.group_filter == OptimizerCategoryGroup::BiggestImpact {
+                if lang == Language::Arabic {
+                    format!("{} تعديل بأكبر أثر على الأداء", display_cards.len())
+                } else {
+                    format!("{} high-impact tweaks", display_cards.len())
+                }
+            } else if state.simple_category_filter != SimpleCategoryFilter::All
+                && !simple_search_all
+            {
+                let cat_lbl = state.simple_category_filter.label_logical(lang);
+                if lang == Language::Arabic {
+                    format!("{} تعديل في فئة {cat_lbl}", display_cards.len())
+                } else {
+                    format!("{} tweaks in {cat_lbl}", display_cards.len())
+                }
+            } else if lang == Language::Arabic {
+                format!("{} تعديل متاح", display_cards.len())
             } else {
-                format!(
-                    "Showing {} safe optimization cards ({} reversible settings • High-Risk tweaks hidden in Simple View)",
-                    display_cards.len(),
-                    implemented_count
-                )
+                format!("{} tweaks", display_cards.len())
             }
         } else if lang == Language::Arabic {
             format!(
@@ -5924,6 +6870,7 @@ fn render_tweaks_subview(
                             state,
                             lang,
                             adv_view,
+                            recovery_unlocked,
                             &mut power_plan_action,
                             &mut expand_toggle,
                         );
@@ -5936,6 +6883,7 @@ fn render_tweaks_subview(
                                 state,
                                 lang,
                                 adv_view,
+                                recovery_unlocked,
                                 &mut typed_action,
                                 &mut expand_toggle,
                                 &mut jump_to_network,
@@ -5953,6 +6901,7 @@ fn render_tweaks_subview(
                                     .map(String::as_str),
                                 lang,
                                 adv_view,
+                                recovery_unlocked,
                                 &mut toggle_action,
                                 &mut typed_action,
                                 &mut expand_toggle,
@@ -5973,6 +6922,7 @@ fn render_tweaks_subview(
                                     state,
                                     lang,
                                     adv_view,
+                                    recovery_unlocked,
                                     &mut power_plan_action,
                                     &mut expand_toggle,
                                 );
@@ -5985,6 +6935,7 @@ fn render_tweaks_subview(
                                         state,
                                         lang,
                                         adv_view,
+                                        recovery_unlocked,
                                         &mut typed_action,
                                         &mut expand_toggle,
                                         &mut jump_to_network,
@@ -6002,6 +6953,7 @@ fn render_tweaks_subview(
                                             .map(String::as_str),
                                         lang,
                                         adv_view,
+                                        recovery_unlocked,
                                         &mut toggle_action,
                                         &mut typed_action,
                                         &mut expand_toggle,
@@ -6068,7 +7020,12 @@ fn render_tweaks_subview(
             open_windows_security_page(state);
         }
         if jump_to_network {
-            state.group_filter = OptimizerCategoryGroup::Network;
+            if adv_view {
+                state.group_filter = OptimizerCategoryGroup::Network;
+            } else {
+                state.group_filter = OptimizerCategoryGroup::All;
+                state.simple_category_filter = SimpleCategoryFilter::Network;
+            }
             state.category_filter = None;
         }
     }
@@ -6088,6 +7045,7 @@ fn render_unified_power_plan_card(
     state: &OptimizerUiState,
     lang: Language,
     adv_view: bool,
+    recovery_unlocked: bool,
     power_plan_action: &mut Option<&'static str>,
     expand_toggle: &mut Option<String>,
 ) {
@@ -6184,12 +7142,19 @@ fn render_unified_power_plan_card(
                             tr_logical(lang, "Unavailable", "غير متاح"),
                         );
                     } else if schemes.is_some() && !active_is_balanced && !active_is_perf {
+                        if !adv_view {
+                            let (lbl, tone) = TweakSafetyTier::Safe.badge_logical(lang);
+                            rtl::pill(ui, lang, tone, lbl);
+                        }
                         let custom_pill = if lang == Language::Arabic {
                             format!("النشط: {current_plan_label}")
                         } else {
                             format!("Active: {current_plan_label}")
                         };
                         rtl::pill(ui, lang, SeverityTone::Info, &custom_pill);
+                    } else if !adv_view {
+                        let (lbl, tone) = TweakSafetyTier::Safe.badge_logical(lang);
+                        rtl::pill(ui, lang, tone, lbl);
                     }
                 });
                 ui.add_space(3.0);
@@ -6205,22 +7170,30 @@ fn render_unified_power_plan_card(
                             tr_logical(lang, "Checking…", "جارٍ الفحص…"),
                         );
                     } else {
-                        let bal_disabled = tr_logical(
-                            lang,
-                            "Balanced power plan is not installed on this PC.",
-                            "خطة الطاقة «متوازن» غير مثبتة على هذا الجهاز.",
-                        );
-                        let perf_disabled = tr_logical(
-                            lang,
-                            "High Performance power plan is not installed on this PC.",
-                            "خطة «أداء عالٍ» غير مثبتة على هذا الجهاز.",
-                        );
+                        let bal_disabled = if !recovery_unlocked {
+                            recovery_lock_prompt_logical(lang)
+                        } else {
+                            tr_logical(
+                                lang,
+                                "Balanced power plan is not installed on this PC.",
+                                "خطة الطاقة «متوازن» غير مثبتة على هذا الجهاز.",
+                            )
+                        };
+                        let perf_disabled = if !recovery_unlocked {
+                            recovery_lock_prompt_logical(lang)
+                        } else {
+                            tr_logical(
+                                lang,
+                                "High Performance power plan is not installed on this PC.",
+                                "خطة «أداء عالٍ» غير مثبتة على هذا الجهاز.",
+                            )
+                        };
                         if rtl::segmented_option(
                             ui,
                             lang,
                             tr_logical(lang, "Balanced", "متوازن"),
                             effective_balanced,
-                            has_balanced,
+                            has_balanced && recovery_unlocked,
                             Some(tr_logical(
                                 lang,
                                 "Stage Balanced Windows power plan (does not apply until Apply Changes).",
@@ -6237,7 +7210,7 @@ fn render_unified_power_plan_card(
                             lang,
                             tr_logical(lang, "High Performance", "أداء عالٍ"),
                             effective_perf,
-                            has_perf,
+                            has_perf && recovery_unlocked,
                             Some(tr_logical(
                                 lang,
                                 "Stage High Performance Windows power plan (does not apply until Apply Changes).",
@@ -6324,6 +7297,8 @@ fn render_unified_power_plan_card(
 }
 
 fn render_network_adapter_selector_card(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    let recovery_unlocked = state.can_mutate_tweaks_in_ui();
+    let lock_reason = recovery_lock_prompt_logical(lang);
     let adapters = state
         .scan
         .as_ref()
@@ -6370,9 +7345,9 @@ fn render_network_adapter_selector_card(ui: &mut Ui, state: &mut OptimizerUiStat
                             ButtonVariant::Secondary,
                             tr_logical(lang, "Clear Adapter", "إلغاء اختيار المحوّل"),
                             false,
-                            true,
+                            recovery_unlocked,
                             None,
-                            None,
+                            Some(lock_reason),
                             Some(104.0),
                         )
                         .clicked()
@@ -6469,9 +7444,9 @@ fn render_network_adapter_selector_card(ui: &mut Ui, state: &mut OptimizerUiStat
                                         },
                                         btn_lbl,
                                         is_selected,
-                                        true,
+                                        recovery_unlocked,
                                         None,
-                                        None,
+                                        Some(lock_reason),
                                         Some(96.0),
                                     )
                                     .clicked()
@@ -6498,6 +7473,7 @@ fn render_multi_state_tweak_card(
     state: &OptimizerUiState,
     lang: Language,
     adv_view: bool,
+    recovery_unlocked: bool,
     typed_action: &mut Option<(String, Option<String>)>,
     expand_toggle: &mut Option<String>,
     jump_to_network: &mut bool,
@@ -6505,7 +7481,7 @@ fn render_multi_state_tweak_card(
     let def = card.definition;
     let id = def.id.as_str();
     let plain_meta = optimizer_tweak_meta::plain_meta_for(id);
-    let title = plain_tweak_title(def, lang);
+    let title = plain_tweak_title_for_view(def, lang, adv_view);
     let expanded = state.expanded_details.contains(id);
     let is_hw_val = is_hardware_validation_required(id);
     let is_tcp = matches!(id, TCP_NODELAY_RESOURCE | TCP_ACK_FREQUENCY_RESOURCE);
@@ -6759,7 +7735,21 @@ fn render_multi_state_tweak_card(
                         tr_logical(lang, "Power Throttling Disabled", "خفض الطاقة معطّل").to_owned()
                     }
                     (REG_WIN32_PRIORITY_RESOURCE, Some(v)) => {
-                        format_typed_target_label(id, &v.to_string(), lang)
+                        if adv_view {
+                            format_typed_target_label(id, &v.to_string(), lang)
+                        } else {
+                            match v {
+                                2 => tr_logical(lang, "Default", "افتراضي").to_owned(),
+                                22 => tr_logical(lang, "Smooth Background (22)", "خلفية سلسة (22)")
+                                    .to_owned(),
+                                24 => tr_logical(lang, "Balanced (24)", "متوازن (24)").to_owned(),
+                                38 => tr_logical(lang, "Responsive (38)", "استجابة سريعة (38)")
+                                    .to_owned(),
+                                40 => tr_logical(lang, "Steady Games (40)", "ثبات للألعاب (40)")
+                                    .to_owned(),
+                                _ => format!("{v}"),
+                            }
+                        }
                     }
                     (REG_ENABLE_PREFETCHER_RESOURCE, Some(v)) => {
                         format_typed_target_label(id, &v.to_string(), lang)
@@ -6823,28 +7813,59 @@ fn render_multi_state_tweak_card(
                             ),
                         ]
                     }
-                    REG_WIN32_PRIORITY_RESOURCE => vec![
-                        (
-                            "2".into(),
-                            tr_logical(lang, "Default (2)", "افتراضي (2)").to_owned(),
-                        ),
-                        (
-                            "38".into(),
-                            tr_logical(lang, "Short Var (38)", "قصير متغير (38)").to_owned(),
-                        ),
-                        (
-                            "40".into(),
-                            tr_logical(lang, "Short Fix (40)", "قصير ثابت (40)").to_owned(),
-                        ),
-                        (
-                            "22".into(),
-                            tr_logical(lang, "Long Var (22)", "طويل متغير (22)").to_owned(),
-                        ),
-                        (
-                            "24".into(),
-                            tr_logical(lang, "Balanced (24)", "متوازن (24)").to_owned(),
-                        ),
-                    ],
+                    REG_WIN32_PRIORITY_RESOURCE => {
+                        if adv_view {
+                            vec![
+                                (
+                                    "2".into(),
+                                    tr_logical(lang, "Default (2)", "افتراضي (2)").to_owned(),
+                                ),
+                                (
+                                    "38".into(),
+                                    tr_logical(lang, "Short Var (38)", "قصير متغير (38)")
+                                        .to_owned(),
+                                ),
+                                (
+                                    "40".into(),
+                                    tr_logical(lang, "Short Fix (40)", "قصير ثابت (40)").to_owned(),
+                                ),
+                                (
+                                    "22".into(),
+                                    tr_logical(lang, "Long Var (22)", "طويل متغير (22)").to_owned(),
+                                ),
+                                (
+                                    "24".into(),
+                                    tr_logical(lang, "Balanced (24)", "متوازن (24)").to_owned(),
+                                ),
+                            ]
+                        } else {
+                            vec![
+                                (
+                                    "2".into(),
+                                    tr_logical(lang, "Default", "افتراضي").to_owned(),
+                                ),
+                                (
+                                    "38".into(),
+                                    tr_logical(lang, "Responsive (38)", "استجابة سريعة (38)")
+                                        .to_owned(),
+                                ),
+                                (
+                                    "40".into(),
+                                    tr_logical(lang, "Steady Games (40)", "ثبات للألعاب (40)")
+                                        .to_owned(),
+                                ),
+                                (
+                                    "22".into(),
+                                    tr_logical(lang, "Smooth Background (22)", "خلفية سلسة (22)")
+                                        .to_owned(),
+                                ),
+                                (
+                                    "24".into(),
+                                    tr_logical(lang, "Balanced (24)", "متوازن (24)").to_owned(),
+                                ),
+                            ]
+                        }
+                    }
                     REG_ENABLE_PREFETCHER_RESOURCE => vec![
                         (
                             "0".into(),
@@ -7013,6 +8034,21 @@ fn render_multi_state_tweak_card(
                             SeverityTone::Info,
                             tr_logical(lang, "Pending", "معلّق"),
                         );
+                    } else if !adv_view {
+                        if unavailable_reason.is_none() || state.is_scanning() {
+                            let (lbl, tone) =
+                                TweakSafetyTier::for_definition(def).badge_logical(lang);
+                            rtl::pill(ui, lang, tone, lbl);
+                        }
+                    } else if is_sensitive_security_tweak(id)
+                        || def.risk == pcdx_optimizer::catalog::Risk::High
+                    {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Critical,
+                            tr_logical(lang, "High Risk", "خطورة عالية"),
+                        );
                     } else if is_hw_val {
                         rtl::pill(
                             ui,
@@ -7021,7 +8057,8 @@ fn render_multi_state_tweak_card(
                             tr_logical(lang, "Hardware Validation", "تحقق على العتاد"),
                         );
                     }
-                    if unavailable_reason.is_some() && !state.is_scanning() {
+                    if unavailable_reason.is_some() && !(state.is_scanning() && scan_opt.is_none())
+                    {
                         rtl::pill(
                             ui,
                             lang,
@@ -7032,8 +8069,9 @@ fn render_multi_state_tweak_card(
                 });
 
                 let guidance = optimizer_tweak_meta::everyday_tweak_guidance(def, lang);
+                let summary_txt = plain_tweak_summary_for_view(def, &guidance, lang, adv_view);
                 ui.add_space(3.0);
-                rtl::small(ui, lang, &guidance.summary, Palette::TEXT_MUTED);
+                rtl::small(ui, lang, summary_txt, Palette::TEXT_MUTED);
 
                 ui.add_space(2.0);
                 let cur_line = if lang == Language::Arabic {
@@ -7074,13 +8112,13 @@ fn render_multi_state_tweak_card(
                                     lang,
                                     opt_label,
                                     selected,
-                                    true,
+                                    recovery_unlocked,
                                     Some(tr_logical(
                                         lang,
                                         "Stages this setting only — Windows is not modified until you click Apply Changes.",
                                         "يجهّز هذا الإعداد فقط — لا يُعدّل ويندوز إلا عند الضغط على «تطبيق التغييرات».",
                                     )),
-                                    None,
+                                    Some(recovery_lock_prompt_logical(lang)),
                                 )
                                 .clicked()
                                 {
@@ -7098,16 +8136,19 @@ fn render_multi_state_tweak_card(
                         }
                     } else if (is_tcp || is_nic)
                         && selected_guid.is_none()
-                        && state.group_filter != OptimizerCategoryGroup::Network
+                        && !(state.group_filter == OptimizerCategoryGroup::Network
+                            || (!adv_view
+                                && state.group_filter == OptimizerCategoryGroup::All
+                                && state.simple_category_filter == SimpleCategoryFilter::Network))
                         && rtl::button_styled_with_min_width(
                             ui,
                             lang,
                             ButtonVariant::Secondary,
                             tr_logical(lang, "Choose Adapter", "اختيار المحوّل"),
                             false,
-                            true,
+                            recovery_unlocked,
                             None,
-                            None,
+                            Some(recovery_lock_prompt_logical(lang)),
                             Some(112.0),
                         )
                         .clicked()
@@ -7202,6 +8243,7 @@ fn render_single_tweak_card(
     staged_typed: Option<&str>,
     lang: Language,
     adv_view: bool,
+    recovery_unlocked: bool,
     toggle_action: &mut Option<(String, Option<bool>)>,
     typed_action: &mut Option<(String, Option<String>)>,
     expand_toggle: &mut Option<String>,
@@ -7215,7 +8257,7 @@ fn render_single_tweak_card(
     };
     let higher_impact = is_prod_svc && is_higher_impact_service(&def.id);
     let plain_meta = optimizer_tweak_meta::plain_meta_for(&def.id);
-    let title = plain_tweak_title(def, lang);
+    let title = plain_tweak_title_for_view(def, lang, adv_view);
     let (plain_state, current_state_label) =
         plain_state_for_tweak(def, &card.observed, scan_opt, is_scanning, lang);
 
@@ -7267,7 +8309,7 @@ fn render_single_tweak_card(
     tweak_card_frame(is_pending)
         .show(ui, |ui| {
             rtl::card_scope(ui, lang, |ui| {
-                // Header row: Name + relevant status badge ONLY (Pending / Higher Impact / Protected / Unavailable)
+                // Header row: Name + crisp status/safety badge (`Safe` / `Caution` / `Advanced` in Simple View)
                 rtl::row_wrapped(ui, lang, |ui| {
                     rtl::strong(ui, lang, title, Palette::TEXT_PRIMARY);
                     if is_pending {
@@ -7276,30 +8318,6 @@ fn render_single_tweak_card(
                             lang,
                             SeverityTone::Info,
                             tr_logical(lang, "Pending", "معلّق"),
-                        );
-                    } else if is_safe_to_turn_off_curated(&def.id) && toggle_enabled {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            SeverityTone::Ok,
-                            tr_logical(lang, "Safe to Turn Off", "آمن للإيقاف"),
-                        );
-                    } else if (is_sensitive_security_tweak(&def.id)
-                        || def.risk == pcdx_optimizer::catalog::Risk::High)
-                        && toggle_enabled
-                    {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            SeverityTone::Critical,
-                            tr_logical(lang, "High Risk", "خطورة عالية"),
-                        );
-                    } else if higher_impact && toggle_enabled {
-                        rtl::pill(
-                            ui,
-                            lang,
-                            SeverityTone::Warn,
-                            tr_logical(lang, "Higher Impact", "تأثير مرتفع"),
                         );
                     } else if matches!(plain_state, PlainToggleState::Unavailable(_)) {
                         rtl::pill(
@@ -7324,13 +8342,41 @@ fn render_single_tweak_card(
                                 tr_logical(lang, "Unavailable", "غير متاح")
                             },
                         );
+                    } else if !adv_view && toggle_enabled {
+                        let (lbl, tone) = TweakSafetyTier::for_definition(def).badge_logical(lang);
+                        rtl::pill(ui, lang, tone, lbl);
+                    } else if is_safe_to_turn_off_curated(&def.id) && toggle_enabled {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Ok,
+                            tr_logical(lang, "Safe to Turn Off", "آمن للإيقاف"),
+                        );
+                    } else if (is_sensitive_security_tweak(&def.id)
+                        || def.risk == pcdx_optimizer::catalog::Risk::High)
+                        && toggle_enabled
+                    {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Critical,
+                            tr_logical(lang, "High Risk", "خطورة عالية"),
+                        );
+                    } else if higher_impact && toggle_enabled {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            tr_logical(lang, "Higher Impact", "تأثير مرتفع"),
+                        );
                     }
                 });
 
-                // Concise 1-line everyday description (plain language across all 145 items!)
+                // Concise 1-line everyday description (plain language across all items!)
                 let guidance = optimizer_tweak_meta::everyday_tweak_guidance(def, lang);
+                let summary_txt = plain_tweak_summary_for_view(def, &guidance, lang, adv_view);
                 ui.add_space(3.0);
-                rtl::small(ui, lang, &guidance.summary, Palette::TEXT_MUTED);
+                rtl::small(ui, lang, summary_txt, Palette::TEXT_MUTED);
 
                 // Service startup + live running status line, or unavailable reason
                 if let Some(ref reason) = unavailable_reason {
@@ -7355,16 +8401,21 @@ fn render_single_tweak_card(
                         "Stages this change only — Windows is not modified until you click Apply Changes.",
                         "يجهّز هذا التغيير فقط — لا يُعدّل ويندوز إلا عند الضغط على «تطبيق التغييرات».",
                     );
-                    let toggled = if toggle_enabled { rtl::toggle_switch(
-                        ui,
-                        lang,
-                        checked,
-                        toggle_enabled,
-                        is_pending,
-                        Some(toggle_tip),
-                        unavailable_reason.as_deref(),
-                    )
-                    .0
+                    let toggled = if toggle_enabled {
+                        rtl::toggle_switch(
+                            ui,
+                            lang,
+                            checked,
+                            recovery_unlocked,
+                            is_pending,
+                            Some(toggle_tip),
+                            if !recovery_unlocked {
+                                Some(recovery_lock_prompt_logical(lang))
+                            } else {
+                                unavailable_reason.as_deref()
+                            },
+                        )
+                        .0
                     } else if matches!(plain_state, PlainToggleState::Checking) {
                         rtl::pill(ui, lang, SeverityTone::Neutral, &current_state_label);
                         false
@@ -7422,7 +8473,18 @@ fn render_single_tweak_card(
                     if !toggle_enabled && !is_scanning && scan_opt.is_some_and(|scan| can_reenable_guarded_service(def, scan, &card.observed)) {
                         let pending = staged_typed == Some("manual:keep");
                         let label = if pending { tr_logical(lang,"Undo selection","إلغاء الاختيار") } else { tr_logical(lang,"Allow manual startup","السماح بالبدء اليدوي") };
-                        if rtl::button(ui,lang,label).clicked() {
+                        if rtl::button_styled(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            label,
+                            pending,
+                            recovery_unlocked,
+                            None,
+                            Some(recovery_lock_prompt_logical(lang)),
+                        )
+                        .clicked()
+                        {
                             *typed_action = Some((def.id.clone(), (!pending).then(|| "manual:keep".to_owned())));
                         }
                     }
@@ -7479,9 +8541,9 @@ fn render_single_tweak_card(
                                         lang,
                                         service_mode_label(mode_key, lang),
                                         is_cur_btn,
-                                        true,
+                                        recovery_unlocked,
                                         None,
-                                        None,
+                                        Some(recovery_lock_prompt_logical(lang)),
                                     )
                                     .clicked()
                                     {
@@ -7513,9 +8575,9 @@ fn render_single_tweak_card(
                                             "بدء التشغيل فقط (أكثر أماناً)",
                                         ),
                                         !active_stop,
-                                        true,
+                                        recovery_unlocked,
                                         None,
-                                        None,
+                                        Some(recovery_lock_prompt_logical(lang)),
                                     )
                                     .clicked()
                                     {
@@ -7535,9 +8597,9 @@ fn render_single_tweak_card(
                                             "إيقاف الخدمة فوراً أيضاً",
                                         ),
                                         active_stop,
-                                        true,
+                                        recovery_unlocked,
                                         None,
-                                        None,
+                                        Some(recovery_lock_prompt_logical(lang)),
                                     )
                                     .clicked()
                                     {
@@ -7894,12 +8956,6 @@ pub fn render_optimizer_apply_bar(
             "Blocked by Gaming Safety Gate — close active games or anti-cheat before applying.",
             "محجوب بواسطة بوابة أمان الألعاب — أغلق الألعاب أو برامج الحماية قبل التطبيق.",
         ))
-    } else if live_staged_specs.is_empty() {
-        Some(tr_logical(
-            lang,
-            "Toggle any optimization above to stage pending changes.",
-            "بدّل أي خيار أعلاه لتجهيز تغييرات معلّقة.",
-        ))
     } else if !worker_ok {
         Some(tr_logical(
             lang,
@@ -7907,10 +8963,12 @@ pub fn render_optimizer_apply_bar(
             "ثبّت PC Detective في Program Files لتفعيل التغييرات الفعلية عبر UAC.",
         ))
     } else if !recovery_ready {
+        Some(recovery_lock_prompt_logical(lang))
+    } else if live_staged_specs.is_empty() {
         Some(tr_logical(
             lang,
-            "Prepare Recovery at the top of Optimizer before applying changes.",
-            "اضغط «تهيئة الاسترداد» في أعلى الشاشة قبل تطبيق التغييرات.",
+            "Toggle any optimization above to stage pending changes.",
+            "بدّل أي خيار أعلاه لتجهيز تغييرات معلّقة.",
         ))
     } else {
         None
@@ -8606,8 +9664,8 @@ pub fn render_optimizer_apply_bar(
                     ui,
                     lang,
                     reason,
-                    if !live_staged_specs.is_empty() && !recovery_ready {
-                        Palette::ACCENT_AMBER
+                    if !recovery_ready {
+                        Palette::ACCENT_ROSE
                     } else {
                         Palette::TEXT_MUTED
                     },
@@ -10692,6 +11750,229 @@ mod checking_state_tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tweak_count_stays_stable_during_background_rescan_after_initial_scan() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-rescan-count-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
+        state.disable_auto_scan_for_test = true;
+        state.set_recovery_ready_for_test(true);
+
+        // Seed a realistic host scan where some optional components/services are absent/unavailable.
+        let mut scan = Scan::new();
+        scan.insert(
+            "os".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![pcdx_optimizer::scan::Reading {
+                    key: "26100".into(),
+                    detail: "Windows 11".into(),
+                    enabled: Some(true),
+                }],
+            },
+        );
+        scan.insert(
+            "power".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![pcdx_optimizer::scan::Reading {
+                    key: "381b4222-f694-41f0-9685-ff5bb260df2e".into(),
+                    detail: "Power Scheme GUID: 381b4222-f694-41f0-9685-ff5bb260df2e  (Balanced) *"
+                        .into(),
+                    enabled: Some(true),
+                }],
+            },
+        );
+        state.apply_scan_result(scan, "2026-12-13T00:00:00Z".into());
+
+        let extract_count = |text: &str| -> usize {
+            text.lines()
+                .map(str::trim)
+                .find_map(|line| {
+                    let num = line.strip_suffix(" tweaks")?;
+                    num.parse::<usize>().ok()
+                })
+                .unwrap_or_else(|| panic!("expected '<N> tweaks' header line in:\n{text}"))
+        };
+
+        let ctx = egui::Context::default();
+        let host = OptimizerHostContext {
+            view_mode: UiViewMode::Simple,
+            apply_bar_pinned_externally: false,
+            ..Default::default()
+        };
+        let render_once = |st: &mut OptimizerUiState| -> String {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 960.0),
+                )),
+                ..Default::default()
+            };
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_optimizer_screen_with_context(ui, st, Language::English, &host);
+                });
+            });
+            collect_shapes_text(&full.shapes)
+        };
+
+        // 1. Completed scan (idle)
+        let idle_text = render_once(&mut state);
+        let idle_count = extract_count(&idle_text);
+
+        // 2. Subsequent background refresh in flight (simulates post-Prepare-Recovery / post-Apply Checking...)
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        state.pending_scan_rx = Some(rx);
+        assert!(state.is_scanning());
+        let rescan_text = render_once(&mut state);
+        let rescan_count = extract_count(&rescan_text);
+
+        assert_eq!(
+            idle_count, rescan_count,
+            "Visible tweak count must NOT jump during background refresh scan (was {idle_count}, jumped to {rescan_count})"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn simple_view_tweak_cards_replace_technical_jargon_while_advanced_view_preserves_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-jargon-check-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
+        state.disable_auto_scan_for_test = true;
+        state.set_recovery_ready_for_test(true);
+
+        let mut scan = Scan::new();
+        scan.insert(
+            "os".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![pcdx_optimizer::scan::Reading {
+                    key: "26100".into(),
+                    detail: "Windows 11".into(),
+                    enabled: Some(true),
+                }],
+            },
+        );
+        for (id, detail) in [
+            (REG_POWER_THROTTLING_OFF_RESOURCE, "Absent"),
+            (REG_WIN32_PRIORITY_RESOURCE, "DWord 38"),
+            (GAMING_MMCSS_PRIORITY_RESOURCE, "DWord 2"),
+            (GAMING_MMCSS_RESPONSIVENESS_RESOURCE, "DWord 20"),
+        ] {
+            let def = &state.catalog[id];
+            scan.insert(
+                id.into(),
+                Observation {
+                    status: Status::Known,
+                    rows: vec![pcdx_optimizer::scan::Reading {
+                        key: def.target.clone(),
+                        detail: detail.into(),
+                        enabled: None,
+                    }],
+                },
+            );
+        }
+        state.apply_scan_result(scan, "2026-12-13T00:00:00Z".into());
+        state.group_filter = OptimizerCategoryGroup::All;
+        state.simple_category_filter = SimpleCategoryFilter::CpuPower;
+
+        let ctx = egui::Context::default();
+        let render_view = |st: &mut OptimizerUiState, view_mode: UiViewMode| -> String {
+            let host = OptimizerHostContext {
+                view_mode,
+                apply_bar_pinned_externally: false,
+                ..Default::default()
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 2600.0),
+                )),
+                ..Default::default()
+            };
+            let full = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_optimizer_screen_with_context(ui, st, Language::English, &host);
+                });
+            });
+            collect_shapes_text(&full.shapes)
+        };
+
+        let simple_txt = render_view(&mut state, UiViewMode::Simple);
+        assert!(
+            simple_txt.contains("Background Power Throttling"),
+            "Simple View must use plain title 'Background Power Throttling'"
+        );
+        assert!(
+            simple_txt.contains("Game CPU Scheduling Priority"),
+            "Simple View must use plain title 'Game CPU Scheduling Priority'"
+        );
+        assert!(
+            simple_txt.contains("Responsive (38)") && simple_txt.contains("Steady Games (40)"),
+            "Simple View must use plain priority option labels"
+        );
+        for jargon in [
+            "EcoQoS",
+            "Windows thread quantum length",
+            "Short Var (38)",
+            "Short Fix (40)",
+            "Short Variable (38)",
+            "MMCSS",
+        ] {
+            assert!(
+                !simple_txt.contains(jargon),
+                "Simple View CPU & Power cards must not leak developer jargon '{jargon}'"
+            );
+        }
+
+        // Advanced View preserves exact technical labels
+        state.group_filter = OptimizerCategoryGroup::CpuPower;
+        let adv_txt = render_view(&mut state, UiViewMode::Advanced);
+        assert!(
+            adv_txt.contains("EcoQoS") || adv_txt.contains("Short Var (38)"),
+            "Advanced View should preserve technical terminology for power users"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_probe_in_flight_preserves_verified_worker_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcdx-recovery-flicker-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut state = OptimizerUiState::new_with_data_dir(dir.clone());
+        state.disable_auto_scan_for_test = true;
+        state.set_recovery_ready_for_test(true);
+        assert!(state.is_worker_verified());
+        assert!(state.can_mutate_tweaks_in_ui());
+
+        // Simulating a re-probe in flight must not prematurely clear the verified boundary
+        // (previously `set_worker_boundary(None)` caused a red-lock flicker).
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        state.pending_recovery_rx = Some(rx);
+        assert!(
+            state.is_worker_verified() && state.can_mutate_tweaks_in_ui(),
+            "Recovery Gate must stay green/unlocked while an async re-probe is in flight"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

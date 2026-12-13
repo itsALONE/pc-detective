@@ -127,9 +127,9 @@ fn phase4b_gui_preserves_15_diagnostic_tabs_and_wires_profiles_subview() {
         Some(OptimizerSubView::Profiles)
     );
 
-    // Optimizer starts with 4 optional editable example profiles (incl. Safe to Turn Off) and zero auto-selected tweaks.
+    // Optimizer starts with 1 built-in preset (Safe to Turn Off — 18 settings) and zero auto-selected tweaks.
     let opt = app.optimizer_ui_mut_for_test();
-    assert_eq!(opt.profiles.library.profiles.len(), 4);
+    assert_eq!(opt.profiles.library.profiles.len(), 1);
     assert!(opt.selections.is_empty());
 
     // Capture baseline, export, validate import review, and load into Dry Run preview without auto-apply.
@@ -149,14 +149,14 @@ fn phase4b_gui_preserves_15_diagnostic_tabs_and_wires_profiles_subview() {
     assert_eq!(baseline.origin, ProfileOrigin::BaselineSnapshot);
     assert!(opt.profiles.persist_library());
 
-    // Export daily-use profile and re-import through review gate
-    let daily = opt
+    // Export Safe to Turn Off preset and re-import through review gate
+    let safe_preset = opt
         .profiles
         .library
-        .get("example.daily-use")
+        .get("example.safe-to-turn-off")
         .unwrap()
         .clone();
-    let exported = export_profile_json(&daily, &opt.catalog).unwrap();
+    let exported = export_profile_json(&safe_preset, &opt.catalog).unwrap();
     let review = parse_and_validate_import_json(
         exported.as_bytes(),
         &opt.catalog,

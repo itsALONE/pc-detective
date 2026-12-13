@@ -246,10 +246,15 @@ pub fn export_html_report_localized(
             )
         };
         let cat = diag.category.label(lang);
-        let cause = if is_ar {
+        let cause_raw = if is_ar {
             &diag.cause_ar
         } else {
             &diag.cause_en
+        };
+        let cause = if redact_pii {
+            redact_user_paths(cause_raw)
+        } else {
+            cause_raw.clone()
         };
         let facts = if is_ar {
             &diag.observed_ar
@@ -269,7 +274,7 @@ pub fn export_html_report_localized(
         html.push_str(&format!(
             "<section><h2>{hdr_game}</h2><h3>{}</h3><p>{}</p>",
             escaped(cat),
-            escaped(cause)
+            escaped(&cause)
         ));
         for fact in facts {
             let clean = if redact_pii {
@@ -333,10 +338,15 @@ pub fn export_html_report_localized(
         } else {
             &finding.title_en
         };
-        let expl = if is_ar {
+        let expl_raw = if is_ar {
             &finding.root_cause_explanation_ar
         } else {
             &finding.root_cause_explanation_en
+        };
+        let expl = if redact_pii {
+            redact_user_paths(expl_raw)
+        } else {
+            expl_raw.clone()
         };
         let facts = if is_ar {
             &finding.facts_observed_ar
@@ -346,10 +356,15 @@ pub fn export_html_report_localized(
         html.push_str(&format!(
             "<h3>{}</h3><p>{}</p>",
             escaped(title),
-            escaped(expl)
+            escaped(&expl)
         ));
         for fact in facts {
-            html.push_str(&format!("<p>{lbl_ev} {}</p>", escaped(fact)));
+            let clean_fact = if redact_pii {
+                redact_user_paths(fact)
+            } else {
+                fact.clone()
+            };
+            html.push_str(&format!("<p>{lbl_ev} {}</p>", escaped(&clean_fact)));
         }
     }
 

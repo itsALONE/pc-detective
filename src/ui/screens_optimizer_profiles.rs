@@ -13,7 +13,8 @@ use crate::settings::Language;
 use crate::ui::i18n::tr_logical;
 use crate::ui::rtl;
 use crate::ui::screens_optimizer::{
-    category_label_logical, OptimizerCategoryGroup, OptimizerSubView, OptimizerUiState,
+    category_label_logical, recovery_lock_prompt_logical, render_recovery_lock_banner,
+    OptimizerCategoryGroup, OptimizerSubView, OptimizerUiState,
 };
 use crate::ui::theme::{card_frame, subcard_frame, ButtonVariant, Palette, SeverityTone};
 use crate::windows::file_dialog::{
@@ -49,7 +50,16 @@ fn stage_profile_safely_for_preview(
             high_risk_skipped += 1;
             continue;
         }
-        if pcdx_recovery::real_adapters::is_any_production_service(&entry.id) {
+        if entry.id == pcdx_recovery::real_adapters::UPDATES_DELIVERY_OPT_RESOURCE {
+            safe_typed.insert(
+                entry.id.clone(),
+                if entry.desired {
+                    "absent".to_owned()
+                } else {
+                    "0".to_owned()
+                },
+            );
+        } else if pcdx_recovery::real_adapters::is_any_production_service(&entry.id) {
             safe_typed.insert(
                 entry.id.clone(),
                 if entry.desired {
@@ -402,14 +412,8 @@ fn compat_status_badge(
 fn localized_profile_title(profile: &OptimizerProfile, lang: Language) -> String {
     if lang == Language::Arabic {
         match profile.id.as_str() {
-            "example.competitive-gaming" if profile.name == "Competitive Gaming (Example)" => {
-                "الألعاب التنافسية (مثال)".to_string()
-            }
-            "example.streaming-gaming" if profile.name == "Streaming & Gaming (Example)" => {
-                "البث والألعاب (مثال)".to_string()
-            }
-            "example.daily-use" if profile.name == "Daily Use (Example)" => {
-                "الاستخدام اليومي (مثال)".to_string()
+            "example.safe-to-turn-off" if profile.name.contains("Safe to Turn Off") => {
+                "أشياء تطفيها بأمان (إضافات غير ضرورية)".to_string()
             }
             _ => profile.name.clone(),
         }
@@ -418,25 +422,28 @@ fn localized_profile_title(profile: &OptimizerProfile, lang: Language) -> String
     }
 }
 
+/// Clean, short, everyday 1-line profile descriptions for Simple View (EN & AR RTL),
+/// stripping robotic legal boilerplate while keeping the underlying `OptimizerProfile::description`
+/// intact for Advanced View and schema compatibility tests.
+fn localized_simple_profile_description(profile: &OptimizerProfile, lang: Language) -> String {
+    match (profile.id.as_str(), lang) {
+        ("example.safe-to-turn-off", Language::English) => {
+            "Turns off Windows ads, suggestions, Bing search, Widgets, Copilot button, telemetry nags, and P2P update sharing safely."
+                .to_string()
+        }
+        ("example.safe-to-turn-off", Language::Arabic) => {
+            "يوقف إعلانات ويندوز والاقتراحات وبحث Bing والأدوات المصغّرة وزر Copilot ومشاركة التحديثات (P2P) بأمان."
+                .to_string()
+        }
+        _ => localized_profile_description(profile, lang),
+    }
+}
+
 fn localized_profile_description(profile: &OptimizerProfile, lang: Language) -> String {
     if lang == Language::Arabic {
         match profile.id.as_str() {
-            "example.competitive-gaming"
-                if profile.description.contains("reduced visual/background distractions") =>
-            {
-                "ملف مثال اختياري وقابل للتعديل للمعاينة الجافة يركّز على تقليل المشتتات البصرية والخلفية. لا يضمن زيادة الإطارات أو تقليل زمن الاستجابة ولا يُطبّق تلقائياً أبداً."
-                    .to_string()
-            }
-            "example.streaming-gaming"
-                if profile.description.contains("Balanced power with disabled optional prompts") =>
-            {
-                "ملف مثال اختياري وقابل للتعديل يجمع بين خطة الطاقة المتوازنة وتعطيل الإشعارات الاختيارية للمعاينة الجافة. لا يضمن أداءً أفضل ولا يُطبّق تلقائياً أبداً."
-                    .to_string()
-            }
-            "example.daily-use"
-                if profile.description.contains("standard window animations and Balanced power") =>
-            {
-                "ملف مثال اختياري وقابل للتعديل يحافظ على حركة النوافذ وخطة الطاقة المتوازنة للاستخدام اليومي. لا يضمن تغيّرات في الأداء ولا يُطبّق تلقائياً أبداً."
+            "example.safe-to-turn-off" if profile.description.contains("zero-regret") => {
+                "ملف جاهز قابل للتعديل يوقف إعلانات ويندوز والاقتراحات وبحث Bing والأدوات المصغّرة وزر Copilot ومشاركة التحديثات (P2P) دون المساس بالألعاب أو الحماية أو تحديثات ويندوز. لا يضمن زيادة الإطارات ولا يُطبّق تلقائياً أبداً."
                     .to_string()
             }
             _ => profile.description.clone(),
@@ -479,6 +486,8 @@ impl ProfileDraft {
 
 pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
     let shaped = |en, ar| rtl::visual_str(lang, tr_logical(lang, en, ar));
+    let recovery_unlocked = state.can_mutate_tweaks_in_ui();
+    let lock_reason = recovery_lock_prompt_logical(lang);
     let mut review = None;
     rtl::card_scope(ui, lang, |ui| {
         card_frame().show(ui, |ui| {
@@ -489,12 +498,6 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                         lang,
                         tr_logical(lang, "Gaming Profiles", "ملفات الألعاب"),
                     );
-                    rtl::pill(
-                        ui,
-                        lang,
-                        SeverityTone::Info,
-                        tr_logical(lang, "Applied only on confirmation", "تُطبّق بعد التأكيد فقط"),
-                    );
                 });
                 ui.add_space(3.0);
                 rtl::small(
@@ -502,13 +505,18 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                     lang,
                     tr_logical(
                         lang,
-                        "Save personal optimization sets using the same tweaks cards. Settings marked Not Included are left untouched; profiles are never applied automatically.",
-                        "احفظ مجموعات التحسين الخاصة بك باستخدام نفس بطاقات التحسينات. الإعدادات المحددة كـ «غير مشمول» لا تُمس أبداً ولا تُطبّق الملفات تلقائياً.",
+                        "Use the ready-made Safe to Turn Off preset or create your own custom set of tweaks.",
+                        "استخدم ملف «أشياء تطفيها بأمان» الجاهز أو أنشئ ملفك المخصص للتعديلات.",
                     ),
                     Palette::TEXT_SECONDARY,
                 );
             });
         });
+
+        if !recovery_unlocked {
+            ui.add_space(8.0);
+            render_recovery_lock_banner(ui, lang);
+        }
 
         if let Some((tone, en, ar)) = &state.profiles.last_feedback {
             ui.add_space(6.0);
@@ -595,19 +603,12 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                                 .desired_width(240.0)
                                 .hint_text(shaped("Search tweaks...", "ابحث في التحسينات...")),
                         );
-                        for grp in OptimizerCategoryGroup::ALL {
-                            if matches!(
-                                grp,
-                                OptimizerCategoryGroup::WindowsDefender
-                                    | OptimizerCategoryGroup::SecurityProtection
-                            ) {
-                                continue;
-                            }
+                        for grp in OptimizerCategoryGroup::SIMPLE_TABS {
                             if rtl::button_styled(
                                 ui,
                                 lang,
                                 ButtonVariant::Tab,
-                                grp.label_logical(lang),
+                                grp.simple_tab_label_logical(lang),
                                 state.profiles.simple_group_filter == grp,
                                 true,
                                 None,
@@ -624,12 +625,13 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
 
             ui.add_space(8.0);
             let query = state.profiles.search_query.trim().to_lowercase();
-            let matching_defs: Vec<&pcdx_optimizer::catalog::Definition> = state
+            let mut matching_defs: Vec<&pcdx_optimizer::catalog::Definition> = state
                 .catalog
                 .values()
                 .filter(|d| {
                     let editable = pcdx_optimizer::adapters::has_production_adapter(&d.id)
-                        && !crate::ui::screens_optimizer::is_multi_state_tweak(&d.id);
+                        && (!crate::ui::screens_optimizer::is_multi_state_tweak(&d.id)
+                            || d.id == pcdx_recovery::real_adapters::UPDATES_DELIVERY_OPT_RESOURCE);
                     if !editable && !draft.entries.contains_key(&d.id) {
                         return false;
                     }
@@ -642,6 +644,7 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                         || d.id.contains(&query)
                 })
                 .collect();
+            matching_defs.sort_by_key(|d| crate::ui::screens_optimizer::tweak_logical_sort_key(d));
 
             egui::ScrollArea::vertical()
                 .id_salt("simple-profile-entries")
@@ -699,13 +702,17 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                             ButtonVariant::Primary,
                             tr_logical(lang, "Save & Apply", "حفظ وتطبيق"),
                             false,
-                            can_apply,
+                            can_apply && recovery_unlocked,
                             Some(tr_logical(
                                 lang,
-                                "Saves this profile and opens the Apply confirmation review (requires UAC + Recovery).",
-                                "يحفظ الملف ويفتح نافذة تأكيد التطبيق والمراجعة (يتطلب UAC والاسترداد).",
+                                "Saves this profile and opens the Apply confirmation review.",
+                                "يحفظ الملف ويفتح نافذة تأكيد التطبيق.",
                             )),
-                            None,
+                            if !recovery_unlocked {
+                                Some(lock_reason)
+                            } else {
+                                None
+                            },
                             Some(138.0),
                         )
                         .clicked();
@@ -897,7 +904,7 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                                 };
                                 rtl::pill(ui, lang, SeverityTone::Neutral, &cnt_lbl);
                             });
-                            let desc = localized_profile_description(p, lang);
+                            let desc = localized_simple_profile_description(p, lang);
                             if !desc.is_empty() {
                                 ui.add_space(2.0);
                                 rtl::small(ui, lang, &desc, Palette::TEXT_SECONDARY);
@@ -910,13 +917,17 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                                     ButtonVariant::Primary,
                                     tr_logical(lang, "Apply Profile", "تطبيق الملف"),
                                     false,
-                                    !p.entries.is_empty(),
+                                    !p.entries.is_empty() && recovery_unlocked,
                                     Some(tr_logical(
                                         lang,
-                                        "Opens the Apply confirmation dialog for this profile's included tweaks (requires UAC + Recovery).",
-                                        "يفتح نافذة تأكيد التطبيق للإعدادات المشمولة في هذا الملف (يتطلب UAC والاسترداد).",
+                                        "Stages this profile's tweaks and opens the Apply confirmation review.",
+                                        "يجهّز تعديلات هذا الملف ويفتح نافذة تأكيد التطبيق.",
                                     )),
-                                    None,
+                                    if !recovery_unlocked {
+                                        Some(lock_reason)
+                                    } else {
+                                        None
+                                    },
                                     Some(118.0),
                                 )
                                 .clicked()
@@ -1120,7 +1131,8 @@ fn render_simple_profile_tweak_card(
     lang: Language,
 ) {
     let editable = pcdx_optimizer::adapters::has_production_adapter(&d.id)
-        && !crate::ui::screens_optimizer::is_multi_state_tweak(&d.id);
+        && (!crate::ui::screens_optimizer::is_multi_state_tweak(&d.id)
+            || d.id == pcdx_recovery::real_adapters::UPDATES_DELIVERY_OPT_RESOURCE);
     let title = crate::ui::screens_optimizer::plain_tweak_title(d, lang);
     let included = draft.entries.contains_key(&d.id);
     crate::ui::screens_optimizer::tweak_card_frame(included).show(ui, |ui| {
@@ -1176,6 +1188,10 @@ fn render_simple_profile_tweak_card(
 
 pub fn render_profiles_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
     state.profiles.sync_editor_fields();
+    if !state.can_mutate_tweaks_in_ui() {
+        render_recovery_lock_banner(ui, lang);
+        ui.add_space(8.0);
+    }
 
     // 0. Honest Non-Guarantee & No-Auto-Apply Header Card
     card_frame().show(ui, |ui| {
@@ -1524,6 +1540,8 @@ pub fn render_profiles_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: 
 }
 
 fn render_profiles_list_column(ui: &mut Ui, state: &mut OptimizerUiState, lang: Language) {
+    let recovery_unlocked = state.can_mutate_tweaks_in_ui();
+    let lock_reason = recovery_lock_prompt_logical(lang);
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
             rtl::subheading(
@@ -1633,13 +1651,17 @@ fn render_profiles_list_column(ui: &mut Ui, state: &mut OptimizerUiState, lang: 
                                 ButtonVariant::Primary,
                                 tr_logical(lang, "Load into Dry Run Preview", "تحميل للمعاينة الجافة"),
                                 false,
-                                !profile.entries.is_empty(),
+                                !profile.entries.is_empty() && recovery_unlocked,
                                 Some(tr_logical(
                                     lang,
                                     "Populates Dry Run selections for explicit review without applying any Windows change",
                                     "يملأ اختيارات المعاينة الجافة للمراجعة الصريحة دون أي تطبيق على ويندوز",
                                 )),
-                                None,
+                                if !recovery_unlocked {
+                                    Some(lock_reason)
+                                } else {
+                                    None
+                                },
                             )
                             .clicked()
                             {
@@ -2574,6 +2596,8 @@ fn render_export_import_card(ui: &mut Ui, state: &mut OptimizerUiState, lang: La
                             }
 
                             ui.add_space(6.0);
+                            let import_recovery_unlocked = state.can_mutate_tweaks_in_ui();
+                            let import_lock_reason = recovery_lock_prompt_logical(lang);
                             rtl::row_wrapped(ui, lang, |ui| {
                                 let mut commit_and_open_preview: Option<bool> = None;
                                 if rtl::button_styled(
@@ -2604,9 +2628,14 @@ fn render_export_import_card(ui: &mut Ui, state: &mut OptimizerUiState, lang: La
                                         "تأكيد الاستيراد وفتح المعاينة الجافة",
                                     ),
                                     false,
-                                    !state.profiles.import_chosen_name.trim().is_empty(),
+                                    !state.profiles.import_chosen_name.trim().is_empty()
+                                        && import_recovery_unlocked,
                                     None,
-                                    None,
+                                    if !import_recovery_unlocked {
+                                        Some(import_lock_reason)
+                                    } else {
+                                        None
+                                    },
                                 )
                                 .clicked()
                                 {
@@ -2647,7 +2676,7 @@ fn render_export_import_card(ui: &mut Ui, state: &mut OptimizerUiState, lang: La
                                             if state.profiles.persist_library() {
                                                 let mut hr_en = String::new();
                                                 let mut hr_ar = String::new();
-                                                if open_preview {
+                                                if open_preview && import_recovery_unlocked {
                                                     let (staged, skipped) =
                                                         stage_profile_safely_for_preview(
                                                             &imported, state,
@@ -3022,6 +3051,11 @@ mod simple_profile_tests {
             ("gaming".into(), known("gate", false)),
             ("animation".into(), known("MinAnimate", true)),
         ]));
+        // Mandatory Recovery Gate must reject profile review while Step 1 is not ready.
+        assert!(state
+            .review_saved_profile(&saved, Language::English)
+            .is_err());
+        state.set_recovery_ready_for_test(true);
         assert!(state
             .review_saved_profile(&saved, Language::English)
             .is_ok());

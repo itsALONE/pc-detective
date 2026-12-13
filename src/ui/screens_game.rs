@@ -6289,6 +6289,7 @@ fn render_subpage_gameplay_and_stutters(
             }
         }
         FrameCaptureStatus::Available { summary, .. } => {
+            let simple_view = !view_mode.is_advanced();
             let (active_sum, gameplay_sum_opt, seg_waiting) =
                 GameDetectiveState::select_display_summary(
                     state.analysis_scope,
@@ -6309,120 +6310,130 @@ fn render_subpage_gameplay_and_stutters(
                         rtl::subheading(
                             ui,
                             lang,
-                            GameSubPage::GameplayAndStutters.label_logical(lang, false),
+                            GameSubPage::GameplayAndStutters.label_logical(lang, simple_view),
                             Palette::ACCENT_CYAN,
                         );
                         rtl::pill(
                             ui,
                             lang,
                             stutter_classification_tone(active_sum.overall_stutter_classification),
-                            active_sum.overall_stutter_classification.label(lang),
+                            if simple_view {
+                                simple_stutter_status_label(
+                                    active_sum.overall_stutter_classification,
+                                    lang,
+                                )
+                            } else {
+                                active_sum.overall_stutter_classification.label(lang)
+                            },
                         );
                     });
                     ui.add_space(6.0);
 
-                    // Scope & Manual Gameplay Segment Toolbar
-                    subcard_frame(false).show(ui, |ui| {
-                        rtl::card_scope(ui, lang, |ui| {
-                            rtl::row_wrapped(ui, lang, |ui| {
-                                rtl::strong(
-                                    ui,
-                                    lang,
-                                    TextKey::GameScopeHeading.logical(lang),
-                                    Palette::ACCENT_CYAN,
-                                );
-                                for scope in AnalysisScope::ALL {
-                                    if rtl::button_styled_with_min_width(
+                    // Scope & Manual Gameplay Segment Toolbar (Advanced View only)
+                    if !simple_view {
+                        subcard_frame(false).show(ui, |ui| {
+                            rtl::card_scope(ui, lang, |ui| {
+                                rtl::row_wrapped(ui, lang, |ui| {
+                                    rtl::strong(
                                         ui,
                                         lang,
-                                        ButtonVariant::Secondary,
-                                        scope.label(lang),
-                                        state.analysis_scope == scope,
-                                        true,
+                                        TextKey::GameScopeHeading.logical(lang),
+                                        Palette::ACCENT_CYAN,
+                                    );
+                                    for scope in AnalysisScope::ALL {
+                                        if rtl::button_styled_with_min_width(
+                                            ui,
+                                            lang,
+                                            ButtonVariant::Secondary,
+                                            scope.label(lang),
+                                            state.analysis_scope == scope,
+                                            true,
+                                            None,
+                                            None,
+                                            Some(72.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            pending_scope = Some(scope);
+                                        }
+                                    }
+                                    ui.separator();
+                                    let seg_is_active =
+                                        state.gameplay_segment.as_ref().is_some_and(|s| s.active);
+                                    let has_seg = state.gameplay_segment.is_some();
+                                    if rtl::button_styled(
+                                        ui,
+                                        lang,
+                                        ButtonVariant::Primary,
+                                        TextKey::GameStartSegmentBtn.logical(lang),
+                                        false,
+                                        !seg_is_active,
                                         None,
-                                        None,
-                                        Some(72.0),
+                                        Some(tr_logical(
+                                            lang,
+                                            "Segment is already recording",
+                                            "المقطع اليدوي قيد التسجيل بالفعل",
+                                        )),
                                     )
                                     .clicked()
                                     {
-                                        pending_scope = Some(scope);
+                                        pending_seg_action = SegmentAction::Start;
                                     }
-                                }
-                                ui.separator();
-                                let seg_is_active =
-                                    state.gameplay_segment.as_ref().is_some_and(|s| s.active);
-                                let has_seg = state.gameplay_segment.is_some();
-                                if rtl::button_styled(
-                                    ui,
-                                    lang,
-                                    ButtonVariant::Primary,
-                                    TextKey::GameStartSegmentBtn.logical(lang),
-                                    false,
-                                    !seg_is_active,
-                                    None,
-                                    Some(tr_logical(
+                                    if rtl::button_enabled(
+                                        ui,
                                         lang,
-                                        "Segment is already recording",
-                                        "المقطع اليدوي قيد التسجيل بالفعل",
-                                    )),
-                                )
-                                .clicked()
-                                {
-                                    pending_seg_action = SegmentAction::Start;
-                                }
-                                if rtl::button_enabled(
-                                    ui,
-                                    lang,
-                                    seg_is_active,
-                                    TextKey::GameEndSegmentBtn.logical(lang),
-                                )
-                                .clicked()
-                                {
-                                    pending_seg_action = SegmentAction::End;
-                                }
-                                if rtl::button_enabled(
-                                    ui,
-                                    lang,
-                                    has_seg,
-                                    TextKey::GameResetSegmentBtn.logical(lang),
-                                )
-                                .clicked()
-                                {
-                                    pending_seg_action = SegmentAction::Reset;
+                                        seg_is_active,
+                                        TextKey::GameEndSegmentBtn.logical(lang),
+                                    )
+                                    .clicked()
+                                    {
+                                        pending_seg_action = SegmentAction::End;
+                                    }
+                                    if rtl::button_enabled(
+                                        ui,
+                                        lang,
+                                        has_seg,
+                                        TextKey::GameResetSegmentBtn.logical(lang),
+                                    )
+                                    .clicked()
+                                    {
+                                        pending_seg_action = SegmentAction::Reset;
+                                    }
+                                });
+                                if let Some(ref seg) = state.gameplay_segment {
+                                    let excl = gameplay_sum_opt
+                                        .map(|g| g.transition_frames_excluded)
+                                        .unwrap_or(0);
+                                    let excl_s = gameplay_sum_opt
+                                        .map(|g| g.excluded_transition_time_s)
+                                        .unwrap_or(0.0);
+                                    let end_str = seg
+                                        .end_time_s
+                                        .map(|e| format!("{e:.1}s"))
+                                        .unwrap_or_else(|| {
+                                            tr_logical(lang, "active", "نشط").to_owned()
+                                        });
+                                    let note = if lang == Language::Arabic {
+                                        let wait_ar =
+                                            if seg_waiting { " [بانتظار الإطارات]" } else { "" };
+                                        format!(
+                                            "المقطع \u{2066}t={:.1}s -> {end_str}\u{2069} (استبعاد {excl} إطار / \u{2066}{excl_s:.2}s\u{2069}){wait_ar}",
+                                            seg.start_time_s,
+                                        )
+                                    } else {
+                                        format!(
+                                            "Segment t={:.1}s -> {end_str} (excl {excl} fr / {excl_s:.2}s){}",
+                                            seg.start_time_s,
+                                            if seg_waiting { " [waiting]" } else { "" }
+                                        )
+                                    };
+                                    rtl::small(ui, lang, &note, Palette::ACCENT_CYAN);
                                 }
                             });
-                            if let Some(ref seg) = state.gameplay_segment {
-                                let excl = gameplay_sum_opt
-                                    .map(|g| g.transition_frames_excluded)
-                                    .unwrap_or(0);
-                                let excl_s = gameplay_sum_opt
-                                    .map(|g| g.excluded_transition_time_s)
-                                    .unwrap_or(0.0);
-                                let end_str = seg
-                                    .end_time_s
-                                    .map(|e| format!("{e:.1}s"))
-                                    .unwrap_or_else(|| {
-                                        tr_logical(lang, "active", "نشط").to_owned()
-                                    });
-                                let note = if lang == Language::Arabic {
-                                    let wait_ar = if seg_waiting { " [بانتظار الإطارات]" } else { "" };
-                                    format!(
-                                        "المقطع \u{2066}t={:.1}s -> {end_str}\u{2069} (استبعاد {excl} إطار / \u{2066}{excl_s:.2}s\u{2069}){wait_ar}",
-                                        seg.start_time_s,
-                                    )
-                                } else {
-                                    format!(
-                                        "Segment t={:.1}s -> {end_str} (excl {excl} fr / {excl_s:.2}s){}",
-                                        seg.start_time_s,
-                                        if seg_waiting { " [waiting]" } else { "" }
-                                    )
-                                };
-                                rtl::small(ui, lang, &note, Palette::ACCENT_CYAN);
-                            }
                         });
-                    });
+                        ui.add_space(6.0);
+                    }
 
-                    ui.add_space(6.0);
                     if let Some(diag_sum) = stutter_diag_summary {
                         if ui.available_width() >= 940.0 {
                             ui.columns(2, |c| {
@@ -6441,6 +6452,7 @@ fn render_subpage_gameplay_and_stutters(
                                     &mut c[diag_col],
                                     diag_sum,
                                     lang,
+                                    simple_view,
                                 );
                             });
                         } else {
@@ -6454,7 +6466,7 @@ fn render_subpage_gameplay_and_stutters(
                                 lang,
                             );
                             ui.add_space(6.0);
-                            render_stutter_diagnosis_summary_card(ui, diag_sum, lang);
+                            render_stutter_diagnosis_summary_card(ui, diag_sum, lang, simple_view);
                         }
                     } else {
                         render_smart_stutter_explanation_card(
@@ -6468,23 +6480,25 @@ fn render_subpage_gameplay_and_stutters(
                         );
                     }
 
-                    render_focus_breakdown_strip(
-                        ui,
-                        summary,
-                        gameplay_sum_opt,
-                        state.focused_summary_cache.as_ref(),
-                        lang,
-                    );
-                    if state.analysis_scope == AnalysisScope::CompareBoth
-                        || state.gameplay_summary_cache.is_some()
-                    {
-                        render_scope_comparison_table(
+                    if !simple_view {
+                        render_focus_breakdown_strip(
                             ui,
                             summary,
+                            gameplay_sum_opt,
                             state.focused_summary_cache.as_ref(),
-                            state.gameplay_summary_cache.as_ref(),
                             lang,
                         );
+                        if state.analysis_scope == AnalysisScope::CompareBoth
+                            || state.gameplay_summary_cache.is_some()
+                        {
+                            render_scope_comparison_table(
+                                ui,
+                                summary,
+                                state.focused_summary_cache.as_ref(),
+                                state.gameplay_summary_cache.as_ref(),
+                                lang,
+                            );
+                        }
                     }
                 });
             });
@@ -6506,78 +6520,81 @@ fn render_subpage_gameplay_and_stutters(
                 anchor_ms,
                 &mut ep_ui,
                 lang,
+                simple_view,
             );
 
-            if let Some(ep) = state
-                .selected_episode_idx
-                .and_then(|idx| active_sum.stutter_episodes.get(idx))
-                .or_else(|| {
-                    state.selected_episode_id.and_then(|id| {
-                        active_sum
-                            .stutter_episodes
-                            .iter()
-                            .find(|e| e.episode_id == id)
+            if !simple_view {
+                if let Some(ep) = state
+                    .selected_episode_idx
+                    .and_then(|idx| active_sum.stutter_episodes.get(idx))
+                    .or_else(|| {
+                        state.selected_episode_id.and_then(|id| {
+                            active_sum
+                                .stutter_episodes
+                                .iter()
+                                .find(|e| e.episode_id == id)
+                        })
                     })
-                })
-            {
-                ui.add_space(6.0);
-                let ep_key = episode_feedback_key(ep.episode_id, ep.start_time_s);
-                crate::ui::spike_explorer::render_user_feedback_strip(
+                {
+                    ui.add_space(6.0);
+                    let ep_key = episode_feedback_key(ep.episode_id, ep.start_time_s);
+                    crate::ui::spike_explorer::render_user_feedback_strip(
+                        ui,
+                        &ep_key,
+                        &format!("User-Reported Experience — Episode #{}", ep.episode_id),
+                        &format!("تقييم المستخدم — النوبة #{}", ep.episode_id),
+                        current_session_id,
+                        saved_feedback,
+                        &mut state.pending_feedback_writes,
+                        lang,
+                    );
+                }
+
+                ui.add_space(8.0);
+                let live_identity = state
+                    .active_session
+                    .as_ref()
+                    .map(|s| s.identity.clone())
+                    .or_else(|| state.selected_candidate.clone())
+                    .unwrap_or_else(|| TrackedGameIdentity {
+                        pid: 0,
+                        name: "Game".to_owned(),
+                        start_time_secs: 0,
+                        exe_path: String::new(),
+                    });
+                let frame_samples_ref: &[FrameSample] = match &state.frame_capture {
+                    FrameCaptureStatus::Available { samples, .. } => samples.as_slice(),
+                    FrameCaptureStatus::Unavailable(_) => &[],
+                };
+                let capture_active_now = state.live_capture_handle.is_some();
+                let mut sp_ui = SpikeExplorerUiStateMut {
+                    selected_idx: &mut state.selected_spike_idx,
+                    sort: &mut state.live_spike_sort,
+                    filter: &mut state.live_spike_filter,
+                    expanded: &mut state.live_spike_table_expanded,
+                    inspector_collapsed: &mut state.live_spike_inspector_collapsed,
+                    pending_feedback: &mut state.pending_feedback_writes,
+                };
+                crate::ui::spike_explorer::render_frame_time_spike_explorer(
                     ui,
-                    &ep_key,
-                    &format!("User-Reported Experience — Episode #{}", ep.episode_id),
-                    &format!("تقييم المستخدم — النوبة #{}", ep.episode_id),
+                    active_sum,
+                    correlated_spikes,
+                    correlated_episodes,
+                    effective_telemetry,
+                    &state.session_disk_latency_buffer,
+                    frame_samples_ref,
+                    events,
+                    &live_identity,
+                    state.gameplay_segment.as_ref(),
+                    anchor_ms,
+                    capture_active_now,
+                    false,
                     current_session_id,
                     saved_feedback,
-                    &mut state.pending_feedback_writes,
+                    &mut sp_ui,
                     lang,
                 );
             }
-
-            ui.add_space(8.0);
-            let live_identity = state
-                .active_session
-                .as_ref()
-                .map(|s| s.identity.clone())
-                .or_else(|| state.selected_candidate.clone())
-                .unwrap_or_else(|| TrackedGameIdentity {
-                    pid: 0,
-                    name: "Game".to_owned(),
-                    start_time_secs: 0,
-                    exe_path: String::new(),
-                });
-            let frame_samples_ref: &[FrameSample] = match &state.frame_capture {
-                FrameCaptureStatus::Available { samples, .. } => samples.as_slice(),
-                FrameCaptureStatus::Unavailable(_) => &[],
-            };
-            let capture_active_now = state.live_capture_handle.is_some();
-            let mut sp_ui = SpikeExplorerUiStateMut {
-                selected_idx: &mut state.selected_spike_idx,
-                sort: &mut state.live_spike_sort,
-                filter: &mut state.live_spike_filter,
-                expanded: &mut state.live_spike_table_expanded,
-                inspector_collapsed: &mut state.live_spike_inspector_collapsed,
-                pending_feedback: &mut state.pending_feedback_writes,
-            };
-            crate::ui::spike_explorer::render_frame_time_spike_explorer(
-                ui,
-                active_sum,
-                correlated_spikes,
-                correlated_episodes,
-                effective_telemetry,
-                &state.session_disk_latency_buffer,
-                frame_samples_ref,
-                events,
-                &live_identity,
-                state.gameplay_segment.as_ref(),
-                anchor_ms,
-                capture_active_now,
-                false,
-                current_session_id,
-                saved_feedback,
-                &mut sp_ui,
-                lang,
-            );
 
             if !correlated_spikes.is_empty() || !correlated_episodes.is_empty() {
                 ui.add_space(6.0);
@@ -7487,11 +7504,42 @@ pub fn stutter_cause_tone(c: StutterCauseCandidate) -> SeverityTone {
 }
 
 /// Unified V6.14 Stutter Diagnosis Summary card rendered above the episode explorer
+/// Short, plain-language status badge for Simple View (replaces verbose forensic classification text).
+pub(crate) fn simple_stutter_status_label(
+    class: StutterClassification,
+    lang: Language,
+) -> &'static str {
+    match class {
+        StutterClassification::ConfirmedFocusedGameplayStutter => {
+            tr_logical(lang, "Stutters Detected", "تم رصد تقطيع")
+        }
+        StutterClassification::FocusTransitionHitch => {
+            tr_logical(lang, "Alt+Tab Only", "انتقال نوافذ فقط")
+        }
+        StutterClassification::BackgroundFpsCap => {
+            tr_logical(lang, "Background Frame Cap", "تحديد فريمات بالخلفية")
+        }
+        StutterClassification::StableLowFpsPacing => {
+            tr_logical(lang, "Steady FPS", "فريمات مستقرة")
+        }
+        StutterClassification::LoadingOrSceneTransition => {
+            tr_logical(lang, "Loading Screen Pause", "توقف شاشة تحميل")
+        }
+        StutterClassification::SustainedFpsDegradation => {
+            tr_logical(lang, "FPS Drop Detected", "انخفاض فريمات")
+        }
+        StutterClassification::InsufficientEvidence => {
+            tr_logical(lang, "Smooth Gameplay", "لعب سلس")
+        }
+    }
+}
+
 /// for both live captures and saved session archives.
 pub(crate) fn render_stutter_diagnosis_summary_card(
     ui: &mut Ui,
     summary: &SessionStutterDiagnosisSummary,
     lang: Language,
+    simple_view: bool,
 ) {
     let dom_sev = evidence_tone_to_severity(
         summary
@@ -7510,68 +7558,128 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
 
     card_frame().show(ui, |ui| {
         rtl::card_scope(ui, lang, |ui| {
-            // Header row + Evidence Strength + Telemetry Coverage
+            // Header row: Clean status at a glance in Simple View; full forensic evidence pills in Advanced View
             rtl::row_wrapped(ui, lang, |ui| {
                 rtl::subheading(
                     ui,
                     lang,
-                    tr_logical(
-                        lang,
-                        "Stutter Diagnosis Summary",
-                        "ملخص تشخيص التقطيع والأسباب المحتملة",
-                    ),
+                    if simple_view {
+                        tr_logical(lang, "Stutter Summary", "ملخص التقطيع")
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Stutter Diagnosis Summary",
+                            "ملخص تشخيص التقطيع والأسباب المحتملة",
+                        )
+                    },
                     accent,
                 );
-                let (badge_tone, badge_label) = summary.header_badge(lang);
-                rtl::pill(ui, lang, evidence_tone_to_severity(badge_tone), badge_label);
-                let cov_pill = if lang == Language::Arabic {
-                    format!("تغطية القياس: {:.0}%", summary.telemetry_coverage_pct)
-                } else {
-                    format!("Telemetry coverage: {:.0}%", summary.telemetry_coverage_pct)
-                };
-                rtl::pill(
-                    ui,
-                    lang,
-                    if summary.telemetry_coverage_pct >= 80.0 {
-                        SeverityTone::Ok
-                    } else if summary.telemetry_coverage_pct > 0.0 {
-                        SeverityTone::Info
+                if simple_view {
+                    let (st_tone, st_lbl) = if summary.confirmed_anomaly_count == 0 {
+                        (
+                            SeverityTone::Ok,
+                            tr_logical(lang, "Smooth Gameplay", "لعب سلس"),
+                        )
                     } else {
-                        SeverityTone::Neutral
-                    },
-                    &cov_pill,
-                );
-                if summary.is_historical_limited {
+                        match summary.dominant_evidence_strength {
+                            crate::diagnostics::stutter_evidence::EvidenceStrength::Strong => (
+                                SeverityTone::Warn,
+                                tr_logical(lang, "Clear Cause Found", "سبب واضح"),
+                            ),
+                            crate::diagnostics::stutter_evidence::EvidenceStrength::Moderate => (
+                                SeverityTone::Info,
+                                tr_logical(lang, "Possible Cause", "سبب محتمل"),
+                            ),
+                            _ => (
+                                SeverityTone::Neutral,
+                                tr_logical(lang, "Needs More Data", "بيانات محدودة"),
+                            ),
+                        }
+                    };
+                    rtl::pill(ui, lang, st_tone, st_lbl);
+                } else {
+                    let (badge_tone, badge_label) = summary.header_badge(lang);
+                    rtl::pill(ui, lang, evidence_tone_to_severity(badge_tone), badge_label);
+                    let cov_pill = if lang == Language::Arabic {
+                        format!("تغطية القياس: {:.0}%", summary.telemetry_coverage_pct)
+                    } else {
+                        format!("Telemetry coverage: {:.0}%", summary.telemetry_coverage_pct)
+                    };
                     rtl::pill(
                         ui,
                         lang,
-                        SeverityTone::Neutral,
-                        tr_logical(
-                            lang,
-                            "Historical Archive (Limited Telemetry)",
-                            "أرشيف تاريخي (قياسات محدودة)",
-                        ),
+                        if summary.telemetry_coverage_pct >= 80.0 {
+                            SeverityTone::Ok
+                        } else if summary.telemetry_coverage_pct > 0.0 {
+                            SeverityTone::Info
+                        } else {
+                            SeverityTone::Neutral
+                        },
+                        &cov_pill,
                     );
+                    if summary.is_historical_limited {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Neutral,
+                            tr_logical(
+                                lang,
+                                "Historical Archive (Limited Telemetry)",
+                                "أرشيف تاريخي (قياسات محدودة)",
+                            ),
+                        );
+                    }
                 }
             });
 
             ui.add_space(6.0);
 
-            // Luminous White Primary Conclusion + Most Significant Correlation
-            rtl::label_colored(
-                ui,
-                lang,
-                summary.overall_verdict_title.text(lang),
-                Color32::WHITE,
-            );
-            rtl::small(
-                ui,
-                lang,
-                summary.evidence_status_phrase.text(lang),
-                Palette::TEXT_SECONDARY,
-            );
+            if simple_view {
+                let low1_inline = summary
+                    .canonical_low_1_pct_fps
+                    .map(|v| format!("\u{2066}{v:.1}\u{2069}"))
+                    .unwrap_or_else(|| tr_logical(lang, "N/A", "غير متاح").into());
+                let headline = if summary.confirmed_anomaly_count == 0 {
+                    if lang == Language::Arabic {
+                        format!("لم يتم رصد تقطيع أثناء اللعب · أدنى 1% فريم: {low1_inline}")
+                    } else {
+                        format!("No gameplay stutters detected · 1% Low FPS: {low1_inline}")
+                    }
+                } else {
+                    let cap = if summary.episodes_capped { "+" } else { "" };
+                    if lang == Language::Arabic {
+                        format!(
+                            "تم رصد {}{cap} تقطيع · أسوأ تجمّد: \u{2066}{:.0} ms\u{2069} · أدنى 1% فريم: {low1_inline}",
+                            summary.confirmed_anomaly_count, summary.worst_measured_frame_ms
+                        )
+                    } else {
+                        format!(
+                            "{}{cap} Stutters Found · Worst Freeze: {:.0} ms · 1% Low FPS: {low1_inline}",
+                            summary.confirmed_anomaly_count, summary.worst_measured_frame_ms
+                        )
+                    }
+                };
+                rtl::strong(ui, lang, &headline, Color32::WHITE);
+            } else {
+                // Luminous White Primary Conclusion + Most Significant Correlation (Advanced View)
+                rtl::label_colored(
+                    ui,
+                    lang,
+                    summary.overall_verdict_title.text(lang),
+                    Color32::WHITE,
+                );
+                rtl::small(
+                    ui,
+                    lang,
+                    summary.evidence_status_phrase.text(lang),
+                    Palette::TEXT_SECONDARY,
+                );
+            }
 
-            if summary.has_equally_plausible_tie && !summary.tied_categories.is_empty() {
+            if !simple_view
+                && summary.has_equally_plausible_tie
+                && !summary.tied_categories.is_empty()
+            {
                 ui.add_space(4.0);
                 rtl::row_wrapped(ui, lang, |ui| {
                     rtl::small(
@@ -7610,19 +7718,29 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                                 rtl::strong(
                                     ui,
                                     lang,
-                                    tr_logical(
-                                        lang,
-                                        "Background Activity Detected During Gameplay",
-                                        "نشاط خلفي مؤثر تم رصده أثناء اللعب",
-                                    ),
+                                    if simple_view {
+                                        tr_logical(
+                                            lang,
+                                            "Likely Causes During Your Game",
+                                            "الأسباب المحتملة أثناء اللعب",
+                                        )
+                                    } else {
+                                        tr_logical(
+                                            lang,
+                                            "Background Activity Detected During Gameplay",
+                                            "نشاط خلفي مؤثر تم رصده أثناء اللعب",
+                                        )
+                                    },
                                     Palette::ACCENT_AMBER,
                                 );
-                                rtl::pill(
-                                    ui,
-                                    lang,
-                                    SeverityTone::Warn,
-                                    tr_logical(lang, "Read-Only Attribution", "تحديد بالاسم فقط"),
-                                );
+                                if !simple_view {
+                                    rtl::pill(
+                                        ui,
+                                        lang,
+                                        SeverityTone::Warn,
+                                        tr_logical(lang, "Read-Only Attribution", "تحديد بالاسم فقط"),
+                                    );
+                                }
                             });
                             ui.add_space(4.0);
                             for culprit in summary.background_culprits.iter().take(4) {
@@ -7644,12 +7762,12 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                                     if culprit.correlated_episode_count > 0 {
                                         let ep_tag = if lang == Language::Arabic {
                                             format!(
-                                                "متزامن مع {} نوبة تقطيع",
+                                                "أثناء {} تقطيع",
                                                 culprit.correlated_episode_count
                                             )
                                         } else {
                                             format!(
-                                                "coincided with {} stutter(s)",
+                                                "during {} stutter(s)",
                                                 culprit.correlated_episode_count
                                             )
                                         };
@@ -7663,7 +7781,7 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
 
             ui.add_space(4.0);
 
-            // Compact 4-KPI Strip + Next Investigation / Missing Limits (keeps Explorer above the fold on 1366x768)
+            // Compact 4-KPI Strip
             let low1_txt = summary
                 .canonical_low_1_pct_fps
                 .map(|v| format!("\u{2066}{v:.1} FPS\u{2069}"))
@@ -7672,8 +7790,12 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                 });
             let kpis: [(&str, String, Color32); 4] = [
                 (
-                    tr_logical(lang, "Confirmed Anomalies", "التقطيعات المؤكدة"),
-                    if summary.isolated_spike_count > 0 {
+                    if simple_view {
+                        tr_logical(lang, "Stutters Found", "التقطيعات المرصودة")
+                    } else {
+                        tr_logical(lang, "Confirmed Anomalies", "التقطيعات المؤكدة")
+                    },
+                    if !simple_view && summary.isolated_spike_count > 0 {
                         let ep_cap = if summary.episodes_capped { "+" } else { "" };
                         let sp_cap = if summary.spikes_capped { "+" } else { "" };
                         if lang == Language::Arabic {
@@ -7699,7 +7821,11 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                     },
                 ),
                 (
-                    tr_logical(lang, "Worst Measured Frame", "أسوأ زمن إطار مقاس"),
+                    if simple_view {
+                        tr_logical(lang, "Worst Freeze", "أسوأ تجمّد")
+                    } else {
+                        tr_logical(lang, "Worst Measured Frame", "أسوأ زمن إطار مقاس")
+                    },
                     format!("\u{2066}{:.1} ms\u{2069}", summary.worst_measured_frame_ms),
                     if summary.worst_measured_frame_ms >= 50.0 {
                         Palette::ACCENT_ROSE
@@ -7708,12 +7834,20 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
                     },
                 ),
                 (
-                    tr_logical(lang, "Canonical 1% Low FPS", "أدنى 1% FPS القياسي"),
+                    if simple_view {
+                        tr_logical(lang, "1% Low FPS", "أدنى 1% فريم")
+                    } else {
+                        tr_logical(lang, "Canonical 1% Low FPS", "أدنى 1% FPS القياسي")
+                    },
                     low1_txt,
                     Palette::ACCENT_CYAN,
                 ),
                 (
-                    tr_logical(lang, "Alt+Tab / Bg Cap Excluded", "المستبعد (انتقال/خلفية)"),
+                    if simple_view {
+                        tr_logical(lang, "Alt+Tab Ignored", "انتقالات Alt+Tab مستبعدة")
+                    } else {
+                        tr_logical(lang, "Alt+Tab / Bg Cap Excluded", "المستبعد (انتقال/خلفية)")
+                    },
                     format!("{}", summary.non_gameplay_count),
                     Palette::TEXT_PRIMARY,
                 ),
@@ -7738,36 +7872,42 @@ pub(crate) fn render_stutter_diagnosis_summary_card(
             }
 
             ui.add_space(4.0);
-            let missing_compact = if summary.key_missing_telemetry.is_empty() {
-                None
-            } else {
-                Some(
-                    summary
-                        .key_missing_telemetry
-                        .iter()
-                        .take(2)
-                        .map(|m| m.text(lang))
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                )
-            };
-            if let Some(ref miss_txt) = missing_compact {
-                rtl::small(
-                    ui,
-                    lang,
-                    &format!(
-                        "{}: {miss_txt}",
-                        tr_logical(lang, "Sensor Limits", "قيود القياس")
-                    ),
-                    Palette::TEXT_MUTED,
-                );
+            if !simple_view {
+                let missing_compact = if summary.key_missing_telemetry.is_empty() {
+                    None
+                } else {
+                    Some(
+                        summary
+                            .key_missing_telemetry
+                            .iter()
+                            .take(2)
+                            .map(|m| m.text(lang))
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    )
+                };
+                if let Some(ref miss_txt) = missing_compact {
+                    rtl::small(
+                        ui,
+                        lang,
+                        &format!(
+                            "{}: {miss_txt}",
+                            tr_logical(lang, "Sensor Limits", "قيود القياس")
+                        ),
+                        Palette::TEXT_MUTED,
+                    );
+                }
             }
             rtl::small(
                 ui,
                 lang,
                 &format!(
                     "{}: {}",
-                    tr_logical(lang, "Next Step", "الخطوة المقترحة"),
+                    if simple_view {
+                        tr_logical(lang, "Tip", "نصيحة")
+                    } else {
+                        tr_logical(lang, "Next Step", "الخطوة المقترحة")
+                    },
                     summary.recommended_next_investigation.text(lang)
                 ),
                 Palette::ACCENT_EMERALD,
@@ -8015,7 +8155,9 @@ fn render_smart_stutter_explanation_card(
                 }
             });
             ui.add_space(4.0);
-            rtl::label(ui, lang, &narrative);
+            if view_mode.is_advanced() {
+                rtl::label(ui, lang, &narrative);
+            }
 
             if !view_mode.is_advanced() {
                 ui.add_space(6.0);
@@ -8610,6 +8752,7 @@ pub(crate) fn render_stutter_episodes_table_and_inspector(
     resolved_anchor_ms: Option<i64>,
     ui_state: &mut EpisodeExplorerUiStateMut<'_>,
     lang: Language,
+    simple_view: bool,
 ) {
     let mut just_expanded = false;
     let total_episodes = summary.stutter_episodes.len();
@@ -8627,7 +8770,11 @@ pub(crate) fn render_stutter_episodes_table_and_inspector(
                 rtl::subheading(
                     ui,
                     lang,
-                    TextKey::GameEpisodeInspectorHeading.logical(lang),
+                    if simple_view {
+                        tr_logical(lang, "Stutter Moments", "لحظات التقطيع")
+                    } else {
+                        TextKey::GameEpisodeInspectorHeading.logical(lang)
+                    },
                     Palette::ACCENT_CYAN,
                 );
                 let count_badge = if visible_indices.len() < total_matching {
@@ -8655,30 +8802,32 @@ pub(crate) fn render_stutter_episodes_table_and_inspector(
                     format!("Showing {total_episodes} of {total_episodes} episodes")
                 };
                 rtl::pill(ui, lang, SeverityTone::Info, &count_badge);
-                rtl::pill(
-                    ui,
-                    lang,
-                    stutter_classification_tone(summary.overall_stutter_classification),
-                    &format!(
-                        "{}: {} | Alt+Tab: {} | {}: {}",
-                        tr_logical(lang, "Confirmed", "مؤكدة"),
-                        summary.confirmed_focused_stutter_count,
-                        summary.focus_transition_hitch_count,
-                        tr_logical(lang, "BgCap", "خلفية"),
-                        summary.background_cap_episode_count,
-                    ),
-                );
-                if resolved_anchor_ms.is_none() && total_episodes > 0 {
+                if !simple_view {
                     rtl::pill(
                         ui,
                         lang,
-                        SeverityTone::Warn,
-                        tr_logical(
-                            lang,
-                            "CSV unaligned to telemetry clock",
-                            "ملف CSV غير متوائم مع ساعة القياس",
+                        stutter_classification_tone(summary.overall_stutter_classification),
+                        &format!(
+                            "{}: {} | Alt+Tab: {} | {}: {}",
+                            tr_logical(lang, "Confirmed", "مؤكدة"),
+                            summary.confirmed_focused_stutter_count,
+                            summary.focus_transition_hitch_count,
+                            tr_logical(lang, "BgCap", "خلفية"),
+                            summary.background_cap_episode_count,
                         ),
                     );
+                    if resolved_anchor_ms.is_none() && total_episodes > 0 {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Warn,
+                            tr_logical(
+                                lang,
+                                "CSV unaligned to telemetry clock",
+                                "ملف CSV غير متوائم مع ساعة القياس",
+                            ),
+                        );
+                    }
                 }
             });
 
@@ -8901,6 +9050,7 @@ pub(crate) fn render_stutter_episodes_table_and_inspector(
                     resolved_anchor_ms,
                     ui_state,
                     lang,
+                    simple_view,
                 );
             }
 
@@ -8969,6 +9119,7 @@ pub(crate) fn render_stutter_episodes_table_and_inspector(
                         resolved_anchor_ms,
                         ui_state,
                         lang,
+                        simple_view,
                     );
                 }
             }
@@ -9225,6 +9376,7 @@ fn paint_episode_table_header(ui: &mut Ui, table_w: f32, lang: Language) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_episode_virtual_table(
     ui: &mut Ui,
     summary: &FrameStatsSummary,
@@ -9233,6 +9385,7 @@ fn render_episode_virtual_table(
     resolved_anchor_ms: Option<i64>,
     ui_state: &mut EpisodeExplorerUiStateMut<'_>,
     lang: Language,
+    simple_view: bool,
 ) {
     let avail_w = ui.available_width().max(320.0);
     let needs_hscroll = avail_w < EPISODE_TABLE_MIN_WIDTH;
@@ -9343,7 +9496,15 @@ fn render_episode_virtual_table(
                                     egui::WidgetType::SelectableLabel,
                                     true,
                                     is_sel,
-                                    format!("#{} {}", ep.episode_id, ep.classification.label(lang)),
+                                    format!(
+                                        "#{} {}",
+                                        ep.episode_id,
+                                        if simple_view {
+                                            simple_stutter_status_label(ep.classification, lang)
+                                        } else {
+                                            ep.classification.label(lang)
+                                        }
+                                    ),
                                 )
                             });
 
@@ -9540,7 +9701,14 @@ fn render_episode_virtual_table(
                                                     ui,
                                                     lang,
                                                     stutter_classification_tone(ep.classification),
-                                                    ep.classification.label(lang),
+                                                    if simple_view {
+                                                        simple_stutter_status_label(
+                                                            ep.classification,
+                                                            lang,
+                                                        )
+                                                    } else {
+                                                        ep.classification.label(lang)
+                                                    },
                                                 );
                                                 rtl::pill(
                                                     ui,
@@ -9606,6 +9774,7 @@ fn render_episode_detail_inspector(
     resolved_anchor_ms: Option<i64>,
     ui_state: &mut EpisodeExplorerUiStateMut<'_>,
     lang: Language,
+    simple_view: bool,
 ) {
     let ep = &corr.episode;
     subcard_frame(true).show(ui, |ui| {
@@ -9639,7 +9808,11 @@ fn render_episode_detail_inspector(
                     ui,
                     lang,
                     stutter_classification_tone(ep.classification),
-                    ep.classification.label(lang),
+                    if simple_view {
+                        simple_stutter_status_label(ep.classification, lang)
+                    } else {
+                        ep.classification.label(lang)
+                    },
                 );
                 rtl::pill(ui, lang, SeverityTone::Neutral, ep.focus_state.label(lang));
                 if let Some(ref ev) = corr.evidence {
@@ -9649,12 +9822,14 @@ fn render_episode_detail_inspector(
                         evidence_tone_to_severity(ev.primary_category.tone(ev.primary_strength)),
                         ev.primary_category.label(lang),
                     );
-                    rtl::pill(
-                        ui,
-                        lang,
-                        evidence_tone_to_severity(ev.primary_strength.tone()),
-                        ev.primary_strength.label(lang),
-                    );
+                    if !simple_view {
+                        rtl::pill(
+                            ui,
+                            lang,
+                            evidence_tone_to_severity(ev.primary_strength.tone()),
+                            ev.primary_strength.label(lang),
+                        );
+                    }
                 } else {
                     rtl::pill(
                         ui,
@@ -9731,7 +9906,7 @@ fn render_episode_detail_inspector(
                 let toggle_lbl = if *ui_state.inspector_collapsed {
                     tr_logical(lang, "Show Before / During / After ▼", "إظهار قبل / أثناء / بعد ▼")
                 } else {
-                    tr_logical(lang, "Hide Details ▲", "إخفاء التفاصيل ▲")
+                    tr_logical(lang, "Hide Before / During / After ▲", "إخفاء قبل / أثناء / بعد ▲")
                 };
                 if rtl::button_styled_with_min_width(
                     ui,

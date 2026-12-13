@@ -308,8 +308,8 @@ fn headless_multi_resolution_bilingual_redesign_render_smoke() {
                             "Sticky Apply Changes bar must be visible at {w}x{h}"
                         );
                         assert!(
-                            all_text.contains("Prepare Recovery"),
-                            "Integrated Prepare Recovery button must be visible at {w}x{h}"
+                            all_text.contains("Step 1: Prepare Safety Backup"),
+                            "Integrated Step 1 Safety Backup button must be visible at {w}x{h}"
                         );
                         assert!(
                             all_text.contains("Windows Power Plan"),
@@ -375,7 +375,7 @@ fn all_16_optimizer_category_groups_cover_every_catalog_item_cleanly() {
     let state = OptimizerUiState::new_with_data_dir(dir);
     assert_eq!(state.catalog.len(), 170);
     assert_eq!(PRODUCTION_REAL_TWEAK_ALLOWLIST.len(), 163);
-    assert_eq!(OptimizerCategoryGroup::ALL.len(), 17);
+    assert_eq!(OptimizerCategoryGroup::ALL.len(), 18);
 
     for group in OptimizerCategoryGroup::ALL {
         assert!(!group.label_logical(Language::English).is_empty());

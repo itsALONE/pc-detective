@@ -325,12 +325,21 @@ pub fn button_styled_with_min_width(
     let min_w = min_width_override.unwrap_or(default_min_w);
 
     let (fill, stroke, text_col, strong) = if !enabled {
-        (
-            Color32::from_rgb(18, 18, 25),
-            Stroke::new(1.0, Color32::from_rgb(36, 36, 50)),
-            Palette::TEXT_MUTED,
-            false,
-        )
+        if variant == ButtonVariant::Destructive && selected {
+            (
+                Color32::from_rgb(92, 24, 34),
+                Stroke::new(1.2, Color32::from_rgb(185, 68, 82)),
+                Color32::from_rgb(248, 200, 205),
+                true,
+            )
+        } else {
+            (
+                Color32::from_rgb(18, 18, 25),
+                Stroke::new(1.0, Color32::from_rgb(36, 36, 50)),
+                Palette::TEXT_MUTED,
+                false,
+            )
+        }
     } else {
         match (variant, selected) {
             (ButtonVariant::Primary, _) => (
@@ -351,7 +360,13 @@ pub fn button_styled_with_min_width(
                 Palette::TEXT_PRIMARY,
                 false,
             ),
-            (ButtonVariant::Destructive, _) => (
+            (ButtonVariant::Destructive, true) => (
+                Color32::from_rgb(198, 36, 56),
+                Stroke::new(1.4, Color32::from_rgb(252, 165, 165)),
+                Color32::WHITE,
+                true,
+            ),
+            (ButtonVariant::Destructive, false) => (
                 Color32::from_rgb(84, 24, 36),
                 Stroke::new(1.1, Palette::ACCENT_ROSE),
                 Color32::from_rgb(254, 226, 226),
@@ -408,13 +423,18 @@ pub fn button_styled_with_min_width(
         let v = &mut ui.style_mut().visuals;
         v.widgets.hovered.bg_fill = match variant {
             ButtonVariant::Primary => Color32::from_rgb(139, 92, 246),
+            ButtonVariant::Destructive if selected => Color32::from_rgb(220, 38, 38),
             ButtonVariant::Destructive => Color32::from_rgb(112, 30, 46),
             ButtonVariant::Navigation | ButtonVariant::Tab if selected => {
                 Color32::from_rgb(76, 40, 148)
             }
             _ => Palette::BG_HOVER,
         };
-        v.widgets.hovered.bg_stroke = Stroke::new(1.2, Palette::ACCENT_PURPLE_SOFT);
+        v.widgets.hovered.bg_stroke = if variant == ButtonVariant::Destructive && selected {
+            Stroke::new(1.5, Color32::from_rgb(254, 202, 202))
+        } else {
+            Stroke::new(1.2, Palette::ACCENT_PURPLE_SOFT)
+        };
         v.widgets.active.bg_fill = Palette::BG_SELECTED;
         v.widgets.active.bg_stroke = Stroke::new(1.5, Color32::WHITE);
     }

@@ -29,10 +29,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn version_1_0_3_is_consistent_across_crate_and_updater() {
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.3");
-    assert_eq!(APP_RELEASE_VERSION, "1.0.3");
-    assert_eq!(APP_BUILD_LABEL, "1.0.3");
-    assert_eq!(format_app_display_version(), "1.0.3");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.4");
+    assert_eq!(APP_RELEASE_VERSION, "1.0.4");
+    assert_eq!(APP_BUILD_LABEL, "1.0.4");
+    assert_eq!(format_app_display_version(), "1.0.4");
 }
 
 #[test]

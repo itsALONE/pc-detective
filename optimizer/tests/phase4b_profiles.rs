@@ -93,13 +93,16 @@ fn sample_scan() -> Scan {
 fn example_profiles_are_valid_editable_honest_and_never_contain_protected_targets() {
     let cat = catalog().unwrap();
     let examples = default_example_profiles("2026-11-26T13:20:00Z");
-    assert_eq!(examples.len(), 4);
+    assert_eq!(examples.len(), 1);
 
-    let names: Vec<&str> = examples.iter().map(|p| p.name.as_str()).collect();
-    assert!(names.iter().any(|n| n.contains("Competitive Gaming")));
-    assert!(names.iter().any(|n| n.contains("Streaming & Gaming")));
-    assert!(names.iter().any(|n| n.contains("Daily Use")));
-    assert!(names.iter().any(|n| n.contains("Safe to Turn Off")));
+    let safe = &examples[0];
+    assert_eq!(safe.id, "example.safe-to-turn-off");
+    assert!(safe.name.contains("Safe to Turn Off"));
+    assert_eq!(safe.entry_count(), 18);
+    assert!(safe
+        .entries
+        .iter()
+        .any(|e| e.id == "updates.delivery-optimization" && !e.desired));
 
     for p in &examples {
         assert_eq!(p.origin, ProfileOrigin::ExamplePreset);
@@ -179,7 +182,8 @@ fn profile_crud_search_compare_and_explicit_preview_never_auto_applies() {
     // 3. Search EN & AR & tweak ID
     assert_eq!(lib.search("تحسين النوافذ").len(), 1);
     assert_eq!(lib.search("animation preset").len(), 1);
-    assert!(lib.search("visual.animation").len() >= 4);
+    assert!(!lib.search("visual.animation").is_empty());
+    assert!(!lib.search("privacy.advertising").is_empty());
 
     // 4. Update individual tweak states
     let mut sel2 = Selection::new();
@@ -202,14 +206,39 @@ fn profile_crud_search_compare_and_explicit_preview_never_auto_applies() {
     assert_eq!(dup.entries, updated.entries);
 
     // 6. Compare two profiles
-    let daily = lib.get("example.daily-use").unwrap().clone();
-    let comp_gaming = lib.get("example.competitive-gaming").unwrap().clone();
-    let diff = compare_profiles(&comp_gaming, &daily, &cat);
+    let safe_preset = lib.get("example.safe-to-turn-off").unwrap().clone();
+    let comp_a = lib
+        .create_custom(
+            "Compare A",
+            "Comparison test A",
+            &Selection::from([
+                ("visual.animation".into(), false),
+                ("power.balanced".into(), false),
+                ("power.performance".into(), true),
+            ]),
+            &cat,
+            "2026-11-26T13:24:10Z",
+        )
+        .unwrap();
+    let comp_b = lib
+        .create_custom(
+            "Compare B",
+            "Comparison test B",
+            &Selection::from([
+                ("visual.animation".into(), true),
+                ("power.balanced".into(), true),
+                ("privacy.advertising".into(), false),
+            ]),
+            &cat,
+            "2026-11-26T13:24:20Z",
+        )
+        .unwrap();
+    let diff = compare_profiles(&comp_a, &comp_b, &cat);
     assert!(
         diff.different_values
             .iter()
             .any(|d| d.id == "visual.animation" && !d.desired_a && d.desired_b),
-        "visual.animation differs between Competitive Gaming (OFF) and Daily Use (ON)"
+        "visual.animation differs between Compare A (OFF) and Compare B (ON)"
     );
     assert!(diff
         .different_values
@@ -217,6 +246,8 @@ fn profile_crud_search_compare_and_explicit_preview_never_auto_applies() {
         .any(|d| d.id == "power.balanced" && !d.desired_a && d.desired_b));
     assert!(diff.only_in_a.iter().any(|x| x.id == "power.performance"));
     assert!(diff.only_in_b.iter().any(|x| x.id == "privacy.advertising"));
+    let diff_safe = compare_profiles(&safe_preset, &comp_b, &cat);
+    assert!(diff_safe.identical_count >= 1);
 
     // 7. Loading profile into selection + preview NEVER authorizes execution on its own
     let single_eligible = lib
@@ -316,13 +347,13 @@ fn atomic_storage_persistence_upgrade_preservation_and_corruption_recovery() {
     let dir = temp_dir("storage");
     let store = ProfileStore::new(&dir);
 
-    // 1. Fresh load seeds 4 optional example profiles with zero warnings
+    // 1. Fresh load seeds 1 built-in preset (Safe to Turn Off — 18 settings) with zero warnings
     let (mut lib, warn) = store.load(&cat, "2026-11-26T13:20:00Z");
     assert!(warn.is_none());
-    assert_eq!(lib.profiles.len(), 4);
+    assert_eq!(lib.profiles.len(), 1);
 
-    // Delete one example + add custom profile, then save atomically
-    lib.delete("example.daily-use").unwrap();
+    // Delete built-in preset + add custom profile, then save atomically
+    lib.delete("example.safe-to-turn-off").unwrap();
     let custom = lib
         .create_custom(
             "User Custom Preserved",
@@ -335,12 +366,12 @@ fn atomic_storage_persistence_upgrade_preservation_and_corruption_recovery() {
     store.save(&lib).unwrap();
     assert!(store.file_path().exists());
 
-    // 2. Reload preserves custom profile and does not forcibly re-add deleted example
+    // 2. Reload preserves custom profile and does not forcibly re-add deleted built-in preset
     let (reloaded, warn2) = store.load(&cat, "2026-11-26T13:22:00Z");
     assert!(warn2.is_none());
     assert!(reloaded.get(&custom.id).is_some());
-    assert!(reloaded.get("example.daily-use").is_none());
-    assert_eq!(reloaded.profiles.len(), 4);
+    assert!(reloaded.get("example.safe-to-turn-off").is_none());
+    assert_eq!(reloaded.profiles.len(), 1);
 
     // 3. Corrupt the store file -> must preserve a .corrupt backup and return a clear bilingual warning
     std::fs::write(store.file_path(), b"{ truncated corrupt json !!!").unwrap();
@@ -352,7 +383,7 @@ fn atomic_storage_persistence_upgrade_preservation_and_corruption_recovery() {
     assert!(backup.exists());
     assert!(!warn3.message.en.is_empty());
     assert!(!warn3.message.ar.is_empty());
-    assert_eq!(recovered.profiles.len(), 4);
+    assert_eq!(recovered.profiles.len(), 1);
 
     let _ = std::fs::remove_dir_all(dir);
 }

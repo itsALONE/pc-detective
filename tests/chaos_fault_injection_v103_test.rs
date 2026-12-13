@@ -374,9 +374,30 @@ fn safe_to_turn_off_staging_clear_and_all_four_example_profiles_review_cleanly()
         SAFE_TO_TURN_OFF_CURATED_SPECS.len()
     );
 
-    // Every built-in example profile (all 4) must review cleanly against generic "Windows 10/11 Client" scan!
+    // Built-in preset (ONLY Safe to Turn Off with all 18 settings) must respect the Mandatory
+    // Recovery Gate (reject when locked) and review cleanly once Recovery is ready!
     let examples = default_example_profiles("2026-12-12T00:00:00Z");
-    assert_eq!(examples.len(), 4);
+    assert_eq!(examples.len(), 1);
+    assert_eq!(examples[0].id, "example.safe-to-turn-off");
+    assert_eq!(
+        examples[0].entry_count(),
+        SAFE_TO_TURN_OFF_CURATED_SPECS.len()
+    );
+    state.set_recovery_ready_for_test(false);
+    for profile in &examples {
+        state.selections.clear();
+        state.typed_selections.clear();
+        let blocked = state.review_saved_profile(profile, Language::English);
+        assert!(
+            blocked.is_err(),
+            "review_saved_profile must enforce the Mandatory Recovery Gate when Recovery is not ready"
+        );
+        assert!(
+            state.selections.is_empty() && state.typed_selections.is_empty(),
+            "blocked profile review must not stage any selections"
+        );
+    }
+    state.set_recovery_ready_for_test(true);
     for profile in &examples {
         state.selections.clear();
         state.typed_selections.clear();
@@ -385,6 +406,11 @@ fn safe_to_turn_off_staging_clear_and_all_four_example_profiles_review_cleanly()
             res.is_ok(),
             "profile {} failed clean review under Windows 10/11 Client: {res:?}",
             profile.id
+        );
+        assert_eq!(
+            state.selections.len() + state.typed_selections.len(),
+            SAFE_TO_TURN_OFF_CURATED_SPECS.len(),
+            "Safe to Turn Off profile review must stage all 18 settings including updates.delivery-optimization"
         );
     }
 }
@@ -401,6 +427,7 @@ fn headless_egui_safe_to_turn_off_renders_cleanly_en_ar_simple_and_advanced() {
         state.disable_auto_scan_for_test = true;
         state.scan = Some(generic_client_scan(&state.catalog));
         state.sub_view = OptimizerSubView::Tweaks;
+        state.group_filter = OptimizerCategoryGroup::SafeToTurnOff;
         state.safe_to_turn_off_expanded = true;
         let host = OptimizerHostContext {
             view_mode,
@@ -428,14 +455,25 @@ fn headless_egui_safe_to_turn_off_renders_cleanly_en_ar_simple_and_advanced() {
         );
         let all_text = collect_all_egui_text(&output).join("\n");
         if lang == Language::English {
-            assert!(
-                all_text.contains("Safe to Turn Off (Unnecessary Windows Clutter)"),
-                "EN Safe to Turn Off header missing in {view_mode:?}"
-            );
-            assert!(
-                all_text.contains("Select All Safe Picks"),
-                "EN Select All Safe Picks button missing in {view_mode:?}"
-            );
+            if view_mode == UiViewMode::Simple {
+                assert!(
+                    all_text.contains("Safe to Turn Off"),
+                    "EN Safe to Turn Off tab missing in Simple View"
+                );
+                assert!(
+                    all_text.contains("Biggest Impact"),
+                    "EN Biggest Impact tab missing in Simple View"
+                );
+            } else {
+                assert!(
+                    all_text.contains("Safe to Turn Off (Unnecessary Windows Clutter)"),
+                    "EN Safe to Turn Off header missing in Advanced View"
+                );
+                assert!(
+                    all_text.contains("Select All Safe Picks"),
+                    "EN Select All Safe Picks button missing in Advanced View"
+                );
+            }
         } else {
             assert!(
                 all_text

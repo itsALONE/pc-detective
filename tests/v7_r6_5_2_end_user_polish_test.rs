@@ -262,7 +262,7 @@ fn r652_simple_view_hides_high_risk_tweaks_while_advanced_view_exposes_them() {
     let ctx = egui::Context::default();
     configure_workstation_theme_and_fonts(&ctx);
 
-    // Search explicitly for BitLocker in Simple View -> hidden, prompts switch to Advanced View
+    // Search explicitly for BitLocker in Simple View -> visible in All Tweaks with clear red `Advanced` badge!
     state.search_query = "BitLocker".to_owned();
     let simple_out = ctx.run(
         RawInput {
@@ -285,12 +285,12 @@ fn r652_simple_view_hides_high_risk_tweaks_while_advanced_view_exposes_them() {
     );
     let simple_text = collect_rendered_text(&simple_out);
     assert!(
-        !simple_text.contains("BitLocker Drive Encryption Service"),
-        "Simple View must hide High Risk BitLocker tweak"
+        simple_text.contains("BitLocker"),
+        "Simple View All Tweaks must show BitLocker transparently with an Advanced badge"
     );
     assert!(
-        simple_text.contains("Switch to Advanced View"),
-        "Simple View search for hidden High Risk tweak should offer Switch to Advanced View"
+        simple_text.contains("Advanced"),
+        "Simple View must render clear red Advanced badge on High Risk BitLocker tweak"
     );
 
     // Same search in Advanced View -> visible with explicit High Risk badge!

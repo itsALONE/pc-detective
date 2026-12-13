@@ -497,15 +497,15 @@ fn native_file_picker_handles_cancellation_invalid_import_and_preserves_review_g
         open_outcome: FileDialogOutcome::Cancelled,
         save_outcome: FileDialogOutcome::Selected(exported_path.clone()),
     };
-    let daily = state
+    let safe_preset = state
         .profiles
         .library
-        .get("example.daily-use")
+        .get("example.safe-to-turn-off")
         .unwrap()
         .clone();
     assert!(state
         .profiles
-        .export_with_dialog(&save_dlg, &daily, &state.catalog, "Save"));
+        .export_with_dialog(&save_dlg, &safe_preset, &state.catalog, "Save"));
     assert!(exported_path.exists());
 
     // 3. Invalid malicious JSON selected via Open dialog -> strictly rejected!

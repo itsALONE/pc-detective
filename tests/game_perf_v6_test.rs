@@ -5189,34 +5189,32 @@ fn test_v691_stutters_explorer_datasets_and_multiviewport_rtl() {
                         egui::Pos2::ZERO,
                         egui::vec2(w, h),
                     )),
-                    events: vec![egui::Event::PointerMoved(egui::pos2(w - 60.0, 160.0))],
+                    events: vec![egui::Event::PointerMoved(egui::pos2(w - 60.0, 78.0))],
                     ..Default::default()
                 };
                 let _ = ctx.run(init_in, |ctx| app.render_ui_frame_for_test(ctx));
             }
-            let events = if scroll_y.abs() > 1.0 {
-                vec![
-                    egui::Event::PointerMoved(egui::pos2(w - 60.0, 160.0)),
-                    egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: egui::vec2(0.0, -scroll_y),
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]
-            } else {
-                Vec::new()
-            };
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(w, h),
-                )),
-                events,
-                ..Default::default()
-            };
             if scroll_y.abs() > 1.0 {
-                // Apply wheel event, then capture post-scroll settled layout frame.
-                let _ = ctx.run(raw_input.clone(), |ctx| app.render_ui_frame_for_test(ctx));
+                // Apply wheel event across steps so tall expanded tables scroll cleanly to the inspector.
+                let step = scroll_y / 3.0;
+                for _ in 0..3 {
+                    let step_in = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(w, h),
+                        )),
+                        events: vec![
+                            egui::Event::PointerMoved(egui::pos2(w - 60.0, 78.0)),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: egui::vec2(0.0, -step),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(step_in, |ctx| app.render_ui_frame_for_test(ctx));
+                }
             }
             let settled_in = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

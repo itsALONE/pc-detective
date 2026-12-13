@@ -46,7 +46,7 @@ use crate::ui::screens_game::{
 use crate::ui::screens_optimizer::{
     render_optimizer_apply_bar, render_optimizer_screen_with_context,
     render_optimizer_sidebar_for_view, render_recovery_screen_with_mode, OptimizerCategoryGroup,
-    OptimizerHostContext, OptimizerSubView, OptimizerUiState,
+    OptimizerHostContext, OptimizerSubView, OptimizerUiState, SimpleCategoryFilter,
 };
 use crate::ui::theme::{
     card_frame, responsive_cols, section_spacer, sidebar_width_mode, subcard_frame, ButtonVariant,
@@ -479,6 +479,11 @@ pub struct StatusBanner {
     pub is_default: bool,
 }
 
+const TRAY_HIDDEN_BANNER_EN: &str =
+    "Monitoring continues quietly in the system tray; click the tray icon to restore";
+const TRAY_HIDDEN_BANNER_AR: &str =
+    "تستمر المراقبة بهدوء في شريط النظام؛ انقر على أيقونة التطبيق للاستعادة";
+
 impl StatusBanner {
     pub fn default_ready() -> Self {
         Self {
@@ -505,6 +510,18 @@ impl StatusBanner {
             ar: ar.into(),
             is_default: false,
         }
+    }
+
+    pub fn tray_hidden_notice() -> Self {
+        Self::custom(
+            SeverityTone::Info,
+            TRAY_HIDDEN_BANNER_EN,
+            TRAY_HIDDEN_BANNER_AR,
+        )
+    }
+
+    pub fn is_tray_hidden_notice(&self) -> bool {
+        !self.is_default && self.en == TRAY_HIDDEN_BANNER_EN
     }
 
     pub fn text(&self, lang: Language) -> &str {
@@ -938,6 +955,12 @@ impl PcDetectiveApp {
                 optimizer_ui.group_filter = group;
             }
         }
+        if let Ok(cat_raw) = std::env::var("PCDX_OPTIMIZER_SIMPLE_CAT") {
+            if let Some(cat) = SimpleCategoryFilter::from_arg(&cat_raw) {
+                optimizer_ui.group_filter = OptimizerCategoryGroup::All;
+                optimizer_ui.simple_category_filter = cat;
+            }
+        }
         if std::env::var("PCDX_OPTIMIZER_CONFIRM_APPLY")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
@@ -1029,6 +1052,17 @@ impl PcDetectiveApp {
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
         {
             optimizer_ui.seed_verified_ready_from_settings(Some("2026-12-06T00:00:00Z"));
+        }
+        if std::env::var("PCDX_PREVIEW_RECOVERY_UNLOCKED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        {
+            optimizer_ui.set_preview_recovery_state(true, true);
+        } else if std::env::var("PCDX_PREVIEW_RECOVERY_LOCKED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        {
+            optimizer_ui.set_preview_recovery_state(true, false);
         }
         let auto_run_health_check_once = std::env::var("PCDX_OPTIMIZER_HEALTH_RUN")
             .ok()
@@ -2533,21 +2567,36 @@ impl PcDetectiveApp {
     fn drain_incoming_channels(&mut self) {
         let lang = self.settings.language;
         if let Some(receiver) = &self.ping_result_rx {
-            if let Ok(result) = receiver.try_recv() {
-                match result {
-                    Ok(res) => {
-                        self.ping_error = res.error_note.clone();
-                        if self.ping_history.len() >= MAX_PING_HISTORY_ENTRIES {
-                            self.ping_history.pop_front();
+            match receiver.try_recv() {
+                Ok(result) => {
+                    match result {
+                        Ok(res) => {
+                            self.ping_error = res.error_note.clone();
+                            if self.ping_history.len() >= MAX_PING_HISTORY_ENTRIES {
+                                self.ping_history.pop_front();
+                            }
+                            self.ping_history.push_back(res);
                         }
-                        self.ping_history.push_back(res);
+                        Err(e) => {
+                            self.ping_error = Some(e);
+                        }
                     }
-                    Err(e) => {
-                        self.ping_error = Some(e);
-                    }
+                    self.ping_result_rx = None;
+                    self.ping_cancel = None;
                 }
-                self.ping_result_rx = None;
-                self.ping_cancel = None;
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.ping_error = Some(
+                        tr_logical(
+                            lang,
+                            "Ping worker stopped unexpectedly before returning a result.",
+                            "توقف فحص Ping بشكل غير متوقع قبل إرجاع النتيجة.",
+                        )
+                        .to_owned(),
+                    );
+                    self.ping_result_rx = None;
+                    self.ping_cancel = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
         }
         while let Ok(net) = self.channels.network_rx.try_recv() {
@@ -2563,16 +2612,29 @@ impl PcDetectiveApp {
             self.hwinfo_status = hw_st;
         }
         if let Some(receiver) = &self.ai_result {
-            if let Ok(result) = receiver.try_recv() {
-                self.ai_response = match result {
-                    Ok(text) => text,
-                    Err(e) => format!(
-                        "{}: {e}",
-                        tr_logical(lang, "AI request failed", "فشل طلب المساعد الذكي")
-                    ),
-                };
-                self.ai_result = None;
-                self.ai_cancel = None;
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.ai_response = match result {
+                        Ok(text) => text,
+                        Err(e) => format!(
+                            "{}: {e}",
+                            tr_logical(lang, "AI request failed", "فشل طلب المساعد الذكي")
+                        ),
+                    };
+                    self.ai_result = None;
+                    self.ai_cancel = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.ai_response = tr_logical(
+                        lang,
+                        "AI request stopped unexpectedly before returning a response.",
+                        "توقف طلب المساعد الذكي بشكل غير متوقع قبل استلام الرد.",
+                    )
+                    .to_owned();
+                    self.ai_result = None;
+                    self.ai_cancel = None;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
             }
         }
         while let Ok(report) = self.channels.deep_scan_rx.try_recv() {
@@ -3112,6 +3174,7 @@ impl PcDetectiveApp {
     fn render_tab_v65_header_and_guide(&self, ui: &mut Ui, tab: ScreenTab) {
         let lang = self.settings.language;
         let is_ar = lang == Language::Arabic;
+        let adv = self.settings.view_mode.is_advanced();
         let latest = self.history.back();
         let finding_count = self.findings.len();
         let crit_events = self
@@ -3122,30 +3185,56 @@ impl PcDetectiveApp {
 
         let (title, purpose, status_tone, status_badge) = match tab {
             ScreenTab::CommandCenter => (
-                TextKey::CmdHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Overview of your PC hardware identity, live CPU/GPU/RAM/Disk health, and top prioritized findings.",
-                    "نظرة شاملة لهوية عتاد جهازك وحالة المعالج والبطاقة والذاكرة والقرص وأهم النتائج المرتبة حسب الأولوية.",
-                ),
+                if adv {
+                    TextKey::CmdHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "PC Overview", "نظرة عامة على الجهاز")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Overview of your PC hardware identity, live CPU/GPU/RAM/Disk health, and top prioritized findings.",
+                        "نظرة شاملة لهوية عتاد جهازك وحالة المعالج والبطاقة والذاكرة والقرص وأهم النتائج المرتبة حسب الأولوية.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Live CPU, GPU, memory, storage, and overall PC health at a glance.",
+                        "حالة المعالج وكرت الشاشة والذاكرة والتخزين وصحة جهازك بنظرة واحدة.",
+                    )
+                },
                 if finding_count == 0 {
                     SeverityTone::Ok
                 } else {
                     SeverityTone::Warn
                 },
-                if is_ar {
-                    format!("النتائج النشطة: {finding_count}")
+                if !adv && finding_count == 0 {
+                    tr_logical(lang, "Good", "سليم").to_owned()
+                } else if is_ar {
+                    format!("ملاحظات نشطة: {finding_count}")
                 } else {
                     format!("Active Findings: {finding_count}")
                 },
             ),
             ScreenTab::LiveHardwareMonitor => (
-                TextKey::LiveHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Real-time charts of CPU, memory, GPU, and disk activity with honest gap indicators when sampling pauses.",
-                    "رسوم بيانية مباشرة لنشاط المعالج والذاكرة والرسوميات والقرص مع إظهار أي فجوات تسجيل بوضوح.",
-                ),
+                if adv {
+                    TextKey::LiveHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Live Monitor", "المراقبة المباشرة")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Real-time charts of CPU, memory, GPU, and disk activity with honest gap indicators when sampling pauses.",
+                        "رسوم بيانية مباشرة لنشاط المعالج والذاكرة والرسوميات والقرص مع إظهار أي فجوات تسجيل بوضوح.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Live graphs showing CPU, GPU, memory, and disk activity in real time.",
+                        "رسوم مباشرة لنشاط المعالج وكرت الشاشة والذاكرة والقرص لحظة بلحظة.",
+                    )
+                },
                 if let Some(f) = latest {
                     if f.cpu_total_pct > 90.0 {
                         SeverityTone::Warn
@@ -3156,7 +3245,13 @@ impl PcDetectiveApp {
                     SeverityTone::Neutral
                 },
                 if let Some(f) = latest {
-                    if lang == Language::Arabic {
+                    if !adv {
+                        if lang == Language::Arabic {
+                            format!("المعالج {:.0}%", f.cpu_total_pct)
+                        } else {
+                            format!("CPU {:.0}%", f.cpu_total_pct)
+                        }
+                    } else if lang == Language::Arabic {
                         format!(
                             "المعالج {:.0}% | {} عينة",
                             f.cpu_total_pct,
@@ -3170,12 +3265,24 @@ impl PcDetectiveApp {
                 },
             ),
             ScreenTab::CpuDetective => (
-                TextKey::CpuHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Monitors processor load across all threads, clock behavior, and single-core bottlenecks.",
-                    "يراقب ضغط المعالج وتوزيع الحمل عبر الخيوط وسرعة التردد واكتشاف اختناق النواة الواحدة.",
-                ),
+                if adv {
+                    TextKey::CpuHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Processor (CPU)", "المعالج (CPU)")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Monitors processor load across all threads, clock behavior, and single-core bottlenecks.",
+                        "يراقب ضغط المعالج وتوزيع الحمل عبر الخيوط وسرعة التردد واكتشاف اختناق النواة الواحدة.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Live processor usage, clock speed, and temperature across your CPU cores.",
+                        "استهلاك المعالج وسرعته وحرارته عبر الأنوية بشكل مباشر.",
+                    )
+                },
                 if let Some(f) = latest {
                     let peak = f.cpu_per_core_pct.iter().copied().fold(0.0f32, f32::max);
                     if peak > 90.0 {
@@ -3188,21 +3295,33 @@ impl PcDetectiveApp {
                 },
                 if let Some(f) = latest {
                     if lang == Language::Arabic {
-                        format!("إجمالي المعالج {:.1}%", f.cpu_total_pct)
+                        format!("المعالج {:.1}%", f.cpu_total_pct)
                     } else {
-                        format!("Total CPU {:.1}%", f.cpu_total_pct)
+                        format!("CPU {:.1}%", f.cpu_total_pct)
                     }
                 } else {
                     tr_logical(lang, "Waiting for CPU sample", "بانتظار عينة المعالج").to_owned()
                 },
             ),
             ScreenTab::GpuDetective => (
-                TextKey::GpuHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Tracks graphics utilization, verified temperature, VRAM usage, and clock telemetry without kernel drivers.",
-                    "يتتبع استهلاك البطاقة الرسومية وحرارتها وذاكرة VRAM وترددها بأمان دون تعريفات نواة.",
-                ),
+                if adv {
+                    TextKey::GpuHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Graphics Card (GPU)", "كرت الشاشة (GPU)")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Tracks graphics utilization, verified temperature, VRAM usage, and clock telemetry without kernel drivers.",
+                        "يتتبع استهلاك البطاقة الرسومية وحرارتها وذاكرة VRAM وترددها بأمان دون تعريفات نواة.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Live graphics card usage, temperature, video memory (VRAM), and clock speed.",
+                        "استهلاك كرت الشاشة وحرارته وذاكرة الفيديو وتردده بشكل مباشر.",
+                    )
+                },
                 if let Some(f) = latest {
                     if f.gpu.temperature_c.value.is_some_and(|t| t >= 88) {
                         SeverityTone::Warn
@@ -3236,12 +3355,24 @@ impl PcDetectiveApp {
                 },
             ),
             ScreenTab::RamDetective => (
-                TextKey::RamHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Checks physical memory pressure, virtual commit headroom, and long-running per-process memory growth trends.",
-                    "يفحص ضغط الذاكرة الفعلية والالتزام الافتراضي ويتتبع اتجاهات نمو الذاكرة لكل عملية.",
-                ),
+                if adv {
+                    TextKey::RamHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Memory (RAM)", "الذاكرة (RAM)")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Checks physical memory pressure, virtual commit headroom, and long-running per-process memory growth trends.",
+                        "يفحص ضغط الذاكرة الفعلية والالتزام الافتراضي ويتتبع اتجاهات نمو الذاكرة لكل عملية.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Shows how much RAM is in use, how much is free, and which apps use the most memory.",
+                        "يعرض كمية الذاكرة المستخدمة والمتاحة وأكثر البرامج استهلاكاً للرام.",
+                    )
+                },
                 if let Some(f) = latest {
                     let pct = (f.memory.in_use_physical_mb as f64
                         / f.memory.total_physical_mb.max(1) as f64)
@@ -3274,12 +3405,24 @@ impl PcDetectiveApp {
                 },
             ),
             ScreenTab::SsdStorageHealth => (
-                TextKey::StorageHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Monitors disk read/write throughput and read-only SMART drive health attributes reported by Windows.",
-                    "يراقب سرعة القراءة والكتابة وحالة صحة الأقراص (SMART) بوضع القراءة فقط.",
-                ),
+                if adv {
+                    TextKey::StorageHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Storage & Disks", "الأقراص والتخزين")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Monitors disk read/write throughput and read-only SMART drive health attributes reported by Windows.",
+                        "يراقب سرعة القراءة والكتابة وحالة صحة الأقراص (SMART) بوضع القراءة فقط.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Checks drive health, free space, temperature, and live disk activity.",
+                        "يفحص صحة الأقراص والمساحة المتاحة والحرارة ونشاط القراءة والكتابة.",
+                    )
+                },
                 SeverityTone::Info,
                 if let Some(f) = latest {
                     if is_ar {
@@ -3292,66 +3435,108 @@ impl PcDetectiveApp {
                 },
             ),
             ScreenTab::FreezeCrashDetective => (
-                TextKey::FreezeHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Inspects BlackBox pre-incident flight logs and verified Windows crash/freeze evidence around system incidents.",
-                    "يفحص مسجّل الصندوق الأسود وأدلة Windows المؤكدة للأعطال أو التوقف المفاجئ.",
-                ),
+                if adv {
+                    TextKey::FreezeHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Crashes & Freezes", "الأعطال والتجمّد")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Inspects BlackBox pre-incident flight logs and verified Windows crash/freeze evidence around system incidents.",
+                        "يفحص مسجّل الصندوق الأسود وأدلة Windows المؤكدة للأعطال أو التوقف المفاجئ.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Checks for recent unexpected restarts, freezes, and app or driver crashes.",
+                        "يبحث عن إعادة التشغيل المفاجئة أو التجمّد أو أعطال البرامج والتعريفات.",
+                    )
+                },
                 if crit_events > 0 {
                     SeverityTone::Warn
                 } else {
                     SeverityTone::Ok
                 },
-                if is_ar {
-                    format!("أحداث حرجة محمّلة: {crit_events}")
+                if !adv && crit_events == 0 {
+                    tr_logical(lang, "Good — No Crashes", "سليم — لا توجد أعطال").to_owned()
+                } else if is_ar {
+                    format!("أحداث حرجة: {crit_events}")
                 } else {
                     format!("Critical/Error events: {crit_events}")
                 },
             ),
             ScreenTab::WindowsEventAnalyzer => (
-                TextKey::EventsHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Browse, filter, and group Windows System and Application event logs without modifying log state.",
-                    "تصفح وفلترة وتجميع سجلات أحداث النظام والتطبيقات في Windows بأمان دون تعديل السجلات.",
-                ),
+                if adv {
+                    TextKey::EventsHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Windows Events", "أحداث ويندوز")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Browse, filter, and group Windows System and Application event logs without modifying log state.",
+                        "تصفح وفلترة وتجميع سجلات أحداث النظام والتطبيقات في Windows بأمان دون تعديل السجلات.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Search recent Windows warnings and errors in plain view.",
+                        "تصفح أحدث أخطاء وتحذيرات ويندوز بوضوح وسهولة.",
+                    )
+                },
                 if crit_events > 0 {
                     SeverityTone::Warn
                 } else {
                     SeverityTone::Ok
                 },
                 if is_ar {
-                    format!("{} حدث | {} خطأ/حرج", self.events.len(), crit_events)
+                    format!("{} حدث | {} خطأ", self.events.len(), crit_events)
                 } else {
-                    format!("{} events | {} errors/crit", self.events.len(), crit_events)
+                    format!("{} events | {} errors", self.events.len(), crit_events)
                 },
             ),
             ScreenTab::ProcessExplorer => (
-                TextKey::ProcHeading.logical(lang),
+                if adv {
+                    TextKey::ProcHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Running Apps & Processes", "البرامج والعمليات الجارية")
+                },
                 tr_logical(
                     lang,
-                    "Read-only live view of running Windows processes sorted by CPU, RAM, or disk activity.",
-                    "عرض حي بوضع القراءة فقط للعمليات الجارية مرتبة حسب استهلاك المعالج أو الذاكرة أو القرص.",
+                    "Live list of running apps sorted by CPU, memory, or disk usage.",
+                    "قائمة مباشرة بالبرامج الجارية مرتبة حسب استهلاك المعالج أو الذاكرة أو القرص.",
                 ),
                 SeverityTone::Info,
                 if let Some(f) = latest {
                     if lang == Language::Arabic {
-                        format!("{} عملية مرصودة", f.top_processes.len())
+                        format!("{} برنامج/عملية", f.top_processes.len())
                     } else {
-                        format!("{} processes sampled", f.top_processes.len())
+                        format!("{} processes", f.top_processes.len())
                     }
                 } else {
-                    tr_logical(lang, "Sampling processes...", "جارٍ مسح العمليات...").to_owned()
+                    tr_logical(lang, "Scanning apps...", "جارٍ فحص البرامج...").to_owned()
                 },
             ),
             ScreenTab::BottleneckAnalyzer => (
-                TextKey::BottleneckHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Highlights whether CPU threads, GPU utilization, memory commit, or storage I/O show sustained saturation.",
-                    "يوضح بأسلوب مبسط هل يظهر تشبع مستمر في خيوط المعالج أو البطاقة الرسومية أو الذاكرة أو القرص.",
-                ),
+                if adv {
+                    TextKey::BottleneckHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "Performance Bottlenecks", "تحليل اختناق الأداء")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Highlights whether CPU threads, GPU utilization, memory commit, or storage I/O show sustained saturation.",
+                        "يوضح بأسلوب مبسط هل يظهر تشبع مستمر في خيوط المعالج أو البطاقة الرسومية أو الذاكرة أو القرص.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Shows whether your CPU, GPU, or RAM is currently limiting performance.",
+                        "يوضح لك هل المعالج أم كرت الشاشة أم الذاكرة هو ما يحدّ من الأداء حالياً.",
+                    )
+                },
                 SeverityTone::Info,
                 if let Some(f) = latest {
                     format!("CPU {:.0}%", f.cpu_total_pct)
@@ -3360,14 +3545,32 @@ impl PcDetectiveApp {
                 },
             ),
             ScreenTab::HistoricalTimeline => (
-                TextKey::HistHeading.logical(lang),
-                tr_logical(
-                    lang,
-                    "Reviews persisted multi-hour BlackBox telemetry history and detects recording gaps accurately.",
-                    "يعرض السجل التاريخي المحفوظ في الصندوق الأسود ويميز فجوات التوقف بدقة.",
-                ),
+                if adv {
+                    TextKey::HistHeading.logical(lang)
+                } else {
+                    tr_logical(lang, "History Timeline", "السجل الزمني")
+                },
+                if adv {
+                    tr_logical(
+                        lang,
+                        "Reviews persisted multi-hour BlackBox telemetry history and detects recording gaps accurately.",
+                        "يعرض السجل التاريخي المحفوظ في الصندوق الأسود ويميز فجوات التوقف بدقة.",
+                    )
+                } else {
+                    tr_logical(
+                        lang,
+                        "Review how your CPU, GPU, memory, and disk performed over time.",
+                        "استعرض أداء المعالج وكرت الشاشة والذاكرة والقرص خلال الساعات الماضية.",
+                    )
+                },
                 SeverityTone::Info,
-                if is_ar {
+                if !adv {
+                    if is_ar {
+                        format!("{} نقطة مسجلة", self.history.len())
+                    } else {
+                        format!("{} recorded points", self.history.len())
+                    }
+                } else if is_ar {
                     format!(
                         "{} إطار | قاعدة البيانات {} KB",
                         self.history.len(),
@@ -3707,6 +3910,13 @@ impl PcDetectiveApp {
                 self.hidden_in_tray = false;
                 self.initial_tray_hide_frames = 0;
                 self.tray_hide_grace_until = None;
+                if self.status_banner.is_tray_hidden_notice() {
+                    self.status_banner = if self.settings.effective_safe_mode() {
+                        StatusBanner::default_safe_mode()
+                    } else {
+                        StatusBanner::default_ready()
+                    };
+                }
                 tray.set_hidden_pump_active(false);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -3758,6 +3968,13 @@ impl PcDetectiveApp {
             if externally_restored {
                 self.hidden_in_tray = false;
                 self.tray_hide_grace_until = None;
+                if self.status_banner.is_tray_hidden_notice() {
+                    self.status_banner = if self.settings.effective_safe_mode() {
+                        StatusBanner::default_safe_mode()
+                    } else {
+                        StatusBanner::default_ready()
+                    };
+                }
                 if let Some(tray) = &self.tray {
                     tray.set_hidden_pump_active(false);
                 }
@@ -3787,11 +4004,7 @@ impl PcDetectiveApp {
             if let Some(tray) = &self.tray {
                 tray.set_hidden_pump_active(true);
             }
-            self.status_banner = StatusBanner::custom(
-                SeverityTone::Info,
-                "Monitoring continues quietly in the system tray; click the tray icon to restore",
-                "تستمر المراقبة بهدوء في شريط النظام؛ انقر على أيقونة التطبيق للاستعادة",
-            );
+            self.status_banner = StatusBanner::tray_hidden_notice();
         }
 
         // Always keep update-checker polling and safe self-update exit active even while the
@@ -4421,7 +4634,15 @@ impl PcDetectiveApp {
                     rtl::small(
                         ui,
                         lang,
-                        TextKey::AppSubtitle.logical(lang),
+                        if adv_view {
+                            TextKey::AppSubtitle.logical(lang)
+                        } else {
+                            tr_logical(
+                                lang,
+                                "Safe PC Diagnostics & Optimizer",
+                                "فحص وتحسين آمن لجهازك",
+                            )
+                        },
                         Palette::TEXT_MUTED,
                     );
                     ui.add_space(4.0);
@@ -5379,7 +5600,39 @@ impl PcDetectiveApp {
                     Palette::TEXT_SECONDARY,
                 ),
             ];
-            let cpu_note_txt = if latest.cpu_temp_c.value.is_some() {
+            let cpu_note_txt = if !self.settings.view_mode.is_advanced() {
+                if latest.cpu_temp_c.value.is_some() {
+                    Some((
+                        tr_logical(
+                            lang,
+                            "Live CPU temperature sensor active",
+                            "مستشعر حرارة المعالج نشط",
+                        ),
+                        Palette::TEXT_MUTED,
+                    ))
+                } else if matches!(
+                    self.native_cpu_status.state,
+                    NativeCpuSensorState::PausedForGameOrAntiCheat
+                ) {
+                    Some((
+                        tr_logical(
+                            lang,
+                            "Paused safely while a game is running",
+                            "متوقف مؤقتاً بأمان أثناء تشغيل لعبة",
+                        ),
+                        Palette::TEXT_MUTED,
+                    ))
+                } else {
+                    Some((
+                        tr_logical(
+                            lang,
+                            "CPU temperature not enabled yet — open CPU tab to turn on",
+                            "حرارة المعالج غير مفعّلة بعد — افتح تبويب المعالج لتفعيلها",
+                        ),
+                        Palette::TEXT_MUTED,
+                    ))
+                }
+            } else if latest.cpu_temp_c.value.is_some() {
                 let src_label = if latest.cpu_temp_c.source.contains("Thermal Broker") {
                     tr_logical(
                         lang,
@@ -6200,8 +6453,10 @@ impl PcDetectiveApp {
         );
         self.render_findings_list(ui);
 
-        ui.add_space(8.0);
-        self.render_startup_self_check_card(ui);
+        if self.settings.view_mode.is_advanced() {
+            ui.add_space(8.0);
+            self.render_startup_self_check_card(ui);
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -7398,12 +7653,17 @@ impl PcDetectiveApp {
                 interactive: false,
                 ..Default::default()
             };
+            let temp_subtitle = if self.settings.view_mode.is_advanced() {
+                g.temperature_c.source.as_str()
+            } else {
+                tr_logical(lang, "Live GPU sensor", "مستشعر البطاقة المباشر")
+            };
             let temp_spec = rtl::HardwareGaugeCard {
                 id_source: "gpu_detective_temp_gauge",
                 category_icon: "[TEMP]",
                 title: TextKey::GpuCoreTemp.logical(lang),
                 hardware_model: &g.model_name,
-                hardware_subtitle: &g.temperature_c.source,
+                hardware_subtitle: temp_subtitle,
                 metric_kind: rtl::GaugeMetricKind::GpuTemperature,
                 value: temp_val,
                 min_value: 0.0,
@@ -7504,11 +7764,19 @@ impl PcDetectiveApp {
                         lang,
                         &format!(
                             "{}: {app_vram}",
-                            tr_logical(
-                                lang,
-                                "PC Detective DXGI Process VRAM (Self)",
-                                "ذاكرة فيديو البرنامج عبر DXGI (الحصة الذاتية)"
-                            )
+                            if self.settings.view_mode.is_advanced() {
+                                tr_logical(
+                                    lang,
+                                    "PC Detective DXGI Process VRAM (Self)",
+                                    "ذاكرة فيديو البرنامج عبر DXGI (الحصة الذاتية)",
+                                )
+                            } else {
+                                tr_logical(
+                                    lang,
+                                    "PC Detective VRAM Usage",
+                                    "استهلاك البرنامج لذاكرة الفيديو",
+                                )
+                            }
                         ),
                         Palette::TEXT_MUTED,
                     );
@@ -7822,12 +8090,11 @@ impl PcDetectiveApp {
                 });
             });
 
-            ui.add_space(8.0);
-
-            card_frame().show(ui, |ui| {
-                rtl::card_scope(ui, lang, |ui| {
-                    let is_advanced = self.settings.view_mode.is_advanced();
-                    let mut render_ram_section = |ui: &mut Ui| {
+            if self.settings.view_mode.is_advanced() {
+                ui.add_space(8.0);
+                card_frame().show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        let mut render_ram_section = |ui: &mut Ui| {
                         rtl::row_wrapped(ui, lang, |ui| {
                             rtl::label(ui, lang, TextKey::LabelSearch.logical(lang));
                             ui.text_edit_singleline(&mut self.process_search);
@@ -7962,33 +8229,24 @@ impl PcDetectiveApp {
                             });
                         }
                     };
-                    if is_advanced {
                         render_ram_section(ui);
-                    } else {
-                        rtl::collapsing_section(
-                            ui,
-                            lang,
-                            ("v65_ram_leak_grid", is_advanced),
-                            tr_logical(
-                                lang,
-                                "Detailed Per-Process Memory Regression Table (Advanced)",
-                                "جدول الانحدار التفصيلي لذاكرة العمليات (متقدم)",
-                            ),
-                            false,
-                            render_ram_section,
-                        );
-                    }
+                    });
                 });
-            });
+            }
 
             ui.add_space(8.0);
 
             card_frame().show(ui, |ui| {
+                let is_advanced = self.settings.view_mode.is_advanced();
                 rtl::card_scope(ui, lang, |ui| {
                     rtl::subheading(
                         ui,
                         lang,
-                        TextKey::RamWorkflowHeading.logical(lang),
+                        if is_advanced {
+                            TextKey::RamWorkflowHeading.logical(lang)
+                        } else {
+                            tr_logical(lang, "Memory Health & Top Apps", "حالة الذاكرة وأكثر البرامج استهلاكاً")
+                        },
                         Palette::ACCENT_CYAN,
                     );
 
@@ -8030,270 +8288,290 @@ impl PcDetectiveApp {
                     };
                     rtl::small(ui, lang, detail_text, Palette::TEXT_SECONDARY);
 
-                    ui.add_space(6.0);
-                    rtl::collapsing_section(
-                        ui,
-                        lang,
-                        "ram_sec_1_residents",
-                        tr_logical(
-                            lang,
-                            "1. Top Resident Consumers Breakdown (Working Set vs Private Commit)",
-                            "1. تفصيل أعلى العمليات استهلاكاً (مساحة العمل الفيزيائية مقابل الالتزام الخاص)",
-                        ),
-                        true,
-                        |ui| {
-                            rtl::label(
+                    if !is_advanced {
+                        if !latest.top_processes.is_empty() {
+                            ui.add_space(6.0);
+                            rtl::strong(
                                 ui,
                                 lang,
-                                tr_logical(
-                                    lang,
-                                    "Working Set represents physical RAM currently occupied by the process. Private Commit is virtual memory guaranteed by the OS.",
-                                    "مساحة العمل (Working Set) تمثل الرام الفيزيائي المشغول حالياً، بينما الالتزام الخاص يمثل الذاكرة الافتراضية المحجوزة للعملية.",
-                                ),
+                                tr_logical(lang, "Top Apps Using RAM", "أكثر البرامج استخداماً للذاكرة"),
+                                Palette::TEXT_PRIMARY,
                             );
-                            for p in latest.top_processes.iter().take(4) {
-                                let priv_str = self.format_sourced(&p.private_bytes_mb, "MB").0;
-                                let ws_lbl = tr_logical(lang, "Working Set", "مساحة العمل");
-                                let priv_lbl = tr_logical(lang, "Private Commit", "الالتزام الخاص");
+                            for p in latest.top_processes.iter().take(5) {
                                 rtl::small(
                                     ui,
                                     lang,
-                                    &format!(
-                                        "• {} (PID {}): {} MB {ws_lbl} | {} {priv_lbl}",
-                                        p.name, p.pid, p.working_set_mb, priv_str
-                                    ),
+                                    &format!("• {} — {} MB", p.name, p.working_set_mb),
                                     Palette::TEXT_SECONDARY,
                                 );
                             }
-                        },
-                    );
-
-                    ui.add_space(6.0);
-                    rtl::collapsing_section(
-                        ui,
-                        lang,
-                        "ram_sec_2_taxonomy",
-                        tr_logical(
+                        }
+                    } else {
+                        ui.add_space(6.0);
+                        rtl::collapsing_section(
+                            ui,
                             lang,
-                            "2. Reclaimable vs Non-Reclaimable Memory Taxonomy",
-                            "2. تصنيف الذاكرة القابلة للاسترداد وغير القابلة للاسترداد",
-                        ),
-                        true,
-                        |ui| {
-                            let tax_cols = responsive_cols(ui, 290.0, 2);
-                            let render_reclaim = |ui: &mut Ui| {
-                                subcard_frame(false).show(ui, |ui| {
-                                    rtl::card_scope(ui, lang, |ui| {
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            tr_logical(
+                            "ram_sec_1_residents",
+                            tr_logical(
+                                lang,
+                                "1. Top Resident Consumers Breakdown (Working Set vs Private Commit)",
+                                "1. تفصيل أعلى العمليات استهلاكاً (مساحة العمل الفيزيائية مقابل الالتزام الخاص)",
+                            ),
+                            true,
+                            |ui| {
+                                rtl::label(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Working Set represents physical RAM currently occupied by the process. Private Commit is virtual memory guaranteed by the OS.",
+                                        "مساحة العمل (Working Set) تمثل الرام الفيزيائي المشغول حالياً، بينما الالتزام الخاص يمثل الذاكرة الافتراضية المحجوزة للعملية.",
+                                    ),
+                                );
+                                for p in latest.top_processes.iter().take(4) {
+                                    let priv_str = self.format_sourced(&p.private_bytes_mb, "MB").0;
+                                    let ws_lbl = tr_logical(lang, "Working Set", "مساحة العمل");
+                                    let priv_lbl = tr_logical(lang, "Private Commit", "الالتزام الخاص");
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        &format!(
+                                            "• {} (PID {}): {} MB {ws_lbl} | {} {priv_lbl}",
+                                            p.name, p.pid, p.working_set_mb, priv_str
+                                        ),
+                                        Palette::TEXT_SECONDARY,
+                                    );
+                                }
+                            },
+                        );
+
+                        ui.add_space(6.0);
+                        rtl::collapsing_section(
+                            ui,
+                            lang,
+                            "ram_sec_2_taxonomy",
+                            tr_logical(
+                                lang,
+                                "2. Reclaimable vs Non-Reclaimable Memory Taxonomy",
+                                "2. تصنيف الذاكرة القابلة للاسترداد وغير القابلة للاسترداد",
+                            ),
+                            true,
+                            |ui| {
+                                let tax_cols = responsive_cols(ui, 290.0, 2);
+                                let render_reclaim = |ui: &mut Ui| {
+                                    subcard_frame(false).show(ui, |ui| {
+                                        rtl::card_scope(ui, lang, |ui| {
+                                            rtl::strong(
+                                                ui,
                                                 lang,
-                                                "Reclaimable Memory:",
-                                                "ذاكرة قابلة للاسترداد تلقائياً:",
-                                            ),
-                                            Palette::ACCENT_EMERALD,
-                                        );
-                                        rtl::small(
-                                            ui,
-                                            lang,
-                                            tr_logical(
+                                                tr_logical(
+                                                    lang,
+                                                    "Reclaimable Memory:",
+                                                    "ذاكرة قابلة للاسترداد تلقائياً:",
+                                                ),
+                                                Palette::ACCENT_EMERALD,
+                                            );
+                                            rtl::small(
+                                                ui,
                                                 lang,
-                                                "• Windows Standby / File Cache: Clean cached files (read-only binaries, game assets, DLLs). Instantly released upon demand with ZERO disk writes.",
-                                                "• الذاكرة الاحتياطية (Standby Cache): ملفات مخبأة نظيفة يتم تحريرها فوراً عند الحاجة دون أي كتابة على القرص.",
-                                            ),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::small(
-                                            ui,
-                                            lang,
-                                            tr_logical(
+                                                tr_logical(
+                                                    lang,
+                                                    "• Windows Standby / File Cache: Clean cached files (read-only binaries, game assets, DLLs). Instantly released upon demand with ZERO disk writes.",
+                                                    "• الذاكرة الاحتياطية (Standby Cache): ملفات مخبأة نظيفة يتم تحريرها فوراً عند الحاجة دون أي كتابة على القرص.",
+                                                ),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::small(
+                                                ui,
                                                 lang,
-                                                "• Unmodified Working Set Pages: Clean executable code pages that can be discarded without paging to disk.",
-                                                "• صفحات مساحة العمل غير المعدلة: صفحات كود نظيفة يمكن التخلص منها دون ترحيل للقرص.",
-                                            ),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::small(
-                                            ui,
-                                            lang,
-                                            tr_logical(
+                                                tr_logical(
+                                                    lang,
+                                                    "• Unmodified Working Set Pages: Clean executable code pages that can be discarded without paging to disk.",
+                                                    "• صفحات مساحة العمل غير المعدلة: صفحات كود نظيفة يمكن التخلص منها دون ترحيل للقرص.",
+                                                ),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::small(
+                                                ui,
                                                 lang,
-                                                "• Pageable Idle Private Pages: Modified heap pages that can be paged out to disk pagefile if critical pressure occurs.",
-                                                "• صفحات الذاكرة الخاصة القابلة للترحيل: صفحات يمكن كتابتها في ملف الترحيل إذا اشتد الضغط.",
-                                            ),
-                                            Palette::TEXT_SECONDARY,
-                                        );
+                                                tr_logical(
+                                                    lang,
+                                                    "• Pageable Idle Private Pages: Modified heap pages that can be paged out to disk pagefile if critical pressure occurs.",
+                                                    "• صفحات الذاكرة الخاصة القابلة للترحيل: صفحات يمكن كتابتها في ملف الترحيل إذا اشتد الضغط.",
+                                                ),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                        });
                                     });
-                                });
-                            };
-                            let render_nonreclaim = |ui: &mut Ui| {
-                                subcard_frame(false).show(ui, |ui| {
-                                    rtl::card_scope(ui, lang, |ui| {
-                                        rtl::strong(
-                                            ui,
-                                            lang,
-                                            tr_logical(
+                                };
+                                let render_nonreclaim = |ui: &mut Ui| {
+                                    subcard_frame(false).show(ui, |ui| {
+                                        rtl::card_scope(ui, lang, |ui| {
+                                            rtl::strong(
+                                                ui,
                                                 lang,
-                                                "Non-Reclaimable Memory:",
-                                                "ذاكرة غير قابلة للاسترداد الفوري:",
-                                            ),
-                                            Palette::ACCENT_AMBER,
-                                        );
-                                        rtl::small(
-                                            ui,
-                                            lang,
-                                            tr_logical(
+                                                tr_logical(
+                                                    lang,
+                                                    "Non-Reclaimable Memory:",
+                                                    "ذاكرة غير قابلة للاسترداد الفوري:",
+                                                ),
+                                                Palette::ACCENT_AMBER,
+                                            );
+                                            rtl::small(
+                                                ui,
                                                 lang,
-                                                "• Non-Paged Pool: Kernel drivers, network socket buffers, and core Windows NT subsystem structures.",
-                                                "• التجمع غير القابل للترحيل (Non-Paged Pool): برامج التشغيل ومخازن الشبكة وبنية نواة النظام.",
-                                            ),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::small(
-                                            ui,
-                                            lang,
-                                            tr_logical(
+                                                tr_logical(
+                                                    lang,
+                                                    "• Non-Paged Pool: Kernel drivers, network socket buffers, and core Windows NT subsystem structures.",
+                                                    "• التجمع غير القابل للترحيل (Non-Paged Pool): برامج التشغيل ومخازن الشبكة وبنية نواة النظام.",
+                                                ),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::small(
+                                                ui,
                                                 lang,
-                                                "• Locked / Pinned Physical RAM: Direct Memory Access (DMA) buffers and DirectX/Vulkan staging memory.",
-                                                "• الذاكرة المثبتة (Pinned RAM): مخازن النفاذ المباشر للذاكرة وحجوزات DirectX/Vulkan.",
-                                            ),
-                                            Palette::TEXT_SECONDARY,
-                                        );
-                                        rtl::small(
-                                            ui,
-                                            lang,
-                                            tr_logical(
+                                                tr_logical(
+                                                    lang,
+                                                    "• Locked / Pinned Physical RAM: Direct Memory Access (DMA) buffers and DirectX/Vulkan staging memory.",
+                                                    "• الذاكرة المثبتة (Pinned RAM): مخازن النفاذ المباشر للذاكرة وحجوزات DirectX/Vulkan.",
+                                                ),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                            rtl::small(
+                                                ui,
                                                 lang,
-                                                "• Active Working Set: Pages actively accessed by running threads within the current working-set reference interval.",
-                                                "• مساحة العمل النشطة: صفحات برمجية تقرأها أو تكتبها العمليات في اللحظة الراهنة.",
-                                            ),
-                                            Palette::TEXT_SECONDARY,
-                                        );
+                                                tr_logical(
+                                                    lang,
+                                                    "• Active Working Set: Pages actively accessed by running threads within the current working-set reference interval.",
+                                                    "• مساحة العمل النشطة: صفحات برمجية تقرأها أو تكتبها العمليات في اللحظة الراهنة.",
+                                                ),
+                                                Palette::TEXT_SECONDARY,
+                                            );
+                                        });
                                     });
-                                });
-                            };
-                            if tax_cols >= 2 {
-                                ui.columns(2, |cols| {
-                                    if lang == Language::Arabic {
-                                        render_reclaim(&mut cols[1]);
-                                        render_nonreclaim(&mut cols[0]);
-                                    } else {
-                                        render_reclaim(&mut cols[0]);
-                                        render_nonreclaim(&mut cols[1]);
-                                    }
-                                });
-                            } else {
-                                render_reclaim(ui);
-                                ui.add_space(4.0);
-                                render_nonreclaim(ui);
-                            }
-                        },
-                    );
+                                };
+                                if tax_cols >= 2 {
+                                    ui.columns(2, |cols| {
+                                        if lang == Language::Arabic {
+                                            render_reclaim(&mut cols[1]);
+                                            render_nonreclaim(&mut cols[0]);
+                                        } else {
+                                            render_reclaim(&mut cols[0]);
+                                            render_nonreclaim(&mut cols[1]);
+                                        }
+                                    });
+                                } else {
+                                    render_reclaim(ui);
+                                    ui.add_space(4.0);
+                                    render_nonreclaim(ui);
+                                }
+                            },
+                        );
 
-                    ui.add_space(6.0);
-                    rtl::collapsing_section(
-                        ui,
-                        lang,
-                        "ram_sec_3_workload_vs_leak",
-                        tr_logical(
+                        ui.add_space(6.0);
+                        rtl::collapsing_section(
+                            ui,
                             lang,
-                            "3. Heavy Workload Pressure vs. True Memory Leak",
-                            "3. التمييز العلمي بين ضغط أحمال العمل الكبيرة والتسريب الفعلي للذاكرة",
-                        ),
-                        true,
-                        |ui| {
-                            rtl::strong(
-                                ui,
+                            "ram_sec_3_workload_vs_leak",
+                            tr_logical(
                                 lang,
-                                tr_logical(
+                                "3. Heavy Workload Pressure vs. True Memory Leak",
+                                "3. التمييز العلمي بين ضغط أحمال العمل الكبيرة والتسريب الفعلي للذاكرة",
+                            ),
+                            true,
+                            |ui| {
+                                rtl::strong(
+                                    ui,
                                     lang,
-                                    "Normal Heavy Workload (Unreal Engine, 3D Editors, Compilers, Browsers):",
-                                    "أحمال العمل الثقيلة الطبيعية (مثل محرك Unreal وتطبيقات التصميم ومحركات التصفح):",
-                                ),
-                                Palette::TEXT_PRIMARY,
-                            );
-                            rtl::small(
-                                ui,
-                                lang,
-                                tr_logical(
+                                    tr_logical(
+                                        lang,
+                                        "Normal Heavy Workload (Unreal Engine, 3D Editors, Compilers, Browsers):",
+                                        "أحمال العمل الثقيلة الطبيعية (مثل محرك Unreal وتطبيقات التصميم ومحركات التصفح):",
+                                    ),
+                                    Palette::TEXT_PRIMARY,
+                                );
+                                rtl::small(
+                                    ui,
                                     lang,
-                                    "Allocates large heaps on project or scene loading, then plateaus. Working sets expand to fill available RAM to accelerate execution. This does NOT indicate a leak.",
-                                    "تحجز أكواماً ضخمة عند فتح المشاريع ثم تستقر. تتوسع مساحة العمل لتملأ الرام المتاح لتسريع الأداء. هذا ليس تسريباً.",
-                                ),
-                                Palette::TEXT_SECONDARY,
-                            );
-                            rtl::strong(
-                                ui,
-                                lang,
-                                tr_logical(lang, "True Software Memory Leak:", "تسريب الذاكرة البرمجي الحقيقي:"),
-                                Palette::TEXT_PRIMARY,
-                            );
-                            rtl::small(
-                                ui,
-                                lang,
-                                tr_logical(
+                                    tr_logical(
+                                        lang,
+                                        "Allocates large heaps on project or scene loading, then plateaus. Working sets expand to fill available RAM to accelerate execution. This does NOT indicate a leak.",
+                                        "تحجز أكواماً ضخمة عند فتح المشاريع ثم تستقر. تتوسع مساحة العمل لتملأ الرام المتاح لتسريع الأداء. هذا ليس تسريباً.",
+                                    ),
+                                    Palette::TEXT_SECONDARY,
+                                );
+                                rtl::strong(
+                                    ui,
                                     lang,
-                                    "Monotonic, unbounded growth in Private Commit that never plateaus, even during prolonged idle periods (+MB/min and R² >= 0.85 over 15+ min).",
-                                    "نمو مستمر وغير محدود في الالتزام الخاص لا يستقر حتى أثناء الخمول، بمعدل تزايد موجب ومعامل R² >= 0.85 على مدار 15 دقيقة فأكثر.",
-                                ),
-                                Palette::TEXT_SECONDARY,
-                            );
-                        },
-                    );
+                                    tr_logical(lang, "True Software Memory Leak:", "تسريب الذاكرة البرمجي الحقيقي:"),
+                                    Palette::TEXT_PRIMARY,
+                                );
+                                rtl::small(
+                                    ui,
+                                    lang,
+                                    tr_logical(
+                                        lang,
+                                        "Monotonic, unbounded growth in Private Commit that never plateaus, even during prolonged idle periods (+MB/min and R² >= 0.85 over 15+ min).",
+                                        "نمو مستمر وغير محدود في الالتزام الخاص لا يستقر حتى أثناء الخمول، بمعدل تزايد موجب ومعامل R² >= 0.85 على مدار 15 دقيقة فأكثر.",
+                                    ),
+                                    Palette::TEXT_SECONDARY,
+                                );
+                            },
+                        );
 
-                    ui.add_space(6.0);
-                    rtl::collapsing_section(
-                        ui,
-                        lang,
-                        "ram_sec_4_paging_proof",
-                        tr_logical(
+                        ui.add_space(6.0);
+                        rtl::collapsing_section(
+                            ui,
                             lang,
-                            "4. Additional Measurements Required to Prove Paging or Thrashing",
-                            "4. القياسات الإضافية اللازمة لإثبات الترحيل للقرص أو التقطيع",
-                        ),
-                        false,
-                        |ui| {
-                            rtl::small(
-                                ui,
+                            "ram_sec_4_paging_proof",
+                            tr_logical(
                                 lang,
-                                tr_logical(
+                                "4. Additional Measurements Required to Prove Paging or Thrashing",
+                                "4. القياسات الإضافية اللازمة لإثبات الترحيل للقرص أو التقطيع",
+                            ),
+                            false,
+                            |ui| {
+                                rtl::small(
+                                    ui,
                                     lang,
-                                    "• Hard Page Faults: Standard counters report total faults (including soft faults from RAM cache). Confirming true paging latency requires ETW MemoryPageAccess tracing.",
-                                    "• أخطاء الصفحات الصلبة: عدادات الأداء تجمع بين الأخطاء الخفيفة والصلبة؛ إثبات الترحيل الفعلي يتطلب تتبع ETW لمسار MemoryPageAccess.",
-                                ),
-                                Palette::TEXT_MUTED,
-                            );
-                            rtl::small(
-                                ui,
-                                lang,
-                                tr_logical(
+                                    tr_logical(
+                                        lang,
+                                        "• Hard Page Faults: Standard counters report total faults (including soft faults from RAM cache). Confirming true paging latency requires ETW MemoryPageAccess tracing.",
+                                        "• أخطاء الصفحات الصلبة: عدادات الأداء تجمع بين الأخطاء الخفيفة والصلبة؛ إثبات الترحيل الفعلي يتطلب تتبع ETW لمسار MemoryPageAccess.",
+                                    ),
+                                    Palette::TEXT_MUTED,
+                                );
+                                rtl::small(
+                                    ui,
                                     lang,
-                                    "• Pagefile Disk Queue Depth: Disk throughput alone does not distinguish asset file I/O from pagefile writes without per-file ETW DiskIO instrumentation.",
-                                    "• عمق صف كتابة ملف الترحيل: سرعة القرص وحدها لا تميز بين قراءة ملفات اللعبة والترحيل دون تتبع تفصيلي لكل ملف.",
-                                ),
-                                Palette::TEXT_MUTED,
-                            );
-                            rtl::small(
-                                ui,
-                                lang,
-                                tr_logical(
+                                    tr_logical(
+                                        lang,
+                                        "• Pagefile Disk Queue Depth: Disk throughput alone does not distinguish asset file I/O from pagefile writes without per-file ETW DiskIO instrumentation.",
+                                        "• عمق صف كتابة ملف الترحيل: سرعة القرص وحدها لا تميز بين قراءة ملفات اللعبة والترحيل دون تتبع تفصيلي لكل ملف.",
+                                    ),
+                                    Palette::TEXT_MUTED,
+                                );
+                                rtl::small(
+                                    ui,
                                     lang,
-                                    "• Heap Allocation Call Stacks: Use Windows UMDH or Windows Performance Recorder (WPR) to pinpoint exact allocation call stacks.",
-                                    "• تتبع نداءات حجز الذاكرة: لتحديد الدالة المتسببة في التسريب بدقة، يتم استخدام أدوات مثل UMDH أو مسجل أداء ويندوز WPR.",
-                                ),
-                                Palette::TEXT_MUTED,
-                            );
-                        },
-                    );
+                                    tr_logical(
+                                        lang,
+                                        "• Heap Allocation Call Stacks: Use Windows UMDH or Windows Performance Recorder (WPR) to pinpoint exact allocation call stacks.",
+                                        "• تتبع نداءات حجز الذاكرة: لتحديد الدالة المتسببة في التسريب بدقة، يتم استخدام أدوات مثل UMDH أو مسجل أداء ويندوز WPR.",
+                                    ),
+                                    Palette::TEXT_MUTED,
+                                );
+                            },
+                        );
 
-                    ui.add_space(6.0);
-                    rtl::small(
-                        ui,
-                        lang,
-                        TextKey::RamScientificNote.logical(lang),
-                        Palette::TEXT_MUTED,
-                    );
+                        ui.add_space(6.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            TextKey::RamScientificNote.logical(lang),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
                 });
             });
         } else {
@@ -8693,20 +8971,34 @@ impl PcDetectiveApp {
                                 rtl::small(
                                     ui,
                                     lang,
-                                    TextKey::FreezeDatabaseStatus.logical(lang),
+                                    if self.settings.view_mode.is_advanced() {
+                                        TextKey::FreezeDatabaseStatus.logical(lang)
+                                    } else {
+                                        tr_logical(lang, "Saved History", "السجل المحفوظ")
+                                    },
                                     Palette::TEXT_MUTED,
                                 );
-                                ui.heading(format!("{} KB (redb)", oh.db_size_kb));
-                                rtl::small(
-                                    ui,
-                                    lang,
-                                    &format!(
-                                        "{} {}",
-                                        oh.db_writes_total,
-                                        tr_logical(lang, "commits (tx)", "عملية كتابة (tx)")
-                                    ),
-                                    Palette::TEXT_MUTED,
-                                );
+                                if self.settings.view_mode.is_advanced() {
+                                    ui.heading(format!("{} KB (redb)", oh.db_size_kb));
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        &format!(
+                                            "{} {}",
+                                            oh.db_writes_total,
+                                            tr_logical(lang, "commits (tx)", "عملية كتابة (tx)")
+                                        ),
+                                        Palette::TEXT_MUTED,
+                                    );
+                                } else {
+                                    ui.heading(format!("{} KB", oh.db_size_kb));
+                                    rtl::small(
+                                        ui,
+                                        lang,
+                                        tr_logical(lang, "Stored locally", "محفوظ محلياً"),
+                                        Palette::TEXT_MUTED,
+                                    );
+                                }
                             });
                         });
                     };
@@ -8873,7 +9165,15 @@ impl PcDetectiveApp {
                     lang,
                     SeverityTone::Ok,
                     TextKey::FreezeNoIncidents.logical(lang),
-                    TextKey::CmdSystemCleanTitle.logical(lang),
+                    if self.settings.view_mode.is_advanced() {
+                        TextKey::CmdSystemCleanTitle.logical(lang)
+                    } else {
+                        tr_logical(
+                            lang,
+                            "Your PC is healthy — no unexpected restarts or crashes detected.",
+                            "جهازك سليم — لم يتم رصد أعطال أو إعادة تشغيل مفاجئة.",
+                        )
+                    },
                 );
             }
             return;
@@ -9251,7 +9551,15 @@ impl PcDetectiveApp {
                 ui,
                 lang,
                 SeverityTone::Ok,
-                TextKey::CmdSystemCleanTitle.logical(lang),
+                if self.settings.view_mode.is_advanced() {
+                    TextKey::CmdSystemCleanTitle.logical(lang)
+                } else {
+                    tr_logical(
+                        lang,
+                        "No problems found — your PC looks healthy.",
+                        "لا توجد مشاكل — جهازك يعمل بشكل سليم.",
+                    )
+                },
                 TextKey::FreezeNoIncidents.logical(lang),
             );
             return;
@@ -9904,16 +10212,21 @@ impl PcDetectiveApp {
                             );
                         });
                         ui.separator();
-                        rtl::label(
-                            ui,
-                            lang,
-                            &format!(
+                        let prov_line = if self.settings.view_mode.is_advanced() {
+                            format!(
                                 "{}: {} (GUID: {})",
                                 TextKey::EventsColProvider.logical(lang),
                                 ev.provider_name,
                                 ev.provider_guid.as_deref().unwrap_or("-")
-                            ),
-                        );
+                            )
+                        } else {
+                            format!(
+                                "{}: {}",
+                                TextKey::EventsColProvider.logical(lang),
+                                ev.provider_name
+                            )
+                        };
+                        rtl::label(ui, lang, &prov_line);
                         rtl::label(
                             ui,
                             lang,
@@ -10303,7 +10616,11 @@ impl PcDetectiveApp {
                                     rtl::small(
                                         ui,
                                         lang,
-                                        TextKey::BottleneckCommitPressure.logical(lang),
+                                        if self.settings.view_mode.is_advanced() {
+                                            TextKey::BottleneckCommitPressure.logical(lang)
+                                        } else {
+                                            tr_logical(lang, "Memory Load", "ضغط الذاكرة")
+                                        },
                                         Palette::TEXT_MUTED,
                                     );
                                     ui.heading(format!("{commit_pct:.1}%"));
@@ -10404,13 +10721,15 @@ impl PcDetectiveApp {
                         }
                     }
 
-                    ui.add_space(6.0);
-                    rtl::small(
-                        ui,
-                        lang,
-                        TextKey::BottleneckConstraint.logical(lang),
-                        Palette::TEXT_MUTED,
-                    );
+                    if self.settings.view_mode.is_advanced() {
+                        ui.add_space(6.0);
+                        rtl::small(
+                            ui,
+                            lang,
+                            TextKey::BottleneckConstraint.logical(lang),
+                            Palette::TEXT_MUTED,
+                        );
+                    }
                 });
             });
         } else {
@@ -10598,23 +10917,25 @@ impl PcDetectiveApp {
                     };
                     rtl::pill(ui, lang, cov_tone, &cov_text);
 
-                    let db_size_str = if db_health.file_size_kb >= 1024 {
-                        format!("{:.1} MiB", db_health.file_size_kb as f64 / 1024.0)
-                    } else {
-                        format!("{} KB", db_health.file_size_kb)
-                    };
-                    rtl::pill(
-                        ui,
-                        lang,
-                        SeverityTone::Neutral,
-                        &format!(
-                            "{}: {} ({} {})",
-                            tr_logical(lang, "DB", "القاعدة"),
-                            db_size_str,
-                            db_health.row_count,
-                            tr_logical(lang, "rows", "سجل")
-                        ),
-                    );
+                    if self.settings.view_mode.is_advanced() {
+                        let db_size_str = if db_health.file_size_kb >= 1024 {
+                            format!("{:.1} MiB", db_health.file_size_kb as f64 / 1024.0)
+                        } else {
+                            format!("{} KB", db_health.file_size_kb)
+                        };
+                        rtl::pill(
+                            ui,
+                            lang,
+                            SeverityTone::Neutral,
+                            &format!(
+                                "{}: {} ({} {})",
+                                tr_logical(lang, "DB", "القاعدة"),
+                                db_size_str,
+                                db_health.row_count,
+                                tr_logical(lang, "rows", "سجل")
+                            ),
+                        );
+                    }
                     if gap_count > 0 {
                         rtl::pill(
                             ui,
@@ -11299,6 +11620,12 @@ impl PcDetectiveApp {
                         );
                     }
                 }
+            } else {
+                self.status_banner = StatusBanner::custom(
+                    SeverityTone::Warn,
+                    "Hardware inventory is still loading — wait a moment and try exporting JSON again.",
+                    "جارٍ تحميل بيانات العتاد — انتظر لحظة ثم أعد محاولة تصدير JSON.",
+                );
             }
         }
         if trigger_html {
@@ -11328,6 +11655,12 @@ impl PcDetectiveApp {
                         );
                     }
                 }
+            } else {
+                self.status_banner = StatusBanner::custom(
+                    SeverityTone::Warn,
+                    "Hardware inventory is still loading — wait a moment and try exporting HTML again.",
+                    "جارٍ تحميل بيانات العتاد — انتظر لحظة ثم أعد محاولة تصدير HTML.",
+                );
             }
         }
         if trigger_csv {

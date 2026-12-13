@@ -3233,7 +3233,15 @@ impl EssentialAppsState {
                     self.uninstall_rx = None;
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.current_deleting_id = None;
+                    if let Some(stuck_id) = self.current_deleting_id.take() {
+                        self.statuses.insert(
+                            stuck_id,
+                            AppInstallStatus::Failed {
+                                reason_en: "Uninstall worker stopped unexpectedly.".to_owned(),
+                                reason_ar: "توقفت عملية الحذف بشكل غير متوقع.".to_owned(),
+                            },
+                        );
+                    }
                     self.uninstall_rx = None;
                     changed = true;
                 }
@@ -3324,7 +3332,20 @@ impl EssentialAppsState {
                         break;
                     }
                     Err(TryRecvError::Disconnected) => {
+                        self.current_installing_id = None;
+                        for status in self.statuses.values_mut() {
+                            if matches!(
+                                status,
+                                AppInstallStatus::Installing | AppInstallStatus::Pending
+                            ) {
+                                *status = AppInstallStatus::Failed {
+                                    reason_en: "Install queue stopped unexpectedly.".to_owned(),
+                                    reason_ar: "توقفت قائمة التثبيت بشكل غير متوقع.".to_owned(),
+                                };
+                            }
+                        }
                         finished = true;
+                        changed = true;
                         break;
                     }
                     Err(TryRecvError::Empty) => break,
@@ -3983,5 +4004,54 @@ Windows PowerShell    Microsoft.WindowsPowerShell       5.1\n";
                 cancelled: true
             }
         )));
+    }
+
+    #[test]
+    fn poll_background_recovers_cleanly_from_install_and_uninstall_worker_disconnect() {
+        let mut state = EssentialAppsState::default();
+
+        // 1. Uninstall worker panics / disconnects mid-delete
+        let (u_tx, u_rx) = bounded::<UninstallWorkerMessage>(1);
+        drop(u_tx);
+        state.current_deleting_id = Some("7zip.7zip".to_owned());
+        state
+            .statuses
+            .insert("7zip.7zip".to_owned(), AppInstallStatus::Deleting);
+        state.uninstall_rx = Some(u_rx);
+
+        assert!(state.poll_background());
+        assert!(state.current_deleting_id.is_none());
+        assert!(state.uninstall_rx.is_none());
+        assert!(
+            matches!(
+                state.statuses.get("7zip.7zip"),
+                Some(AppInstallStatus::Failed { .. })
+            ),
+            "disconnected uninstall worker must transition Deleting -> Failed"
+        );
+
+        // 2. Install queue worker panics / disconnects mid-batch
+        let (q_tx, q_rx) = bounded::<QueueWorkerMessage>(1);
+        drop(q_tx);
+        state.current_installing_id = Some("Brave.Brave".to_owned());
+        state
+            .statuses
+            .insert("Brave.Brave".to_owned(), AppInstallStatus::Installing);
+        state
+            .statuses
+            .insert("Valve.Steam".to_owned(), AppInstallStatus::Pending);
+        state.queue_rx = Some(q_rx);
+
+        assert!(state.poll_background());
+        assert!(state.current_installing_id.is_none());
+        assert!(state.queue_rx.is_none());
+        assert!(matches!(
+            state.statuses.get("Brave.Brave"),
+            Some(AppInstallStatus::Failed { .. })
+        ));
+        assert!(matches!(
+            state.statuses.get("Valve.Steam"),
+            Some(AppInstallStatus::Failed { .. })
+        ));
     }
 }
