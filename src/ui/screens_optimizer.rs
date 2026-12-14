@@ -3524,6 +3524,27 @@ impl OptimizerUiState {
         self.confirm_apply_live = open;
     }
 
+    /// Cleanly dismisses any open Optimizer / Profiles / Recovery confirmation modal on `Esc`.
+    /// Returns `true` when a modal was closed.
+    pub fn dismiss_active_modal(&mut self) -> bool {
+        if self.pending_high_risk.is_some() || !self.pending_high_risk_queue.is_empty() {
+            self.pending_high_risk = None;
+            self.pending_high_risk_queue.clear();
+            return true;
+        }
+        if self.confirm_apply_live {
+            self.confirm_apply_live = false;
+            return true;
+        }
+        if self.live_recovery.dismiss_confirm() {
+            return true;
+        }
+        if self.profiles.dismiss_active_dialog() {
+            return true;
+        }
+        false
+    }
+
     /// Returns the actual live production tweaks staged by the user that would change
     /// Windows from its currently verified state (eliminating no-op unchanged entries when
     /// a verified scan is present).
@@ -6165,7 +6186,9 @@ fn render_tweaks_subview(
                     let search_w = ui.available_width().clamp(220.0, 290.0);
                     ui.add_sized(
                         [search_w, 28.0],
-                        TextEdit::singleline(&mut state.search_query).hint_text(hint),
+                        TextEdit::singleline(&mut state.search_query)
+                            .id(egui::Id::new("pcdx_search_optimizer"))
+                            .hint_text(hint),
                     );
                     if !state.search_query.is_empty()
                         && rtl::button_styled_with_min_width(
@@ -10140,22 +10163,54 @@ fn render_hardware_subview(
                         fallback_storage_summary.unwrap_or_else(|| "Unknown".to_string())
                     },
                 ),
-                (
-                    "Active power plan",
-                    "خطة الطاقة النشطة",
-                    hw.active_power_plan
+                ("Active power plan", "خطة الطاقة النشطة", {
+                    let base = hw
+                        .active_power_plan
                         .as_deref()
                         .and_then(readable_power_plan_name)
                         .unwrap_or_else(|| tr_logical(lang, "Name unavailable", "الاسم غير متاح"))
-                        .to_owned(),
-                ),
+                        .to_owned();
+                    if hw.modern_standby_s0 == Some(true) {
+                        format!(
+                            "{base} — {}",
+                            tr_logical(
+                                lang,
+                                "Modern Standby (S0)",
+                                "الاستعداد الحديث (Modern Standby S0)"
+                            )
+                        )
+                    } else {
+                        base
+                    }
+                }),
                 (
-                    "Battery",
-                    "البطارية",
-                    match hw.has_battery {
-                        Some(true) => tr_logical(lang, "Present", "موجودة").to_string(),
-                        Some(false) => tr_logical(lang, "Not Present", "غير موجودة").to_string(),
-                        None => tr_logical(lang, "Unknown", "غير معروف").to_string(),
+                    "Power & Battery",
+                    "الطاقة والبطارية",
+                    match (hw.has_battery, hw.on_battery) {
+                        (Some(true), Some(true)) => tr_logical(
+                            lang,
+                            "Laptop — Running on Battery",
+                            "لابتوب — يعمل على البطارية",
+                        )
+                        .to_string(),
+                        (Some(true), Some(false)) => tr_logical(
+                            lang,
+                            "Laptop — Plugged In (AC Power)",
+                            "لابتوب — متصل بالكهرباء (AC)",
+                        )
+                        .to_string(),
+                        (Some(true), None) => tr_logical(lang, "Present", "موجودة").to_string(),
+                        (Some(false), _) => {
+                            tr_logical(lang, "Desktop (AC Power)", "حاسوب مكتبي (تيار كهربائي)")
+                                .to_string()
+                        }
+                        (None, Some(true)) => {
+                            tr_logical(lang, "Running on Battery", "يعمل على البطارية").to_string()
+                        }
+                        (None, Some(false)) => {
+                            tr_logical(lang, "AC Power", "تيار كهربائي (AC)").to_string()
+                        }
+                        (None, None) => tr_logical(lang, "Unknown", "غير معروف").to_string(),
                     },
                 ),
                 (

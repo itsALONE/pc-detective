@@ -17,6 +17,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const GAME_SESSION_SCHEMA_VERSION: u32 = 1;
 /// Revision of derived metric definitions stored in `SavedSessionSummary` so pre-V6.12
@@ -744,7 +747,8 @@ fn validate_managed_child_path(
 
 fn write_atomic_bytes(root: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
     let target = root.join(file_name);
-    let tmp_name = format!("{file_name}.tmp");
+    let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
     let tmp_path = root.join(tmp_name);
     if let Ok(meta) = fs::symlink_metadata(&tmp_path) {
         if meta.file_type().is_symlink() || meta.file_type().is_dir() {
@@ -754,13 +758,21 @@ fn write_atomic_bytes(root: &Path, file_name: &str, bytes: &[u8]) -> io::Result<
             ));
         }
     }
-    {
+    let write_res = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.flush()?;
-        let _ = f.sync_data();
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, &target)?;
+    if let Err(err) = pcdx_recovery::keystore::atomic_replace_file(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(io::Error::other(err));
+    }
     Ok(())
 }
 
@@ -1235,11 +1247,11 @@ impl GameSessionStore {
         ensure_safe_managed_dir(&root_dir)?;
         let policy = policy.sanitized();
 
-        // Remove stale `.tmp` files only inside our managed folder (never following symlinks).
+        // Remove stale `.tmp` / `.tmp.<pid>.<seq>` files only inside our managed folder (never following symlinks).
         if let Ok(read_dir) = fs::read_dir(&root_dir) {
             for ent in read_dir.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
-                if name.ends_with(".tmp") {
+                if name.ends_with(".tmp") || name.contains(".tmp.") {
                     if let Ok(safe) = validate_managed_child_path(&root_dir, &name) {
                         let _ = fs::remove_file(safe);
                     }
@@ -1264,6 +1276,31 @@ impl GameSessionStore {
         store.load_sidecars();
         let _ = store.enforce_retention(policy, now_ms, CleanupTrigger::Startup, None);
         Ok(store)
+    }
+
+    /// Non-panicking degraded store used only when both `%LOCALAPPDATA%` and `%TEMP%` are
+    /// read-only or inaccessible so the GUI still launches cleanly with a clear storage notice.
+    pub fn open_degraded_in_memory(
+        root_dir: impl AsRef<Path>,
+        saved_baselines: &[String],
+        reason: &str,
+    ) -> Self {
+        Self {
+            root_dir: root_dir.as_ref().to_path_buf(),
+            benchmark_baselines: saved_baselines.iter().cloned().collect(),
+            entries: Vec::new(),
+            corrupted_notices: Vec::new(),
+            last_cleanup: None,
+            recording_halted_due_to_storage: true,
+            storage_halt_warning_en: Some(format!(
+                "Game session storage directory is read-only or unavailable ({reason}). Monitoring remains active in memory without saving session files."
+            )),
+            storage_halt_warning_ar: Some(format!(
+                "مجلد حفظ جلسات الألعاب للقراءة فقط أو غير متاح ({reason}). تستمر المراقبة في الذاكرة دون حفظ ملفات الجلسات."
+            )),
+            user_feedback: BTreeMap::new(),
+            disk_latency_cache: BTreeMap::new(),
+        }
     }
 
     pub fn set_benchmark_baselines(&mut self, saved_baselines: &[String]) {

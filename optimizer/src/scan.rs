@@ -236,8 +236,9 @@ pub fn inspect() -> Result<Scan, String> {
     }
     let mut scan: Scan = serde_json::from_slice(&stdout)
         .map_err(|e| format!("invalid scan: {e}: {}", String::from_utf8_lossy(&stderr)))?;
-    // Native Win32 `powrprof.dll` read for `cpu-limit` (zero `Add-Type`/`csc.exe` overhead,
-    // works identically across Arabic, English, and all Windows UI languages + WDAC/AppLocker).
+    // Native Win32 `powrprof.dll` / `kernel32.dll` reads for `cpu-limit`, `modern-standby`, and
+    // `ac-power` (zero `Add-Type`/`csc.exe` overhead, works identically across all Windows UI
+    // languages + WDAC/AppLocker, and handles laptops vs desktops accurately).
     #[cfg(windows)]
     {
         match pcdx_recovery::real_adapters::read_windows_cpu_ac_max_percent() {
@@ -258,6 +259,43 @@ pub fn inspect() -> Result<Scan, String> {
                 scan.entry("cpu-limit".to_owned())
                     .or_insert_with(|| Observation::empty(Status::Unknown));
             }
+        }
+        if let Some(aoac) = query_windows_modern_standby_aoac() {
+            scan.insert(
+                "modern-standby".to_owned(),
+                Observation {
+                    status: Status::Known,
+                    rows: vec![Reading {
+                        key: "AoAc".to_owned(),
+                        detail: if aoac {
+                            "S0 Low Power Idle (Modern Standby)".to_owned()
+                        } else {
+                            "Legacy S3 Standby".to_owned()
+                        },
+                        enabled: Some(aoac),
+                    }],
+                },
+            );
+        }
+        if let Some((ac_online, battery_pct)) = query_windows_ac_power_status() {
+            let detail = match (ac_online, battery_pct) {
+                (Some(true), Some(pct)) => format!("AC Power ({pct}%)"),
+                (Some(true), None) => "AC Power".to_owned(),
+                (Some(false), Some(pct)) => format!("Battery ({pct}%)"),
+                (Some(false), None) => "Battery".to_owned(),
+                (None, _) => "Unknown".to_owned(),
+            };
+            scan.insert(
+                "ac-power".to_owned(),
+                Observation {
+                    status: Status::Known,
+                    rows: vec![Reading {
+                        key: "ACLineStatus".to_owned(),
+                        detail,
+                        enabled: ac_online,
+                    }],
+                },
+            );
         }
     }
     for sensor in scan.values_mut() {
@@ -291,6 +329,97 @@ fn run_inspect_direct(
         .map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     Ok((out.status.success(), out.stdout, out.stderr))
+}
+
+#[cfg(windows)]
+fn query_windows_modern_standby_aoac() -> Option<bool> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BatteryReportingScale {
+        granularity: u32,
+        capacity: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Win32SystemPowerCapabilities {
+        power_button_present: u8,
+        sleep_button_present: u8,
+        lid_present: u8,
+        system_s1: u8,
+        system_s2: u8,
+        system_s3: u8,
+        system_s4: u8,
+        system_s5: u8,
+        hiber_file_present: u8,
+        full_wake: u8,
+        video_dim_present: u8,
+        apm_present: u8,
+        ups_present: u8,
+        thermal_control: u8,
+        processor_throttle: u8,
+        processor_min_throttle: u8,
+        processor_max_throttle: u8,
+        fast_system_s4: u8,
+        hiberboot: u8,
+        wake_alarm_present: u8,
+        ao_ac: u8,
+        disk_spin_down: u8,
+        hiber_file_type: u8,
+        ao_ac_connectivity_supported: u8,
+        spare3: [u8; 6],
+        system_batteries_present: u8,
+        batteries_are_short_term: u8,
+        battery_scale: [BatteryReportingScale; 3],
+        ac_online_wake: i32,
+        soft_lid_wake: i32,
+        rtc_wake: i32,
+        min_device_wake_state: i32,
+        default_low_latency_wake: i32,
+    }
+    const _: [(); 76] = [(); std::mem::size_of::<Win32SystemPowerCapabilities>()];
+
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn GetPwrCapabilities(lpspc: *mut Win32SystemPowerCapabilities) -> u8;
+    }
+
+    let mut caps = Win32SystemPowerCapabilities::default();
+    let ok = unsafe { GetPwrCapabilities(&mut caps) };
+    (ok != 0).then_some(caps.ao_ac != 0)
+}
+
+#[cfg(windows)]
+fn query_windows_ac_power_status() -> Option<(Option<bool>, Option<u8>)> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Win32SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(lp_system_power_status: *mut Win32SystemPowerStatus) -> i32;
+    }
+
+    let mut st = Win32SystemPowerStatus::default();
+    let ok = unsafe { GetSystemPowerStatus(&mut st) };
+    if ok == 0 {
+        return None;
+    }
+    let ac_online = match st.ac_line_status {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let pct = (st.battery_life_percent <= 100 && (st.battery_flag & 128) == 0)
+        .then_some(st.battery_life_percent);
+    Some((ac_online, pct))
 }
 
 #[cfg(windows)]

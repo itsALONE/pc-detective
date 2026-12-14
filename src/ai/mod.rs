@@ -61,7 +61,10 @@ pub fn request_explanation_checked(
             ));
             return;
         }
-        let parsed = url::Url::parse(&endpoint).expect("already validated URL");
+        let Ok(parsed) = url::Url::parse(&endpoint) else {
+            let _ = tx.send(Err("Invalid AI endpoint URL.".into()));
+            return;
+        };
         let local = parsed.scheme() == "http";
         // Do not follow redirects (including 127.0.0.1 -> remote HTTPS).
         let agent = ureq::AgentBuilder::new()

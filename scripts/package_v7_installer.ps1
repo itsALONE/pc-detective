@@ -22,7 +22,7 @@ param(
     [string]$OutDir = '',
     [string]$IsccPath = '',
     [string]$InstallerOutputDir = '',
-    [string]$ReleaseVersion = '1.0.4',
+    [string]$ReleaseVersion = '1.0.5',
     [switch]$ValidateOnly
 )
 

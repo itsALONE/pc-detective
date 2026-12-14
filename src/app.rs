@@ -914,8 +914,23 @@ impl PcDetectiveApp {
         )
         .unwrap_or_else(|_| {
             let fallback_dir = std::env::temp_dir().join("pc_detective_x_game_sessions_fallback");
-            GameSessionStore::open_with_baselines(fallback_dir, init_policy, now_init_ms, baselines)
-                .expect("open fallback game session store")
+            GameSessionStore::open_with_baselines(
+                &fallback_dir,
+                init_policy,
+                now_init_ms,
+                baselines,
+            )
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    error = %err,
+                    "Game session fallback directory unavailable; continuing in read-only memory mode"
+                );
+                GameSessionStore::open_degraded_in_memory(
+                    &fallback_dir,
+                    baselines,
+                    &err.to_string(),
+                )
+            })
         });
 
         optimizer_ui.seed_verified_ready_from_settings(
@@ -4031,6 +4046,12 @@ impl PcDetectiveApp {
 
         if let Some(tray) = &self.tray {
             tray.set_hidden_pump_active(self.hidden_in_tray && !self.force_exit);
+            tray.set_hidden_pump_fast(
+                self.game_detective.live_capture_handle.is_some()
+                    || self.update_checker.is_updating()
+                    || update_poll_busy,
+            );
+            tray.set_language_arabic(self.settings.language == Language::Arabic);
         }
 
         let intervals = self.settings.active_intervals();
@@ -4071,6 +4092,80 @@ impl PcDetectiveApp {
         }
 
         let lang = self.settings.language;
+
+        // Global intuitive keyboard shortcuts (`Esc` closes active modals or clears active search;
+        // `Ctrl+F` focuses the active screen's search field).
+        let (esc_pressed, ctrl_f_pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.modifiers.command && i.key_pressed(egui::Key::F),
+            )
+        });
+        if esc_pressed {
+            let mut handled = false;
+            if self.welcome_guide_reopen_requested {
+                self.welcome_guide_reopen_requested = false;
+                self.welcome_guide_restart_confirm_armed = false;
+                handled = true;
+            } else if !self.settings.welcome_guide_completed && !self.headless_test_mode {
+                self.settings.welcome_guide_completed = true;
+                let _ = self.settings.save_to_disk();
+                handled = true;
+            } else if self.optimizer_ui.dismiss_active_modal() {
+                handled = true;
+            } else if self.essential_apps.pending_delete_confirm_id.is_some()
+                || self.essential_apps.pending_gaming_warning_confirm
+            {
+                self.essential_apps.pending_delete_confirm_id = None;
+                self.essential_apps.pending_gaming_warning_confirm = false;
+                handled = true;
+            }
+            if !handled {
+                match self.active_area {
+                    AppArea::Optimizer => match self.optimizer_ui.sub_view {
+                        OptimizerSubView::Tweaks => self.optimizer_ui.search_query.clear(),
+                        OptimizerSubView::Profiles => {
+                            self.optimizer_ui.profiles.search_query.clear()
+                        }
+                        OptimizerSubView::Benchmark => {
+                            self.optimizer_ui.benchmark.game_filter_query.clear()
+                        }
+                        _ => {}
+                    },
+                    AppArea::EssentialApps => self.essential_apps.search_query.clear(),
+                    AppArea::Detective => match self.active_tab {
+                        ScreenTab::ProcessExplorer => self.process_search.clear(),
+                        ScreenTab::FreezeCrashDetective => self.crash_search.clear(),
+                        ScreenTab::GamePerformanceDetective => {
+                            self.game_detective.history_search_query.clear()
+                        }
+                        _ => {}
+                    },
+                    AppArea::Recovery => {}
+                }
+            }
+        }
+        if ctrl_f_pressed {
+            let target_id: Option<&'static str> = match self.active_area {
+                AppArea::Optimizer => match self.optimizer_ui.sub_view {
+                    OptimizerSubView::Tweaks => Some("pcdx_search_optimizer"),
+                    OptimizerSubView::Profiles => Some("pcdx_search_profiles"),
+                    OptimizerSubView::Benchmark => Some("pcdx_search_benchmark"),
+                    _ => None,
+                },
+                AppArea::EssentialApps => Some("pcdx_search_essential_apps"),
+                AppArea::Detective => match self.active_tab {
+                    ScreenTab::ProcessExplorer => Some("pcdx_search_processes"),
+                    ScreenTab::FreezeCrashDetective => Some("pcdx_search_crashes"),
+                    ScreenTab::GamePerformanceDetective => Some("pcdx_search_game_history"),
+                    _ => None,
+                },
+                AppArea::Recovery => None,
+            };
+            if let Some(id_key) = target_id {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new(id_key)));
+            }
+        }
 
         let adv_view = self.settings.view_mode.is_advanced();
 
@@ -4892,6 +4987,10 @@ impl PcDetectiveApp {
                     self.active_area,
                     self.active_tab as u8,
                     self.optimizer_ui.sub_view,
+                    self.optimizer_ui.group_filter,
+                    self.optimizer_ui.simple_category_filter,
+                    self.optimizer_ui.category_filter.map(|c| c as u8),
+                    self.essential_apps.category_filter,
                     self.game_detective.active_subpage,
                 ));
                 if let Ok(raw_y) = std::env::var("PCDX_DEMO_SCROLL_Y") {
@@ -6554,12 +6653,11 @@ impl PcDetectiveApp {
             let ram_max = ram_vals.iter().copied().fold(0.0f32, f32::max);
             let ram_avg = ram_vals.iter().sum::<f32>() / ram_vals.len() as f32;
 
-            let span_secs = if visible_frames.len() > 1 {
-                (visible_frames.last().unwrap().timestamp_unix_ms
-                    - visible_frames.first().unwrap().timestamp_unix_ms)
-                    / 1000
-            } else {
-                0
+            let span_secs = match (visible_frames.first(), visible_frames.last()) {
+                (Some(first), Some(last)) if visible_frames.len() > 1 => {
+                    (last.timestamp_unix_ms - first.timestamp_unix_ms) / 1000
+                }
+                _ => 0,
             };
 
             ui.add_space(6.0);
@@ -9100,6 +9198,7 @@ impl PcDetectiveApp {
             rtl::label(ui, lang, TextKey::LabelSearch.logical(lang));
             ui.add(
                 egui::TextEdit::singleline(&mut self.crash_search)
+                    .id(egui::Id::new("pcdx_search_crashes"))
                     .desired_width(210.0)
                     .hint_text(rtl::visual_str(
                         lang,
@@ -9110,6 +9209,22 @@ impl PcDetectiveApp {
                         ),
                     )),
             );
+            if !self.crash_search.is_empty()
+                && rtl::button_styled_with_min_width(
+                    ui,
+                    lang,
+                    ButtonVariant::Secondary,
+                    "×",
+                    false,
+                    true,
+                    Some(tr_logical(lang, "Clear search", "مسح البحث")),
+                    None,
+                    Some(28.0),
+                )
+                .clicked()
+            {
+                self.crash_search.clear();
+            }
         });
         ui.add_space(4.0);
 
@@ -10308,8 +10423,26 @@ impl PcDetectiveApp {
                 rtl::row_wrapped(ui, lang, |ui| {
                     rtl::label(ui, lang, TextKey::ProcFilterLabel.logical(lang));
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.process_search).desired_width(180.0),
+                        egui::TextEdit::singleline(&mut self.process_search)
+                            .id(egui::Id::new("pcdx_search_processes"))
+                            .desired_width(180.0),
                     );
+                    if !self.process_search.is_empty()
+                        && rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            "×",
+                            false,
+                            true,
+                            Some(tr_logical(lang, "Clear filter", "مسح التصفية")),
+                            None,
+                            Some(28.0),
+                        )
+                        .clicked()
+                    {
+                        self.process_search.clear();
+                    }
                     ui.separator();
                     rtl::label(ui, lang, TextKey::LabelSortBy.logical(lang));
                     for (col, key) in [
@@ -10394,13 +10527,34 @@ impl PcDetectiveApp {
             });
 
             if procs.is_empty() {
-                rtl::empty_state(
-                    ui,
-                    lang,
-                    SeverityTone::Neutral,
-                    TextKey::EmptyProcessSearch.logical(lang),
-                    "",
-                );
+                subcard_frame(false).show(ui, |ui| {
+                    rtl::card_scope(ui, lang, |ui| {
+                        rtl::empty_state(
+                            ui,
+                            lang,
+                            SeverityTone::Neutral,
+                            TextKey::EmptyProcessSearch.logical(lang),
+                            tr_logical(
+                                lang,
+                                "Try a shorter app name or clear the search box to show all running processes.",
+                                "جرّب اسم تطبيق أقصر أو امسح مربع البحث لإظهار جميع العمليات النشطة.",
+                            ),
+                        );
+                        if !self.process_search.is_empty() {
+                            ui.add_space(6.0);
+                            if rtl::btn_secondary(
+                                ui,
+                                lang,
+                                tr_logical(lang, "Clear Filter", "مسح التصفية"),
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.process_search.clear();
+                            }
+                        }
+                    });
+                });
             } else {
                 card_frame().show(ui, |ui| {
                     rtl::card_scope(ui, lang, |ui| {
@@ -10856,13 +11010,12 @@ impl PcDetectiveApp {
                         .map(|(_, _, _, _, f)| f.as_slice())
                         .unwrap_or(&[]);
                     let visible = filter_frames_by_window(slice, hist_secs);
-                    let span = if visible.len() >= 2 {
-                        (visible.last().unwrap().timestamp_unix_ms
-                            - visible.first().unwrap().timestamp_unix_ms)
-                            .max(0) as f64
-                            / 1000.0
-                    } else {
-                        0.0
+                    let span = match (visible.first(), visible.last()) {
+                        (Some(first), Some(last)) if visible.len() >= 2 => {
+                            (last.timestamp_unix_ms - first.timestamp_unix_ms).max(0) as f64
+                                / 1000.0
+                        }
+                        _ => 0.0,
                     };
                     (
                         visible.len(),

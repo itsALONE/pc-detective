@@ -121,6 +121,23 @@ pub struct OptimizerProfilesUiState {
 }
 
 impl OptimizerProfilesUiState {
+    pub fn dismiss_active_dialog(&mut self) -> bool {
+        if self.simple_confirm_delete_id.take().is_some() {
+            return true;
+        }
+        if self.simple_rename_target.take().is_some() {
+            return true;
+        }
+        if self.simple_draft.take().is_some() {
+            return true;
+        }
+        if self.show_create_panel {
+            self.show_create_panel = false;
+            return true;
+        }
+        false
+    }
+
     pub fn load_from_dir(data_dir: PathBuf, catalog: &Catalog) -> Self {
         let store = ProfileStore::new(data_dir);
         let now = now_utc_string();
@@ -600,9 +617,26 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
                     rtl::row_wrapped(ui, lang, |ui| {
                         ui.add(
                             TextEdit::singleline(&mut state.profiles.search_query)
+                                .id(egui::Id::new("pcdx_search_profiles"))
                                 .desired_width(240.0)
                                 .hint_text(shaped("Search tweaks...", "ابحث في التحسينات...")),
                         );
+                        if !state.profiles.search_query.is_empty()
+                            && rtl::button_styled_with_min_width(
+                                ui,
+                                lang,
+                                ButtonVariant::Secondary,
+                                "×",
+                                false,
+                                true,
+                                Some(tr_logical(lang, "Clear search", "مسح البحث")),
+                                None,
+                                Some(28.0),
+                            )
+                            .clicked()
+                        {
+                            state.profiles.search_query.clear();
+                        }
                         for grp in OptimizerCategoryGroup::SIMPLE_TABS {
                             if rtl::button_styled(
                                 ui,
@@ -647,33 +681,67 @@ pub(super) fn render_simple_profiles(ui: &mut Ui, state: &mut OptimizerUiState, 
             matching_defs.sort_by_key(|d| crate::ui::screens_optimizer::tweak_logical_sort_key(d));
 
             egui::ScrollArea::vertical()
-                .id_salt("simple-profile-entries")
+                .id_salt(("simple-profile-entries", state.profiles.simple_group_filter))
                 .max_height(380.0)
                 .show(ui, |ui| {
-                    let cols = if ui.available_width() >= 760.0 { 2 } else { 1 };
-                    for chunk in matching_defs.chunks(cols) {
-                        if cols == 1 {
-                            for d in chunk {
-                                render_simple_profile_tweak_card(ui, d, &mut draft, lang);
+                    if matching_defs.is_empty() {
+                        rtl::empty_state(
+                            ui,
+                            lang,
+                            SeverityTone::Neutral,
+                            tr_logical(
+                                lang,
+                                "No matching tweaks found",
+                                "لا توجد تعديلات مطابقة للبحث",
+                            ),
+                            tr_logical(
+                                lang,
+                                "Try a different keyword or clear the search filter to browse all profile tweaks.",
+                                "جرّب كلمة بحث أخرى أو امسح التصفية لاستعراض جميع التعديلات المتاحة للملف.",
+                            ),
+                        );
+                        if !state.profiles.search_query.is_empty()
+                            || state.profiles.simple_group_filter != OptimizerCategoryGroup::All
+                        {
+                            ui.add_space(6.0);
+                            if rtl::btn_secondary(
+                                ui,
+                                lang,
+                                tr_logical(lang, "Clear Filter", "مسح التصفية"),
+                                None,
+                            )
+                            .clicked()
+                            {
+                                state.profiles.search_query.clear();
+                                state.profiles.simple_group_filter = OptimizerCategoryGroup::All;
+                            }
+                        }
+                    } else {
+                        let cols = if ui.available_width() >= 760.0 { 2 } else { 1 };
+                        for chunk in matching_defs.chunks(cols) {
+                            if cols == 1 {
+                                for d in chunk {
+                                    render_simple_profile_tweak_card(ui, d, &mut draft, lang);
+                                    ui.add_space(6.0);
+                                }
+                            } else {
+                                ui.columns(cols, |columns| {
+                                    for (idx, d) in chunk.iter().enumerate() {
+                                        let col_i = if lang == Language::Arabic {
+                                            cols - 1 - idx
+                                        } else {
+                                            idx
+                                        };
+                                        render_simple_profile_tweak_card(
+                                            &mut columns[col_i],
+                                            d,
+                                            &mut draft,
+                                            lang,
+                                        );
+                                    }
+                                });
                                 ui.add_space(6.0);
                             }
-                        } else {
-                            ui.columns(cols, |columns| {
-                                for (idx, d) in chunk.iter().enumerate() {
-                                    let col_i = if lang == Language::Arabic {
-                                        cols - 1 - idx
-                                    } else {
-                                        idx
-                                    };
-                                    render_simple_profile_tweak_card(
-                                        &mut columns[col_i],
-                                        d,
-                                        &mut draft,
-                                        lang,
-                                    );
-                                }
-                            });
-                            ui.add_space(6.0);
                         }
                     }
                 });
@@ -1326,9 +1394,26 @@ pub fn render_profiles_subview(ui: &mut Ui, state: &mut OptimizerUiState, lang: 
                 let hint_vis = rtl::visual_str(lang, hint_raw);
                 ui.add(
                     TextEdit::singleline(&mut state.profiles.search_query)
+                        .id(egui::Id::new("pcdx_search_profiles"))
                         .desired_width(290.0)
                         .hint_text(hint_vis.as_str()),
                 );
+                if !state.profiles.search_query.is_empty()
+                    && rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        "×",
+                        false,
+                        true,
+                        Some(tr_logical(lang, "Clear search", "مسح البحث")),
+                        None,
+                        Some(28.0),
+                    )
+                    .clicked()
+                {
+                    state.profiles.search_query.clear();
+                }
 
                 if rtl::button_styled(
                     ui,

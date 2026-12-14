@@ -18,6 +18,8 @@ pub struct HardwareProfile {
     pub storage_media: Vec<String>,
     pub chassis_types: Vec<u16>,
     pub has_battery: Option<bool>,
+    pub on_battery: Option<bool>,
+    pub modern_standby_s0: Option<bool>,
     pub is_portable: Option<bool>,
     pub has_ethernet: Option<bool>,
     pub has_wifi: Option<bool>,
@@ -130,6 +132,22 @@ pub fn detect(scan: &Scan) -> HardwareProfile {
     chassis_types.dedup();
 
     let has_battery = presence(scan, "battery");
+    // Derive live AC vs. Battery state from native Win32 `GetSystemPowerStatus` (`ac-power`)
+    // first, falling back cleanly to `Win32_Battery.BatteryStatus` (1 = Discharging/Battery,
+    // 2/6/7/8/9 = AC / Charging) when only WMI scan data is present.
+    let on_battery = known_obs(scan, "ac-power")
+        .and_then(Observation::toggle)
+        .map(|ac_online| !ac_online)
+        .or_else(|| {
+            known_obs(scan, "battery")
+                .and_then(|o| o.rows.first())
+                .and_then(|r| match r.detail.trim() {
+                    "1" => Some(true),
+                    "2" | "6" | "7" | "8" | "9" => Some(false),
+                    _ => None,
+                })
+        });
+    let modern_standby_s0 = known_obs(scan, "modern-standby").and_then(Observation::toggle);
     // SMBIOS System Enclosure portable/mobile types: Portable(8), Laptop(9), Notebook(10),
     // Hand Held(11), Sub Notebook(14), Tablet(30), Convertible(31), Detachable(32).
     let portable_chassis = chassis_types
@@ -167,6 +185,8 @@ pub fn detect(scan: &Scan) -> HardwareProfile {
         storage_media,
         chassis_types,
         has_battery,
+        on_battery,
+        modern_standby_s0,
         is_portable,
         has_ethernet: presence(scan, "ethernet"),
         has_wifi: presence(scan, "wifi"),
@@ -266,5 +286,55 @@ mod tests {
         );
         // Legacy format without pipes remains cleanly supported
         assert_eq!(format_physical_storage_row("SSD", "NVMe"), "SSD (NVMe)");
+    }
+
+    #[test]
+    fn detects_laptop_battery_vs_ac_and_modern_standby_s0() {
+        use crate::scan::Reading;
+
+        let mut laptop_scan = Scan::new();
+        laptop_scan.insert(
+            "battery".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![Reading {
+                    key: "battery status".into(),
+                    detail: "1".into(),
+                    enabled: None,
+                }],
+            },
+        );
+        laptop_scan.insert(
+            "modern-standby".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![Reading {
+                    key: "AoAc".into(),
+                    detail: "S0 Low Power Idle (Modern Standby)".into(),
+                    enabled: Some(true),
+                }],
+            },
+        );
+        let prof = detect(&laptop_scan);
+        assert_eq!(prof.has_battery, Some(true));
+        assert_eq!(prof.is_portable, Some(true));
+        assert_eq!(prof.on_battery, Some(true));
+        assert_eq!(prof.modern_standby_s0, Some(true));
+
+        // Explicit native `ac-power` overrides WMI cleanly when plugged in on AC.
+        laptop_scan.insert(
+            "ac-power".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![Reading {
+                    key: "ACLineStatus".into(),
+                    detail: "AC Power (92%)".into(),
+                    enabled: Some(true),
+                }],
+            },
+        );
+        let prof_ac = detect(&laptop_scan);
+        assert_eq!(prof_ac.on_battery, Some(false));
+        assert_eq!(prof_ac.modern_standby_s0, Some(true));
     }
 }

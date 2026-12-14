@@ -769,9 +769,26 @@ pub fn render_benchmark_subview(
                     );
                     ui.add(
                         TextEdit::singleline(&mut state.benchmark.game_filter_query)
+                            .id(egui::Id::new("pcdx_search_benchmark"))
                             .desired_width(170.0)
                             .hint_text(filter_hint.as_str()),
                     );
+                    if !state.benchmark.game_filter_query.is_empty()
+                        && rtl::button_styled_with_min_width(
+                            ui,
+                            lang,
+                            ButtonVariant::Secondary,
+                            "×",
+                            false,
+                            true,
+                            Some(tr_logical(lang, "Clear filter", "مسح التصفية")),
+                            None,
+                            Some(28.0),
+                        )
+                        .clicked()
+                    {
+                        state.benchmark.game_filter_query.clear();
+                    }
                 }
                 if rtl::button_styled(
                     ui,

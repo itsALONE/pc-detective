@@ -137,6 +137,7 @@ pub(super) struct Controls {
     structured: Option<StructuredReportSummary>,
     report_detail: Option<String>,
     report_ok: Option<bool>,
+    last_op_cancelled: bool,
     report_shown_at: Option<std::time::Instant>,
     last_apply_outcome: Option<ApplyOutcomeSummary>,
     setup_monitoring_just_succeeded: bool,
@@ -166,6 +167,7 @@ impl Default for Controls {
             structured: None,
             report_detail: None,
             report_ok: None,
+            last_op_cancelled: false,
             report_shown_at: None,
             last_apply_outcome: None,
             setup_monitoring_just_succeeded: false,
@@ -182,6 +184,16 @@ impl Default for Controls {
             last_applied_batch_preview: Vec::new(),
         }
     }
+}
+
+pub fn is_uac_cancelled_error(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("was cancelled")
+        || lower.contains("0x800704c7")
+        || lower.contains("error_cancelled")
+        || lower.contains("cancelled")
+        || lower.contains("أُلغي")
+        || lower.contains("تم إلغاء")
 }
 
 pub fn format_uac_launch_error(hresult_or_code: i32, _raw_detail: &str) -> String {
@@ -1215,6 +1227,7 @@ impl Controls {
         }
 
         if self.report_ok == Some(false)
+            && !self.last_op_cancelled
             && matches!(
                 self.last_op.as_deref(),
                 Some("prepare" | "last" | "all" | "selected")
@@ -1446,44 +1459,53 @@ impl Controls {
                             }
                             self.last_op = Some(report.op);
                             self.report_ok = Some(report.ok);
+                            self.last_op_cancelled = false;
                             self.report_shown_at = Some(std::time::Instant::now());
                             self.summary = Some((report.summary_en, report.summary_ar));
                             self.structured = report.structured;
                             self.report_detail = Some(report.detail);
                         }
                         Err(e) => {
-                            if matches!(finished_op.as_deref(), Some("all" | "last")) {
+                            let cancelled = is_uac_cancelled_error(&e);
+                            if !cancelled && matches!(finished_op.as_deref(), Some("all" | "last"))
+                            {
                                 self.restored_production_ids = extract_partial_restored_ids(&e);
                             }
                             let (en, ar) = sanitize_user_facing_error(&e);
                             if finished_op.as_deref() == Some("setup-thermal-sensor") {
                                 self.thermal_setup_feedback = Some((en.clone(), ar.clone(), false));
                             }
-                            if matches!(
-                                finished_op.as_deref(),
-                                Some("prepare" | "setup-monitoring")
-                            ) {
+                            // Only clear verified session readiness on genuine failure — NEVER wipe
+                            // an already-verified Recovery Ready state when the user simply hits
+                            // "No" on a UAC prompt (zero changes were made).
+                            if !cancelled
+                                && matches!(
+                                    finished_op.as_deref(),
+                                    Some("prepare" | "setup-monitoring")
+                                )
+                            {
                                 self.prepared_in_session = false;
                             }
-                            should_refresh = matches!(
-                                finished_op.as_deref(),
-                                Some(
-                                    "prepare"
-                                        | "setup-monitoring"
-                                        | "apply"
-                                        | "last"
-                                        | "selected"
-                                        | "all"
-                                        | "point"
-                                )
-                            );
+                            should_refresh = !cancelled
+                                && matches!(
+                                    finished_op.as_deref(),
+                                    Some(
+                                        "prepare"
+                                            | "setup-monitoring"
+                                            | "apply"
+                                            | "last"
+                                            | "selected"
+                                            | "all"
+                                            | "point"
+                                    )
+                                );
                             if finished_op.as_deref() == Some("apply") {
                                 self.last_apply_outcome = Some(ApplyOutcomeSummary {
                                     ok: false,
                                     applied_count: 0,
                                     unchanged_count: 0,
                                     blocked_count: 0,
-                                    failed_count: 1,
+                                    failed_count: usize::from(!cancelled),
                                     tx_id: None,
                                     restore_point_sequence: None,
                                     denied_ids: Vec::new(),
@@ -1502,10 +1524,15 @@ impl Controls {
                             }
                             self.last_op = finished_op;
                             self.report_ok = Some(false);
+                            self.last_op_cancelled = cancelled;
                             self.report_shown_at = Some(std::time::Instant::now());
                             self.summary = Some((en, ar));
                             self.structured = None;
-                            self.report_detail = Some(localized_multiline_bilingual_text(&e, lang));
+                            self.report_detail = if cancelled {
+                                None
+                            } else {
+                                Some(localized_multiline_bilingual_text(&e, lang))
+                            };
                         }
                     }
                     self.job = None;
@@ -1520,6 +1547,7 @@ impl Controls {
                     }
                     self.last_op = self.active_op.map(str::to_owned);
                     self.report_ok = Some(false);
+                    self.last_op_cancelled = false;
                     self.report_shown_at = Some(std::time::Instant::now());
                     self.summary = Some((
                         "Operation was interrupted before completing.".into(),
@@ -1551,11 +1579,22 @@ impl Controls {
         ))
     }
 
+    pub(super) fn dismiss_confirm(&mut self) -> bool {
+        if self.confirm.is_some() {
+            self.confirm = None;
+            self.confirm_from_advanced = false;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn clear_report(&mut self) {
         self.summary = None;
         self.structured = None;
         self.report_detail = None;
         self.report_ok = None;
+        self.last_op_cancelled = false;
         self.last_op = None;
     }
 
@@ -3276,5 +3315,54 @@ mod tests {
                 "invalid thermal sensor report must fail closed: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn uac_cancel_preserves_ready_state_and_never_shows_recovery_failed() {
+        let ctx = egui::Context::default();
+        let mut controls = Controls {
+            worker_boundary: Some(Ok(())),
+            ..Default::default()
+        };
+
+        // Case 1: UAC cancelled on initial Prepare Safety Backup -> stays NotReady (NOT Failed),
+        // zero wasteful refresh, clean banner, zero stuck busy state.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        controls.job = Some(rx);
+        controls.active_op = Some("prepare");
+        tx.send(Err(format_uac_launch_error(1223, "ERROR_CANCELLED")))
+            .unwrap();
+        let should_refresh = controls.poll_job_ctx(&ctx, Language::English);
+        assert!(!should_refresh, "UAC cancel made zero changes; skip rescan");
+        assert!(!controls.is_busy(), "spinner must never stay stuck");
+        let (state1, _) = controls.ui_state(None, Language::English);
+        assert_eq!(state1, RecoveryUiState::NotReady);
+
+        // Case 2: Recovery IS already Ready; user clicks Restore All and then cancels UAC ("No")
+        // -> stays Ready (NEVER downgraded to Recovery Failed!) and prepared_in_session remains true.
+        controls.prepared_in_session = true;
+        let (tx2, rx2) = crossbeam_channel::bounded(1);
+        controls.job = Some(rx2);
+        controls.active_op = Some("all");
+        tx2.send(Err(format_uac_launch_error(-2_147_023_673, "0x800704C7")))
+            .unwrap();
+        let should_refresh2 = controls.poll_job_ctx(&ctx, Language::English);
+        assert!(!should_refresh2);
+        assert!(controls.prepared_in_session);
+        let (state2, _) = controls.ui_state(None, Language::English);
+        assert_eq!(state2, RecoveryUiState::Ready);
+
+        // Case 3: Re-verify Prepare cancelled while already Ready -> keeps prepared_in_session = true.
+        let (tx3, rx3) = crossbeam_channel::bounded(1);
+        controls.job = Some(rx3);
+        controls.active_op = Some("prepare");
+        tx3.send(Err(format_uac_launch_error(1223, "ERROR_CANCELLED")))
+            .unwrap();
+        assert!(!controls.poll_job_ctx(&ctx, Language::English));
+        assert!(controls.prepared_in_session);
+        assert_eq!(
+            controls.ui_state(None, Language::English).0,
+            RecoveryUiState::Ready
+        );
     }
 }

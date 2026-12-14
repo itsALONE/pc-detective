@@ -820,12 +820,29 @@ pub(crate) fn render_subpage_session_history(
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut state.history_search_query)
+                        .id(egui::Id::new("pcdx_search_game_history"))
                         .desired_width(210.0)
                         .hint_text(rtl::visual_str(
                             lang,
                             tr_logical(lang, "Filter by game name...", "تصفية باسم اللعبة..."),
                         )),
                 );
+                if !state.history_search_query.is_empty()
+                    && rtl::button_styled_with_min_width(
+                        ui,
+                        lang,
+                        ButtonVariant::Secondary,
+                        "×",
+                        false,
+                        true,
+                        Some(tr_logical(lang, "Clear search", "مسح البحث")),
+                        None,
+                        Some(28.0),
+                    )
+                    .clicked()
+                {
+                    state.history_search_query.clear();
+                }
                 rtl::checkbox(
                     ui,
                     lang,

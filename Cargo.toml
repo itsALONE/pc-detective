@@ -1,6 +1,6 @@
 [package]
 name = "pc-detective-x"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 authors = ["PC Detective X Systems Engineering"]
 description = "Ultra-low-overhead native Windows hardware, freeze, and memory forensics suite"

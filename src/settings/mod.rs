@@ -1,5 +1,34 @@
 use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static SETTINGS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_atomic_settings_file(
+    dir: &std::path::Path,
+    target: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let seq = SETTINGS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temporary = dir.join(format!("settings.json.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&temporary)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(err);
+    }
+    if let Err(err) = pcdx_recovery::keystore::atomic_replace_file(&temporary, target) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(std::io::Error::other(err));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PerformanceMode {
@@ -1151,13 +1180,8 @@ impl AppSettings {
         let mut sanitized = self.clone();
         sanitized.sanitize_bounds();
         let json = serde_json::to_vec_pretty(&sanitized).map_err(std::io::Error::other)?;
-        // Avoid truncating the previous valid settings file on partial writes.
-        let temporary = dir.join(format!("settings.json.tmp.{}", std::process::id()));
-        std::fs::write(&temporary, json)?;
-        if let Err(err) = std::fs::rename(&temporary, dir.join("settings.json")) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(err);
-        }
+        // Crash-safe write: unique temp file + flush + sync_all + write-through atomic replace.
+        write_atomic_settings_file(dir, &dir.join("settings.json"), &json)?;
         Ok(())
     }
 
@@ -1214,12 +1238,7 @@ impl AppSettings {
                     }
                     let json = serde_json::to_vec_pretty(&serde_json::Value::Object(map))
                         .map_err(std::io::Error::other)?;
-                    let temporary = dir.join(format!("settings.json.tmp.{}", std::process::id()));
-                    std::fs::write(&temporary, &json)?;
-                    if let Err(err) = std::fs::rename(&temporary, &path) {
-                        let _ = std::fs::remove_file(&temporary);
-                        return Err(err);
-                    }
+                    write_atomic_settings_file(dir, &path, &json)?;
                     let parsed_text = String::from_utf8_lossy(&json);
                     let report = Self::from_json_str_with_report(&parsed_text);
                     Ok(report.settings)

@@ -189,6 +189,9 @@ mod native_tray {
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const TIMER_HIDDEN_PUMP_ID: usize = 1;
     const HIDDEN_PUMP_INTERVAL_MS: u32 = 500;
+    /// While hidden in tray with no active game capture or update download, wake only every 4 ticks
+    /// (`2000 ms`) instead of every `500 ms` (75% fewer background wakeups, near-zero idle CPU).
+    const HIDDEN_PUMP_IDLE_DIVIDER: u32 = 4;
     static NEXT_TRAY_ID: AtomicU32 = AtomicU32::new(1);
 
     struct TrayWindowState {
@@ -199,6 +202,9 @@ mod native_tray {
         action_tx: Sender<TrayAction>,
         main_hwnd: Arc<AtomicIsize>,
         hidden_pump_active: Arc<AtomicBool>,
+        hidden_pump_fast: Arc<AtomicBool>,
+        arabic_menu: Arc<AtomicBool>,
+        idle_tick_counter: AtomicU32,
         shell_icon_registered: Arc<AtomicBool>,
     }
 
@@ -209,6 +215,8 @@ mod native_tray {
         action_rx: Receiver<TrayAction>,
         main_hwnd: Arc<AtomicIsize>,
         hidden_pump_active: Arc<AtomicBool>,
+        hidden_pump_fast: Arc<AtomicBool>,
+        arabic_menu: Arc<AtomicBool>,
         shell_icon_registered: Arc<AtomicBool>,
     }
 
@@ -227,6 +235,14 @@ mod native_tray {
 
         pub fn set_hidden_pump_active(&self, active: bool) {
             self.hidden_pump_active.store(active, Ordering::Release);
+        }
+
+        pub fn set_hidden_pump_fast(&self, fast: bool) {
+            self.hidden_pump_fast.store(fast, Ordering::Release);
+        }
+
+        pub fn set_language_arabic(&self, arabic: bool) {
+            self.arabic_menu.store(arabic, Ordering::Release);
         }
 
         pub fn trigger_hidden_wakeup(&self) {
@@ -344,12 +360,20 @@ mod native_tray {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 
-    unsafe fn show_context_menu(hwnd: HWND) {
+    unsafe fn show_context_menu(hwnd: HWND, arabic: bool) {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
-        let show_label = encode_wide_nul("Show PC Detective");
-        let exit_label = encode_wide_nul("Exit PC Detective");
+        let show_label = encode_wide_nul(if arabic {
+            "إظهار PC Detective"
+        } else {
+            "Show PC Detective"
+        });
+        let exit_label = encode_wide_nul(if arabic {
+            "إنهاء PC Detective"
+        } else {
+            "Exit PC Detective"
+        });
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
@@ -415,7 +439,7 @@ mod native_tray {
                     return LRESULT(0);
                 }
                 if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
-                    show_context_menu(hwnd);
+                    show_context_menu(hwnd, state.arabic_menu.load(Ordering::Acquire));
                     return LRESULT(0);
                 }
             }
@@ -450,9 +474,13 @@ mod native_tray {
                     state.shell_icon_registered.store(true, Ordering::Release);
                 }
                 if state.hidden_pump_active.load(Ordering::Acquire) {
-                    let main = resolve_main_hwnd(&state.main_hwnd);
-                    if main != 0 && !crate::windows::is_window_handle_visible(main) {
-                        crate::windows::wake_window_paint(main);
+                    let fast = state.hidden_pump_fast.load(Ordering::Acquire);
+                    let tick = state.idle_tick_counter.fetch_add(1, Ordering::Relaxed);
+                    if fast || tick.is_multiple_of(HIDDEN_PUMP_IDLE_DIVIDER) {
+                        let main = resolve_main_hwnd(&state.main_hwnd);
+                        if main != 0 && !crate::windows::is_window_handle_visible(main) {
+                            crate::windows::wake_window_paint(main);
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -508,6 +536,8 @@ mod native_tray {
                 crate::windows::find_own_main_window_hwnd().unwrap_or(0),
             ));
             let hidden_pump_active = Arc::new(AtomicBool::new(false));
+            let hidden_pump_fast = Arc::new(AtomicBool::new(false));
+            let arabic_menu = Arc::new(AtomicBool::new(false));
             let shell_icon_registered = Arc::new(AtomicBool::new(false));
 
             let boxed_state = Box::new(TrayWindowState {
@@ -518,6 +548,9 @@ mod native_tray {
                 action_tx,
                 main_hwnd: Arc::clone(&main_hwnd),
                 hidden_pump_active: Arc::clone(&hidden_pump_active),
+                hidden_pump_fast: Arc::clone(&hidden_pump_fast),
+                arabic_menu: Arc::clone(&arabic_menu),
+                idle_tick_counter: AtomicU32::new(0),
                 shell_icon_registered: Arc::clone(&shell_icon_registered),
             });
             let state_ptr = Box::into_raw(boxed_state);
@@ -563,6 +596,8 @@ mod native_tray {
                 action_rx,
                 main_hwnd,
                 hidden_pump_active,
+                hidden_pump_fast,
+                arabic_menu,
                 shell_icon_registered,
             })
         }
@@ -581,6 +616,8 @@ impl SystemTray {
     }
     pub fn set_main_hwnd(&self, _hwnd: isize) {}
     pub fn set_hidden_pump_active(&self, _active: bool) {}
+    pub fn set_hidden_pump_fast(&self, _fast: bool) {}
+    pub fn set_language_arabic(&self, _arabic: bool) {}
     pub fn trigger_hidden_wakeup(&self) {}
     pub fn tray_window_hwnd(&self) -> isize {
         0

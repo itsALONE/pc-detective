@@ -2354,18 +2354,20 @@ impl GameDetectiveState {
                     .iter()
                     .find(|ev| matches!(ev, LiveCaptureEvent::FramesBatch { samples, .. } if !samples.is_empty()))
                 {
-                    self.calibration_done_for_run = true;
-                    let last_t_ms = crate::diagnostics::game_perf::seconds_to_ms_saturated(
-                        samples.last().unwrap().time_s.max(0.0),
-                    );
-                    let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
-                    if self
-                        .live_capture_started_unix_ms
-                        .is_none_or(|s| estimated_anchor.abs_diff(s) > 200)
-                    {
-                        self.live_capture_started_unix_ms = Some(estimated_anchor);
-                        self.focus_timeline
-                            .set_capture_anchor_unix_ms(estimated_anchor);
+                    if let Some(last_sample) = samples.last() {
+                        self.calibration_done_for_run = true;
+                        let last_t_ms = crate::diagnostics::game_perf::seconds_to_ms_saturated(
+                            last_sample.time_s.max(0.0),
+                        );
+                        let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
+                        if self
+                            .live_capture_started_unix_ms
+                            .is_none_or(|s| estimated_anchor.abs_diff(s) > 200)
+                        {
+                            self.live_capture_started_unix_ms = Some(estimated_anchor);
+                            self.focus_timeline
+                                .set_capture_anchor_unix_ms(estimated_anchor);
+                        }
                     }
                 }
             }
@@ -2620,18 +2622,20 @@ impl GameDetectiveState {
             if let Some((samples, _, _, _, batch_received_unix_ms)) =
                 queued_batches.iter().find(|b| !b.0.is_empty())
             {
-                self.calibration_done_for_run = true;
-                let last_t_ms = crate::diagnostics::game_perf::seconds_to_ms_saturated(
-                    samples.last().unwrap().time_s.max(0.0),
-                );
-                let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
-                if self
-                    .live_capture_started_unix_ms
-                    .is_none_or(|s| estimated_anchor.abs_diff(s) > 1_500)
-                {
-                    self.live_capture_started_unix_ms = Some(estimated_anchor);
-                    self.focus_timeline
-                        .set_capture_anchor_unix_ms(estimated_anchor);
+                if let Some(last_sample) = samples.last() {
+                    self.calibration_done_for_run = true;
+                    let last_t_ms = crate::diagnostics::game_perf::seconds_to_ms_saturated(
+                        last_sample.time_s.max(0.0),
+                    );
+                    let estimated_anchor = batch_received_unix_ms.saturating_sub(last_t_ms);
+                    if self
+                        .live_capture_started_unix_ms
+                        .is_none_or(|s| estimated_anchor.abs_diff(s) > 1_500)
+                    {
+                        self.live_capture_started_unix_ms = Some(estimated_anchor);
+                        self.focus_timeline
+                            .set_capture_anchor_unix_ms(estimated_anchor);
+                    }
                 }
             }
         }

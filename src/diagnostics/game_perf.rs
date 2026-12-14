@@ -5198,7 +5198,7 @@ pub fn summarize_telemetry_slice(
         .filter_map(|p| p.private_bytes_mb.value)
         .next_back();
 
-    let last_frame = frames.last().expect("frames non-empty");
+    let last_frame = frames.last()?;
     let self_pid = std::process::id();
     let is_external_proc = |p: &&ProcessTelemetry| -> bool {
         p.pid != identity.pid
@@ -6915,8 +6915,7 @@ pub fn build_game_session_summary(
             (f.memory.in_use_physical_mb as f64 / f.memory.total_physical_mb.max(1) as f64) * 100.0
         })
         .reduce(f64::max);
-    if ram_peak_pct.is_some_and(|p| p >= 92.0) {
-        let p = ram_peak_pct.unwrap();
+    if let Some(p) = ram_peak_pct.filter(|&p| p >= 92.0) {
         suspected_notes_en.push(format!("High physical RAM usage during session ({p:.1}%)"));
         suspected_notes_ar.push(format!(
             "استهلاك مرتفع للذاكرة العشوائية خلال الجلسة ({p:.1}%)"
@@ -6951,8 +6950,7 @@ pub fn build_game_session_summary(
             .map(|f| f.gpu.vram_used_mb.status)
             .unwrap_or(SensorAvailability::UnsupportedByHardware)
     };
-    if vram_peak_pct.is_some_and(|p| p >= 92.0) {
-        let p = vram_peak_pct.unwrap();
+    if let Some(p) = vram_peak_pct.filter(|&p| p >= 92.0) {
         suspected_notes_en.push(format!("Near-capacity GPU VRAM pressure ({p:.1}%)"));
         suspected_notes_ar.push(format!(
             "ضغط مرتفع على ذاكرة البطاقة الرسومية VRAM ({p:.1}%)"

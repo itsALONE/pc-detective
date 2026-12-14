@@ -118,6 +118,17 @@ impl PowerSchemes {
         }
         let target = target.ok_or("Choose a destination plan / اختر الخطة المطلوبة")?;
         if !self.installed.contains(target) {
+            let is_modern_standby = scan
+                .get("modern-standby")
+                .filter(|o| o.status == Status::Known)
+                .and_then(crate::scan::Observation::toggle)
+                == Some(true);
+            if target == PERFORMANCE && is_modern_standby {
+                return Err(
+                    "High Performance power plan is hidden by Windows Modern Standby (S0 Low Power Idle) on this laptop. Use Windows Power Mode (Settings > Power & battery) or keep Balanced. / خطة الأداء العالي مخفية بسبب وضع الاستعداد الحديث (Modern Standby S0) على هذا اللابتوب. استخدم وضع الطاقة في إعدادات ويندوز أو أبقِ خطة «متوازن»."
+                        .into(),
+                );
+            }
             return Err("Destination plan is not installed / الخطة المطلوبة غير مثبتة".into());
         }
         if self.active == target {
@@ -267,5 +278,61 @@ mod tests {
             .apply(&rid, &Some(Value::Text(custom.to_ascii_uppercase())))
             .unwrap();
         assert_eq!(model.active(), custom);
+    }
+
+    #[test]
+    fn modern_standby_laptop_reports_clear_s0_explanation_when_high_performance_hidden() {
+        let cat = crate::catalog::catalog().unwrap();
+        let mut scan = Scan::new();
+        scan.insert(
+            "os".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![Reading {
+                    key: "26100".into(),
+                    detail: "Windows 11".into(),
+                    enabled: Some(true),
+                }],
+            },
+        );
+        scan.insert(
+            "gaming".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![Reading {
+                    key: "gate".into(),
+                    detail: String::new(),
+                    enabled: Some(false),
+                }],
+            },
+        );
+        scan.insert(
+            "power".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![Reading {
+                    key: BALANCED.into(),
+                    detail: "Balanced".into(),
+                    enabled: Some(true),
+                }],
+            },
+        );
+        scan.insert(
+            "modern-standby".into(),
+            Observation {
+                status: Status::Known,
+                rows: vec![Reading {
+                    key: "AoAc".into(),
+                    detail: "S0 Low Power Idle (Modern Standby)".into(),
+                    enabled: Some(true),
+                }],
+            },
+        );
+
+        let model = PowerSchemes::from_scan(&scan).unwrap();
+        let sel = Selection::from([("power.performance".to_owned(), true)]);
+        let err = model.proposed_change(&cat, &scan, &sel).unwrap_err();
+        assert!(err.contains("Modern Standby (S0"));
+        assert!(err.contains("الاستعداد الحديث"));
     }
 }

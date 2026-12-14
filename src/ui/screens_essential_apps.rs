@@ -436,7 +436,9 @@ pub fn render_essential_apps_screen(
                     let hint = rtl::visual_str(lang, &search_hint_logical);
                     ui.add_sized(
                         [search_w, 30.0],
-                        TextEdit::singleline(&mut state.search_query).hint_text(hint),
+                        TextEdit::singleline(&mut state.search_query)
+                            .id(Id::new("pcdx_search_essential_apps"))
+                            .hint_text(hint),
                     );
                     if !state.search_query.is_empty()
                         && rtl::button_styled(

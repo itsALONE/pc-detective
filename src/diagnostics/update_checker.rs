@@ -21,11 +21,11 @@ use std::sync::{
 };
 use std::time::Duration;
 
-pub const APP_RELEASE_VERSION: &str = "1.0.4";
-pub const APP_BUILD_LABEL: &str = "1.0.4";
+pub const APP_RELEASE_VERSION: &str = "1.0.5";
+pub const APP_BUILD_LABEL: &str = "1.0.5";
 pub const DEFAULT_GITHUB_UPDATES_REPO: &str = "itsALONE/pc-detective";
 
-/// Clean user-facing display version (avoids redundant `"1.0.4 (1.0.4)"` when release version and
+/// Clean user-facing display version (avoids redundant `"1.0.5 (1.0.5)"` when release version and
 /// build label match).
 pub fn format_app_display_version() -> String {
     if APP_BUILD_LABEL.is_empty() || APP_BUILD_LABEL.eq_ignore_ascii_case(APP_RELEASE_VERSION) {

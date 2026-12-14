@@ -1597,7 +1597,7 @@ pub fn match_registry_entry_to_spec(
 fn parse_winget_list_detailed(raw_output: &str) -> HashMap<String, WingetRowMatch> {
     let mut matches: HashMap<String, WingetRowMatch> = HashMap::new();
     let mut header_seen = false;
-    let mut id_col_byte: Option<usize> = None;
+    let mut id_col_char: Option<usize> = None;
 
     for raw_line in raw_output.lines() {
         let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim_end();
@@ -1612,7 +1612,7 @@ fn parse_winget_list_detailed(raw_output: &str) -> HashMap<String, WingetRowMatc
                 continue;
             }
             if let Some(pos) = find_id_column_offset(line) {
-                id_col_byte = Some(pos);
+                id_col_char = Some(pos);
             }
             continue;
         }
@@ -1621,7 +1621,7 @@ fn parse_winget_list_detailed(raw_output: &str) -> HashMap<String, WingetRowMatc
             continue;
         }
 
-        let (display_name, pkg_id) = extract_name_and_id_from_row(line, id_col_byte);
+        let (display_name, pkg_id) = extract_name_and_id_from_row(line, id_col_char);
         let id_low = pkg_id.to_ascii_lowercase();
         let is_arp_or_msix = id_low.starts_with("arp\\") || id_low.starts_with("msix\\");
         let is_msix_or_store = id_low.starts_with("msix\\")
@@ -1889,34 +1889,110 @@ pub fn scan_windows_uninstall_registry() -> Vec<RegistryUninstallEntry> {
     Vec::new()
 }
 
+/// Returns the character-column start index of the 2nd (`Id`) column on a `winget list` header
+/// row across English (`Id`), German/French/Japanese/Chinese (`ID`), Arabic (`المعرف`),
+/// Russian (`ИД`), Turkish (`Kimlik`), and any other localized Windows UI language.
 fn find_id_column_offset(header_line: &str) -> Option<usize> {
-    for (idx, _) in header_line.match_indices("Id") {
-        let prev_ok = idx == 0 || header_line[..idx].ends_with(' ');
-        let next_ok = header_line[idx + 2..].is_empty() || header_line[idx + 2..].starts_with(' ');
-        if prev_ok && next_ok && idx >= 10 {
-            return Some(idx);
+    let spans = split_multi_space_columns_with_char_offsets(header_line);
+    if spans.len() >= 2 {
+        let (col1_char, col1_text) = spans[1];
+        let low = col1_text.to_lowercase();
+        let known_id_header = matches!(
+            low.as_str(),
+            "id" | "المعرف"
+                | "معرف"
+                | "معرّف"
+                | "ид"
+                | "kimlik"
+                | "identifiant"
+                | "identificador"
+                | "識別子"
+                | "标识符"
+                | "아이디"
+        );
+        if col1_char >= 6 && (known_id_header || spans.len() >= 3) {
+            return Some(col1_char);
         }
     }
     None
 }
 
-fn extract_name_and_id_from_row(line: &str, id_col_byte: Option<usize>) -> (String, String) {
+fn looks_like_winget_or_arp_id(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.len() < 4 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("arp\\") || low.starts_with("msix\\") {
+        return true;
+    }
+    // Microsoft Store 12-char alphanumeric IDs (e.g., XP8CLZL93F5Z4P, 9NBLGGH4NNS1)
+    if t.len() == 12
+        && t.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && (t.starts_with("XP") || t.starts_with('9'))
+    {
+        return true;
+    }
+    // Official Winget dotted package ID (Publisher.Package), requiring at least one ASCII letter
+    // so numeric versions like `14.40.33810.0` are never mistaken for package IDs.
+    if let Some((left, right)) = t.split_once('.') {
+        !left.is_empty()
+            && !right.is_empty()
+            && !t.ends_with('.')
+            && t.bytes().any(|b| b.is_ascii_alphabetic())
+            && t.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+') || b >= 0x80
+            })
+    } else {
+        false
+    }
+}
+
+fn looks_like_numeric_version(tok: &str) -> bool {
+    let t = tok.trim();
+    !t.is_empty()
+        && t.bytes().any(|b| b.is_ascii_digit())
+        && t.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_' | b'<' | b'>' | b' '))
+}
+
+fn extract_name_and_id_from_row(line: &str, id_col_char: Option<usize>) -> (String, String) {
     let cols = split_multi_space_columns(line);
     if cols.len() >= 2 {
+        // Guard against long app names separated from the package ID by only a single space
+        // (e.g., `Microsoft Visual C++ 2015-2022 ... Microsoft.VCRedist.2015+.x64  14.40.33810.0`),
+        // where multi-space splitting merges `Name + ID` into `cols[0]` and puts Version in `cols[1]`.
+        if !looks_like_winget_or_arp_id(cols[1]) && looks_like_numeric_version(cols[1]) {
+            if let Some((prefix, maybe_id)) = cols[0].rsplit_once(' ') {
+                let maybe_id = maybe_id.trim();
+                if looks_like_winget_or_arp_id(maybe_id) {
+                    return (prefix.trim().to_owned(), maybe_id.to_owned());
+                }
+            }
+        }
         return (cols[0].to_owned(), cols[1].to_owned());
     }
-    if let Some(col) = id_col_byte {
-        if col < line.len() && line.is_char_boundary(col) {
-            let name = line[..col].trim().to_owned();
-            let rest = line[col..].trim();
+    if let Some(col_char) = id_col_char {
+        if let Some((byte_idx, _)) = line.char_indices().nth(col_char) {
+            let name = line[..byte_idx].trim().to_owned();
+            let rest = line[byte_idx..].trim();
             let id = rest.split_whitespace().next().unwrap_or("").to_owned();
-            return (name, id);
+            if !id.is_empty() {
+                return (name, id);
+            }
         }
+    }
+    // Final fallback: scan whitespace tokens for an unambiguous Winget/ARP/MSIX package ID.
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if let Some(id_pos) = tokens.iter().position(|t| looks_like_winget_or_arp_id(t)) {
+        let name = tokens[..id_pos].join(" ");
+        return (name, tokens[id_pos].to_owned());
     }
     (line.trim().to_owned(), String::new())
 }
 
-fn split_multi_space_columns(line: &str) -> Vec<&str> {
+fn split_multi_space_columns_with_char_offsets(line: &str) -> Vec<(usize, &str)> {
     let mut parts = Vec::new();
     let bytes = line.as_bytes();
     let mut i = 0;
@@ -1937,10 +2013,18 @@ fn split_multi_space_columns(line: &str) -> Vec<&str> {
         }
         let chunk = line[start..i].trim();
         if !chunk.is_empty() {
-            parts.push(chunk);
+            let char_off = line[..start].chars().count();
+            parts.push((char_off, chunk));
         }
     }
     parts
+}
+
+fn split_multi_space_columns(line: &str) -> Vec<&str> {
+    split_multi_space_columns_with_char_offsets(line)
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect()
 }
 
 /// Runs a read-only hybrid detection scan (`winget list` + Windows Uninstall Registry with

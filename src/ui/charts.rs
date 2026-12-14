@@ -7,13 +7,13 @@ pub fn filter_frames_by_window(
     frames: &[TelemetryFrame],
     window_secs: Option<u64>,
 ) -> &[TelemetryFrame] {
-    if frames.is_empty() {
+    let Some(last) = frames.last() else {
         return frames;
-    }
+    };
     match window_secs {
         None => frames,
         Some(secs) => {
-            let latest_ts = frames.last().unwrap().timestamp_unix_ms;
+            let latest_ts = last.timestamp_unix_ms;
             let delta_ms = secs.saturating_mul(1000).min(i64::MAX as u64) as i64;
             let cutoff_ms = latest_ts.saturating_sub(delta_ms);
             let start_idx = frames.partition_point(|f| f.timestamp_unix_ms < cutoff_ms);
@@ -134,16 +134,16 @@ pub fn compute_synchronized_time_bounds(
     frames: &[TelemetryFrame],
     window_secs: Option<u64>,
 ) -> (f64, f64) {
-    if frames.is_empty() {
+    let (Some(first), Some(last)) = (frames.first(), frames.last()) else {
         let now_s = chrono::Utc::now().timestamp() as f64;
         let span = window_secs.map(|s| s as f64).unwrap_or(900.0);
         return (now_s - span, now_s);
-    }
+    };
 
-    let newest_s = frames.last().unwrap().timestamp_unix_ms as f64 / 1000.0;
+    let newest_s = last.timestamp_unix_ms as f64 / 1000.0;
     let min_s = match window_secs {
         Some(secs) => newest_s - (secs as f64),
-        None => frames.first().unwrap().timestamp_unix_ms as f64 / 1000.0,
+        None => first.timestamp_unix_ms as f64 / 1000.0,
     };
 
     // Guarantee non-zero span to prevent degenerate single-point bounds

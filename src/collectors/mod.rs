@@ -184,8 +184,17 @@ pub fn assess_process_memory_trend(
         );
     }
 
-    let first_t = history.first().unwrap().0;
-    let last_t = history.last().unwrap().0;
+    let (Some(first), Some(last)) = (history.first(), history.last()) else {
+        return (
+            0.0,
+            0.0,
+            sample_count,
+            0.0,
+            ProcessLeakAssessment::InsufficientEvidence,
+        );
+    };
+    let first_t = first.0;
+    let last_t = last.0;
     let duration_mins = (last_t - first_t).max(0.0) as f32;
     let (slope, r2) = crate::diagnostics::compute_ols_slope_and_r2(history);
     let mut assessment = evaluate_leak_suspicion(sample_count, duration_mins, slope, r2);
@@ -203,11 +212,14 @@ pub fn assess_process_memory_trend(
         let mid_idx = history.partition_point(|&(t, _)| t < mid_t);
         let second_half = &history[mid_idx..];
         if second_half.len() >= 5 {
-            let second_span = second_half.last().unwrap().0 - second_half.first().unwrap().0;
-            if second_span >= 3.0 {
-                let (recent_slope, _) = crate::diagnostics::compute_ols_slope_and_r2(second_half);
-                if recent_slope < 3.0 {
-                    assessment = ProcessLeakAssessment::Stable;
+            if let (Some(sh_first), Some(sh_last)) = (second_half.first(), second_half.last()) {
+                let second_span = sh_last.0 - sh_first.0;
+                if second_span >= 3.0 {
+                    let (recent_slope, _) =
+                        crate::diagnostics::compute_ols_slope_and_r2(second_half);
+                    if recent_slope < 3.0 {
+                        assessment = ProcessLeakAssessment::Stable;
+                    }
                 }
             }
         }
@@ -1047,20 +1059,59 @@ fn poll_gpu_nvml(nvml: Option<&Nvml>, safe_mode: bool) -> GpuTelemetry {
         fn safe_unavailable<T>(source: &'static str) -> SourcedMetric<T> {
             SourcedMetric::unavailable(SensorAvailability::DisabledBySafeMode, source)
         }
+        let dxgi = crate::windows::dxgi::query_preferred_dxgi_adapter();
+        let model_name = dxgi
+            .as_ref()
+            .map(|a| format!("{} (Safe Mode)", a.name))
+            .unwrap_or_else(|| "Safe Mode (Unprivileged DXGI Budget Only)".into());
+        let dxgi_process_vram_mb = dxgi
+            .as_ref()
+            .and_then(|a| a.process_local_vram_mb)
+            .map(|v| SourcedMetric::available(v, "DXGI IDXGIAdapter3 process-local VRAM usage"))
+            .unwrap_or_else(|| {
+                SourcedMetric::unavailable(
+                    SensorAvailability::ApiUnavailable,
+                    "DXGI QueryVideoMemoryInfo unavailable",
+                )
+            });
+        let vram_total_mb = dxgi
+            .as_ref()
+            .filter(|a| !a.is_software && a.dedicated_vram_mb > 0)
+            .map(|a| {
+                SourcedMetric::available(
+                    a.dedicated_vram_mb,
+                    "DXGI IDXGIAdapter1 DedicatedVideoMemory",
+                )
+            })
+            .unwrap_or_else(|| safe_unavailable("NVML disabled in Safe Mode"));
         return GpuTelemetry {
-            model_name: "Safe Mode (Unprivileged DXGI Budget Only)".into(),
+            model_name,
             utilization_pct: safe_unavailable("NVML disabled in Safe Mode"),
             temperature_c: safe_unavailable("NVML disabled in Safe Mode"),
-            dxgi_process_vram_mb: crate::windows::dxgi::process_local_vram_mb(),
+            dxgi_process_vram_mb,
             vram_used_mb: safe_unavailable("NVML disabled in Safe Mode"),
-            vram_total_mb: safe_unavailable("NVML disabled in Safe Mode"),
+            vram_total_mb,
             power_draw_w: safe_unavailable("NVML disabled in Safe Mode"),
             core_clock_mhz: safe_unavailable("NVML disabled in Safe Mode"),
         };
     }
 
     if let Some(nvml) = nvml {
-        if let Ok(device) = nvml.device_by_index(0) {
+        // On multi-GPU NVIDIA workstations, select the primary discrete card with the highest
+        // dedicated VRAM rather than assuming index 0 is always the rendering GPU.
+        let device_count = nvml.device_count().unwrap_or(1).clamp(1, 8);
+        let mut selected_idx = 0u32;
+        let mut best_vram = 0u64;
+        for idx in 0..device_count {
+            if let Ok(dev) = nvml.device_by_index(idx) {
+                let total = dev.memory_info().map(|m| m.total).unwrap_or(0);
+                if idx == 0 || total > best_vram {
+                    best_vram = total;
+                    selected_idx = idx;
+                }
+            }
+        }
+        if let Ok(device) = nvml.device_by_index(selected_idx) {
             let name = device.name().unwrap_or_else(|_| "NVIDIA GPU".into());
             let util = device
                 .utilization_rates()
@@ -1113,33 +1164,69 @@ fn poll_gpu_nvml(nvml: Option<&Nvml>, safe_mode: bool) -> GpuTelemetry {
         }
     }
 
+    // Non-NVIDIA (AMD Radeon, Intel Arc / UHD, or VM/RDP): populate real GPU name, dedicated VRAM
+    // total, and process-local VRAM usage from the preferred hardware DXGI adapter.
+    let dxgi = crate::windows::dxgi::query_preferred_dxgi_adapter();
+    let (model_name, vram_total_mb, dxgi_process_vram_mb, fallback_avail) = match dxgi {
+        Some(adp) if adp.is_software => (
+            format!("{} (Virtual / Software Display)", adp.name),
+            SourcedMetric::unavailable(
+                SensorAvailability::UnsupportedByHardware,
+                "Virtual / Software Display Adapter",
+            ),
+            adp.process_local_vram_mb
+                .map(|v| SourcedMetric::available(v, "DXGI IDXGIAdapter3 process-local VRAM usage"))
+                .unwrap_or_else(|| {
+                    SourcedMetric::unavailable(
+                        SensorAvailability::UnsupportedByHardware,
+                        "Virtual / Software Display Adapter",
+                    )
+                }),
+            SensorAvailability::UnsupportedByHardware,
+        ),
+        Some(adp) => (
+            adp.name,
+            if adp.dedicated_vram_mb > 0 {
+                SourcedMetric::available(
+                    adp.dedicated_vram_mb,
+                    "DXGI IDXGIAdapter1 DedicatedVideoMemory",
+                )
+            } else {
+                SourcedMetric::unavailable(
+                    SensorAvailability::UnsupportedByHardware,
+                    "Integrated GPU (Shared System Memory)",
+                )
+            },
+            adp.process_local_vram_mb
+                .map(|v| SourcedMetric::available(v, "DXGI IDXGIAdapter3 process-local VRAM usage"))
+                .unwrap_or_else(|| {
+                    SourcedMetric::unavailable(
+                        SensorAvailability::ApiUnavailable,
+                        "DXGI QueryVideoMemoryInfo unavailable",
+                    )
+                }),
+            SensorAvailability::ApiUnavailable,
+        ),
+        None => (
+            "Non-NVIDIA or NVML Unavailable".into(),
+            SourcedMetric::unavailable(SensorAvailability::ApiUnavailable, "NVML (nvml.dll)"),
+            SourcedMetric::unavailable(
+                SensorAvailability::ApiUnavailable,
+                "DXGI QueryVideoMemoryInfo unavailable",
+            ),
+            SensorAvailability::ApiUnavailable,
+        ),
+    };
+
     GpuTelemetry {
-        model_name: "Non-NVIDIA or NVML Unavailable".into(),
-        utilization_pct: SourcedMetric::unavailable(
-            SensorAvailability::ApiUnavailable,
-            "NVML (nvml.dll)",
-        ),
-        temperature_c: SourcedMetric::unavailable(
-            SensorAvailability::ApiUnavailable,
-            "NVML (nvml.dll)",
-        ),
-        dxgi_process_vram_mb: crate::windows::dxgi::process_local_vram_mb(),
-        vram_used_mb: SourcedMetric::unavailable(
-            SensorAvailability::ApiUnavailable,
-            "NVML (nvml.dll)",
-        ),
-        vram_total_mb: SourcedMetric::unavailable(
-            SensorAvailability::ApiUnavailable,
-            "NVML (nvml.dll)",
-        ),
-        power_draw_w: SourcedMetric::unavailable(
-            SensorAvailability::ApiUnavailable,
-            "NVML (nvml.dll)",
-        ),
-        core_clock_mhz: SourcedMetric::unavailable(
-            SensorAvailability::ApiUnavailable,
-            "NVML (nvml.dll)",
-        ),
+        model_name,
+        utilization_pct: SourcedMetric::unavailable(fallback_avail, "NVML (nvml.dll)"),
+        temperature_c: SourcedMetric::unavailable(fallback_avail, "NVML (nvml.dll)"),
+        dxgi_process_vram_mb,
+        vram_used_mb: SourcedMetric::unavailable(fallback_avail, "NVML (nvml.dll)"),
+        vram_total_mb,
+        power_draw_w: SourcedMetric::unavailable(fallback_avail, "NVML (nvml.dll)"),
+        core_clock_mhz: SourcedMetric::unavailable(fallback_avail, "NVML (nvml.dll)"),
     }
 }
 
